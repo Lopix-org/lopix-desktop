@@ -1,0 +1,134 @@
+import shared.shortcuts
+import lopix.x11.core
+import lopix.x11.events
+import lopix.x11.windows
+import lopix.x11.keyboard as kb
+
+extern "libxcb.so.1" fn xcb_get_modifier_mapping(conn: *void) -> u32
+extern "libxcb.so.1" fn xcb_get_modifier_mapping_reply(conn: *void, seq: u32, error: **void) -> *u8
+extern "libxcb.so.1" fn xcb_grab_key_checked(c: *void, own: u8, id: u32, mods: u16, key: u8, pm: u8, km: u8) -> u32
+extern "libxcb.so.1" fn xcb_ungrab_key_checked(c: *void, code: u8, id: u32, mods: u16) -> u32
+
+// Index by (keycode << 8) | core modifiers. Zero means no grab.
+struct Plan { slots: [65536]u8 }
+struct Grabs { active: Plan, bindings: Bindings }
+
+fn dispatch(g: *const Grabs, e: *const Event) -> i64 {
+    if e.synthetic || (e.kind != 2 && e.kind != 3) { return -1 }
+    return g.active.slots[e.detail as i64 * 256 + (e.state & 255) as i64] as i64 - 1
+}
+
+// Ask the shared resolver which modifier rows contain Num or Scroll Lock.
+fn locks(k: *kb.Keyboard, state: u16) -> u16 {
+    let d = k.display
+    let r = xcb_get_modifier_mapping_reply(d.conn,xcb_get_modifier_mapping(d.conn),null)
+    if r == null { return 0 }
+    defer d.release(r as *void)
+    let n = r[1] as i64
+    if (r as *u32)[1] as i64 * 4 < n*8 { return 0 }
+    var mask = 2u16
+    for row in 4..8 {
+        for j in 0..n {
+            let code = r[32+row*n+j]
+            if code == 0 { continue }
+            let e = Event { kind:2, detail:code, state:state }
+            var key: kb.Key
+            if !kb.resolve(k,&e,&key) { return 0 }
+            if key.sym == 0xff7f || key.sym == 0xff14 { mask |= 1u16 << row }
+        }
+    }
+    return mask
+}
+
+fn plan(k: *kb.Keyboard, b: *const Bindings, out: *Plan) -> Result {
+    let valid = validate(b)
+    if valid.status != Status.Ok { return valid }
+    var range: KeyRange
+    if k.context == null || key_range(k.display,&range) != 0 { return Result { status:Status.Mapping } }
+    let group = kb.group(k)
+    var state: u16
+    if group >= 0 { state = group as u16 << 13 }
+    let ignored = locks(k,state)
+    if ignored == 0 { return Result { status:Status.Mapping } }
+    var found: [6]bool
+    for offset in 0..range.count as i64 {
+        let code = range.first + offset as u8
+        var e = Event { kind:2, detail:code, state:state }
+        var base: kb.Key
+        var shifted: kb.Key
+        if !kb.resolve(k,&e,&base) { return Result { status:Status.Mapping } }
+        e.state |= SHIFT
+        if !kb.resolve(k,&e,&shifted) { return Result { status:Status.Mapping } }
+        for i,chord in b.keys {
+            if chord.sym == 0 { continue }
+            if chord.sym != base.sym && ((chord.mods & SHIFT) == 0 || chord.sym != shifted.sym) { continue }
+            if (chord.mods & ignored) != 0 { return Result { status:Status.Invalid, slot:i } }
+            found[i] = true
+            var extra = ignored
+            loop {
+                let mods = chord.mods | extra
+                let index = code as i64 * 256 + mods as i64
+                let prev = out.slots[index]
+                if prev != 0 {
+                    return Result { status:Status.Conflict, slot:i, other:prev as i64-1, code:code, mods:mods }
+                }
+                out.slots[index] = (i+1) as u8
+                if extra == 0 { break }
+                extra = (extra-1) & ignored
+            }
+        }
+    }
+    for i,key in b.keys {
+        if key.sym != 0 && !found[i] { return Result { status:Status.Unmapped, slot:i } }
+    }
+    return Result {}
+}
+
+// Release only exact pairs in from minus keep. On rollback the prefix
+// excludes the failed request and every unattempted request.
+fn release_delta(d: *const Display, from: *const Plan, keep: *const Plan, end: i64) -> Result {
+    var result: Result
+    for i in 0..end {
+        if from.slots[i] == 0 || keep.slots[i] != 0 { continue }
+        let code = (i >> 8) as u8
+        let mods = (i & 255) as u16
+        let err = check(d,xcb_ungrab_key_checked(d.conn,code,d.screen.root,mods))
+        if err != 0 {
+            result = Result { status:Status.Cleanup, slot:from.slots[i] as i64-1, code:code, mods:mods, error:err }
+        }
+    }
+    return result
+}
+
+fn apply(g: *Grabs, k: *kb.Keyboard, b: *const Bindings) -> Result {
+    var candidate: Plan
+    let ready = plan(k,b,&candidate)
+    if ready.status != Status.Ok { return ready }
+    let d = k.display
+    for i,slot in candidate.slots {
+        if slot == 0 || g.active.slots[i] != 0 { continue }
+        let code = (i >> 8) as u8
+        let mods = (i & 255) as u16
+        let err = check(d,xcb_grab_key_checked(d.conn,0,d.screen.root,mods,code,1,1))
+        if err != 0 {
+            let rollback = release_delta(d,&candidate,&g.active,i)
+            if rollback.status != Status.Ok { return rollback }
+            return Result { status:Status.Grab, slot:slot as i64-1, code:code, mods:mods, error:err }
+        }
+    }
+    let retired = release_delta(d,&g.active,&candidate,65536)
+    g.active = candidate
+    g.bindings = *b
+    return retired
+}
+
+// Use in place of kb.observe, once per event on the owning loop.
+fn observe(g: *Grabs, k: *kb.Keyboard, e: *const Event) -> Result {
+    let before = kb.group(k)
+    kb.observe(k,e)
+    if kb.group(k) != before || (e.kind == 34 && e.raw.bytes[4] <= 1) ||
+       (k.base != 0 && e.kind == k.base && e.detail <= 1) {
+        return apply(g,k,&g.bindings)
+    }
+    return Result {}
+}

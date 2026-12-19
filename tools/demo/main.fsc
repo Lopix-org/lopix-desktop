@@ -1,0 +1,212 @@
+import std.env
+import std.fs
+import std.io
+import std.mem
+import std.os
+import std.process
+import lopix.x11.core
+import lopix.x11.properties
+
+extern "libc.so.6" fn signal(sig: i32, handler: fn(i32)) -> *void
+extern "libc.so.6" fn alarm(seconds: u32) -> u32
+extern "libc.so.6" fn access(path: *const u8, mode: i32) -> i32
+
+var interrupted: i32
+fn stop(sig: i32) { @atomic_store(&interrupted,1,relaxed) }
+
+fn fail(reason: *const u8) -> i64 {
+    io_eprint("lopix-demo: "); io_eprintln(reason)
+    return 1
+}
+
+fn decimal(dst: *u8, number: i64) -> i64 {
+    var pos = 0
+    if number >= 10 { pos = decimal(dst,number/10) }
+    dst[pos] = (48+number%10) as u8
+    return pos+1
+}
+
+fn dimension(s: *const u8, low: i64, high: i64) -> bool {
+    let n = str_len(s)
+    if n < 3 || n > 4 || s[0] == '0' { return false }
+    var v: i64
+    for b in s[..n] {
+        if b < '0' || b > '9' { return false }
+        v = v*10 + (b-'0') as i64
+    }
+    return v >= low && v <= high
+}
+
+// Each client namespace has a new network (including abstract sockets),
+// PID tree and filesystem. Never mount the server's whole X directory.
+fn clients(display: *const u8, socket: *const u8, composite: bool) -> *Process {
+    var program = "/desktop/lopix-session"
+    if composite { program = "/desktop/composite" }
+    let args = ["/usr/bin/bwrap","--unshare-all","--die-with-parent","--new-session","--clearenv",
+        "--ro-bind","/usr","/usr","--ro-bind","/etc","/etc","--symlink","usr/bin","/bin",
+        "--symlink","usr/lib","/lib","--symlink","usr/lib64","/lib64","--dev","/dev","--proc","/proc",
+        "--tmpfs","/tmp","--dir","/tmp/home","--perms","0700","--dir","/tmp/runtime",
+        "--ro-bind","/desktop","/desktop","--ro-bind",socket,socket,
+        "--ro-bind","/tmp/child.auth","/child.auth","--chdir","/tmp/home",
+        "--setenv","PATH","/usr/bin","--setenv","LANG","C.UTF-8","--setenv","HOME","/tmp/home",
+        "--setenv","XDG_CONFIG_HOME","/tmp/home/.config","--setenv","XDG_CACHE_HOME","/tmp/home/.cache",
+        "--setenv","XDG_RUNTIME_DIR","/tmp/runtime","--setenv","XDG_DATA_DIRS","/tmp/catalog",
+        "--setenv","DBUS_SYSTEM_BUS_ADDRESS","unix:path=/nonexistent",
+        "--setenv","DISPLAY",display,"--setenv","XAUTHORITY","/child.auth",
+        "--","/usr/bin/dbus-run-session","--",program]
+    return proc_spawn(args[..],null)
+}
+
+fn ready(d: *Display, composite: bool) -> bool {
+    var wm: u32
+    var cm: u32
+    var area: [4]u32
+    return owner(d,atom(d,"WM_S0"[..]),&wm) && wm != 0 &&
+        owner(d,atom(d,"_NET_WM_CM_S0"[..]),&cm) && (cm != 0) == composite &&
+        get32(d,d.screen.root,atom(d,"_NET_WORKAREA"[..]),6,area[..]) == 4 &&
+        area[3] > 0 && area[3] < d.screen.height as u32
+}
+
+// The supervisor is the main command of the outer PID namespace. Exiting
+// ends the namespace, including every application and both bus daemons.
+fn supervise(parent: *const u8, width: *const u8, height: *const u8, composite: bool) -> i64 {
+    alarm(15)
+    var display: [16]u8
+    if env_get("DISPLAY",display[..]) <= 1 { return 1 }
+    var path: [48]u8
+    mem_copy_bytes(&path,"/tmp/.X11-unix/X",16)
+    mem_copy_bytes(&path[16],&display[1],str_len(&display))
+    let socket = &path
+    if fs_exists(socket) || fs_exists("/tmp/child.auth") { return fail("child display occupied") }
+    let args: [10]*const u8 = ["/server",&display,"--nested","--software","--width",width,
+        "--height",height,"--auth-out","/tmp/child.auth"]
+    let env = [ProcEnvPair { key:"DISPLAY",val:parent },ProcEnvPair { key:"XAUTHORITY",val:"/parent.auth" }]
+    let opts = ProcOpts { env_overrides: env[..] }
+    let server = proc_spawn(args[..],&opts)
+    if server == null { return fail("cannot launch prebuilt server") }
+    defer proc_close(server)
+    var d: Display
+    loop {
+        if proc_try_wait(server,null) != 0 { return fail("nested server failed, check parent X11 authorization and visual") }
+        if fs_exists(socket) && fs_exists("/tmp/child.auth") && connect(&display,&d) { break }
+        os_sleep_ms(25)
+    }
+    defer disconnect(&d)
+    var cm: *Process
+    if composite {
+        cm = clients(&display,socket,true)
+        if cm == null { return fail("cannot start compositor") }
+    }
+    defer { if cm != null { proc_close(cm) } }
+    let session = clients(&display,socket,false)
+    if session == null { return fail("cannot start session") }
+    defer proc_close(session)
+    var started = false
+    loop {
+        var result: ProcStatus
+        if proc_try_wait(server,&result) != 0 {
+            if started && result.exited && result.exit_code == 0 { return 0 }
+            return fail("nested server exited")
+        }
+        if proc_try_wait(session,null) != 0 || (cm != null && proc_try_wait(cm,null) != 0) {
+            return fail("desktop or compositor exited")
+        }
+        if !started && ready(&d,composite) {
+            started = true
+            alarm(0)
+            io_print("lopix-demo: ready on private "); io_println(&display)
+        }
+        os_sleep_ms(50)
+    }
+}
+
+// Accept only local filesystem X11 sockets. The server alone receives the
+// parent's display name and read-only authority. No inherited session bus.
+fn launch(width: *const u8,height: *const u8,composite: bool) -> i64 {
+    var parent: [16]u8
+    let n = env_get("DISPLAY",parent[..])
+    if n < 2 || n > 8 || parent[0] != ':' { return fail("need local DISPLAY=:number[.0]") }
+    var end = n
+    if n >= 4 && parent[n-2] == '.' && parent[n-1] == '0' { end -= 2 }
+    var number: i64
+    for b in parent[1..end] {
+        if b < '0' || b > '9' { return fail("need local DISPLAY=:number[.0]") }
+        number = number*10 + (b-'0') as i64
+    }
+    var socket: [48]u8
+    mem_copy_bytes(&socket,"/tmp/.X11-unix/X",16)
+    decimal(&socket[16],number)
+    let file = &socket
+    if !fs_exists(file) { return fail("parent X11 socket missing") }
+    var auth: [4096]u8
+    var len = env_get("XAUTHORITY",auth[..])
+    if len < 0 {
+        len = env_get("HOME",auth[..])
+        if len <= 0 || len+13 > 4096 { return fail("set XAUTHORITY") }
+        mem_copy_bytes(&auth[len],"/.Xauthority",13)
+    }
+    var info: FsStat
+    if len <= 0 || len >= 4096 || auth[0] != '/' || fs_stat(&auth,&info) != 0 ||
+        info.kind != FS_KIND_FILE || info.size == 0 || access(&auth,4) != 0 { return fail("need readable Xauthority file") }
+    var child: [16]u8
+    var id = 100 + os_clock_ns()%800
+    if id == number { id += 1 }
+    child[0] = 58
+    decimal(&child[1],id)
+    let display = &child
+    let server = "../lopix-server/build/lopix-server"
+    let extra = "../lopix-composite/build/lopix-composite"
+    var mode = "plain"
+    if composite { mode = "composite" }
+    let required = [server,"/usr/bin/bwrap","/usr/bin/dbus-run-session","/usr/bin/dbus-daemon",
+        "build/lopix-session","build/lopix-wm","build/lopix-shell","build/lopix-settings"]
+    if composite && access(extra,1) != 0 { return fail("missing ../lopix-composite/build/lopix-composite") }
+    for path in required {
+        if access(path,1) != 0 { io_eprint("lopix-demo: missing executable "); io_eprintln(path); return 1 }
+    }
+    var exe: [4096]u8
+    if fs_exe_path(exe[..]) <= 0 { return 1 }
+    var args = ["/usr/bin/bwrap","--ro-bind",extra,"/desktop/composite",
+        "--unshare-all","--die-with-parent","--new-session","--clearenv",
+        "--ro-bind","/usr","/usr","--ro-bind","/etc","/etc","--symlink","usr/bin","/bin",
+        "--symlink","usr/lib","/lib","--symlink","usr/lib64","/lib64","--dev","/dev","--proc","/proc",
+        "--tmpfs","/tmp","--perms","1777","--dir","/tmp/.X11-unix","--dir","/tmp/home",
+        "--ro-bind",file,file,"--ro-bind",&auth,"/parent.auth","--ro-bind",server,"/server",
+        "--ro-bind",&exe,"/demo",
+        "--ro-bind","build/lopix-wm","/desktop/lopix-wm","--ro-bind","build/lopix-shell","/desktop/lopix-shell",
+        "--ro-bind","build/lopix-session","/desktop/lopix-session","--ro-bind","build/lopix-settings","/desktop/lopix-settings",
+        "--setenv","PATH","/usr/bin","--setenv","HOME","/tmp/home","--setenv","LANG","C.UTF-8",
+        "--setenv","DISPLAY",display,"--setenv","XAUTHORITY","/tmp/child.auth",
+        "--chdir","/tmp","--","/demo","supervise",&parent,width,height,mode]
+    // Drop the optional bind triplet in plain mode.
+    var first = 0
+    if !composite { first = 3; args[first] = args[0] }
+    signal(2,stop); signal(15,stop); signal(1,stop)
+    let opts = ProcOpts { clear_env:true, stdin_mode:PROC_STDIO_NULL }
+    let p = proc_spawn(args[first..],&opts)
+    if p == null { return fail("cannot launch Bubblewrap") }
+    var result: ProcStatus
+    while proc_try_wait(p,&result) == 0 {
+        if @atomic_load(&interrupted,relaxed) != 0 { proc_kill(p); break }
+        os_sleep_ms(50)
+    }
+    let status = proc_wait(p,&result)
+    if @atomic_load(&interrupted,relaxed) != 0 { return 0 }
+    if status != 0 || !result.exited || result.exit_code != 0 { return fail("sandbox failed or startup timed out") }
+    return 0
+}
+
+fn main(argc: i64,argv: **u8) -> i64 {
+    var exe: [4096]u8
+    if argc == 6 && str_equal(argv[1],"supervise") && fs_exe_path(exe[..]) == 5 && str_equal(&exe,"/demo") {
+        return supervise(argv[2],argv[3],argv[4],str_equal(argv[5],"composite"))
+    }
+    var count = argc
+    let composite = argc > 1 && str_equal(argv[argc-1],"--composite")
+    if composite { count -= 1 }
+    if count == 1 { return launch("1024","768",composite) }
+    if count == 3 && dimension(argv[1],800,3840) && dimension(argv[2],600,2160) {
+        return launch(argv[1],argv[2],composite)
+    }
+    return fail("usage: build/lopix-demo [WIDTH HEIGHT] [--composite]")
+}

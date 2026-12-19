@@ -1,0 +1,184 @@
+import shared.shortcuts
+import shared.shortcut_bus
+import lopix.ui.settings as ui
+import lopix.x11.keyboard as kb
+import lopix.x11.events
+import lopix.x11.windows
+import lopix.x11.core
+
+extern "libxkbcommon.so.0" fn xkb_keysym_get_name(sym: u32, buf: *u8, size: u64) -> i32
+extern "libxcb.so.1" fn xcb_grab_keyboard(c: *void, own: u8, id: u32, time: u32, pm: u8, km: u8) -> u32
+extern "libxcb.so.1" fn xcb_grab_keyboard_reply(c: *void, seq: u32, err: **void) -> *u8
+extern "libxcb.so.1" fn xcb_ungrab_keyboard_checked(c: *void, time: u32) -> u32
+
+const ROWS = 3
+struct Row { widget: ui.Setting, label: Document, initial: Document }
+struct Draft {
+    saved: Shortcuts, pending: Shortcuts, rows: [ROWS]Row,
+    dirty: bool, message: Document, recording: i64, held: u8,
+}
+
+fn describe(d: *Document, chord: Chord, explicit: bool) {
+    *d = Document {}
+    if chord.sym == 0 {
+        if explicit { literal(d,"Disabled") } else { literal(d,"Unbound") }
+        return
+    }
+    if (chord.mods & CONTROL) != 0 { literal(d,"Ctrl+") }
+    if (chord.mods & ALT) != 0 { literal(d,"Alt+") }
+    if (chord.mods & SHIFT) != 0 { literal(d,"Shift+") }
+    if (chord.mods & SUPER) != 0 { literal(d,"Super+") }
+    var sym = chord.sym
+    if sym >= 97 && sym <= 122 { sym -= 32 }
+    var name: [128]u8
+    if xkb_keysym_get_name(sym,&name,128) > 0 { literal(d,&name) }
+    else { literal(d,"Key "); number(d,sym) }
+}
+
+fn tell(b: *Draft, text: *const u8) {
+    b.message = Document {}
+    literal(&b.message,text)
+}
+fn report(b: *Draft, r: Result) {
+    let m = &b.message
+    tell(b,"")
+    let all = registry()
+    if r.slot >= 0 && r.slot < ROWS && (r.status == Status.Grab || r.status == Status.Unmapped ||
+        r.status == Status.Reserved || r.status == Status.Conflict) {
+        literal(m,all[r.slot].name); literal(m," · ")
+    }
+    match r.status {
+        Status.Conflict, Status.Reserved => {
+            if r.status == Status.Reserved { literal(m,"Reserved for ") } else { literal(m,"Conflicts with ") }
+            if r.other >= 0 && r.other < Action.Count { literal(m,all[r.other].name) }
+        }
+        Status.Grab => {
+            if r.error == 10 { literal(m,"Key in use ") } else { literal(m,"Grab failed ") }
+            number(m,r.code as u32); literal(m,"/"); number(m,r.mods as u32)
+            literal(m," · X "); number(m,r.error as u32)
+        }
+        Status.Unmapped => { literal(m,"Key unavailable in layout") }
+        Status.Mapping => { literal(m,"Cannot read keyboard layout") }
+        Status.Stale => { literal(m,"Revision changed · restart Session") }
+        Status.Storage => { literal(m,"Check shortcuts.conf permissions or format") }
+        Status.Cleanup => { literal(m,"Grab cleanup failed · restart Session") }
+        Status.Offline => { literal(m,"Waiting for a managed desktop") }
+        Status.Transport => { literal(m,"Session unavailable · reopen to check") }
+        _ => { literal(m,"Invalid shortcut") }
+    }
+}
+
+fn load(b: *Draft, bus: *void) {
+    if b.dirty { return }
+    let r = shortcut_request(bus,null,&b.saved)
+    if r.status != Status.Ok { b.saved = Shortcuts {}; b.pending = b.saved; report(b,r); return }
+    b.pending = b.saved
+    tell(b,"Select a key to record a shortcut")
+    let health = shortcut_health(bus)
+    if health.status != Status.Ok { report(b,health) }
+}
+
+// A draft may contain a duplicate until the second half of a swap.
+fn update(b: *Draft, slot: i64, chord: Chord, reset: bool) {
+    b.pending.bindings.keys[slot] = chord
+    b.pending.overridden[slot] = !reset
+    b.dirty = false
+    for i in 0..ROWS {
+        let a = b.pending.bindings.keys[i]
+        let old = b.saved.bindings.keys[i]
+        if a.sym != old.sym || a.mods != old.mods || b.pending.overridden[i] != b.saved.overridden[i] { b.dirty = true }
+    }
+    tell(b,"Select a key to record a shortcut")
+    if b.dirty { tell(b,"Apply to save these shortcuts") }
+    let r = validate(&b.pending.bindings)
+    if r.status != Status.Ok { report(b,r) }
+}
+
+fn reset_row(b: *Draft, slot: i64) { update(b,slot,registry()[slot].initial,true) }
+fn clear_row(b: *Draft, slot: i64) { update(b,slot,Chord {},false) }
+
+fn save(b: *Draft, bus: *void) {
+    if !b.dirty { return }
+    let valid = validate(&b.pending.bindings)
+    if valid.status != Status.Ok { report(b,valid); return }
+    let r = shortcut_request(bus,&b.pending,&b.saved)
+    if r.status == Status.Ok {
+        b.pending = b.saved; b.dirty = false; tell(b,"Shortcuts saved"); return
+    }
+    report(b,r)
+    var fresh: Shortcuts
+    let read = shortcut_request(bus,null,&fresh)
+    if read.status != Status.Ok { report(b,read); return }
+    if fresh.revision != b.saved.revision {
+        b.saved = fresh; b.pending = fresh; b.dirty = false
+        if r.status != Status.Cleanup { tell(b,"Shortcuts changed · reloaded saved keys") }
+    }
+}
+
+fn stop(b: *Draft, d: *const Display) {
+    if b.recording == 0 { return }
+    ui.setting_blur(&b.rows[b.recording-1].widget)
+    b.recording = 0; b.held = 0
+    if check(d,xcb_ungrab_keyboard_checked(d.conn,0)) != 0 { tell(b,"Cannot release keyboard · close Settings") }
+}
+
+fn begin(b: *Draft, d: *const Display, id: u32, slot: i64) {
+    if !b.rows[slot].widget.capturing { return }
+    var f: Focus
+    if input_focus(d,&f) == 0 && f.window == id {
+        let reply = xcb_grab_keyboard_reply(d.conn,xcb_grab_keyboard(d.conn,0,id,0,1,1),null)
+        if reply != null {
+            let ok = reply[1] == 0
+            d.release(reply as *void)
+            if ok {
+                b.recording = slot+1
+                tell(b,"Press keys · Esc cancels · Del clears")
+                return
+            }
+        }
+    }
+    ui.setting_blur(&b.rows[slot].widget)
+    tell(b,"Keyboard busy · focus Settings and retry")
+}
+
+fn record(b: *Draft, keys: *kb.Keyboard, event: *const Event) {
+    if event.synthetic { return }
+    let slot = b.recording-1
+    let row = &b.rows[slot]
+    if b.held != 0 {
+        if event.kind == 2 && event.detail != b.held {
+            var exit_key: kb.Key
+            if kb.resolve(keys,event,&exit_key) && exit_key.sym == 0xff1b { stop(b,keys.display) }
+        }
+        if event.kind == 3 && event.detail == b.held { stop(b,keys.display) }
+        return
+    }
+    if event.kind != 2 { return }
+    var base = *event
+    base.state &= 0x6000 // Resolve the unshifted level in the event's group.
+    var stroke: kb.Key
+    if !kb.resolve(keys,&base,&stroke) || stroke.sym == 0 {
+        tell(b,"Key unavailable in layout"); stop(b,keys.display); return
+    }
+    let sym = stroke.sym
+    if (sym >= 0xffe1 && sym <= 0xffee) || (sym >= 0xfe01 && sym <= 0xfe13) ||
+        sym == 0xff7e || sym == 0xff7f || sym == 0xff14 {
+        tell(b,"Add a key · Esc cancels"); return
+    }
+    let mods = event.state & (CONTROL | ALT | SUPER | SHIFT)
+    let clear = sym == 0xff08 || sym == 0xffff
+    // Reject held buttons and unsupported Mod3/Mod5 chords. Never turn
+    // an ordinary typing key into a global shortcut, even with Shift.
+    if sym != 0xff1b && !clear && ((event.state & 0x1fa0) != 0 ||
+        ((mods & (CONTROL | ALT | SUPER)) == 0 && (sym < 0xffbe || sym > 0xffe0))) {
+        tell(b,"Use Ctrl, Alt, Super or a function key")
+        stop(b,keys.display); return
+    }
+    let chord = Chord { sym:sym, mods:mods }
+    describe(&row.label,chord,true)
+    ui.setting_key(&row.widget,ui.Shortcut { sym:sym, modifiers:mods as u32, display:&row.label.data },true)
+    if sym == 0xff1b { tell(b,"Recording cancelled"); stop(b,keys.display); return }
+    update(b,slot,Chord { sym:row.widget.binding.sym, mods:row.widget.binding.modifiers as u16 },false)
+    // Keep repeat presses away from the supervised passive plan until key-up.
+    b.held = event.detail
+}

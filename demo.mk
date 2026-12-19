@@ -7,15 +7,15 @@ DEMO_PROGRAMS = build/lopix-demo build/lopix-session build/lopix-wm build/lopix-
 demo: $(DEMO_PROGRAMS)
 	build/lopix-demo
 
-build/lopix-demo: tools/demo/main.fsc demo.mk $(SHARED_INPUTS) | build
-	$(COMPILE) $< -o $@
+build/lopix-demo: tools/demo/main.fsc tools/demo/lifecycle.fsc demo.mk $(SHARED_INPUTS) | build
+	$(COMPILE) -I tools $< -o $@
 
-build/demo-test: tests/demo/run.fsc demo.mk $(SHARED_INPUTS) | build
-	$(COMPILE) $< -o $@
+build/demo-test: tests/demo/run.fsc tools/demo/lifecycle.fsc demo.mk $(SHARED_INPUTS) | build
+	$(COMPILE) -I tools $< -o $@
 
 demo-check: $(LIB_INPUTS)
-	$(COMPILE) --check tools/demo/main.fsc
-	$(COMPILE) --check tests/demo/run.fsc
+	$(COMPILE) -I tools --check tools/demo/main.fsc
+	$(COMPILE) -I tools --check tests/demo/run.fsc
 
 DEMO_PRIVATE = bwrap --unshare-all --die-with-parent --new-session --clearenv \
 	--ro-bind /usr /usr --ro-bind /etc /etc --symlink usr/bin /bin \

@@ -1,0 +1,154 @@
+import shared.shortcuts
+import shared.shortcut_bus
+import shared.shortcut_x11 as x
+import shared.bus
+import session.children
+import session.store as store
+import lopix.config.file
+import lopix.x11.keyboard as kb
+import lopix.x11.events
+import lopix.x11.core
+import std.fs
+import std.os
+import std.env
+import std.mem
+
+extern "libc.so.6" fn socketpair(domain: i32, kind: i32, protocol: i32, pair: *i32) -> i32
+@link_name("send")
+extern "libc.so.6" fn packet(fd: i32, data: *const void, n: i64, flags: i32) -> i64
+
+struct Owner {
+    keys: kb.Keyboard, grabs: x.Grabs, held: x.Held, saved: Shortcuts,
+    path: [4096]u8, fd: i32, pending: bool, retry: i64, fault: Result,
+}
+var shortcut_owner: Owner
+
+fn stored(out: *Shortcuts) -> bool {
+    var st: FsStat
+    let status = fs_lstat(&shortcut_owner.path,&st)
+    if status == -2 { *out = initial_shortcuts(); return true }
+    if status != 0 || st.kind != FS_KIND_FILE { return false }
+    var data: [256]u8
+    let n = read_file(&shortcut_owner.path,data[..])
+    return n > 0 && n == st.size && parse_shortcuts(data[..n],out).status == Status.Ok
+}
+
+fn sync_plan() {
+    if shortcut_owner.fd >= 0 && shortcut_owner.pending {
+        shortcut_owner.pending = packet(shortcut_owner.fd,&shortcut_owner.grabs.active as *const void,65536,0x4040) != 65536
+    }
+}
+
+fn restore() {
+    if shortcut_owner.keys.context == null { return }
+    shortcut_owner.fault = x.apply(&shortcut_owner.grabs,&shortcut_owner.keys,&shortcut_owner.saved.bindings)
+    shortcut_owner.retry = os_clock_ns()+1000000000
+    if shortcut_owner.fault.status == Status.Ok { shortcut_owner.pending = true; sync_plan() }
+}
+
+fn initialize(d: *Display, desktop: *const u8, only: bool) {
+    shortcut_owner = Owner { fd:-1, saved:initial_shortcuts() }
+    let dir = str_len(desktop)-str_len("desktop.conf")
+    if dir > 0 && dir <= 4096-15 {
+        mem_copy_bytes(&shortcut_owner.path,desktop,dir)
+        mem_copy_bytes(&shortcut_owner.path[dir],"shortcuts.conf",15)
+        stored(&shortcut_owner.saved)
+    }
+    if !only && kb.open(d,null,&shortcut_owner.keys) { x.detectable(&shortcut_owner.keys); restore() }
+}
+fn finish() {
+    if shortcut_owner.fd >= 0 { os_close(shortcut_owner.fd as i64) }
+    if shortcut_owner.keys.context != null { kb.close(&shortcut_owner.keys) }
+}
+
+// Create a fresh endpoint for each exec. Neither WM nor apps inherit it.
+fn supervise(shell: *Child) -> bool {
+    if shell.process == null && os_clock_ns() < shell.due { return true }
+    if shell.process != null {
+        if !maintain(shell) { return false }
+        if shell.process == null && shortcut_owner.fd >= 0 { os_close(shortcut_owner.fd as i64); shortcut_owner.fd = -1 }
+        return true
+    }
+    var pair: [2]i32
+    if socketpair(1,0x805,0,&pair) != 0 { return false }
+    defer os_close(pair[1] as i64)
+    var value: [16]u8
+    store.digits(&value,pair[1] as u32)
+    if x.fcntl(pair[0],2,1) != 0 || env_set(x.CHANNEL,&value) != 0 {
+        os_close(pair[0] as i64)
+        return false
+    }
+    defer env_unset(x.CHANNEL)
+    if shortcut_owner.fd >= 0 { os_close(shortcut_owner.fd as i64) }
+    shortcut_owner.fd = pair[0]
+    shortcut_owner.pending = true
+    sync_plan()
+    return maintain(shell)
+}
+
+fn event(e: *const Event) {
+    if shortcut_owner.keys.context == null { return }
+    if x.changed(&shortcut_owner.keys,e) { restore() }
+    let action = x.released(&shortcut_owner.grabs,&shortcut_owner.held,e)
+    if action >= 0 && shortcut_owner.fd >= 0 {
+        let data = [action as u32,e.time]
+        packet(shortcut_owner.fd,&data as *const void,8,0x4040)
+    }
+}
+fn tick() {
+    if shortcut_owner.fault.status != Status.Ok && os_clock_ns() >= shortcut_owner.retry { restore() }
+    sync_plan()
+}
+
+fn transact(m: *void, write: bool) -> Result {
+    let disk = Result { status:Status.Storage }
+    var current: Shortcuts
+    if !stored(&current) { return disk }
+    let a = format_shortcuts(&current)
+    let b = format_shortcuts(&shortcut_owner.saved)
+    if !str_equal(&a.data,&b.data) { return Result { status:Status.Stale } }
+    let bad = Result { status:Status.Invalid, slot:-1 }
+    if !write {
+        if dbus_message_has_signature(m,"") == 0 { return bad }
+        if dbus_message_is_method_call(m,SERVICE,"ShortcutHealth") != 0 {
+            if shortcut_owner.keys.context == null || shortcut_owner.fd < 0 || shortcut_owner.pending {
+                return Result { status:Status.Offline }
+            }
+            return shortcut_owner.fault
+        }
+        return Result {}
+    }
+    if shortcut_owner.keys.context == null || shortcut_owner.fd < 0 { return Result { status:Status.Offline } }
+    var it: Iter
+    if dbus_message_has_signature(m,"s") == 0 || dbus_message_iter_init(m,&it) == 0 { return bad }
+    let text = read_string(&it)
+    var next: Shortcuts
+    let parsed = parse_shortcuts(text[..str_len(text)],&next)
+    if parsed.status != Status.Ok { return parsed }
+    if next.revision != current.revision || next.revision == 4294967295 { return Result { status:Status.Stale } }
+    next.revision += 1
+    let doc = format_shortcuts(&next)
+    var plan: x.Plan
+    let r = x.prepare(&shortcut_owner.grabs,&shortcut_owner.keys,&next.bindings,&plan)
+    if r.status != Status.Ok { return r }
+    let d = shortcut_owner.keys.display
+    if !atomic_write(&shortcut_owner.path,doc.data[..doc.len]) {
+        let undone = x.release_delta(d,&plan,&shortcut_owner.grabs.active,65536)
+        if undone.status != Status.Ok { return undone }
+        return disk
+    }
+    shortcut_owner.saved = next
+    shortcut_owner.fault = x.commit(&shortcut_owner.grabs,d,&next.bindings,&plan)
+    shortcut_owner.pending = true
+    sync_plan()
+    return shortcut_owner.fault
+}
+
+fn reply(m: *void, write: bool) -> *void {
+    let response = dbus_message_new_method_return(m)
+    if response == null { return null }
+    let r = transact(m,write)
+    if append_result(response,r,&shortcut_owner.saved) { return response }
+    dbus_message_unref(response)
+    return null
+}

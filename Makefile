@@ -76,7 +76,7 @@ session-integration: build/lopix-session build/lopix-settings build/session-test
 	$(PRIVATE) timeout 35 dbus-run-session -- /build/session-test
 
 .PHONY: session-recovery
-session-recovery: build/lopix-session build/lopix-wm build/lopix-shell build/session-test
+session-recovery: build/lopix-session build/lopix-settings build/lopix-wm build/lopix-shell build/session-test
 	$(PRIVATE) timeout 35 dbus-run-session -- /build/session-test recovery
 
 -include shell.mk

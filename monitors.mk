@@ -1,6 +1,7 @@
 include Makefile
 
 .PHONY: monitors
+monitors: PRIVATE_EXTRA = --ro-bind "$(abspath $(COMPOSITE))" /composite
 monitors: build/monitor-test build/lopix-wm build/lopix-shell
 	$(PRIVATE) timeout 45 dbus-run-session -- /build/monitor-test
 

@@ -3,7 +3,9 @@ SHELL_COMPILE = $(COMPILE) $(if $(findstring $(LOPIX_LIBS)/src,$(COMPILE)),,-I $
 SHELL_INPUTS = $(SHARED_INPUTS) $(wildcard src/shell/*.fsc themes/index/*.webp) shell.mk
 .PHONY: shell-check shell-test
 check: shell-check
-all: build/lopix-shell
+all: build/lopix-shell build/lopix-open-with
+build/lopix-open-with: src/shell/open_with/main.fsc src/shell/open_with/chooser.fsc src/settings/apps.fsc src/settings/placement.fsc $(SHARED_INPUTS) shell.mk | build
+	$(COMPILE) $< -o $@
 build/lopix-shell: src/shell/main.fsc $(SHELL_INPUTS) | build
 	$(SHELL_COMPILE) $< -o $@
 build/shell-test: tests/shell/run.fsc tests/shell/keyboard_test.fsc $(wildcard src/settings/*.fsc) $(SHELL_INPUTS) | build

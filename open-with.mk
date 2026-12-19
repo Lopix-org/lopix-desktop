@@ -1,8 +1,5 @@
 include Makefile
 
-build/lopix-open-with: src/shell/open_with/main.fsc src/shell/open_with/chooser.fsc src/settings/apps.fsc src/settings/placement.fsc $(SHARED_INPUTS) open-with.mk | build
-	$(COMPILE) $< -o $@
-
 .PHONY: open-with-test
 build/open-with-test: tests/open_with/run.fsc tests/shortcuts/product.fsc $(SHARED_INPUTS) open-with.mk | build
 	$(COMPILE) -I tests/shortcuts $< -o $@

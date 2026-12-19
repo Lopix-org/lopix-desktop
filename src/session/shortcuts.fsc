@@ -1,3 +1,4 @@
+import lopix.x11.windows as win
 import shared.switch_input
 import shared.shortcuts
 import shared.shortcut_bus
@@ -20,7 +21,7 @@ extern "libc.so.6" fn socketpair(domain: i32, kind: i32, protocol: i32, pair: *i
 extern "libc.so.6" fn packet(fd: i32, data: *const void, n: i64, flags: i32) -> i64
 
 struct Owner {
-    manager: i32, cycling: bool, cancel_pending: bool, check_alt: bool, last: Event,
+    manager: i32, capturing: bool, snapping: bool, cancel_pending: bool, check_modifier: bool, last: Event,
     keys: kb.Keyboard, grabs: x.Grabs, held: x.Held, saved: Shortcuts,
     path: [4096]u8, fd: i32, pending: bool, retry: i64, fault: Result,
 }
@@ -46,6 +47,17 @@ fn restore() {
     if shortcut_owner.keys.context == null { return }
     let bindings = supervised(&shortcut_owner.saved)
     shortcut_owner.fault = x.apply(&shortcut_owner.grabs,&shortcut_owner.keys,&bindings)
+    // At startup a contested optional default must not strand the entire
+    // desktop. Keep reporting and retrying the failed plan. A remap with
+    // an installed plan retains the previous transaction unchanged.
+    if snap_slot(shortcut_owner.fault.slot) && shortcut_owner.fault.status != Status.Cleanup &&
+       shortcut_owner.grabs.bindings.keys[Action.Next].sym == 0 {
+        var base = bindings
+        for i in Action.Left..Action.Count { base.keys[i] = Chord {} }
+        let result = x.apply(&shortcut_owner.grabs,&shortcut_owner.keys,&base)
+        if result.status == Status.Ok { shortcut_owner.pending = true; sync_plan() }
+        else { shortcut_owner.fault = result }
+    }
     shortcut_owner.retry = os_clock_ns()+1000000000
     if shortcut_owner.fault.status == Status.Ok { shortcut_owner.pending = true; sync_plan() }
 }
@@ -70,7 +82,7 @@ fn finish() {
             // successor's GrabKey. Retire this client's root grabs while the
             // writer lock and bus name are still held (AnyKey, AnyModifier).
             let passive = check(d,x.xcb_ungrab_key_checked(d.conn,0,d.screen.root,0x8000))
-            // A passive grab may already have activated, even outside cycling.
+            // A passive grab may already have activated, even outside capturing.
             let active = check(d,xcb_ungrab_keyboard_checked(d.conn,0))
             if passive != 0 || active != 0 {
                 io_print("lopix-session: shutdown UngrabKey error "); io_print_i64(passive as i64)
@@ -85,12 +97,18 @@ fn supervised(s: *const Shortcuts) -> Bindings {
     var bindings = s.bindings
     for i,a in registry() {
         if a.owner == Handler.Manager { bindings.keys[i] = a.initial }
+        if snap_slot(i) {
+            for j in 0..Action.Next {
+                let key = s.bindings.keys[j]
+                if key.sym == a.initial.sym && key.mods == a.initial.mods { bindings.keys[i] = Chord {} }
+            }
+        }
     }
     return bindings
 }
 
 // Each child inherits only its own endpoint. Never replay an old gesture
-// to a replacement, even when the user still holds Alt.
+// to a replacement, even when the user still holds Alt or Super.
 fn supervise(child: *Child, manager: bool) -> bool {
     var fd = &shortcut_owner.fd
     var name = x.CHANNEL
@@ -137,15 +155,16 @@ fn capture() -> bool {
     return r[1] == 0
 }
 fn release_capture() {
-    if !shortcut_owner.cycling { return }
+    if !shortcut_owner.capturing { return }
     let d = shortcut_owner.keys.display
     check(d,xcb_ungrab_keyboard_checked(d.conn,0))
-    shortcut_owner.cycling = false
+    shortcut_owner.capturing = false
+    shortcut_owner.snapping = false
 }
 fn forward(action: i64, e: *const Event) {
     let o = &shortcut_owner
     let data = Stroke { action:action, time:e.time, state:e.state, code:e.detail, kind:e.kind }
-    if action == ESCAPE || action == ALT_UP { release_capture() }
+    if action == ESCAPE || action == ALT_UP || action == SUPER_UP { release_capture() }
     if packet(o.manager,&data as *const void,sizeof(Stroke),0x4040) != sizeof(Stroke) {
         release_capture()
         o.cancel_pending = true
@@ -155,25 +174,36 @@ fn forward(action: i64, e: *const Event) {
 fn event(e: *const Event) {
     let o = &shortcut_owner
     if o.keys.context == null || e.synthetic { return }
-    if x.changed(&o.keys,e) { restore() }
+    if x.changed(&o.keys,e) {
+        if o.snapping { forward(ESCAPE,e) }
+        restore()
+    }
     if e.kind != 2 && e.kind != 3 { return }
     let slot = x.dispatch(&o.grabs,e)
-    if o.cycling {
-        if e.kind == 3 { o.check_alt = true }
+    if o.capturing {
+        if e.kind == 3 { o.check_modifier = true }
         o.last = *e
         if e.kind == 2 {
             var key: kb.Key
             if kb.resolve(&o.keys,e,&key) && key.sym == 0xff1b { forward(ESCAPE,e) }
-            else if slot == Action.Next || slot == Action.Previous { forward(slot,e) }
+            else if o.snapping {
+                if snap_slot(slot) { forward(slot,e) }
+                else if slot >= 0 { forward(ESCAPE,e) }
+            } else if slot == Action.Next || slot == Action.Previous { forward(slot,e) }
         }
         return
     }
-    if o.held.code == 0 && e.kind == 2 && (slot == Action.Next || slot == Action.Previous) {
+    if o.held.code == 0 && e.kind == 2 && (snap_slot(slot) || slot == Action.Next || slot == Action.Previous) {
         if o.manager >= 0 && !o.cancel_pending && capture() {
-            o.cycling = true
-            o.check_alt = true
+            o.capturing = true
+            o.check_modifier = true
             o.last = *e
-            forward(slot,e)
+            o.snapping = snap_slot(slot)
+            if o.snapping {
+                var f: win.Focus
+                if win.input_focus(o.keys.display,&f) != 0 || f.window <= 1 { release_capture(); return }
+                forward((f.window as i64 << 8) | slot,e)
+            } else { forward(slot,e) }
         }
         return
     }
@@ -191,19 +221,22 @@ fn tick() {
     if o.fault.status != Status.Ok && os_clock_ns() >= o.retry { restore() }
     sync_plan()
     if o.cancel_pending { let cancel = Event {}; forward(ESCAPE,&cancel) }
-    if !o.cycling || !o.check_alt { return }
-    o.check_alt = false
-    // QueryPointer's core mask also covers Alt released in the gap between
-    // passive Tab release and active grab, and either of two held Alt keys.
+    if !o.capturing || !o.check_modifier { return }
+    o.check_modifier = false
+    // QueryPointer's core mask also covers a modifier released between
+    // passive release and active grab, and two held modifier keys.
     let d = o.keys.display
     let r = xcb_query_pointer_reply(d.conn,xcb_query_pointer(d.conn,d.screen.root),null)
     if r == null { let cancel = Event {}; forward(ESCAPE,&cancel); return }
     defer d.release(r as *void)
     let mask = (r as *u16)[12]
-    if (mask & ALT) == 0 {
+    var modifier = ALT
+    var end = ALT_UP
+    if o.snapping { modifier = SUPER; end = SUPER_UP }
+    if (mask & modifier) == 0 {
         var up = o.last
         if up.kind != 3 { up = Event { time:up.time, state:mask } }
-        forward(ALT_UP,&up)
+        forward(end,&up)
     }
 }
 
@@ -248,6 +281,7 @@ fn transact(m: *void, write: bool) -> Result {
         if undone.status != Status.Ok { return undone }
         return disk
     }
+    if shortcut_owner.snapping { let cancel = Event {}; forward(ESCAPE,&cancel) }
     shortcut_owner.saved = next
     shortcut_owner.fault = x.commit(&shortcut_owner.grabs,d,&bindings,&plan)
     shortcut_owner.pending = true

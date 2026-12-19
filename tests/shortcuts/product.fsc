@@ -3,6 +3,7 @@ import shared.shortcut_bus
 import shared.shortcuts
 import shared.shortcut_x11 as x
 import lopix.x11.core
+import lopix.x11.events as ev
 import lopix.x11.properties
 import lopix.x11.windows
 import std.mem
@@ -12,6 +13,9 @@ import std.process
 import std.io
 
 extern "libX11.so.6" fn XSync(d: *void, discard: i32) -> i32
+extern "libX11.so.6" fn XGrabKeyboard(d: *void, id: u64, own: i32, pm: i32, km: i32, time: u64) -> i32
+extern "libX11.so.6" fn XUngrabKeyboard(d: *void, time: u64) -> i32
+extern "libc.so.6" fn waitpid(pid: i32, status: *i32, options: i32) -> i32
 extern "libX11.so.6" fn XkbLockGroup(d: *void, device: u32, group: u32) -> i32
 extern "libxcb.so.1" fn xcb_change_keyboard_mapping_checked(c: *void,count: u8,first: u8,stride: u8,syms: *const u32) -> u32
 extern "libXtst.so.6" fn XTestFakeKeyEvent(d: *void, code: u32, pressed: i32, delay: u64) -> i32
@@ -23,6 +27,7 @@ var d: *Display
 var xt: *void
 var client: *void
 var saved: Shortcuts
+var watched: u32
 
 fn named(name: *const u8, managed: bool) -> u32 {
     var ids: [128]u32
@@ -48,7 +53,35 @@ fn wait_for(name: *const u8) -> u32 {
     }
     return 0
 }
+// Only the live driver owns d's event queue. Editor and switch use their
+// own observers and leave watched zero.
+fn watch_start() -> bool {
+    watched = named("Lopix Start",false)
+    return watched != 0 && select_events(d,watched,ev.STRUCTURE | 0x200000) == 0
+}
+
+// A passive root grab can also produce focus events. Require the menu's
+// own MapNotify first, then FocusIn with mode NotifyGrab.
+enum Opening { Failed, Captured, Dismissed }
+fn opening() -> i64 {
+    var mapped: bool
+    var e: ev.Event
+    let end = os_clock_ns()+1000000000
+    while os_clock_ns() < end {
+        let n = ev.next(d,false,&e)
+        if n < 0 { return Opening.Failed }
+        if n == 0 { os_sleep_ms(1); continue }
+        if e.synthetic || e.window != watched { continue }
+        if e.kind == 19 { mapped = true }
+        if mapped && e.kind == 9 && e.state == 1 { return Opening.Captured }
+        if mapped && e.kind == 18 { return Opening.Dismissed }
+    }
+    if mapped { io_println("Start mapped without keyboard capture") }
+    else { io_println("no Start MapNotify") }
+    return Opening.Failed
+}
 fn menu(open: bool) -> bool {
+    if open && watched != 0 && opening() != Opening.Captured { return false }
     for i in 0..100 {
         var a: Attributes
         let id = named("Lopix Start",false)
@@ -62,11 +95,34 @@ fn key(code: u32, down: i32) {
     XSync(xt,0)
 }
 fn tap_key(code: u32) { key(code,1); key(code,0) }
+
+// Queue a real passive F4, then occupy the keyboard before Session can
+// forward it. Shell must map and dismiss without ever owning capture.
+fn deny_capture(pid: i32) -> bool {
+    if kill(pid,19) != 0 { return false }
+    var stopped: i32
+    if waitpid(pid,&stopped,2) != pid || (stopped & 255) != 127 {
+        kill(pid,18)
+        return false
+    }
+    tap_key(70)
+    let acquired = XGrabKeyboard(xt,d.screen.root as u64,0,1,1,0) == 0
+    let resumed = kill(pid,18) == 0
+    if !acquired { return false }
+    defer { XUngrabKeyboard(xt,0); XSync(xt,0) }
+    return resumed && opening() == Opening.Dismissed && menu(false)
+}
+
 fn toggle(code: u32) -> bool {
     tap_key(code)
-    if !menu(true) { return false }
+    if !menu(true) {
+        io_print("Start open failed, code "); io_print_i64(code as i64); io_println("")
+        return false
+    }
     tap_key(code)
-    return menu(false)
+    if menu(false) { return true }
+    io_print("Start close failed, code "); io_print_i64(code as i64); io_println("")
+    return false
 }
 fn grab(code: u8, mods: u16) -> i32 {
     return check(d,x.xcb_grab_key_checked(d.conn,0,d.screen.root,mods,code,1,1))
@@ -115,6 +171,40 @@ fn retry_after(slot: i64, code: u8, mods: u16) -> Result {
     }
 }
 
+fn delivered() -> bool {
+    let end = os_clock_ns()+1500000000
+    loop {
+        let r = shortcut_health(client)
+        if r.status == Status.Ok { return true }
+        if r.status != Status.Offline || os_clock_ns() >= end { report_health(r); return false }
+        os_sleep_ms(10)
+    }
+}
+
+// Session acquires additions before retiring the old group. Probe only
+// the outgoing key during transition so we cannot block the new plan.
+fn move_group(group: u32, old: u8, current: u8) -> bool {
+    if grab(old,0) != 10 || XkbLockGroup(xt,256,group) == 0 { return false }
+    XSync(xt,0)
+    let end = os_clock_ns()+1500000000
+    loop {
+        let rc = grab(old,0)
+        if rc == 0 { return free_key(old,0) && grab(current,0) == 10 && delivered() }
+        if rc != 10 || os_clock_ns() >= end { return false }
+        os_sleep_ms(5)
+    }
+}
+
+fn blocked_map() -> bool {
+    let end = os_clock_ns()+1500000000
+    loop {
+        let r = shortcut_health(client)
+        if contention(r,Action.Start,75,0) { return true }
+        if r.status != Status.Ok || os_clock_ns() >= end { report_health(r); return false }
+        os_sleep_ms(5)
+    }
+}
+
 fn run_session(restart: bool) -> i64 {
     let args = ["/build/lopix-session"]
     let child = proc_spawn(args[..],null)
@@ -134,6 +224,7 @@ fn run_session(restart: bool) -> i64 {
     }
     let panel = wait_for("Lopix Panel")
     if panel == 0 || shortcut_request(client,null,&saved).status != Status.Ok { return 11 }
+    if !watch_start() { return 12 }
     if restart {
         let initial = shortcut_health(client)
         if !contention(initial,Action.Settings,73,0) { report_health(initial) }
@@ -154,6 +245,7 @@ fn run_session(restart: bool) -> i64 {
         test_expect(save(reset[..]).status == Status.Ok && !saved.overridden[0] && toggle(70),"reset live F4")
         return 0
     }
+    test_expect(deny_capture(proc_pid(child) as i32),"mapped Start without capture is dismissed")
     test_expect(saved.revision == 1 && toggle(70),"default opens and closes")
     test_expect(grab(23,8) == 10 && grab(23,9) == 10 && grab(70,8) == 10,"WM defaults owned")
     let blocked = [Edit { id:"shell.start", key:Chord { sym:0xffc1, mods:ALT } }]
@@ -174,8 +266,10 @@ fn run_session(restart: bool) -> i64 {
     test_expect(conflict.status == Status.Conflict && conflict.slot == 1 && conflict.other == 0,"conflict names both actions")
     test_expect(grab(72,18) == 0,"external lock variant")
     let r = bind_start(0xffc3)
-    test_expect(r.status == Status.Grab && r.error == 10 && r.code == 72 && r.mods == 18 &&
-        free_key(72,18) && toggle(71),"BadAccess keeps live F5")
+    if !contention(r,Action.Start,72,18) { report_health(r) }
+    test_expect(contention(r,Action.Start,72,18),"BadAccess identifies locked F6")
+    test_expect(free_key(72,18) && grab(71,0) == 10,"rollback keeps F5 owned")
+    test_expect(toggle(71),"BadAccess keeps live F5")
     let dir = "/tmp/home/.config/lopix"
     test_expect(chmod(dir,320) == 0 && bind_start(0xffc3).status == Status.Storage,"write denied")
     test_expect(chmod(dir,448) == 0 && grab(72,0) == 0 && free_key(72,0) && toggle(71),"write rollback releases additions")
@@ -186,8 +280,8 @@ fn run_session(restart: bool) -> i64 {
     for i in 0..8 { test_expect(bind_start(0xffc2).status == Status.Ok,"apply with stalled consumer") }
     test_expect(shortcut_health(client).status == Status.Offline,"backpressure reported")
     test_expect(proc_run(resume[..],null,&status) == 0 && status.exit_code == 0,"resume Shell")
-    os_sleep_ms(100)
-    test_expect(shortcut_health(client).status == Status.Ok && toggle(71),"consumer catches up")
+    test_expect(delivered(),"consumer catches up")
+    test_expect(toggle(71),"live F5 after backpressure")
     let actions = [Edit { id:"shell.desktop", key:Chord { sym:0xffc3 } },
         Edit { id:"shell.settings", key:Chord { sym:0xffc4 } }]
     test_expect(save(actions[..]).status == Status.Ok,"bind handlers")
@@ -213,24 +307,26 @@ fn run_session(restart: bool) -> i64 {
     test_expect(menu(false),"close after repeat")
     test_expect(check(d,xcb_kill_client_checked(d.conn,panel)) == 0,"disconnect Shell")
     os_sleep_ms(100)
-    test_expect(wait_for("Lopix Panel") != 0 && toggle(72),"supervised Shell recovers")
+    test_expect(wait_for("Lopix Panel") != 0 && watch_start() && toggle(72),"supervised Shell recovers")
     tap_key(66); tap_key(77)
     test_expect(toggle(72),"Caps and Num during capture")
     tap_key(66); tap_key(77)
     test_expect(bind_start(113).status == Status.Ok && toggle(24),"US q")
-    XkbLockGroup(xt,256,1); XSync(xt,0); os_sleep_ms(80)
+    test_expect(move_group(1,24,38),"French q acquired and US q released")
     test_expect(toggle(38),"French q")
-    XkbLockGroup(xt,256,0); XSync(xt,0); os_sleep_ms(80)
+    test_expect(move_group(0,38,24),"US q acquired and French q released")
     test_expect(toggle(24),"US q restored")
     let rows: [4]u32 = [0xffc5,0xffc5,0xffc6,0xffc6]
     test_expect(bind_start(0xffc5).status == Status.Ok && grab(75,0) == 0,"bind F8 and block F9")
     let flipped: [4]u32 = [0xffc6,0xffc6,0xffc5,0xffc5]
     test_expect(check(d,xcb_change_keyboard_mapping_checked(d.conn,2,74,2,&flipped)) == 0,"replace map")
-    os_sleep_ms(80)
-    test_expect(shortcut_health(client).status == Status.Grab && toggle(74),"map failure keeps previous physical plan")
-    test_expect(free_key(75,0) && check(d,xcb_change_keyboard_mapping_checked(d.conn,2,74,2,&rows)) == 0,"restore map")
-    os_sleep_ms(80)
-    test_expect(shortcut_health(client).status == Status.Ok && toggle(74),"map recovery")
+    test_expect(blocked_map() && grab(74,0) == 10,"map conflict on F9 retains F8")
+    test_expect(toggle(74),"map failure keeps previous physical plan")
+    test_expect(check(d,xcb_change_keyboard_mapping_checked(d.conn,2,74,2,&rows)) == 0,"restore map")
+    let restored = retry_after(Action.Start,75,0)
+    if restored.status != Status.Ok { report_health(restored) }
+    test_expect(restored.status == Status.Ok && grab(74,0) == 10,"map recovered while F9 still blocked")
+    test_expect(free_key(75,0) && toggle(74),"map recovery")
     test_expect(bind_start(0).status == Status.Ok && grab(74,0) == 0 && free_key(74,0),"explicit disable")
     test_expect(grab(73,0) == 10 && grab(71,0) == 10,"saved Shell keys owned before shutdown")
     return 0

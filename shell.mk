@@ -1,6 +1,6 @@
 LOPIX_LIBS ?= ../lopix-libs
 SHELL_COMPILE = $(COMPILE) $(if $(findstring $(LOPIX_LIBS)/src,$(COMPILE)),,-I $(LOPIX_LIBS)/src)
-SHELL_INPUTS = src/shared/appearance.fsc $(wildcard src/shell/*.fsc themes/index/*.webp) $(LIB_INPUTS) shell.mk Makefile
+SHELL_INPUTS = $(SHARED_INPUTS) $(wildcard src/shell/*.fsc themes/index/*.webp) shell.mk
 .PHONY: shell-check shell-test
 check: shell-check
 all: build/lopix-shell

@@ -33,3 +33,8 @@ shell-resize-composite: build/lopix-shell build/lopix-wm build/shell-test
 shell-session-test: shell-keyboard
 shell-keyboard: build/lopix-shell build/lopix-wm build/shell-test build/lopix-session build/lopix-settings
 	$(PRIVATE) timeout 35 dbus-run-session -- /build/shell-test keyboard
+
+.PHONY: shell-layout
+shell-session-test: shell-layout
+shell-layout: build/lopix-shell build/lopix-wm build/shell-test build/lopix-session
+	$(PRIVATE) timeout 35 dbus-run-session -- /build/shell-test layout

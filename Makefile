@@ -2,10 +2,14 @@ FICSH_ROOT ?= $(HOME)/Desktop/FicshScript
 FICSHC ?= $(if $(wildcard $(FICSH_ROOT)/build/ficshc),$(FICSH_ROOT)/build/ficshc,ficshc)
 SERVER ?= ../lopix-server/build/lopix-server
 FLAGS ?= -O2 --memory=fast
-COMPILE = $(FICSHC) -I src -I $(FICSH_ROOT) $(FLAGS) --mem-warnings-as-errors --mem-strict-static -Wmem-unchecked-alloc
+include dependencies.lock
+LOPIX_LIBS_REPO ?= ../lopix-libs
+PINNED_LIBS := build/lopix-libs-$(LOPIX_LIBS_REV)
+LOPIX_LIBS ?= $(PINNED_LIBS)
+COMPILE = $(FICSHC) -I src -I $(LOPIX_LIBS)/src -I $(FICSH_ROOT) $(FLAGS) --mem-warnings-as-errors --mem-strict-static -Wmem-unchecked-alloc
 WM = $(wildcard src/wm/*.fsc)
 .PHONY: all check test integration clean
-all: build/lopix-wm
+all: build/lopix-wm build/lopix-session build/lopix-settings
 build:
 	mkdir -p $@
 build/lopix-wm: src/main.fsc $(WM) Makefile | build
@@ -56,3 +60,37 @@ integration: build/lopix-wm build/observer
 	kill -TERM $$wm; wait $$wm; \
 	/build/observer stopped; \
 	kill $$first $$server; wait $$server'
+
+ifeq ($(LOPIX_LIBS),$(PINNED_LIBS))
+LIB_INPUTS := $(PINNED_LIBS)/.ready
+$(LIB_INPUTS): dependencies.lock | build
+	mkdir -p $(PINNED_LIBS)
+	git -C $(LOPIX_LIBS_REPO) archive --format=tar $(LOPIX_LIBS_REV) src > $(PINNED_LIBS)/src.tar
+	tar -C $(PINNED_LIBS) -xf $(PINNED_LIBS)/src.tar
+	touch $@
+else
+LIB_INPUTS := $(wildcard $(LOPIX_LIBS)/src/lopix/*/*.fsc)
+endif
+
+SHARED_INPUTS = $(wildcard src/shared/*.fsc) $(LIB_INPUTS) Makefile dependencies.lock
+build/lopix-session: src/session/main.fsc $(wildcard src/session/*.fsc) $(SHARED_INPUTS) | build
+	$(COMPILE) $< -o $@
+build/lopix-settings: src/settings/main.fsc $(wildcard src/settings/*.fsc) $(SHARED_INPUTS) | build
+	$(COMPILE) $< -o $@
+build/session-test: tests/session/run.fsc $(wildcard tests/session/*.fsc src/session/*.fsc) $(SHARED_INPUTS) | build
+	$(COMPILE) $< -o $@
+
+.PHONY: session-check session-integration
+check: session-check
+session-check: $(LIB_INPUTS)
+	$(COMPILE) --check src/session/main.fsc
+	$(COMPILE) --check src/settings/main.fsc
+	$(COMPILE) --check tests/session/run.fsc
+session-integration: build/lopix-session build/lopix-settings build/session-test
+	$(PRIVATE) timeout 35 dbus-run-session -- /build/session-test
+
+.PHONY: session-recovery
+session-recovery: build/lopix-session build/lopix-wm build/lopix-shell build/session-test
+	$(PRIVATE) timeout 35 dbus-run-session -- /build/session-test recovery
+
+-include shell.mk

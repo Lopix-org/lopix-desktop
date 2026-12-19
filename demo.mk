@@ -1,10 +1,12 @@
-include Makefile
+include notifications.mk
 
 COMPOSITE ?= ../lopix-composite/build/lopix-composite
-DEMO_PROGRAMS = build/lopix-demo build/lopix-session build/lopix-wm build/lopix-shell build/lopix-settings
+DEMO_PROGRAMS = build/lopix-notifications build/lopix-demo build/lopix-session build/lopix-wm build/lopix-shell build/lopix-settings
 
-.PHONY: demo demo-check demo-test demo-test-composite
-demo: $(DEMO_PROGRAMS)
+.PHONY: demo-build demo demo-check demo-test demo-test-composite
+demo-build: $(DEMO_PROGRAMS)
+
+demo: demo-build
 	build/lopix-demo
 
 build/lopix-demo: tools/demo/main.fsc tools/demo/lifecycle.fsc demo.mk $(SHARED_INPUTS) | build
@@ -17,18 +19,26 @@ demo-check: $(LIB_INPUTS)
 	$(COMPILE) -I tools --check tools/demo/main.fsc
 	$(COMPILE) -I tools --check tests/demo/run.fsc
 
-DEMO_PRIVATE = bwrap --unshare-all --die-with-parent --new-session --clearenv \
+DEMO_PARENT = bwrap --unshare-all --die-with-parent --new-session --clearenv \
 	--ro-bind /usr /usr --ro-bind /etc /etc --symlink usr/bin /bin \
 	--symlink usr/lib /lib --symlink usr/lib64 /lib64 --proc /proc --dev /dev \
 	--tmpfs /tmp --perms 1777 --dir /tmp/.X11-unix --dir /tmp/home \
 	--setenv HOME /tmp/home --setenv PATH /usr/bin --setenv LANG C.UTF-8 \
 	--setenv DISPLAY :91 --setenv XAUTHORITY /tmp/auth \
 	--setenv DBUS_SESSION_BUS_ADDRESS unix:path=/nonexistent \
-	--ro-bind "$(abspath $(SERVER))" /lopix-server/build/lopix-server \
-	--ro-bind "$(CURDIR)/build" /build --chdir /
+	--ro-bind "$(abspath $(SERVER))" /lopix-server/build/lopix-server --chdir /
+DEMO_PRIVATE = $(DEMO_PARENT) --ro-bind "$(CURDIR)/build" /build
 
 demo-test: $(DEMO_PROGRAMS) build/demo-test
 	$(DEMO_PRIVATE) -- timeout 40 /build/demo-test
 
 demo-test-composite: $(DEMO_PROGRAMS) build/demo-test
 	$(DEMO_PRIVATE) --ro-bind "$(abspath $(COMPOSITE))" /lopix-composite/build/lopix-composite -- timeout 40 /build/demo-test composite
+
+.PHONY: demo-test-notifications demo-test-notifications-composite
+demo-test-notifications: demo-build build/demo-test
+	$(DEMO_PARENT) $(foreach bin,$(filter-out build/lopix-notifications,$(DEMO_PROGRAMS)) build/demo-test,--ro-bind "$(CURDIR)/$(bin)" /$(bin)) -- timeout 40 /build/demo-test incomplete
+	$(DEMO_PRIVATE) -- timeout 40 /build/demo-test notifications
+
+demo-test-notifications-composite: demo-build build/demo-test
+	$(DEMO_PRIVATE) --ro-bind "$(abspath $(COMPOSITE))" /lopix-composite/build/lopix-composite -- timeout 40 /build/demo-test notifications composite

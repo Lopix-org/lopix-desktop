@@ -17,3 +17,4 @@ shell-test: shell-check build/lopix-shell build/lopix-wm build/shell-test
 .PHONY: shell-session-test
 shell-session-test: shell-check build/lopix-shell build/lopix-wm build/shell-test build/lopix-session build/lopix-settings
 	$(PRIVATE) timeout 35 dbus-run-session -- /build/shell-test settings
+	$(PRIVATE) timeout 35 dbus-run-session -- /build/shell-test relist

@@ -1,0 +1,261 @@
+import shared.bus
+import shared.notification_bus
+import notifications.model
+import notifications.wire
+import shell.notices
+import shell.notice_bus_decode
+import std.mem
+import std.os
+
+extern "libc.so.6" fn getppid() -> i32
+extern "libdbus-1.so.3" fn dbus_connection_get_is_connected(c: *void) -> i32
+extern "libdbus-1.so.3" fn dbus_connection_get_unix_fd(c: *void, fd: *i32) -> i32
+extern "libdbus-1.so.3" fn dbus_connection_has_messages_to_send(c: *void) -> i32
+extern "libdbus-1.so.3" fn dbus_message_get_reply_serial(m: *void) -> u32
+extern "libdbus-1.so.3" fn dbus_validate_bus_name(name: *const u8, err: *void) -> i32
+
+const DAEMON_PATH = "/org/freedesktop/DBus"
+const WATCH_SESSION = "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.lopix.Session1'"
+const WATCH_SERVICE = "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.freedesktop.Notifications'"
+const WATCH_ROWS = "type='signal',interface='org.lopix.NotificationCenter1',member='Changed',path='/org/freedesktop/Notifications'"
+
+enum Phase { SessionWatch, ServiceWatch, RowsWatch, Resolve, Parent, Register, Verify, Fetch, Command, Idle, Dormant }
+struct NoticeBus {
+    rows: [64]Notice, count: i64, quiet: bool, available: bool, revision: u64,
+    connection: *void, fd: i32, parent: i32, session: BusName, owner: BusName,
+    phase: i64, serial: u32, deadline: i64, failures: i64, dirty: bool, more: bool,
+}
+
+fn notice_now() -> i64 { return os_clock_ns()/1000000 }
+
+fn invalidate(b: *NoticeBus) {
+    for &n in b.rows[..b.count] { *n = Notice {} }
+    b.count = 0
+    b.available = false
+    b.quiet = false
+    b.dirty = false
+    b.serial = 0
+    b.session = BusName {}
+    b.owner = BusName {}
+    b.revision += 1
+}
+
+// Borrow a dedicated private connection. Its owner handles open/close outside
+// the event loop. Detach before closing and never reuse its subscriptions.
+fn notice_detach(b: *NoticeBus) {
+    invalidate(b)
+    b.connection = null
+    b.fd = -1
+    b.phase = Phase.Dormant
+    b.more = false
+}
+
+fn notice_attach(b: *NoticeBus, c: *void) -> bool {
+    notice_detach(b)
+    b.parent = getppid()
+    if c == null || b.parent <= 1 || dbus_connection_get_unix_fd(c,&b.fd) == 0 { return false }
+    b.connection = c
+    b.phase = Phase.SessionWatch
+    b.failures = 0
+    b.deadline = 0
+    return true
+}
+
+fn notice_events(b: *NoticeBus) -> i16 {
+    if b.connection == null { return 0 }
+    if dbus_connection_has_messages_to_send(b.connection) != 0 { return 5 }
+    return 1
+}
+
+fn notice_timeout(b: *NoticeBus) -> i32 {
+    if b.more || (b.phase == Phase.Idle && b.dirty) { return 0 }
+    if b.phase >= Phase.Idle { return -1 }
+    let remaining = b.deadline-notice_now()
+    if remaining <= 0 { return 0 }
+    return remaining as i32
+}
+
+fn retry(b: *NoticeBus) {
+    if b.phase < Phase.Resolve { notice_detach(b); return }
+    invalidate(b)
+    b.failures += 1
+    if b.failures >= 4 { b.phase = Phase.Dormant; return }
+    b.phase = Phase.Resolve
+    b.deadline = notice_now()+100*b.failures
+}
+
+fn queue_call(b: *NoticeBus, m: *void) -> bool {
+    if dbus_connection_send(b.connection,m,&b.serial) == 0 { return false }
+    b.deadline = notice_now()+1200
+    return true
+}
+
+fn discover(b: *NoticeBus) -> bool {
+    var dest = OWNER_CHANGE
+    var path = DAEMON_PATH
+    var iface = OWNER_CHANGE
+    var op = "AddMatch"
+    var arg: *const u8
+    match b.phase {
+        Phase.SessionWatch => { arg = WATCH_SESSION }
+        Phase.ServiceWatch => { arg = WATCH_SERVICE }
+        Phase.RowsWatch => { arg = WATCH_ROWS }
+        Phase.Resolve => { op = "GetNameOwner"; arg = SERVICE }
+        Phase.Parent => { op = "GetConnectionUnixProcessID"; arg = &b.session.value }
+        Phase.Register => { dest = &b.session.value; path = OBJECT; iface = SERVICE; op = REGISTER }
+        Phase.Verify => { op = "GetNameOwner"; arg = NOTIFICATIONS }
+        Phase.Fetch => { dest = &b.owner.value; path = NOTIFICATION_PATH; iface = VIEW; op = "Snapshot" }
+        _ => { return false }
+    }
+    let m = dbus_message_new_method_call(dest,path,iface,op)
+    if m == null { return false }
+    defer dbus_message_unref(m)
+    var it: Iter
+    dbus_message_iter_init_append(m,&it)
+    return (arg == null || add(&it,'s',arg)) && queue_call(b,m)
+}
+
+fn unique_reply(m: *void, name: *BusName) -> bool {
+    var it: Iter
+    if dbus_message_has_signature(m,"s") == 0 || dbus_message_iter_init(m,&it) == 0 { return false }
+    let s = string_arg(&it)
+    return s[0] == ':' && bounded(name.value[..],s) && dbus_validate_bus_name(s,null) != 0
+}
+
+fn accept_reply(b: *NoticeBus, m: *void) -> bool {
+    if b.phase < Phase.Resolve { return dbus_message_has_signature(m,"") != 0 }
+    if b.phase == Phase.Resolve { return unique_reply(m,&b.session) }
+    if b.phase == Phase.Parent {
+        var pid: u32; var it: Iter
+        if dbus_message_has_signature(m,"u") == 0 || dbus_message_iter_init(m,&it) == 0 { return false }
+        take(&it,&pid)
+        return pid == b.parent as u32 && b.parent == getppid()
+    }
+    if b.phase == Phase.Register { return unique_reply(m,&b.owner) }
+    if b.phase == Phase.Verify {
+        var current: BusName
+        return unique_reply(m,&current) && str_equal(&current.value,&b.owner.value)
+    }
+    if b.phase == Phase.Command { return dbus_message_has_signature(m,"") != 0 }
+    let count = notice_decode(m,b.rows[..],&b.quiet)
+    if count < 0 { b.count = LIMIT; return false }
+    if count < b.count { for &n in b.rows[count..b.count] { *n = Notice {} } }
+    b.count = count
+    b.available = true
+    b.revision += 1
+    b.failures = 0
+    return true
+}
+
+fn receive(b: *NoticeBus, m: *void) {
+    let sender = dbus_message_get_sender(m)
+    if sender == null { return }
+    if dbus_message_get_type(m) == 4 {
+        if b.phase < Phase.Resolve { return }
+        if str_equal(sender,OWNER_CHANGE) && dbus_message_has_path(m,DAEMON_PATH) != 0 &&
+           dbus_message_is_signal(m,OWNER_CHANGE,"NameOwnerChanged") != 0 && dbus_message_has_signature(m,"sss") != 0 {
+            var it: Iter
+            dbus_message_iter_init(m,&it)
+            let name = string_arg(&it)
+            if str_equal(name,SERVICE) || str_equal(name,NOTIFICATIONS) {
+                invalidate(b)
+                b.failures = 0
+                b.phase = Phase.Resolve
+                b.deadline = 0
+            }
+        } else if str_equal(sender,&b.owner.value) && dbus_message_has_path(m,NOTIFICATION_PATH) != 0 &&
+                  dbus_message_is_signal(m,VIEW,"Changed") != 0 && dbus_message_has_signature(m,"") != 0 {
+            b.dirty = true
+        }
+        return
+    }
+    if b.serial == 0 || dbus_message_get_reply_serial(m) != b.serial { return }
+    var expected = OWNER_CHANGE
+    if b.phase == Phase.Register { expected = &b.session.value }
+    if b.phase == Phase.Fetch || b.phase == Phase.Command { expected = &b.owner.value }
+    if !str_equal(sender,expected) { return }
+    if dbus_message_get_type(m) != 2 || !accept_reply(b,m) {
+        // A replacement racing an input looks like lease loss. Clear data
+        // immediately, then check access once without reclaiming the lease.
+        if b.phase == Phase.Command {
+            let verified = b.owner
+            invalidate(b)
+            b.owner = verified
+            b.phase = Phase.Fetch
+            b.deadline = 0
+        } else if b.phase == Phase.Fetch {
+            invalidate(b)
+            b.phase = Phase.Dormant
+        } else { retry(b) }
+        return
+    }
+    b.serial = 0
+    b.deadline = 0
+    if b.phase >= Phase.Fetch { b.phase = Phase.Idle }
+    else { b.phase += 1 }
+}
+
+// Run once before polling and again on readiness or timeout. The revision
+// changes for both publication and loss, even if both happen in one turn.
+fn notice_pump(b: *NoticeBus) {
+    if b.connection == null { return }
+    if b.serial != 0 && notice_now() >= b.deadline { retry(b) }
+    if dbus_connection_read_write(b.connection,0) == 0 || dbus_connection_get_is_connected(b.connection) == 0 {
+        notice_detach(b)
+        return
+    }
+    b.more = true
+    for i in 0..32 {
+        let m = dbus_connection_pop_message(b.connection)
+        if m == null { b.more = false; break }
+        receive(b,m)
+        dbus_message_unref(m)
+        if b.connection == null { return }
+    }
+    if b.phase == Phase.Idle && b.dirty { b.phase = Phase.Fetch }
+    if b.serial == 0 && b.phase < Phase.Idle && notice_now() >= b.deadline {
+        if b.phase == Phase.Fetch { b.dirty = false }
+        if !discover(b) { retry(b) }
+    }
+}
+
+fn notice_refresh(b: *NoticeBus) {
+    if b.available { b.dirty = true }
+}
+
+fn offered(b: *NoticeBus, r: *const NoticeRequest) -> bool {
+    for &n in b.rows[..b.count] {
+        if n.id != r.id || n.generation != r.generation || n.reason != 0 { continue }
+        if r.op == NoticeOp.Dismiss { return true }
+        for ch in r.key {
+            if ch == 0 { return action_index(n,&r.key) >= 0 }
+        }
+    }
+    return false
+}
+
+// Pass the revision used to lay out the surface. Never replay a command.
+fn notice_submit(b: *NoticeBus, revision: u64, r: *const NoticeRequest) -> bool {
+    if revision != b.revision || !b.available || b.phase != Phase.Idle || b.dirty || b.more { return false }
+    var op: *const u8
+    match r.op {
+        NoticeOp.Invoke => { op = "Invoke" }
+        NoticeOp.Dismiss => { op = "Dismiss" }
+        NoticeOp.SetDnd => { op = "SetDnd" }
+        NoticeOp.ClearHistory => { op = "ClearHistory" }
+        _ => { return false }
+    }
+    let target = r.op == NoticeOp.Invoke || r.op == NoticeOp.Dismiss
+    if target && !offered(b,r) { return false }
+    let m = dbus_message_new_method_call(&b.owner.value,NOTIFICATION_PATH,VIEW,op)
+    if m == null { return false }
+    defer dbus_message_unref(m)
+    var it: Iter
+    dbus_message_iter_init_append(m,&it)
+    if target && (!add(&it,'u',r.id) || !add(&it,'t',r.generation)) { return false }
+    if r.op == NoticeOp.Invoke && !add(&it,'s',&r.key) { return false }
+    if r.op == NoticeOp.SetDnd && !add(&it,'b',r.quiet as u32) { return false }
+    if !queue_call(b,m) { return false }
+    b.phase = Phase.Command
+    return true
+}

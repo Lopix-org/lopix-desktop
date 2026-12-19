@@ -16,12 +16,12 @@ build/lopix-wm: src/main.fsc $(WM) Makefile | build
 	$(COMPILE) $< -o $@
 build/policy: tests/policy.fsc src/wm/policy.fsc Makefile | build
 	$(COMPILE) $< -o $@
-build/observer: tests/integration/observer.fsc $(WM) Makefile | build
-	$(COMPILE) $< -o $@
+build/wm-test: tests/integration/run.fsc $(wildcard tests/integration/*.fsc) Makefile | build
+	$(COMPILE) -I tests $< -o $@
 check:
+	$(COMPILE) -I tests --check tests/integration/run.fsc
 	$(COMPILE) --check src/main.fsc
 	$(COMPILE) --check tests/policy.fsc
-	$(COMPILE) --check tests/integration/observer.fsc
 test: check build/policy
 	build/policy
 clean:
@@ -35,31 +35,15 @@ PRIVATE = bwrap --unshare-all --die-with-parent --new-session --clearenv \
 	--setenv PATH /usr/bin:/bin --setenv HOME /tmp/home --setenv LANG C.UTF-8 \
 	--setenv DISPLAY :91 --setenv XAUTHORITY /tmp/auth \
 	--ro-bind "$(abspath $(SERVER))" /server --ro-bind "$(CURDIR)/build" /build \
-	--chdir /tmp --
+	$(PRIVATE_EXTRA) --chdir /tmp --
 
-integration: build/lopix-wm build/observer
-	$(PRIVATE) timeout 30 sh -ec '\
-	/server :91 --headless --width 800 --height 600 --auth-out /tmp/auth & server=$$!; \
-	for n in $$(seq 1 100); do test -s /tmp/auth && xdpyinfo >/dev/null 2>&1 && break; sleep .02; done; \
-	xdpyinfo >/dev/null; \
-	xmessage -title First -geometry 180x100+40+60 First & first=$$!; \
-	xdotool search --sync --name "^First$$" >/dev/null; \
-	/build/lopix-wm & wm=$$!; \
-	/build/observer ready; \
-	if /build/lopix-wm; then exit 1; else test $$? = 2; fi; \
-	xdotool mousemove 90 90 keydown Alt_L mousedown 1 mousemove 130 120 mouseup 1 keyup Alt_L; \
-	xdotool mousemove 130 120 keydown Alt_L mousedown 3 mousemove 160 140 mouseup 3 keyup Alt_L; \
-	/build/observer moved; \
-	xmessage -title Second -geometry 180x100+340+60 Second & second=$$!; \
-	/build/observer pair; \
-	xdotool mousemove 110 105 click 1; /build/observer clicked; \
-	xdotool mousemove 360 75 click 1; /build/observer pair; \
-	kill -TERM $$wm; wait $$wm; /build/observer stopped; \
-	kill -0 $$first $$second; /build/lopix-wm & wm=$$!; /build/observer pair; \
-	/build/observer run || { status=$$?; xprop -root; for id in $$(xdotool search --name "First|Second"); do xprop -id $$id; done; exit $$status; }; \
-	kill -TERM $$wm; wait $$wm; \
-	/build/observer stopped; \
-	kill $$first $$server; wait $$server'
+COMPOSITE ?= ../lopix-composite/build/lopix-composite
+.PHONY: integration-composite
+integration: build/lopix-wm build/wm-test
+	$(PRIVATE) timeout 40 dbus-run-session -- /build/wm-test
+integration-composite: PRIVATE_EXTRA = --ro-bind "$(abspath $(COMPOSITE))" /composite
+integration-composite: build/lopix-wm build/wm-test
+	$(PRIVATE) timeout 40 dbus-run-session -- /build/wm-test composite
 
 ifeq ($(LOPIX_LIBS),$(PINNED_LIBS))
 LIB_INPUTS := $(PINNED_LIBS)/.ready
@@ -73,6 +57,8 @@ LIB_INPUTS := $(wildcard $(LOPIX_LIBS)/src/lopix/*/*.fsc)
 endif
 
 SHARED_INPUTS = $(wildcard src/shared/*.fsc) $(LIB_INPUTS) Makefile dependencies.lock
+check: $(LIB_INPUTS)
+build/lopix-wm: $(SHARED_INPUTS)
 build/lopix-session: src/session/main.fsc $(wildcard src/session/*.fsc) $(SHARED_INPUTS) | build
 	$(COMPILE) $< -o $@
 build/lopix-settings: src/settings/main.fsc $(wildcard src/settings/*.fsc) $(SHARED_INPUTS) | build

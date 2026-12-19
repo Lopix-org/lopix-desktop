@@ -1,0 +1,14 @@
+include Makefile
+
+CASES := $(foreach size,1024 1920,$(foreach theme,graphite silver,$(foreach mode,normal large scale,$(foreach layout,classic compact dual,qa-$(size)-$(theme)-$(mode)-$(layout)))))
+.PHONY: personalization $(CASES)
+personalization: $(CASES)
+$(CASES): PRIVATE_EXTRA = --bind "$(CURDIR)/build/personalization/$@" /gallery
+$(CASES): all build/lopix-shell build/personalization-test
+	mkdir -p build/personalization/$@
+	$(PRIVATE) timeout 60 dbus-run-session -- /build/personalization-test $(subst -, ,$(patsubst qa-%,%,$@)) >build/personalization/$@/actions.log
+	cat build/personalization/$@/actions.log
+
+build/personalization-test: tests/personalization/run.fsc $(wildcard tests/integration/*.fsc) personalization.mk $(SHARED_INPUTS) | build
+	$(COMPILE) -I tests --check $<
+	$(COMPILE) -I tests $< -o $@

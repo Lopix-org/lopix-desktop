@@ -19,3 +19,12 @@ shell-session-test: shell-check build/lopix-shell build/lopix-wm build/shell-tes
 	$(PRIVATE) timeout 35 dbus-run-session -- /build/shell-test settings
 	$(PRIVATE) timeout 35 dbus-run-session -- /build/shell-test relist
 	$(PRIVATE) timeout 35 dbus-run-session -- /build/shell-test pins
+
+.PHONY: shell-resize shell-resize-composite
+shell-test: shell-resize
+integration-composite: shell-resize-composite
+shell-resize: build/lopix-shell build/lopix-wm build/shell-test
+	$(PRIVATE) timeout 60 /build/shell-test resize
+shell-resize-composite: PRIVATE_EXTRA = --ro-bind "$(abspath $(COMPOSITE))" /composite
+shell-resize-composite: build/lopix-shell build/lopix-wm build/shell-test
+	$(PRIVATE) timeout 60 dbus-run-session -- /build/shell-test composite

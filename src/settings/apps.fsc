@@ -1,0 +1,164 @@
+import shared.handlers as h
+import shared.handler_bus as api
+import shared.bus as bus
+import std.mem
+
+// The UI owns State. One worker owns the in-flight request until joined.
+// No GIO strings, bus connections or editor controls cross this boundary.
+const LIMIT = 128
+struct Row { id: [256]u8, name: [256]u8, current: bool }
+struct List {
+    saved: api.Saved, readable: bool, rows: [LIMIT]Row, count: i64,
+    more: bool, preferred: bool, current: i64, first: [256]u8, missing: bool,
+}
+enum Op { Read, Choose, Reset }
+struct Job { op: Op, snapshot: api.Saved, id: [256]u8, status: api.Status, result: List }
+struct State {
+    tab: i64, input: [256]u8, length: i64, target: h.Association,
+    list: List, draft: [256]u8, message: *const u8, conflict: bool,
+    editing: bool, pending: bool, writing: bool, reload: bool,
+}
+var job: Job
+var worker: *void
+var finished: bool
+var changed: bool
+
+extern "libglib-2.0.so.0" fn g_thread_new(name: *const u8, cb: fn(*void) -> *void, data: *void) -> *void
+extern "libglib-2.0.so.0" fn g_thread_join(thread: *void) -> *void
+extern "libglib-2.0.so.0" fn g_idle_add(cb: fn(*void) -> i32,data: *void) -> u32
+extern "libglib-2.0.so.0" fn g_main_context_iteration(context: *void, block: i32) -> i32
+extern "libglib-2.0.so.0" fn g_unix_fd_add(fd: i32, events: i32, cb: fn(i32,i32,*void) -> i32, data: *void) -> u32
+extern "libglib-2.0.so.0" fn g_source_remove(id: u32) -> i32
+extern "libgio-2.0.so.0" fn g_app_info_monitor_get() -> *void
+extern "libgobject-2.0.so.0" fn g_signal_connect_data(obj: *void, name: *const u8, cb: fn(*void,*void), data: *void, destroy: *void, flags: i32) -> u64
+extern "libgobject-2.0.so.0" fn g_signal_handler_disconnect(obj: *void, id: u64)
+fn wake(fd: i32, events: i32, data: *void) -> i32 { return 1 }
+fn notify(obj: *void,data: *void) { changed = true }
+fn complete(data: *void) -> i32 { finished = true; return 0 }
+fn join() {
+    if worker != null { g_thread_join(worker); worker = null }
+}
+
+fn scan(list: *List,a: *const h.Association) {
+    var items = h.discover(a)
+    defer h.release(&items)
+    list.preferred = items.preferred != null
+    list.current = -1
+    // Display the leading ID only. The complete opaque list remains the CAS value.
+    for i in 0..255 {
+        let c = list.saved.value[i]
+        if c == 0 || c == ';' { break }
+        list.first[i] = c
+    }
+    list.missing = list.saved.present && list.first[0] != 0
+    var row: h.Candidate
+    while h.next_candidate(&items,&row) {
+        if !api.desktop_id(row.id) { continue }
+        if str_equal(row.id,&list.first) { list.missing = false }
+        if list.count == LIMIT { list.more = true; continue }
+        let dst = &list.rows[list.count]
+        mem_copy_bytes(&dst.id,row.id,str_len(row.id))
+        var n = str_len(row.name)
+        if n > 255 {
+            n = 255
+            while (row.name[n] & 0xc0) == 0x80 { n -= 1 }
+        }
+        mem_copy_bytes(&dst.name,row.name,n)
+        dst.current = row.current
+        if row.current { list.current = list.count }
+        list.count += 1
+    }
+}
+
+fn run(data: *void) -> *void {
+    let c = bus.open_bus()
+    if job.op == Op.Choose { job.status = api.choose(c,&job.snapshot,&job.id) }
+    if job.op == Op.Reset { job.status = api.reset(c,&job.snapshot) }
+    job.result.readable = api.get(c,&job.snapshot.target,&job.result.saved) == api.Status.Ok
+    if c != null { bus.close_bus(c) }
+    scan(&job.result,&job.snapshot.target)
+    g_idle_add(complete,null)
+    return null
+}
+
+fn start(s: *State,op: Op) {
+    if worker != null { s.reload = true; return }
+    job = Job { op:op,snapshot:s.list.saved,id:s.draft }
+    job.snapshot.target = s.target
+    s.reload = false
+    s.pending = true
+    s.writing = op != Op.Read
+    worker = g_thread_new("default-apps",run,null)
+}
+
+fn select_type(s: *State,tab: i64,a: h.Association) {
+    if !api.target_ok(&a) { s.message = "Enter a MIME type or scheme"; return }
+    if !str_equal(&s.target.key,&a.key) {
+        if s.conflict { return }
+        if s.draft[0] != 0 || s.writing { s.message = "Finish this choice first"; return }
+        *s = State { target:a,tab:tab,message:"",pending:true }
+    }
+    s.tab = tab
+    s.editing = false
+    if !s.conflict && s.draft[0] == 0 { s.message = "" }
+    var text: *const u8 = &a.key
+    if h.g_str_has_prefix(text,h.SCHEME) != 0 { text += str_len(h.SCHEME) }
+    s.length = str_len(text)
+    mem_copy_bytes(&s.input,text,s.length+1)
+    start(s,Op.Read)
+}
+
+fn enter(s: *State,tab: i64) {
+    if tab == 0 { select_type(s,tab,h.scheme("https")) }
+    if tab == 1 { select_type(s,tab,h.folder()) }
+    if tab == 2 { select_type(s,tab,h.mime("text/plain")) }
+}
+
+fn accept(s: *State) -> bool {
+    if !finished { return false }
+    join()
+    finished = false
+    s.pending = false
+    s.writing = false
+    if !str_equal(&s.target.key,&job.snapshot.target.key) { start(s,Op.Read); return false }
+    let next = &job.result
+    if job.op != Op.Read {
+        if job.status == api.Status.Ok {
+            s.message = "Saved"
+            if job.op == Op.Reset { s.message = "Reset saved" }
+            s.draft[0] = 0
+        } else {
+            s.message = "Check result · Cancel to reload"
+            if job.status == api.Status.Stale { s.message = "Changed elsewhere · Cancel to reload" }
+            if job.status == api.Status.Refused { s.message = "Save refused · Cancel to reload" }
+            s.conflict = true
+        }
+    } else if s.draft[0] != 0 && next.readable &&
+        (next.saved.present != s.list.saved.present || !str_equal(&next.saved.value,&s.list.saved.value)) {
+        s.conflict = true
+        s.message = "Changed elsewhere · Cancel to reload"
+    }
+    if next.readable && s.draft[0] != 0 {
+        var found = false
+        for &row in next.rows[..next.count] { if str_equal(&s.draft,&row.id) { found = true } }
+        if !found { s.draft[0] = 0; s.message = "App removed · choose again"; s.conflict = false }
+    }
+    if next.readable { s.list = *next }
+    else {
+        s.list.readable = false
+        s.message = "Read failed · Retry"
+        s.conflict = true
+    }
+    if s.reload { start(s,Op.Read) }
+    return true
+}
+
+fn status(s: *State) -> *const u8 {
+    if s.writing { return "Saving…" }
+    if s.pending && !s.list.readable { return "Loading…" }
+    if s.message[0] != 0 { return s.message }
+    if s.draft[0] != 0 { return "Unsaved choice" }
+    if s.list.count == 0 { return "No eligible apps" }
+    if s.list.more { return "Showing first 128 apps" }
+    return "Choose an app"
+}

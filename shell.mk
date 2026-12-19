@@ -6,7 +6,7 @@ check: shell-check
 all: build/lopix-shell
 build/lopix-shell: src/shell/main.fsc $(SHELL_INPUTS) | build
 	$(SHELL_COMPILE) $< -o $@
-build/shell-test: tests/shell/run.fsc $(SHELL_INPUTS) | build
+build/shell-test: tests/shell/run.fsc tests/shell/keyboard_test.fsc $(wildcard src/settings/*.fsc) $(SHELL_INPUTS) | build
 	$(SHELL_COMPILE) $< -o $@
 shell-check: $(LIB_INPUTS)
 	$(SHELL_COMPILE) --check src/shell/main.fsc
@@ -28,3 +28,8 @@ shell-resize: build/lopix-shell build/lopix-wm build/shell-test
 shell-resize-composite: PRIVATE_EXTRA = --ro-bind "$(abspath $(COMPOSITE))" /composite
 shell-resize-composite: build/lopix-shell build/lopix-wm build/shell-test
 	$(PRIVATE) timeout 60 dbus-run-session -- /build/shell-test composite
+
+.PHONY: shell-keyboard
+shell-session-test: shell-keyboard
+shell-keyboard: build/lopix-shell build/lopix-wm build/shell-test build/lopix-session build/lopix-settings
+	$(PRIVATE) timeout 35 dbus-run-session -- /build/shell-test keyboard

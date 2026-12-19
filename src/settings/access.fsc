@@ -1,0 +1,171 @@
+import std.env
+import std.math
+import settings.apps as apps
+import settings.editor
+import settings.styles as styles
+import shared.catalog
+import lopix.ui.control
+import lopix.ui.settings as ui
+import lopix.access.bridge as at
+import lopix.x11.core
+import lopix.x11.windows as win
+
+extern "libglib-2.0.so.0" fn g_get_monotonic_time() -> i64
+extern "libglib-2.0.so.0" fn g_timeout_add(ms: u32, cb: fn(*void) -> i32, data: *void) -> u32
+
+struct Access {
+    bridge: at.Bridge, slots: [Id.Count]at.Node, live: [Id.Count]bool, editor: *Editor,
+    active: bool, mapped: bool, changed: bool, context: i64, layer: i64,
+}
+
+fn start(a: *Access,e: *Editor) {
+    var address: [4096]u8
+    let n = env_get("AT_SPI_BUS_ADDRESS",address[..])
+    if n <= 0 || n >= 4096 { return }
+    a.editor = e
+    at.open(&a.bridge,&address,"Lopix Settings",a.slots[..],dispatch,a)
+}
+
+fn stop(a: *Access) {
+    if a.bridge.bus != null { at.close(&a.bridge) }
+}
+
+// Query the client and frame after map, reparent and ConfigureNotify.
+// The WM can move a frame without changing the client-relative position.
+fn moved(a: *Access,d: *Display,id: u32,scale: f64) {
+    if a.bridge.bus == null { return }
+    var window = id
+    var x: i64; var y: i64
+    for i in 0..16 {
+        var g: win.Geometry; var tree: win.Tree; var buf: [1]u32
+        let rc = win.query_tree(d,window,buf[..],&tree)
+        if (rc != 0 && rc != -2) || win.geometry(d,window,&g) != 0 { break }
+        x += g.x as i64+g.border as i64
+        y += g.y as i64+g.border as i64
+        if tree.parent == d.screen.root {
+            if !at.geometry(&a.bridge,x,y,scale) { stop(a) }
+            return
+        }
+        window = tree.parent
+    }
+    stop(a)
+}
+
+// Only export immutable catalog/literal labels. Never retain query buffers,
+// shortcut drafts, workspace names or indices into a refreshed app list.
+fn visible(e: *Editor,id: i64) -> bool {
+    let b = e.items[id].bounds
+    if b.w <= 0 || b.h <= 0 { return false }
+    if apps_page(e) || workspace_page(e) || shortcut_page(e) {
+        if in_body(e,id) || id == Id.Apply || id == Id.Defaults || id >= Id.SpaceRow { return false }
+    }
+    if in_body(e,id) {
+        let v = e.viewport
+        if b.x < v.x || b.x+b.w > v.x+v.w || b.y < v.y || b.y+b.h > v.y+v.h { return false }
+    }
+    return true
+}
+
+fn numeric(e: *Editor,id: i64) -> *ui.Setting {
+    if id == Id.Scale { return &e.scale }
+    return &e.styles.rows[SETTINGS[id-Id.Dark].field]
+}
+
+fn publish(a: *Access) -> bool {
+    let e = a.editor
+    let b = &a.bridge
+    var context = e.page
+    if e.searching { context = -1 }
+    if e.menu { context = -2 }
+    // A search result and the destination it opens share an editor ID.
+    // Also retire contextual footer actions before changing pages.
+    for id in 0..Id.Count {
+        if !a.live[id] { continue }
+        let changed = (context != a.context && id >= Id.DesktopTab && id <= Id.Apply) ||
+            (style_page(e) && e.layer != a.layer && id == Id.Defaults)
+        if changed || !a.mapped || !visible(e,id) {
+            if !at.remove(b,id) { return false }
+            a.live[id] = false
+        }
+    }
+    a.context = context
+    a.layer = e.layer
+    if !a.mapped { return true }
+    for id,item in e.items {
+        if !visible(e,id) { continue }
+        var c = item
+        c.focused = c.focused && a.active
+        if id == Id.Search { c.name = "Find a setting" }
+        if id == Id.Back { c.name = "Back" }
+        if id == Id.Forward { c.name = "Forward" }
+        if id == Id.Close { c.name = "Close" }
+        if id == Id.Apply { c.selected = false }
+        if e.searching && in_body(e,id) { c.role = Role.Toggle }
+        if c.role == Role.Numeric {
+            var s = *numeric(e,id)
+            s.item = c
+            if !at.publish_setting(b,&s) { return false }
+        } else if !at.publish(b,&c) { return false }
+        a.live[id] = true
+    }
+    return true
+}
+
+fn sync(a: *Access) {
+    if a.bridge.bus != null && !publish(a) { stop(a) }
+}
+
+fn dispatch(data: *void,id: i64,request: i64,value: i64) -> bool {
+    let a = data as *Access
+    let e = a.editor
+    if !a.mapped || !a.active || e.done || e.reflow || e.bindings.recording != 0 ||
+        id < 0 || id >= Id.Count || !visible(e,id) || !enabled(&e.items[id]) { return false }
+    if request == at.Request.Focus {
+        if e.searching && id != Id.Search { return false }
+        if id >= Id.Dark && id < Id.ClearStart { e.history[e.pos].target = id }
+        refresh(e,id)
+    } else if request == at.Request.SetValue && e.items[id].role == Role.Numeric {
+        let s = numeric(e,id)
+        if !ui.setting_value(s,value) { return s.value == value }
+        activate(e,id)
+    } else if request == at.Request.Activate && e.items[id].role != Role.Numeric {
+        activate(e,id)
+    } else { return false }
+    a.changed = true
+    if request == at.Request.SetValue {
+        if id == Id.Scale { return e.value.words[SETTINGS[id-Id.Dark].word] as i64 == value }
+        return styles.position(&e.styles.current,e.layer,SETTINGS[id-Id.Dark].field) == value
+    }
+    return true
+}
+
+fn timeout(data: *void) -> i32 { return 1 }
+
+// Process one message per turn. Finish any native reflow and publication
+// before accepting the next request. GLib also wakes for GIO and XCB.
+fn wait(a: *Access) -> bool {
+    if a.bridge.bus != null {
+        let rc = at.pump(&a.bridge)
+        if rc > 0 {
+            let redraw = a.changed
+            a.changed = false
+            return redraw
+        }
+        var watch: at.Interest
+        if rc < 0 || !at.interest(&a.bridge,&watch) { stop(a) }
+        else {
+            let fd = apps.g_unix_fd_add(watch.fd,watch.events as i32,apps.wake,null)
+            var timer: u32
+            if watch.deadline_us != 0xffffffffffffffffu64 {
+                let delta = watch.deadline_us as i64-g_get_monotonic_time()
+                timer = g_timeout_add(min_i64(2147483647,max_i64(0,(delta+999)/1000)) as u32,timeout,null)
+            }
+            apps.g_main_context_iteration(null,1)
+            if timer != 0 { apps.g_source_remove(timer) }
+            apps.g_source_remove(fd)
+            return false
+        }
+    }
+    apps.g_main_context_iteration(null,1)
+    return false
+}

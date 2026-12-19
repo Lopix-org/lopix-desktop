@@ -1,5 +1,6 @@
 // Session is the sole writer. Keep Added/Removed Associations and all other
 // defaults intact. GIO's broad reset also changes those association lists.
+import shared.handler_bus as api
 import shared.handlers
 import std.fs
 import std.mem
@@ -15,7 +16,6 @@ extern "libglib-2.0.so.0" fn g_key_file_get_keys(keys: *void, group: *const u8, 
 extern "libglib-2.0.so.0" fn g_strfreev(values: **u8)
 extern "libglib-2.0.so.0" fn g_key_file_remove_key(keys: *void, group: *const u8, key: *const u8, error: **void) -> i32
 extern "libglib-2.0.so.0" fn g_key_file_set_string_list(keys: *void, group: *const u8, key: *const u8, ids: *const *const u8, count: u64)
-extern "libgio-2.0.so.0" fn g_file_load_contents(file: *void, cancel: *void, data: **u8, size: *u64, tag: **u8, error: **void) -> i32
 extern "libgio-2.0.so.0" fn g_file_replace_contents(file: *void, data: *const u8, size: u64, tag: *const u8, backup: i32, flags: i32, new_tag: **u8, cancel: *void, error: **void) -> i32
 extern "libgio-2.0.so.0" fn g_io_error_quark() -> u32
 extern "libglib-2.0.so.0" fn g_error_matches(error: *void, domain: u32, code: i32) -> i32
@@ -43,48 +43,84 @@ fn choose(a: *const Association, id: *const u8) -> Result {
 
 fn reset(a: *const Association) -> Result { return change_default(a,null) }
 
+const FILE_LIMIT = 262144
+extern "libglib-2.0.so.0" fn g_key_file_get_value(keys: *void, group: *const u8, key: *const u8, error: **void) -> *u8
+extern "libgio-2.0.so.0" fn g_file_read(file: *void, cancel: *void, error: **void) -> *void
+extern "libgio-2.0.so.0" fn g_file_input_stream_query_info(stream: *void, attrs: *const u8, cancel: *void, error: **void) -> *void
+extern "libgio-2.0.so.0" fn g_file_info_get_etag(info: *void) -> *const u8
+extern "libgio-2.0.so.0" fn g_input_stream_read_all(stream: *void, buf: *u8, count: u64, got: *u64, cancel: *void, error: **void) -> i32
+
 fn change_default(a: *const Association, id: *const u8) -> Result {
-    if !valid(a) { return Result.Invalid }
-    if id != null {
-        let app = resolve(a,id)
-        if app == null { return Result.Unavailable }
-        g_object_unref(app)
-    }
+    var saved: api.Saved
+    let code = transact(a,null,id,true,&saved)
+    if code == api.Status.Ok { return Result.Ok }
+    if code == api.Status.Invalid { return Result.Invalid }
+    if code == api.Status.Unavailable { return Result.Unavailable }
+    return Result.Refused
+}
+
+fn snapshot(keys: *void, a: *const Association, out: *api.Saved) -> bool {
+    *out = api.Saved { target:*a }
+    let value = g_key_file_get_value(keys,DEFAULTS,&a.key,null)
+    if value == null { return true }
+    defer g_free(value)
+    let n = api.length(value,api.LIMIT)
+    if n < 0 || api.dbus_validate_utf8(value,null) == 0 { return false }
+    out.present = true
+    mem_copy_bytes(&out.value,value,n+1)
+    return true
+}
+
+fn transact(a: *const Association, old: *const api.Saved, id: *const u8, edit: bool, out: *api.Saved) -> api.Status {
+    if !api.target_ok(a) || (id != null && !api.desktop_id(id)) { return api.Status.Invalid }
     let dir = g_get_user_config_dir()
     let path = g_build_filename(dir,"mimeapps.list",null)
     defer g_free(path)
     var stat: FsStat
-    if fs_lstat(path,&stat) == 0 && stat.kind != FS_KIND_FILE { return Result.Refused }
+    if fs_lstat(path,&stat) == 0 && (stat.kind != FS_KIND_FILE || stat.size > FILE_LIMIT) { return api.Status.Refused }
     let file = g_file_new_for_path(path)
     defer g_object_unref(file)
     let keys = g_key_file_new()
     defer g_key_file_unref(keys)
-    var data: *u8
-    var tag: *u8
-    var size: u64
     var error: *void
-    defer { g_free(data); g_free(tag) }
-    if g_file_load_contents(file,null,&data,&size,&tag,&error) == 0 {
+    var info: *void
+    var tag: *const u8
+    var size: u64
+    defer { if info != null { g_object_unref(info) } }
+    let stream = g_file_read(file,null,&error)
+    if stream == null {
         defer g_error_free(error)
-        // G_IO_ERROR_NOT_FOUND alone allows a new preferences file.
-        if g_error_matches(error,g_io_error_quark(),1) == 0 { return Result.Refused }
-        if id == null { return Result.Ok }
-        if fs_mkdir_p(dir,448) != 0 { return Result.Refused }
+        if g_error_matches(error,g_io_error_quark(),1) == 0 { return api.Status.Refused }
     } else {
-        // KEEP_COMMENTS | KEEP_TRANSLATIONS. Refuse embedded NUL/truncated input.
-        if str_len(data) as u64 != size || g_key_file_load_from_data(keys,data,size,3,null) == 0 { return Result.Refused }
-        if ambiguous(keys,&a.key) { return Result.Refused }
+        defer g_object_unref(stream)
+        // Capture the tag on the same open file before reading. Limit the
+        // stream itself even if the file grows after lstat.
+        info = g_file_input_stream_query_info(stream,"etag::value",null,null)
+        if info == null { return api.Status.Refused }
+        tag = g_file_info_get_etag(info)
+        var data: [FILE_LIMIT+1]u8
+        if tag == null || g_input_stream_read_all(stream,&data,(FILE_LIMIT+1) as u64,&size,null,null) == 0 ||
+           size > FILE_LIMIT as u64 || str_len(&data) as u64 != size ||
+           g_key_file_load_from_data(keys,&data,size,3,null) == 0 || ambiguous(keys,&a.key) { return api.Status.Refused }
     }
+    if !snapshot(keys,a,out) { return api.Status.Refused }
+    if !edit { return api.Status.Ok }
+    if old != null && (old.present != out.present || !str_equal(&old.value,&out.value)) { return api.Status.Stale }
     if id == null {
-        if g_key_file_remove_key(keys,DEFAULTS,&a.key,null) == 0 { return Result.Ok }
+        if !out.present { return api.Status.Ok }
+        if g_key_file_remove_key(keys,DEFAULTS,&a.key,null) == 0 { return api.Status.Refused }
     } else {
+        let app = resolve(a,id)
+        if app == null { return api.Status.Unavailable }
+        g_object_unref(app)
         let ids = [id]
         g_key_file_set_string_list(keys,DEFAULTS,&a.key,&ids,1)
     }
+    if !snapshot(keys,a,out) { return api.Status.Refused }
     let updated = g_key_file_to_data(keys,&size,null)
-    if updated == null { return Result.Refused }
+    if updated == null { return api.Status.Refused }
     defer g_free(updated)
-    // Check the existing file's etag and request private permissions on creation.
-    if g_file_replace_contents(file,updated,size,tag,0,1,null,null,null) == 0 { return Result.Refused }
-    return Result.Ok
+    if size > FILE_LIMIT as u64 || (tag == null && fs_mkdir_p(dir,448) != 0) ||
+       g_file_replace_contents(file,updated,size,tag,0,1,null,null,null) == 0 { return api.Status.Refused }
+    return api.Status.Ok
 }

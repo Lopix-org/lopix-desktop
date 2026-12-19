@@ -1,0 +1,131 @@
+import shared.bus
+import shared.workspace_bus
+import shared.workspace_plan
+import shared.workspaces as ws
+import lopix.config.file
+import lopix.x11.core
+import lopix.x11.properties
+import std.fs
+import std.mem
+
+struct WorkspaceState {
+    path: [4096]u8, plan: Plan, key: u32, ready: bool, stored: bool,
+}
+
+fn same_names(a: *const ws.Spaces, b: *const ws.Spaces) -> bool {
+    if a.count != b.count { return false }
+    for i in 0..a.count {
+        let row = &a.order[i]
+        if row.length != b.order[i].length { return false }
+        for j in 0..row.length { if row.name[j] != b.order[i].name[j] { return false } }
+    }
+    return true
+}
+
+// Big-endian revision followed by exactly one canonical WS snapshot.
+fn load_names(path: *const u8, p: *Plan, stored: *bool) -> bool {
+    var st: FsStat
+    let status = fs_lstat(path,&st)
+    if status == -2 {
+        *stored = false
+        *p = Plan { revision:1, spaces:ws.initial() }
+        return true
+    }
+    if status != 0 || st.kind != FS_KIND_FILE { return false }
+    var data: [4+ws.SNAPSHOT_BYTES]u8
+    let n = read_file(path,data[..])
+    if n < 8 || n != st.size || !ws.decode(data[4..n],&p.spaces) { return false }
+    p.revision = 0
+    for i in 0..4 { p.revision = (p.revision << 8) | data[i] as u32 }
+    *stored = true
+    return p.revision != 0
+}
+
+fn save_names(path: *const u8, p: *const Plan) -> bool {
+    var data: [4+ws.SNAPSHOT_BYTES]u8
+    for i in 0..4 { data[i] = (p.revision >> (24-8*i)) as u8 }
+    let n = ws.encode(&p.spaces,data[4..])
+    return n > 0 && atomic_write(path,data[..4+n])
+}
+
+// A damaged document must not prevent the rest of Session from starting.
+fn start_workspaces(s: *WorkspaceState, desktop: *const u8, d: *Display, only: bool) {
+    let dir = str_len(desktop)-str_len("desktop.conf")
+    if dir < 1 || dir+16 > 4096 { return }
+    mem_copy_bytes(&s.path,desktop,dir)
+    mem_copy_bytes(&s.path[dir],"workspaces.conf",16)
+    if !load_names(&s.path,&s.plan,&s.stored) { return }
+    if !only {
+        s.key = atom(d,PLAN_KEY[..])
+        var old: Plan
+        if read_plan(d,s.key,&old) {
+            if old.revision > s.plan.revision { return }
+            if old.revision == s.plan.revision {
+                if !same_names(&old.spaces,&s.plan.spaces) { return }
+                s.plan = old
+            } else {
+                // Interrupted between file replacement and publication. No
+                // identity information on disk, so never guess by label.
+                var fresh = ws.Spaces { issued:old.spaces.issued }
+                for &row in s.plan.spaces.order[..s.plan.spaces.count] {
+                    if ws.add(&fresh,row.name[..row.length]) == 0 { return }
+                }
+                s.plan.spaces = fresh
+            }
+        }
+        if !write_plan(d,s.key,&s.plan) { return }
+    }
+    s.ready = true
+}
+
+fn apply_edit(p: *Plan, e: *const WorkspaceEdit) -> bool {
+    let spaces = &p.spaces
+    match e.op {
+        WorkspaceOp.Add => { return ws.add(spaces,bounded_name(e.name)) != 0 }
+        WorkspaceOp.Rename => { return ws.rename(spaces,e.id,bounded_name(e.name)) }
+        WorkspaceOp.Reorder => { return ws.reorder(spaces,e.id,e.position as i64) }
+        WorkspaceOp.Remove => {
+            var empty: [1]ws.Member
+            return ws.remove(spaces,empty[..0],e.id) != 0
+        }
+        _ => { return false }
+    }
+}
+
+fn workspace_reply(s: *WorkspaceState, d: *Display, m: *void, op: WorkspaceOp) -> *void {
+    var e: WorkspaceEdit
+    if !s.ready || !unpack_workspace(m,op,&e) { return null }
+    var candidate = s.plan
+    var changed = false
+    if op != WorkspaceOp.Get {
+        var disk: Plan
+        var stored: bool
+        if s.key == 0 || e.revision != s.plan.revision ||
+           !load_names(&s.path,&disk,&stored) || stored != s.stored ||
+           disk.revision != s.plan.revision || !same_names(&disk.spaces,&s.plan.spaces) ||
+           !apply_edit(&candidate,&e) { return null }
+        changed = !same_names(&candidate.spaces,&s.plan.spaces)
+        // Moving between equal labels still changes identity order.
+        if op == WorkspaceOp.Reorder && ws.index(&s.plan.spaces,e.id) != e.position as i64 { changed = true }
+        if changed {
+            if candidate.revision == 0xffffffffu32 { return null }
+            candidate.revision += 1
+        }
+    }
+    let reply = dbus_message_new_method_return(m)
+    if reply == null { return null }
+    if !append_plan(reply,&candidate) || (changed && !save_names(&s.path,&candidate)) {
+        dbus_message_unref(reply)
+        return null
+    }
+    if changed {
+        s.stored = true
+        s.plan = candidate
+        if !write_plan(d,s.key,&s.plan) {
+            s.ready = false
+            dbus_message_unref(reply)
+            return null
+        }
+    }
+    return reply
+}

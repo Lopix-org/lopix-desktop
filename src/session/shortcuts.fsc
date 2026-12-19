@@ -1,3 +1,4 @@
+import shared.switch_input
 import shared.shortcuts
 import shared.shortcut_bus
 import shared.shortcut_x11 as x
@@ -18,6 +19,7 @@ extern "libc.so.6" fn socketpair(domain: i32, kind: i32, protocol: i32, pair: *i
 extern "libc.so.6" fn packet(fd: i32, data: *const void, n: i64, flags: i32) -> i64
 
 struct Owner {
+    manager: i32, cycling: bool, cancel_pending: bool, check_alt: bool, last: Event,
     keys: kb.Keyboard, grabs: x.Grabs, held: x.Held, saved: Shortcuts,
     path: [4096]u8, fd: i32, pending: bool, retry: i64, fault: Result,
 }
@@ -41,13 +43,14 @@ fn sync_plan() {
 
 fn restore() {
     if shortcut_owner.keys.context == null { return }
-    shortcut_owner.fault = x.apply(&shortcut_owner.grabs,&shortcut_owner.keys,&shortcut_owner.saved.bindings)
+    let bindings = supervised(&shortcut_owner.saved)
+    shortcut_owner.fault = x.apply(&shortcut_owner.grabs,&shortcut_owner.keys,&bindings)
     shortcut_owner.retry = os_clock_ns()+1000000000
     if shortcut_owner.fault.status == Status.Ok { shortcut_owner.pending = true; sync_plan() }
 }
 
 fn initialize(d: *Display, desktop: *const u8, only: bool) {
-    shortcut_owner = Owner { fd:-1, saved:initial_shortcuts() }
+    shortcut_owner = Owner { manager:-1, fd:-1, saved:initial_shortcuts() }
     let dir = str_len(desktop)-str_len("desktop.conf")
     if dir > 0 && dir <= 4096-15 {
         mem_copy_bytes(&shortcut_owner.path,desktop,dir)
@@ -57,16 +60,35 @@ fn initialize(d: *Display, desktop: *const u8, only: bool) {
     if !only && kb.open(d,null,&shortcut_owner.keys) { x.detectable(&shortcut_owner.keys); restore() }
 }
 fn finish() {
+    if shortcut_owner.manager >= 0 { os_close(shortcut_owner.manager as i64) }
     if shortcut_owner.fd >= 0 { os_close(shortcut_owner.fd as i64) }
     if shortcut_owner.keys.context != null { kb.close(&shortcut_owner.keys) }
 }
 
-// Create a fresh endpoint for each exec. Neither WM nor apps inherit it.
-fn supervise(shell: *Child) -> bool {
-    if shell.process == null && os_clock_ns() < shell.due { return true }
-    if shell.process != null {
-        if !maintain(shell) { return false }
-        if shell.process == null && shortcut_owner.fd >= 0 { os_close(shortcut_owner.fd as i64); shortcut_owner.fd = -1 }
+fn supervised(s: *const Shortcuts) -> Bindings {
+    var bindings = s.bindings
+    for i,a in registry() {
+        if a.owner == Handler.Manager { bindings.keys[i] = a.initial }
+    }
+    return bindings
+}
+
+// Each child inherits only its own endpoint. Never replay an old gesture
+// to a replacement, even when the user still holds Alt.
+fn supervise(child: *Child, manager: bool) -> bool {
+    var fd = &shortcut_owner.fd
+    var name = x.CHANNEL
+    if manager { fd = &shortcut_owner.manager; name = WM_CHANNEL }
+    if child.process == null && os_clock_ns() < child.due { return true }
+    if child.process != null {
+        if !maintain(child) { return false }
+        if child.process == null {
+            if manager {
+                release_capture()
+                shortcut_owner.cancel_pending = false
+            }
+            if *fd >= 0 { os_close(*fd as i64); *fd = -1 }
+        }
         return true
     }
     var pair: [2]i32
@@ -74,30 +96,99 @@ fn supervise(shell: *Child) -> bool {
     defer os_close(pair[1] as i64)
     var value: [16]u8
     store.digits(&value,pair[1] as u32)
-    if x.fcntl(pair[0],2,1) != 0 || env_set(x.CHANNEL,&value) != 0 {
+    if x.fcntl(pair[0],2,1) != 0 || env_set(name,&value) != 0 {
         os_close(pair[0] as i64)
         return false
     }
-    defer env_unset(x.CHANNEL)
-    if shortcut_owner.fd >= 0 { os_close(shortcut_owner.fd as i64) }
-    shortcut_owner.fd = pair[0]
-    shortcut_owner.pending = true
-    sync_plan()
-    return maintain(shell)
+    defer env_unset(name)
+    if *fd >= 0 { os_close(*fd as i64) }
+    *fd = pair[0]
+    if !manager { shortcut_owner.pending = true; sync_plan() }
+    return maintain(child)
+}
+
+extern "libxcb.so.1" fn xcb_grab_keyboard(c: *void, own: u8, id: u32, time: u32, pm: u8, km: u8) -> u32
+extern "libxcb.so.1" fn xcb_grab_keyboard_reply(c: *void, seq: u32, err: **void) -> *u8
+extern "libxcb.so.1" fn xcb_ungrab_keyboard_checked(c: *void, time: u32) -> u32
+extern "libxcb.so.1" fn xcb_query_pointer(c: *void, id: u32) -> u32
+extern "libxcb.so.1" fn xcb_query_pointer_reply(c: *void, seq: u32, err: **void) -> *u8
+
+fn capture() -> bool {
+    let d = shortcut_owner.keys.display
+    let r = xcb_grab_keyboard_reply(d.conn,xcb_grab_keyboard(d.conn,0,d.screen.root,0,1,1),null)
+    if r == null { return false }
+    defer d.release(r as *void)
+    return r[1] == 0
+}
+fn release_capture() {
+    if !shortcut_owner.cycling { return }
+    let d = shortcut_owner.keys.display
+    check(d,xcb_ungrab_keyboard_checked(d.conn,0))
+    shortcut_owner.cycling = false
+}
+fn forward(action: i64, e: *const Event) {
+    let o = &shortcut_owner
+    let data = Stroke { action:action, time:e.time, state:e.state, code:e.detail, kind:e.kind }
+    if action == ESCAPE || action == ALT_UP { release_capture() }
+    if packet(o.manager,&data as *const void,sizeof(Stroke),0x4040) != sizeof(Stroke) {
+        release_capture()
+        o.cancel_pending = true
+    } else { o.cancel_pending = false }
 }
 
 fn event(e: *const Event) {
-    if shortcut_owner.keys.context == null { return }
-    if x.changed(&shortcut_owner.keys,e) { restore() }
-    let action = x.released(&shortcut_owner.grabs,&shortcut_owner.held,e)
-    if action >= 0 && shortcut_owner.fd >= 0 {
+    let o = &shortcut_owner
+    if o.keys.context == null || e.synthetic { return }
+    if x.changed(&o.keys,e) { restore() }
+    if e.kind != 2 && e.kind != 3 { return }
+    let slot = x.dispatch(&o.grabs,e)
+    if o.cycling {
+        if e.kind == 3 { o.check_alt = true }
+        o.last = *e
+        if e.kind == 2 {
+            var key: kb.Key
+            if kb.resolve(&o.keys,e,&key) && key.sym == 0xff1b { forward(ESCAPE,e) }
+            else if slot == Action.Next || slot == Action.Previous { forward(slot,e) }
+        }
+        return
+    }
+    if o.held.code == 0 && e.kind == 2 && (slot == Action.Next || slot == Action.Previous) {
+        if o.manager >= 0 && !o.cancel_pending && capture() {
+            o.cycling = true
+            o.check_alt = true
+            o.last = *e
+            forward(slot,e)
+        }
+        return
+    }
+    // Close once on the initial press, before focus can change on release.
+    let first = o.held.code == 0 && e.kind == 2
+    let action = x.released(&o.grabs,&o.held,e)
+    if first && slot == Action.Close && o.manager >= 0 && !o.cancel_pending { forward(slot,e) }
+    if action >= 0 && action < Action.Next && o.fd >= 0 {
         let data = [action as u32,e.time]
-        packet(shortcut_owner.fd,&data as *const void,8,0x4040)
+        packet(o.fd,&data as *const void,8,0x4040)
     }
 }
 fn tick() {
-    if shortcut_owner.fault.status != Status.Ok && os_clock_ns() >= shortcut_owner.retry { restore() }
+    let o = &shortcut_owner
+    if o.fault.status != Status.Ok && os_clock_ns() >= o.retry { restore() }
     sync_plan()
+    if o.cancel_pending { let cancel = Event {}; forward(ESCAPE,&cancel) }
+    if !o.cycling || !o.check_alt { return }
+    o.check_alt = false
+    // QueryPointer's core mask also covers Alt released in the gap between
+    // passive Tab release and active grab, and either of two held Alt keys.
+    let d = o.keys.display
+    let r = xcb_query_pointer_reply(d.conn,xcb_query_pointer(d.conn,d.screen.root),null)
+    if r == null { let cancel = Event {}; forward(ESCAPE,&cancel); return }
+    defer d.release(r as *void)
+    let mask = (r as *u16)[12]
+    if (mask & ALT) == 0 {
+        var up = o.last
+        if up.kind != 3 { up = Event { time:up.time, state:mask } }
+        forward(ALT_UP,&up)
+    }
 }
 
 fn transact(m: *void, write: bool) -> Result {
@@ -129,7 +220,11 @@ fn transact(m: *void, write: bool) -> Result {
     next.revision += 1
     let doc = format_shortcuts(&next)
     var plan: x.Plan
-    let r = x.prepare(&shortcut_owner.grabs,&shortcut_owner.keys,&next.bindings,&plan)
+    let bindings = supervised(&next)
+    var r = x.prepare(&shortcut_owner.grabs,&shortcut_owner.keys,&bindings,&plan)
+    if r.status == Status.Conflict && r.slot >= Action.Next && r.other < Action.Next {
+        let i = r.slot; r.slot = r.other; r.other = i; r.status = Status.Reserved
+    }
     if r.status != Status.Ok { return r }
     let d = shortcut_owner.keys.display
     if !atomic_write(&shortcut_owner.path,doc.data[..doc.len]) {
@@ -138,7 +233,7 @@ fn transact(m: *void, write: bool) -> Result {
         return disk
     }
     shortcut_owner.saved = next
-    shortcut_owner.fault = x.commit(&shortcut_owner.grabs,d,&next.bindings,&plan)
+    shortcut_owner.fault = x.commit(&shortcut_owner.grabs,d,&bindings,&plan)
     shortcut_owner.pending = true
     sync_plan()
     return shortcut_owner.fault

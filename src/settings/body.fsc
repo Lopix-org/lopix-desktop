@@ -1,0 +1,261 @@
+// One borrowed editor, one published document. The owner retires the
+// publication before changing the model or rebuilding the layout cache.
+import std.math
+import std.mem
+import settings.controller as ctl
+import settings.frame as fr
+import settings.navigation as nav
+import settings.editor as ed
+import settings.layout as rows
+import settings.view as view
+import settings.apps as apps
+import settings.styles as styles
+import settings.monitors as mon
+import shared.catalog as cat
+import lopix.draw.canvas
+import lopix.theme.index
+import lopix.ui.control
+import lopix.ui.layout
+import lopix.ui.state
+import lopix.ui.scroll
+import lopix.ui.settings as ui
+import lopix.access.bridge as at
+
+enum Mode { Invalid, Document, Safety }
+struct Position { offset: i64, anchor: nav.Anchor, focus: ControlKey, reveal: bool }
+struct Candidate { id: [256]u8, token: i64 }
+struct Identities { last: i64, rows: [apps.LIMIT]Candidate }
+struct Row {
+    id: i64, link: *const u8, device: Box, desktop: *const u8,
+    workspace: u32, numeric: *ui.Setting, readonly: bool,
+}
+struct Body {
+    editor: *ed.Editor, gesture: ctl.Gesture, layout: rows.Layout,
+    viewport: Viewport, scroll: ScrollView, arrival: ControlKey,
+    nodes: [ed.Id.Count]InputNode, rows: [ed.Id.Count]Row, count: i64,
+}
+
+fn safety(w: *ctl.Controller) -> bool {
+    return w.host.mounted && ed.monitor_page(&w.host.editor) && w.host.editor.monitors.seconds > 0
+}
+
+// Keep retained IDs across sorting. Evicted tokens never denote a new app.
+fn identify(ids: *Identities,list: *const apps.List) -> bool {
+    var next = Identities { last:ids.last }
+    for i,&app in list.rows[..list.count] {
+        if app.id[0] == 0 { return false }
+        let dst = &next.rows[i]
+        dst.id = app.id
+        for &old in ids.rows {
+            if old.token != 0 && str_equal(&old.id,&app.id) { dst.token = old.token; break }
+        }
+        if dst.token == 0 {
+            if next.last == 9223372036854775807 { return false }
+            next.last += 1
+            dst.token = next.last
+        }
+    }
+    *ids = next
+    return true
+}
+
+fn binding(id: i64) -> i64 {
+    if id >= ed.Id.DesktopTab && id <= ed.Id.ApplicationTab { return ed.layer_start(id-ed.Id.DesktopTab) }
+    if id >= ed.Id.ClearStart && id <= ed.Id.ResetSettings { return ed.Id.Start+(id-ed.Id.ClearStart)%3 }
+    if id >= ed.Id.Dark && id <= ed.Id.Monitors { return id }
+    return 0
+}
+
+fn build_row(b: *Body,ids: *Identities,key: ControlKey,id: i64,available: bool,target: i64) {
+    let e = b.editor
+    let item = &e.items[id]
+    var k = key
+    k.name = id
+    var r = Row { id:id }
+    let fixed = binding(id)
+    if fixed != 0 { r.link = ed.SETTINGS[fixed-ed.Id.Dark].id }
+    if id >= ed.Id.SpaceRow && id <= ed.Id.LastRow {
+        r.workspace = e.spaces.plan.spaces.order[id-ed.Id.SpaceRow].id
+        k.name = ed.Id.SpaceRow
+        k.object = r.workspace as i64
+    } else if id >= ed.Id.AppRow && id <= ed.Id.LastApp {
+        let candidate = &ids.rows[id-ed.Id.AppRow]
+        r.desktop = &candidate.id
+        k.name = ed.Id.AppRow
+        k.object = candidate.token
+    } else if id == ed.Id.Workspace {
+        r.workspace = e.spaces.selected
+        k.object = r.workspace as i64
+    } else if id >= ed.Id.RefreshRate && id <= ed.Id.MonitorScale {
+        k.object = e.monitors.before.outputs[e.monitors.index].id as i64
+        // A single observed output still has a readable focus destination.
+        r.readonly = id == ed.Id.Output && item.disabled && available
+    }
+    if item.role == Role.Numeric {
+        if id == ed.Id.Scale { r.numeric = &e.scale }
+        else { r.numeric = &e.styles.rows[ed.SETTINGS[id-ed.Id.Dark].field] }
+    }
+    if !available { disable(item,true) }
+    let action = !item.disabled
+    let node = InputNode { key:k,disabled:!action && !r.readonly,enter:action,space:action,
+        selected:item.selected,checked:item.selected && item.role == Role.Toggle }
+    // Legacy IDs group actions by verb. Traverse by measured row instead.
+    var i = b.count
+    while i > 0 {
+        let prior = e.items[b.rows[i-1].id].bounds
+        if prior.y < item.bounds.y || (prior.y == item.bounds.y && prior.x <= item.bounds.x) { break }
+        b.rows[i] = b.rows[i-1]
+        b.nodes[i] = b.nodes[i-1]
+        i -= 1
+    }
+    b.rows[i] = r
+    b.nodes[i] = node
+    b.count += 1
+    if id == target { b.arrival = k }
+}
+
+fn row_index(b: *const Body,k: ControlKey) -> i64 { return input_index(b.nodes[..b.count],k) }
+fn bounds(b: *const Body,k: ControlKey) -> Box {
+    let i = row_index(b,k)
+    if i < 0 { return Box {} }
+    return b.rows[i].device
+}
+fn hit(b: *const Body,x: i64,y: i64) -> ControlKey {
+    for i,&r in b.rows[..b.count] { if contains(r.device,x,y) { return b.nodes[i].key } }
+    return ControlKey {}
+}
+fn anchor(b: *const Body) -> nav.Anchor {
+    for i,&r in b.rows[..b.count] {
+        if r.device.h > 0 {
+            return nav.Anchor { key:b.nodes[i].key,within:b.viewport.clip.y-b.editor.items[r.id].bounds.y }
+        }
+    }
+    return nav.Anchor {}
+}
+
+fn arrange(b: *Body,ids: *Identities,w: *ctl.Controller,m: *const fr.FrameModel,
+           f: *const fr.Frame,c: *const Canvas,t: *const Theme,p: Position) -> Mode {
+    *b = Body {}
+    if safety(w) { return Mode.Safety }
+    let e = &w.host.editor
+    if !w.host.mounted || e.menu || e.searching || f == null || c == null || t == null ||
+       m == null || m.surface <= 0 || m.generation <= 0 || f.form.logical.w <= 0 ||
+       !str_equal(w.host.descriptor.id,f.module.id) { return Mode.Invalid }
+    let v = f.body.clip
+    b.editor = e
+    b.gesture = ctl.gesture(w)
+    b.viewport = f.body
+    b.layout = rows.Layout { document:f.form.logical,row:max_i64(36,rows.measure(c,t,"Ag").h+16),
+        footer:v.y+v.h }
+    for &item in e.items { *item = Control { disabled:true } }
+    e.viewport = v
+    let bottom = rows.content(c,t,e,&b.layout)
+    let track = Box { x:v.x+v.w-8,y:v.y,w:6,h:v.h }
+    var target = ed.Id.Dark+cat.lookup(ed.SETTINGS[..],w.host.link.id)
+    if ed.workspace_page(e) {
+        for i,row in e.spaces.plan.spaces.order[..e.spaces.plan.spaces.count] {
+            if row.id == e.spaces.selected && e.spaces.mode == 0 { target = ed.Id.SpaceRow+i }
+        }
+    }
+    if ed.apps_page(e) && !identify(ids,&e.apps.list) { return Mode.Invalid }
+    if ed.monitor_page(e) {
+        target = ed.Id.Output
+        e.items[ed.Id.ResetMonitor].disabled = !mon.dirty(&e.monitors)
+    }
+    let modules = cat.modules()
+    let key = ControlKey { surface:m.surface,page:100+cat.module_lookup(modules[..],f.module.id),
+        object:1,generation:m.generation }
+    let status = ctl.status(w)
+    for id,&item in e.items {
+        if item.bounds.w > 0 && ed.in_body(e,id) {
+            build_row(b,ids,key,id,status.available && !status.busy,target)
+        }
+    }
+    let total = max_i64(v.h,bottom-v.y+10)
+    var offset = layout_clamp(p.offset,0,total-v.h)
+    let saved = row_index(b,p.anchor.key)
+    if saved >= 0 {
+        offset = layout_clamp(e.items[b.rows[saved].id].bounds.y-v.y+
+            layout_clamp(p.anchor.within,-v.h,v.h),0,total-v.h)
+    }
+    var focus = p.focus
+    if !valid_key(focus) { focus = b.arrival }
+    let i = row_index(b,focus)
+    if p.reveal && i >= 0 {
+        let box = e.items[b.rows[i].id].bounds
+        var pad = 5
+        if ed.shortcut_page(e) || b.layout.stacked { pad = b.layout.row }
+        offset = min_i64(max_i64(offset,box.y+box.h+5-v.y-v.h),box.y-v.y-min_i64(pad,v.h-box.h))
+    }
+    b.scroll = arrange_scroll(f.body,track,total,layout_clamp(offset,0,total-v.h),18,false)
+    if !b.scroll.ok { return Mode.Invalid }
+    e.scroll = b.scroll.offset
+    e.limit = b.scroll.limit
+    rows.shift_content(e,&b.layout)
+    for &r in b.rows[..b.count] {
+        let item = e.items[r.id]
+        r.device = place_box(f.body,item.bounds).device
+        if r.numeric != null { r.numeric.item = item }
+    }
+    return Mode.Document
+}
+
+fn paint(b: *Body,c: *const Canvas,t: *const Theme,s: *const InputState) {
+    for i,&r in b.rows[..b.count] {
+        let state = describe_input(s,b.nodes[..b.count],b.nodes[i].key)
+        let item = &b.editor.items[r.id]
+        item.focused = state.focused
+        item.hovered = state.hovered
+        item.armed = state.pressed
+        item.key = 0
+        if state.pressed { item.key = s.held }
+    }
+    view.paint_content(c,b.editor,t,&b.layout)
+    if b.scroll.enabled { paint_scroll(c,t,b.scroll,false) }
+}
+
+// Device-space parts share the exact snapped edges used by the painter.
+fn step_at(b: *const Body,k: ControlKey,x: i64,y: i64) -> i64 {
+    let i = row_index(b,k)
+    if i < 0 || b.rows[i].numeric == null { return 0 }
+    for part in [0,2] {
+        if contains(place_box(b.viewport,ui.setting_part(b.rows[i].numeric,part)).device,x,y) { return part-1 }
+    }
+    return 0
+}
+
+// Borrowed until the next model update. The host supplies entry editing,
+// value dispatch and storage for strings retained by the live bridge.
+fn describe(b: *const Body,s: *const InputState,k: ControlKey) -> at.Publication {
+    let i = row_index(b,k)
+    if i < 0 { return at.Publication {} }
+    let r = &b.rows[i]
+    let item = b.editor.items[r.id]
+    var p = at.Publication { key:k,name:item.name,role:at.NativeRole.Command,device:r.device,
+        state:describe_input(s,b.nodes[..b.count],k) }
+    p.state.visible = r.device.h > 0
+    p.state.actionable = p.state.actionable && !r.readonly && p.state.visible
+    if item.role == Role.Toggle {
+        p.role = at.NativeRole.Check
+        if r.id <= ed.Id.Compact { p.role = at.NativeRole.Radio }
+    }
+    if item.role == Role.List { p.role = at.NativeRole.Item; p.value = r.desktop }
+    if (r.id >= ed.Id.DesktopTab && r.id <= ed.Id.ApplicationTab) ||
+       (r.id >= ed.Id.Web && r.id <= ed.Id.Files) { p.role = at.NativeRole.Tab }
+    if item.role == Role.Shortcut { p.value = &b.editor.bindings.rows[r.id-ed.Id.Start].label.data }
+    if r.numeric != null {
+        let n = r.numeric
+        p.role = at.NativeRole.SpinButton
+        p.adjustment = at.Adjustment { minimum:n.low,maximum:n.high,current:n.value,step:n.step }
+        if r.id == ed.Id.Scale { p.adjustment.unit = "%" }
+        else { p.value = styles.caption(ed.SETTINGS[r.id-ed.Id.Dark].field,n.value) }
+    }
+    if r.id == ed.Id.TypeInput || r.id == ed.Id.Workspace {
+        p.role = at.NativeRole.Entry
+        p.name = "Workspace name"
+        p.value = &b.editor.spaces.input.data
+        if r.id == ed.Id.TypeInput { p.name = "MIME type or scheme"; p.value = &b.editor.apps.input }
+    }
+    if r.id >= ed.Id.RefreshRate && r.id <= ed.Id.MonitorScale { p.value = view.monitor_value(b.editor,&item) }
+    return p
+}

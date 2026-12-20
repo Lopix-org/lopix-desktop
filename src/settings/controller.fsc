@@ -4,6 +4,7 @@ import settings.registry as r
 import settings.navigation as n
 import settings.editor as ed
 import settings.apps as apps
+import shared.session_owner as owner
 import shared.catalog as c
 import shared.search as search
 import shared.handler_bus as api
@@ -17,6 +18,7 @@ struct Controller {
     // A prospective association read uses the existing single Apps worker.
     // It must not replace a mounted candidate before the guard succeeds.
     prepared: apps.State, expected: [256]u8,
+    watch: Watch,
 }
 struct Gesture { window: i64, serial: u64, navigation: i64 }
 
@@ -29,7 +31,7 @@ fn gesture(w: *const Controller) -> Gesture {
     return Gesture { window:w.history.window,serial:w.host.serial,navigation:w.history.serial }
 }
 fn current(w: *const Controller,g: Gesture) -> bool {
-    return w.host.mounted && w.phase == Phase.Idle && !w.prepared.pending &&
+    return connected_turn(w) && w.host.mounted && w.phase == Phase.Idle && !w.prepared.pending &&
         g.window == w.history.window && g.serial == w.host.serial && g.navigation == w.history.serial
 }
 
@@ -40,6 +42,7 @@ fn link_id(v: *const n.Visit) -> *const u8 {
 }
 
 fn mount(w: *Controller,window: i64,id: *const u8,bus: *void,services: r.Services) -> bool {
+    if !valid_services(w,bus,services) { return false }
     var v = n.link(id)
     if id == null { v = n.module_visit(c.APPEARANCE) }
     if !n.start(&w.history,window,v) { return false }
@@ -136,7 +139,7 @@ fn propose(w: *Controller,g: Gesture,move: n.Move,destination: n.Visit) -> n.Tic
                 return n.Ticket {}
             }
             if !same_scope(w,v) || !r.ready(&w.host) {
-                w.prepared = apps.State {}
+                w.prepared = apps.State { watched:w.host.watched }
                 apps.select_type(&w.prepared,0,v.view.association)
                 if !w.prepared.pending { cancel(w,t); return n.Ticket {} }
                 w.phase = Phase.Reading
@@ -151,7 +154,7 @@ fn propose(w: *Controller,g: Gesture,move: n.Move,destination: n.Visit) -> n.Tic
 // Call only with a trusted destination publication. Supply fresh nodes also
 // after async Apply. No arena pointers are stored across event turns.
 fn arrive(w: *Controller,t: n.Ticket,live: []const ui.InputNode) -> n.Arrival {
-    if !n.matches(&w.history,t) || w.phase != Phase.Ready { return n.Arrival {} }
+    if !connected_turn(w) || !n.matches(&w.history,t) || w.phase != Phase.Ready { return n.Arrival {} }
     let p = &w.history.pending
     let h = &w.host
     if p.move == n.Move.Close {
@@ -167,6 +170,11 @@ fn arrive(w: *Controller,t: n.Ticket,live: []const ui.InputNode) -> n.Arrival {
         // Preserve the same object (and its draft) across equivalent visits.
         if app { next.associations = false }
         let reuse = app && same_scope(w,v) && r.ready(h)
+        if h.watched && app && !reuse && (!w.prepared.list.readable ||
+            !str_equal(&v.view.association.key,&w.prepared.target.key)) {
+            cancel(w,t)
+            return n.Arrival {}
+        }
         // The synchronous registry can accept a read-only mount when its
         // read fails. Roll back the value state before publishing history.
         // No worker or recording is live and no connection changes hands.
@@ -203,7 +211,7 @@ fn arrive(w: *Controller,t: n.Ticket,live: []const ui.InputNode) -> n.Arrival {
 }
 
 fn decide(w: *Controller,t: n.Ticket,d: r.Decision) -> bool {
-    if !n.matches(&w.history,t) || w.phase != Phase.Prompt { return false }
+    if !connected_turn(w) || !n.matches(&w.history,t) || w.phase != Phase.Prompt { return false }
     if d == r.Decision.Cancel { cancel(w,t); return false }
     if !leave(w,d) { cancel(w,t); return false }
     w.phase = Phase.Ready
@@ -215,8 +223,10 @@ fn complete(w: *Controller,g: Gesture) -> bool {
     if !w.host.mounted || g.window != w.history.window || g.serial != w.host.serial ||
         g.navigation != w.history.serial { return false }
     let t = w.history.pending.ticket
+    if w.host.watched && (!connected_turn(w) || !collect(w)) { return false }
     if w.prepared.pending {
-        if !apps.accept(&w.prepared) { return false }
+        if w.host.watched { publish(w,&w.prepared) }
+        else if !apps.accept(&w.prepared) { return false }
         if w.phase != Phase.Reading {
             // A mounted association refresh may have been coalesced behind
             // the abandoned target read on the process-wide worker.
@@ -231,15 +241,21 @@ fn complete(w: *Controller,g: Gesture) -> bool {
         return true
     }
     let h = &w.host
-    if !h.editor.apps.pending || !r.complete(h) { return false }
+    if !h.editor.apps.pending { return false }
     let a = &h.editor.apps
+    if h.watched {
+        publish(w,a)
+        h.serial += 1
+        h.editor.reflow = true
+    } else if !r.complete(h) { return false }
     if w.expected[0] != 0 && !a.pending {
         let s = status(w)
         let confirmed = !s.dirty && !s.conflict && s.available && a.list.saved.present &&
             str_equal(&w.expected,&a.list.first)
         if !confirmed {
-            a.draft = w.expected
+            if !h.watched || a.draft[0] == 0 { a.draft = w.expected }
             a.conflict = true
+            if h.watched { a.message = "Check result · Discard to reload" }
         }
         w.expected[0] = 0
         if w.phase == Phase.Saving {
@@ -251,13 +267,26 @@ fn complete(w: *Controller,g: Gesture) -> bool {
 }
 
 fn change(w: *Controller,bus: *void,services: r.Services,now: i64) -> bool {
-    if !w.host.mounted { return false }
+    if !w.host.mounted || !valid_services(w,bus,services) { return false }
     let h = &w.host
     let old = h.serial
     let replaced = services.generation != h.services.generation || bus != h.editor.bus
-    if replaced && h.editor.apps.pending { h.conflict = true }
+    if h.watched && str_equal(h.descriptor.id,c.DEFAULT_APPS) {
+        let a = &h.editor.apps
+        if replaced || !services.associations {
+            a.list.readable = false
+            a.message = "Session changed · Reload"
+            if a.writing || a.draft[0] != 0 { a.conflict = true }
+        } else if a.pending && services.associations == h.services.associations &&
+            services.display == h.services.display && services.supervised == h.services.supervised {
+            // Monitor/focus notifications for this same object are one
+            // follow-up read. Keep the original callback valid until join.
+            a.reload = true
+            return true
+        }
+    } else if replaced && h.editor.apps.pending { h.conflict = true }
     h.editor.bus = bus
-    let ok = r.external_change(h,services,now)
+    let ok = r.observe(h,services,now,h.watched && w.prepared.pending)
     if old != h.serial && w.phase != Phase.Idle {
         // Never navigate on a completion from the previous observation.
         w.phase = Phase.Idle
@@ -271,4 +300,131 @@ fn dispose(w: *Controller) -> bool {
     w.host.editor.bus = null
     w.phase = Phase.Closed
     return true
+}
+
+// Opt in before mount. Only the endpoint's stable address lives here.
+// A turn borrows the editor sender until end_turn, never during dispatch.
+struct Flight {
+    destination: owner.Job, input: apps.Request, stamp: Gesture,
+    prepared: bool, phase: Phase, running: bool, rejected: bool,
+}
+struct Watch {
+    endpoint: *owner.Endpoint, turn: bool, ticket: owner.Ticket, flight: Flight,
+}
+
+fn begin_turn(w: *Controller,e: *owner.Endpoint) -> bool {
+    let v = &w.watch
+    if e == null || v.turn || (v.endpoint != null && v.endpoint != e) ||
+        (!w.host.watched && w.host.mounted) { return false }
+    w.host.watched = true
+    v.endpoint = e
+    var t = v.flight.destination.ticket
+    if !owner.active(e,&t) { t = owner.begin(e,&e.owner) }
+    if e.owner.generation != 0 && t.serial == 0 { return false }
+    w.host.editor.bus = owner.connection(e,&t)
+    if t.serial != 0 && w.host.editor.bus == null {
+        owner.finish(e,&t)
+        return false
+    }
+    v.ticket = t
+    v.turn = true
+    return true
+}
+
+fn valid_services(w: *const Controller,bus: *void,s: r.Services) -> bool {
+    if !w.host.watched { return true }
+    let v = &w.watch
+    return v.turn && bus == w.host.editor.bus && s.generation == v.ticket.owner.generation &&
+        ((s.generation == 0 && bus == null) || owner.active(v.endpoint,&v.ticket))
+}
+fn connected_turn(w: *const Controller) -> bool {
+    return valid_services(w,w.host.editor.bus,w.host.services)
+}
+
+fn end_turn(w: *Controller) -> bool {
+    let v = &w.watch
+    if !v.turn { return false }
+    let e = v.endpoint
+    let a = &w.host.editor.apps
+    var s = a
+    if w.prepared.pending { s = &w.prepared }
+    if s.queued {
+        v.flight = Flight { destination:owner.prepare(e,&v.ticket),input:s.request,
+            prepared:w.prepared.pending,stamp:gesture(w),phase:w.phase }
+        s.queued = false
+    }
+    w.host.editor.bus = null
+    v.turn = false
+    if v.ticket.serial != 0 && v.ticket.serial != v.flight.destination.ticket.serial {
+        return owner.finish(e,&v.ticket)
+    }
+    return true
+}
+
+fn matches_flight(w: *Controller) -> bool {
+    let f = &w.watch.flight
+    let h = &w.host
+    let t = &f.destination.ticket
+    if !h.mounted || !h.services.associations || h.services.generation != t.owner.generation ||
+        !owner.active(w.watch.endpoint,t) || f.stamp.window != w.history.window ||
+        f.stamp.serial != h.serial || f.stamp.navigation != w.history.serial ||
+        f.phase != w.phase || f.prepared != w.prepared.pending { return false }
+    let q = &f.input
+    if w.phase == Phase.Saving && !n.matches(&w.history,n.Ticket { window:f.stamp.window,serial:f.stamp.navigation }) {
+        return false
+    }
+    var s = &h.editor.apps
+    if f.prepared {
+        if w.phase != Phase.Reading || !n.matches(&w.history,n.Ticket { window:f.stamp.window,serial:f.stamp.navigation }) ||
+            !str_equal(&w.history.pending.target.view.association.key,&q.snapshot.target.key) { return false }
+        s = &w.prepared
+    } else if !str_equal(h.descriptor.id,c.DEFAULT_APPS) { return false }
+    if !s.pending || !s.watched || !api.target_ok(&s.target) || !str_equal(&q.snapshot.target.key,&s.target.key) ||
+        !str_equal(&q.id,&s.draft) || q.snapshot.present != s.list.saved.present ||
+        !str_equal(&q.snapshot.value,&s.list.saved.value) { return false }
+    if q.op == apps.Op.Read { return !s.writing }
+    return s.writing && s.list.readable && !h.conflict && !s.conflict &&
+        str_equal(&s.list.saved.target.key,&s.target.key) &&
+        ((q.op == apps.Op.Choose && r.candidate(s,&q.id) >= 0) ||
+         (q.op == apps.Op.Reset && q.snapshot.present && q.id[0] == 0))
+}
+
+// Call after end_turn. A rejection is drained just like a finished job.
+fn dispatch(w: *Controller) -> bool {
+    let f = &w.watch.flight
+    if w.watch.turn || f.running || f.rejected || f.destination.ticket.serial == 0 { return false }
+    f.running = matches_flight(w) && apps.launch(&f.input,f.destination,true)
+    f.rejected = !f.running
+    return f.running
+}
+
+fn collect(w: *Controller) -> bool {
+    let f = &w.watch.flight
+    if f.rejected { return true }
+    if !f.running || !apps.finished { return false }
+    apps.join()
+    apps.finished = false
+    return true
+}
+
+fn publish(w: *Controller,s: *apps.State) {
+    let v = &w.watch
+    let f = &v.flight
+    let t = f.destination.ticket
+    let valid = !f.rejected && matches_flight(w) && apps.job.destination.ticket.serial == t.serial
+    let accepted = owner.finish(v.endpoint,&t)
+    if accepted { v.ticket = owner.begin(v.endpoint,&t.owner) }
+    let prepared = f.prepared
+    v.flight = Flight {}
+    if valid && accepted {
+        apps.adopt(s)
+        return
+    }
+    s.pending = false
+    s.writing = false
+    s.list.readable = false
+    s.message = "Check result · Reload"
+    if prepared { return }
+    if s.request.op != apps.Op.Read || s.draft[0] != 0 { s.conflict = true }
+    if s.reload && w.host.services.associations && r.online(&w.host) { apps.start(s,apps.Op.Read) }
 }

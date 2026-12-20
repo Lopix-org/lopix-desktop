@@ -27,16 +27,24 @@ import std.mem
 // generation changes on Session name loss or replacement, even if a
 // replacement happens to publish the same revision. Zero means absent.
 struct Services { generation: u64, supervised: bool, associations: bool, display: *const x.Display }
+// A proposal survives loss of its lease. The revision in a proposal is the
+// input to the last edit, never authority to replay it.
+struct Draft {
+    generation: u64, proposed: appearance.Snapshot, styles: theme.ThemeSnapshot,
+    lease: u32, pending: u32,
+}
 struct Host {
     editor: ed.Editor, services: Services, mounted: bool,
     descriptor: c.ModuleDescriptor, link: c.Destination,
     serial: u64, conflict: bool, observed: bool, uncertain: bool,
-    // Pre-lease observations, for recognizing a return to the saved request.
+    draft: Draft, trusted: bool,
+    // Pre-lease observations can themselves be another editor's preview.
     base: appearance.Snapshot, original: theme.ThemeSnapshot,
 }
 struct Description {
     descriptor: c.ModuleDescriptor, link: c.Destination, serial: u64,
-    available: bool, dirty: bool, preview: bool, busy: bool, conflict: bool
+    available: bool, dirty: bool, preview: bool, busy: bool, conflict: bool,
+    unresolved: bool, observed: bool, saved: bool
 }
 enum Decision { Cancel, Discard, Apply }
 enum Op {
@@ -81,9 +89,11 @@ fn describe(h: *Host) -> Description {
     let m = &e.monitors
     let preview = e.dirty || e.styles.dirty || m.seconds > 0
     let busy = e.apps.pending || e.apps.writing || e.bindings.recording != 0 || m.action != mon.Action.Idle
-    let dirty = preview || h.uncertain || e.bindings.dirty || e.spaces.mode != 0 || e.apps.draft[0] != 0 ||
+    let unresolved = h.draft.generation != 0 && h.conflict
+    let dirty = unresolved || preview || h.uncertain || e.bindings.dirty || e.spaces.mode != 0 || e.apps.draft[0] != 0 ||
         e.apps.editing || mon.dirty(m) || m.confirm != mon.Action.Idle
     return Description { descriptor:h.descriptor,link:h.link,serial:h.serial,available:ready(h),
+        unresolved:unresolved,observed:h.observed,saved:h.trusted && h.observed && !dirty && !h.conflict,
         dirty:dirty,preview:preview,busy:busy,conflict:h.conflict || e.spaces.stale || e.apps.conflict }
 }
 
@@ -136,6 +146,11 @@ fn enter(h: *Host,id: *const u8,snapshot: Services) -> bool {
         d.scope.unit == c.EditUnit.OutputPreview || d.scope.unit == c.EditUnit.WorkspaceCommand) {
         return str_equal(h.link.id,id)
     }
+    if !same || !old.dirty {
+        h.trusted = false
+        e.status = ""
+        e.styles.message = ""
+    }
     h.services = snapshot
     h.descriptor = d
     h.link = link
@@ -149,8 +164,6 @@ fn enter(h: *Host,id: *const u8,snapshot: Services) -> bool {
     if str_equal(d.id,c.STYLES) { e.layer = link.surface }
     if same && old.dirty { return true }
     h.observed = false
-    if e.status == null { e.status = "" }
-    if e.styles.message == null { e.styles.message = "" }
     if e.monitors.message == null { e.monitors.message = "Unavailable" }
     if e.spaces.message == null { e.spaces.message = "Unavailable" }
     if str_equal(d.id,c.DEFAULT_APPS) {
@@ -194,6 +207,9 @@ fn external_change(h: *Host,next: Services,now: i64) -> bool {
     if replaced {
         if describe(h).dirty { h.conflict = true }
         h.uncertain = false
+        h.trusted = false
+        h.draft.lease = 0
+        h.draft.pending = 0
         e.dirty = false; e.styles.dirty = false
         if e.monitors.seconds > 0 {
             e.monitors.seconds = 0
@@ -222,29 +238,10 @@ fn external_change(h: *Host,next: Services,now: i64) -> bool {
             }
         }
         if !invalidate { return h.observed }
+    } else if preview_domain(h) {
+        observe_preview(h)
     } else if !online(h) { h.observed = false }
-    else if str_equal(id,c.APPEARANCE) || str_equal(id,c.TASKBAR) ||
-       str_equal(id,c.ACCESSIBILITY) || str_equal(id,c.INTERFACE_SIZE) {
-        var latest: appearance.Snapshot
-        h.observed = bus.request(e.bus,"Get",null,&latest)
-        if h.observed {
-            if e.dirty && latest.words[pref.Word.Revision] != e.value.words[pref.Word.Revision] {
-                e.dirty = false; h.conflict = true; e.status = "Preview ended"
-            }
-            e.value = latest
-            if !e.dirty { h.base = latest }
-        }
-    } else if str_equal(id,c.STYLES) {
-        var latest: theme.ThemeSnapshot
-        h.observed = themes.theme_request(e.bus,"GetTheme",null,&latest)
-        if h.observed {
-            if e.styles.dirty && latest.revision != e.styles.current.revision {
-                e.styles.dirty = false; h.conflict = true; e.styles.message = "Preview ended"
-            }
-            e.styles.current = latest
-            if !e.styles.dirty { h.original = latest }
-        }
-    } else if str_equal(id,c.WORKSPACES) {
+    else if str_equal(id,c.WORKSPACES) {
         spaces.load(&e.spaces,e.bus)
         h.observed = !e.spaces.stale && plan.valid_plan(&e.spaces.plan)
         if e.spaces.mode == 0 { ed.reveal_space(e) }
@@ -289,67 +286,133 @@ fn same_styles(a: *const theme.ThemeSnapshot,b: *const theme.ThemeSnapshot) -> b
     return true
 }
 
-// Use the typed transports directly where the legacy UI may retry a choice
-// or clear a failed draft. Only an acknowledged transition permits leaving.
-fn finish_preview(h: *Host,apply: bool) -> bool {
-    let e = &h.editor
-    if !online(h) { return false }
-    var ok = false
-    if e.dirty {
-        var empty: [1]patch.Edit
-        if apply { ok = patch.patch_request(e.bus,"ApplyPatch",e.value.words[pref.Word.Revision],empty[..0],&e.value) }
-        else { ok = bus.request(e.bus,"Cancel",&e.value,&e.value) }
-        if ok {
-            e.dirty = false; h.base = e.value
-            e.status = "Reverted"
-            if apply { e.status = "Saved" }
-        }
-    } else if e.styles.dirty {
-        var method = "CancelTheme"
-        if apply { method = "ApplyTheme" }
-        ok = themes.theme_request(e.bus,method,&e.styles.current,&e.styles.current)
-        if ok {
-            e.styles.dirty = false; h.original = e.styles.current
-            e.styles.message = "Reverted"
-            if apply { e.styles.message = "Saved" }
-        }
-    }
-    if !ok { h.conflict = true; external_change(h,h.services,0) }
-    else { h.conflict = false; h.uncertain = false }
-    return ok
+fn preview_domain(h: *const Host) -> bool {
+    let unit = h.descriptor.scope.unit
+    return unit == c.EditUnit.AppearancePatch || unit == c.EditUnit.ThemeDocument
 }
 
-// A missing preview reply may hide a new lease. A read alone cannot prove
-// ownership. Keep the mount blocked until explicit conditional cancellation
-// on this connection, or observed Session replacement.
-fn rejected_preview(h: *Host) -> bool {
-    let e = &h.editor
-    let old = e.value.words[pref.Word.Revision]
-    let revision = e.styles.current.revision
-    h.conflict = true
-    h.uncertain = true
-    if external_change(h,h.services,0) {
-        // Accepted previews always advance their revision.
-        if h.descriptor.scope.unit == c.EditUnit.AppearancePatch {
-            h.uncertain = old != e.value.words[pref.Word.Revision]
-        } else { h.uncertain = revision != e.styles.current.revision }
+fn revision(h: *const Host) -> u32 {
+    if h.descriptor.scope.unit == c.EditUnit.ThemeDocument { return h.editor.styles.current.revision }
+    return h.editor.value.words[pref.Word.Revision]
+}
+
+fn successor(old: u32) -> u32 {
+    if old == 4294967295 { return 1 }
+    return old+1
+}
+
+fn notice(h: *Host,text: *const u8) {
+    if h.descriptor.scope.unit == c.EditUnit.ThemeDocument { h.editor.styles.message = text }
+    else { h.editor.status = text }
+}
+
+fn adopt(h: *Host,saved: bool) {
+    if h.descriptor.scope.unit == c.EditUnit.ThemeDocument { h.original = h.editor.styles.current }
+    else { h.base = h.editor.value }
+    h.trusted = saved
+    h.draft = Draft {}
+    h.conflict = false
+    h.uncertain = false
+    h.editor.dirty = false
+    h.editor.styles.dirty = false
+}
+
+fn matches_proposal(h: *const Host) -> bool {
+    if h.descriptor.scope.unit == c.EditUnit.ThemeDocument {
+        return same_styles(&h.draft.styles,&h.editor.styles.current)
     }
+    return same_base(&h.draft.proposed,&h.editor.value)
+}
+
+// A read can rule out a lease, never establish one. A failed second
+// preview could leave the previous revision live OR install the next one.
+fn observe_preview(h: *Host) {
+    let e = &h.editor
+    let old = revision(h)
+    var changed = true
+    if h.descriptor.scope.unit == c.EditUnit.ThemeDocument {
+        var latest: theme.ThemeSnapshot
+        h.observed = online(h) && themes.theme_request(e.bus,"GetTheme",null,&latest)
+        if h.observed {
+            changed = latest.revision != old || !same_styles(&latest,&e.styles.current)
+            e.styles.current = latest
+        }
+    } else {
+        var latest: appearance.Snapshot
+        h.observed = online(h) && bus.request(e.bus,"Get",null,&latest)
+        if h.observed {
+            changed = latest.words[pref.Word.Revision] != old || !same_base(&latest,&e.value)
+            e.value = latest
+        }
+    }
+    if h.draft.generation == 0 {
+        if changed || !h.trusted { notice(h,"") }
+        if h.observed { adopt(h,h.trusted && !changed) }
+        else { h.trusted = false; notice(h,"Unavailable") }
+        return
+    }
+    if !changed && !h.conflict { return }
+    e.dirty = false
+    e.styles.dirty = false
+    h.conflict = true
+    if h.observed {
+        let rev = revision(h)
+        if rev != h.draft.lease { h.draft.lease = 0 }
+        if rev != h.draft.pending || !matches_proposal(h) { h.draft.pending = 0 }
+    }
+    h.uncertain = h.draft.lease != 0 || h.draft.pending != 0
+    notice(h,"Change unconfirmed · review or discard")
+}
+
+fn unconfirmed(h: *Host) -> bool {
+    h.conflict = true
+    external_change(h,h.services,0)
     return false
+}
+
+// Never cancel a newly fetched arbitrary revision. For a missing preview
+// reply Session also checks the sender, even if a rival chose the same value.
+fn finish_preview(h: *Host,apply: bool) -> bool {
+    let e = &h.editor
+    if !online(h) { return unconfirmed(h) }
+    let old = revision(h)
+    var ok = false
+    if h.descriptor.scope.unit == c.EditUnit.AppearancePatch {
+        var empty: [1]patch.Edit
+        var reply: appearance.Snapshot
+        if apply { ok = patch.patch_request(e.bus,"ApplyPatch",old,empty[..0],&reply) }
+        else { ok = bus.request(e.bus,"Cancel",&e.value,&reply) }
+        if ok { e.value = reply }
+    } else {
+        var method = "CancelTheme"
+        if apply { method = "ApplyTheme" }
+        var reply: theme.ThemeSnapshot
+        ok = themes.theme_request(e.bus,method,&e.styles.current,&reply)
+        if ok { e.styles.current = reply }
+    }
+    if !ok || (apply && (revision(h) != successor(old) || !matches_proposal(h))) { return unconfirmed(h) }
+    adopt(h,apply)
+    h.observed = true
+    notice(h,"Reverted")
+    if apply { notice(h,"Saved") }
+    return true
+}
+
+fn discard_draft(h: *Host) -> bool {
+    if online(h) {
+        observe_preview(h)
+        if !h.observed { return false }
+        if h.uncertain { return finish_preview(h,false) }
+    } else if h.uncertain { return false }
+    adopt(h,false)
+    notice(h,"Draft discarded")
+    return true
 }
 
 fn recover(h: *Host) -> bool {
     if !online(h) { return false }
     let e = &h.editor
     match h.descriptor.scope.unit {
-        c.EditUnit.AppearancePatch => {
-            if !bus.request(e.bus,"Get",null,&e.value) || !bus.request(e.bus,"Cancel",&e.value,&e.value) { return false }
-            e.dirty = false; h.base = e.value
-        }
-        c.EditUnit.ThemeDocument => {
-            let s = &e.styles.current
-            if !themes.theme_request(e.bus,"GetTheme",null,s) || !themes.theme_request(e.bus,"CancelTheme",s,s) { return false }
-            e.styles.dirty = false; h.original = *s
-        }
         c.EditUnit.OutputPreview => {
             if h.services.display == null { return false }
             let left = displays.remaining(e.bus)
@@ -386,10 +449,16 @@ fn edit_base(h: *Host,action: Intent) -> bool {
     } else { return false }
     var next: appearance.Snapshot
     if n == 0 || !patch.merge_edits(&e.value,edits[..n],&next) || same_base(&next,&e.value) { return false }
+    h.draft.generation = h.services.generation
+    h.draft.proposed = next
     if e.dirty && same_base(&next,&h.base) { return finish_preview(h,false) }
-    if !patch.patch_request(e.bus,"PreviewPatch",e.value.words[pref.Word.Revision],edits[..n],&e.value) {
-        return rejected_preview(h)
-    }
+    h.draft.pending = successor(revision(h))
+    var reply: appearance.Snapshot
+    if !patch.patch_request(e.bus,"PreviewPatch",revision(h),edits[..n],&reply) ||
+       reply.words[pref.Word.Revision] != h.draft.pending || !same_base(&reply,&next) { return unconfirmed(h) }
+    e.value = reply
+    h.draft.lease = h.draft.pending
+    h.draft.pending = 0
     e.dirty = true
     e.status = ed.PREVIEW_NOTICE
     return true
@@ -407,10 +476,16 @@ fn edit_theme(h: *Host,action: Intent) -> bool {
         styles.assign(&next,layer,field,action.value)
     } else { return false }
     if !theme.valid_theme(&next) || same_styles(&next,&s.current) { return false }
+    h.draft.generation = h.services.generation
+    h.draft.styles = next
     if s.dirty && same_styles(&next,&h.original) { return finish_preview(h,false) }
-    if !themes.theme_request(h.editor.bus,"PreviewTheme",&next,&s.current) {
-        return rejected_preview(h)
-    }
+    h.draft.pending = successor(revision(h))
+    var reply: theme.ThemeSnapshot
+    if !themes.theme_request(h.editor.bus,"PreviewTheme",&next,&reply) ||
+       reply.revision != h.draft.pending || !same_styles(&reply,&next) { return unconfirmed(h) }
+    s.current = reply
+    h.draft.lease = h.draft.pending
+    h.draft.pending = 0
     s.dirty = true
     s.message = ed.PREVIEW_NOTICE
     return true
@@ -589,6 +664,7 @@ fn leave(h: *Host,serial: u64,decision: Decision) -> bool {
     if apply && (!state.dirty || state.conflict || !validate(h)) { return false }
     let e = &h.editor
     e.reflow = true
+    if state.unresolved { return !apply && discard_draft(h) }
     if h.uncertain { return !apply && recover(h) }
     if e.dirty || e.styles.dirty { return finish_preview(h,apply) }
     if e.bindings.dirty {

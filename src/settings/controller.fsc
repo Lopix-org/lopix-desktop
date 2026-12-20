@@ -1,0 +1,274 @@
+// Window-owned coordination only. The caller owns the event pump and bus.
+// Keep the single mounted Editor in place until a proposal is resolved.
+import settings.registry as r
+import settings.navigation as n
+import settings.editor as ed
+import settings.apps as apps
+import shared.catalog as c
+import shared.search as search
+import shared.handler_bus as api
+import shared.handlers as mime
+import lopix.ui.state as ui
+import std.mem
+
+enum Phase { Idle, Reading, Prompt, Ready, Saving, Closed }
+struct Controller {
+    host: r.Host, history: n.History, view: n.View, phase: Phase,
+    // A prospective association read uses the existing single Apps worker.
+    // It must not replace a mounted candidate before the guard succeeds.
+    prepared: apps.State, expected: [256]u8,
+}
+struct Gesture { window: i64, serial: u64, navigation: i64 }
+
+fn status(w: *Controller) -> r.Description {
+    var s = r.describe(&w.host)
+    s.busy = s.busy || w.prepared.pending
+    return s
+}
+fn gesture(w: *const Controller) -> Gesture {
+    return Gesture { window:w.history.window,serial:w.host.serial,navigation:w.history.serial }
+}
+fn current(w: *const Controller,g: Gesture) -> bool {
+    return w.host.mounted && w.phase == Phase.Idle && !w.prepared.pending &&
+        g.window == w.history.window && g.serial == w.host.serial && g.navigation == w.history.serial
+}
+
+fn link_id(v: *const n.Visit) -> *const u8 {
+    if v.intent.id != null { return v.intent.id }
+    for s in c.destinations() { if str_equal(s.route.module,v.intent.module) { return s.id } }
+    return null
+}
+
+fn mount(w: *Controller,window: i64,id: *const u8,bus: *void,services: r.Services) -> bool {
+    var v = n.link(id)
+    if id == null { v = n.module_visit(c.APPEARANCE) }
+    if !n.start(&w.history,window,v) { return false }
+    w.host.editor.bus = bus
+    if !r.enter(&w.host,link_id(&v),services) { return false }
+    w.view = v.view
+    return true
+}
+
+fn filter(w: *Controller,query: []const u8,selected: ui.ControlKey) -> bool {
+    return w.host.mounted && w.phase == Phase.Idle && n.filter(&w.view.filter,query,selected)
+}
+fn ranked(w: *const Controller) -> search.Results {
+    let needle = search.key(&w.view.filter.bytes)
+    defer search.g_free(needle)
+    return search.ranked(ed.index_fields[..],needle)
+}
+
+fn intent(w: *Controller,g: Gesture,a: r.Intent,now: i64) -> bool {
+    // A type change is navigation, even within the Files tab.
+    if !current(w,g) || a.op == r.Op.Association || (a.op == r.Op.Candidate && a.text == null) { return false }
+    return r.intent(&w.host,g.serial,a,now)
+}
+fn can_apply(w: *Controller) -> bool {
+    let s = status(w)
+    return s.dirty && !s.busy && !s.conflict && (s.descriptor.commands & c.ModuleCommand.Apply) != 0 &&
+        r.validate(&w.host)
+}
+// Command strip Apply or Reset in place. A pending write finishes in complete.
+fn leave(w: *Controller,d: r.Decision) -> bool {
+    if d == r.Decision.Apply && !can_apply(w) { return false }
+    let h = &w.host
+    if r.leave(h,h.serial,d) { return true }
+    if d != r.Decision.Apply || !h.editor.apps.writing { return false }
+    w.expected = h.editor.apps.draft
+    return true
+}
+fn finish(w: *Controller,g: Gesture,d: r.Decision) -> bool {
+    return current(w,g) && leave(w,d)
+}
+
+fn association(a: mime.Association) -> n.Visit {
+    if !api.target_ok(&a) { return n.Visit {} }
+    var v = n.link("apps.files")
+    v.view.association = a
+    return v
+}
+
+fn same_scope(w: *const Controller,v: *const n.Visit) -> bool {
+    if !str_equal(w.host.descriptor.id,v.intent.module) { return false }
+    if str_equal(v.intent.module,c.DEFAULT_APPS) {
+        return str_equal(&w.host.editor.apps.target.key,&v.view.association.key)
+    }
+    return true
+}
+
+fn cancel(w: *Controller,t: n.Ticket) -> bool {
+    if w.phase == Phase.Saving || !n.cancel(&w.history,t) { return false }
+    w.phase = Phase.Idle
+    return true
+}
+
+fn guard(w: *Controller) {
+    let p = &w.history.pending
+    let s = status(w)
+    w.phase = Phase.Ready
+    if s.conflict || (s.dirty && (p.move == n.Move.Close || !same_scope(w,&p.target))) {
+        w.phase = Phase.Prompt
+    }
+}
+
+fn propose(w: *Controller,g: Gesture,move: n.Move,destination: n.Visit) -> n.Ticket {
+    if !current(w,g) || status(w).busy { return n.Ticket {} }
+    if str_equal(w.host.descriptor.id,c.DEFAULT_APPS) { w.view.association = w.host.editor.apps.target }
+    let t = n.propose(&w.history,move,w.view,destination)
+    if t.serial == 0 { return t }
+    let v = &w.history.pending.target
+    if move != n.Move.Close {
+        let svc = w.host.services
+        let rows = c.modules()
+        let capability = rows[c.module_lookup(rows[..],v.intent.module)].capability
+        if !r.online(&w.host) || (capability == c.Capability.Supervised && !svc.supervised) ||
+            (capability == c.Capability.RandR && svc.display == null) ||
+            (capability == c.Capability.Associations && !svc.associations) {
+            cancel(w,t)
+            return n.Ticket {}
+        }
+        if capability == c.Capability.Associations {
+            let initial = n.link(link_id(v))
+            if v.view.association.key[0] == 0 { v.view.association = initial.view.association }
+            if !api.target_ok(&v.view.association) || (!str_equal(initial.intent.id,"apps.files") &&
+                !str_equal(&v.view.association.key,&initial.view.association.key)) {
+                cancel(w,t)
+                return n.Ticket {}
+            }
+            if !same_scope(w,v) || !r.ready(&w.host) {
+                w.prepared = apps.State {}
+                apps.select_type(&w.prepared,0,v.view.association)
+                if !w.prepared.pending { cancel(w,t); return n.Ticket {} }
+                w.phase = Phase.Reading
+                return t
+            }
+        }
+    }
+    guard(w)
+    return t
+}
+
+// Call only with a trusted destination publication. Supply fresh nodes also
+// after async Apply. No arena pointers are stored across event turns.
+fn arrive(w: *Controller,t: n.Ticket,live: []const ui.InputNode) -> n.Arrival {
+    if !n.matches(&w.history,t) || w.phase != Phase.Ready { return n.Arrival {} }
+    let p = &w.history.pending
+    let h = &w.host
+    if p.move == n.Move.Close {
+        if !r.dispose(h) { cancel(w,t); return n.Arrival {} }
+        w.phase = Phase.Closed
+        h.editor.bus = null
+    } else {
+        let v = &p.target
+        let svc = h.services
+        var next = svc
+        let app = str_equal(v.intent.module,c.DEFAULT_APPS)
+        // Bind the registry focus bridge without launching a redundant read.
+        // Preserve the same object (and its draft) across equivalent visits.
+        if app { next.associations = false }
+        let reuse = app && same_scope(w,v) && r.ready(h)
+        // The synchronous registry can accept a read-only mount when its
+        // read fails. Roll back the value state before publishing history.
+        // No worker or recording is live and no connection changes hands.
+        let before = *h
+        // A custom scheme on Files can also be the Web association. Move
+        // that same object through the tab change without rereading it.
+        if reuse {
+            w.prepared = h.editor.apps
+            h.editor.apps = apps.State {}
+        }
+        if !r.enter(h,link_id(v),next) {
+            *h = before
+            cancel(w,t)
+            return n.Arrival {}
+        }
+        if app {
+            w.prepared.tab = h.editor.apps.tab
+            h.editor.apps = w.prepared
+            h.editor.history[h.editor.pos].association = w.prepared.target
+            w.prepared = apps.State {}
+            h.services = svc
+            h.observed = true
+        }
+        if !r.ready(h) {
+            *h = before
+            cancel(w,t)
+            return n.Arrival {}
+        }
+        w.phase = Phase.Idle
+    }
+    let result = n.commit(&w.history,t,live)
+    if result.outcome == n.Outcome.Arrived { w.view = w.history.visits[w.history.pos].view }
+    return result
+}
+
+fn decide(w: *Controller,t: n.Ticket,d: r.Decision) -> bool {
+    if !n.matches(&w.history,t) || w.phase != Phase.Prompt { return false }
+    if d == r.Decision.Cancel { cancel(w,t); return false }
+    if !leave(w,d) { cancel(w,t); return false }
+    w.phase = Phase.Ready
+    if w.host.editor.apps.writing { w.phase = Phase.Saving }
+    return true
+}
+
+fn complete(w: *Controller,g: Gesture) -> bool {
+    if !w.host.mounted || g.window != w.history.window || g.serial != w.host.serial ||
+        g.navigation != w.history.serial { return false }
+    let t = w.history.pending.ticket
+    if w.prepared.pending {
+        if !apps.accept(&w.prepared) { return false }
+        if w.phase != Phase.Reading {
+            // A mounted association refresh may have been coalesced behind
+            // the abandoned target read on the process-wide worker.
+            let a = &w.host.editor.apps
+            if a.reload && w.host.services.associations && r.online(&w.host) { apps.start(a,apps.Op.Read) }
+            return true
+        }
+        if !w.prepared.list.readable || w.prepared.conflict ||
+            !str_equal(&w.prepared.list.saved.target.key,&w.history.pending.target.view.association.key) {
+            cancel(w,t)
+        } else { guard(w) }
+        return true
+    }
+    let h = &w.host
+    if !h.editor.apps.pending || !r.complete(h) { return false }
+    let a = &h.editor.apps
+    if w.expected[0] != 0 && !a.pending {
+        let s = status(w)
+        let confirmed = !s.dirty && !s.conflict && s.available && a.list.saved.present &&
+            str_equal(&w.expected,&a.list.first)
+        if !confirmed {
+            a.draft = w.expected
+            a.conflict = true
+        }
+        w.expected[0] = 0
+        if w.phase == Phase.Saving {
+            w.phase = Phase.Ready
+            if !confirmed { cancel(w,t) }
+        }
+    }
+    return true
+}
+
+fn change(w: *Controller,bus: *void,services: r.Services,now: i64) -> bool {
+    if !w.host.mounted { return false }
+    let h = &w.host
+    let old = h.serial
+    let replaced = services.generation != h.services.generation || bus != h.editor.bus
+    if replaced && h.editor.apps.pending { h.conflict = true }
+    h.editor.bus = bus
+    let ok = r.external_change(h,services,now)
+    if old != h.serial && w.phase != Phase.Idle {
+        // Never navigate on a completion from the previous observation.
+        w.phase = Phase.Idle
+        cancel(w,w.history.pending.ticket)
+    }
+    return ok
+}
+
+fn dispose(w: *Controller) -> bool {
+    if w.phase != Phase.Idle || w.prepared.pending || !r.dispose(&w.host) { return false }
+    w.host.editor.bus = null
+    w.phase = Phase.Closed
+    return true
+}

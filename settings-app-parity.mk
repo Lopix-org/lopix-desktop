@@ -4,8 +4,8 @@ APP_CASES := settings-app-parity-plain settings-app-parity-composite
 .PHONY: settings-app-parity $(APP_CASES)
 settings-app-parity: $(APP_CASES)
 
-APP_PROFILE = -I tests/shortcuts --overlay tests/handler_editor/profile.fsc tests/settings_app_parity/native.fsc
-build/settings-app-observer: tests/handler_editor/run.fsc tests/handler_editor/profile.fsc tests/settings_app_parity/native.fsc tests/shortcuts/product.fsc $(SHARED_INPUTS) settings-app-parity.mk | build
+APP_PROFILE = -I tests/shortcuts -I tests --overlay tests/handler_editor/profile.fsc tests/settings_app_parity/native.fsc
+build/settings-app-observer: tests/handler_editor/run.fsc tests/handler_editor/profile.fsc $(wildcard tests/settings_app_parity/*.fsc) tests/settings_frame_access/reader.fsc tests/shortcuts/product.fsc $(SHARED_INPUTS) settings-app-parity.mk | build
 	$(COMPILE) $(APP_PROFILE) --check $<
 	$(COMPILE) $(APP_PROFILE) $< -o $@
 
@@ -19,4 +19,5 @@ $(APP_CASES): all $(APP_EDITOR) build/settings-app-observer
 	mkdir -p build/$@
 	$(PRIVATE) timeout 30 dbus-run-session -- /build/settings-app-observer light
 	$(PRIVATE) timeout 30 dbus-run-session -- /build/settings-app-observer compact
+	$(PRIVATE) timeout 30 dbus-run-session -- /build/settings-app-observer resume
 	$(PRIVATE) timeout 45 dbus-run-session -- /build/settings-app-observer

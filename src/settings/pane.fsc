@@ -1,0 +1,507 @@
+// Window adapter. No event reads, document transitions or service calls.
+import std.mem
+import std.math
+import settings.window as win
+import settings.results as rs
+import settings.frame as fr
+import settings.navigation as nav
+import lopix.platform.editor as ed
+import lopix.platform.field_input as fi
+import lopix.platform.field_selection as field
+import lopix.ui.state
+import lopix.ui.fields
+import lopix.ui.edit
+import lopix.ui.edit_menu
+import lopix.ui.commands
+import lopix.ui.collection
+import lopix.ui.popup
+import lopix.ui.scroll
+import lopix.ui.splitter
+import lopix.ui.layout
+import lopix.ui.control
+import lopix.draw.canvas as draw
+import lopix.draw.xcb as render
+import lopix.x11.core as x
+import lopix.x11.events as ev
+import lopix.x11.grabs
+import lopix.x11.selection as clip
+import lopix.access.text as tx
+import lopix.access.bridge as at
+
+// All pointers except Site borrows live for the window's lifetime.
+struct Adapter {
+    client: *win.Client, model: *fr.FrameModel, owner: ed.Owner, editor: ed.Editor,
+    window: u32, generation: i64, labels: EditLabels,
+    placement: PopupMeasure, root: Box, pages: u32, child: Box, token: i64,
+    saved: nav.View, browse: nav.View, restore: ControlKey, inactive: bool,
+    menu_start: i64, split: SplitView, thumb: ScrollView, px: i64, py: i64,
+    click: i64, last_x: i64, last_y: i64,
+}
+struct Response {
+    handled: bool, paint: bool, layout: bool, rejected: bool, failed: bool,
+    visit: nav.Visit, action: InputIntent, sym: u32, mods: u32,
+}
+fn used() -> Response { return Response { handled:true,paint:true } }
+fn frame(a: *Adapter) -> *fr.Frame { return &a.client.frames[a.client.active] }
+fn site(a: *Adapter) -> fi.Site {
+    let f = frame(a)
+    let c = a.client
+    if !c.ready || c.pending || !valid_key(f.pane.search.spec.key) { return fi.Site {} }
+    return ed.site(&a.editor,a.window,field.Target { frame:&f.pane.search,state:&c.search,
+        input:&c.input,nodes:f.nodes[..f.count],generation:a.generation })
+}
+fn origin(a: *const Adapter) -> Box {
+    if a.pages != 0 { return a.child }
+    return a.root
+}
+fn save(a: *Adapter) {
+    let c = a.client
+    if rs.snapshot(frame(a),&c.input,&c.search,&a.saved) && a.saved.filter.bytes[0] == 0 {
+        a.browse = a.saved
+    }
+}
+fn resume(a: *Adapter) -> *const nav.View {
+    let q = &a.client.search.edit.line.text
+    var v = &a.saved
+    if q.len == 0 { v = &a.browse }
+    if v.filter.changed_only != a.model.changed_only || !str_equal(&v.filter.bytes,&q.bytes) { return null }
+    return v
+}
+fn trim(a: *Adapter) {
+    if a.menu_start > 0 && a.editor.popup == 0 {
+        frame(a).count = a.menu_start
+        a.menu_start = 0
+    }
+}
+fn sync(a: *Adapter) {
+    trim(a)
+    let s = site(a)
+    if s.window == 0 { return }
+    let stream = &a.editor.stream
+    ed.reconcile_owned(&a.editor,a.owner,s,a.placement.monitor,a.placement.topology)
+    trim(a)
+    if !a.inactive && stream.window == 0 && field.focused(site(a).target) { fi.bind(stream,site(a)) }
+}
+fn paint(a: *Adapter) -> bool {
+    let c = a.client
+    if a.pages != 0 {
+        var canvas: Canvas
+        let d = a.editor.stream.exchange.display
+        if !render.target(d,a.pages,a.child.w as i32,a.child.h as i32,c.theme.scale,&canvas) { return false }
+        defer draw.finish(&canvas)
+        clear(&canvas,c.theme.face)
+        fr.paint_pane(&canvas,&c.theme,frame(a),&c.search,&c.input)
+        if !render.present(d,&canvas) { return false }
+    }
+    return a.editor.popup == 0 || ed.paint(&a.editor,&c.theme,&c.input)
+}
+
+// Replace just the pane. The document, its scroll position and the command
+// keys stay mounted. Scratch space belongs to the unused publication slot.
+fn refresh(a: *Adapter) -> bool {
+    let c = a.client
+    let f = frame(a)
+    if c.pending || !c.ready || a.editor.popup != 0 || site(a).window == 0 { return false }
+    let p = &f.pane
+    let v = p.tree.view
+    let area = p.area.logical
+    let scope = p.tree.scope
+    let start = input_index(f.nodes[..f.count],p.search.spec.key)
+    let end = input_index(f.nodes[..f.count],fr.frame_key(a.model,fr.Part.Changed,1))+1
+    if start < 0 || end <= start || end > f.count || c.search.edit.line.text.len > 255 { return false }
+    let spare = &c.frames[1-c.active]
+    let n = f.count-end
+    for i in 0..n { spare.nodes[i] = f.nodes[end+i] }
+    if input_index(p.tree.nodes,c.input.capture) >= 0 { cancel_input(&c.input) }
+    fr.close_pane(p)
+    f.count = start
+    var m = *a.model
+    m.resume = resume(a)
+    if !fr.arrange_pane(&c.pixels.canvas,&c.theme,v,area,scope,&m,&c.search,null,f) ||
+        f.count+n > INPUT_LIMIT {
+        c.ready = false
+        return false
+    }
+    for i in 0..n { f.nodes[f.count+i] = spare.nodes[i] }
+    f.count += n
+    reconcile_input(&c.input,f.nodes[..f.count])
+    sync(a)
+    save(a)
+    return true
+}
+
+fn dismiss(a: *Adapter) -> bool {
+    let c = a.client
+    let f = frame(a)
+    let s = site(a)
+    if a.editor.popup != 0 {
+        if !ed.dismiss_owned(&a.editor,a.owner,s.target) { return false }
+        trim(a)
+    }
+    if a.pages == 0 { sync(a); return true }
+    save(a)
+    if s.window != 0 && !ed.retire_owned(&a.editor,a.owner,site(a)) { return false }
+    let stack = a.owner.stack
+    if close_popup(stack,&c.input,f.nodes[..f.count],a.token).count != 1 { return false }
+    let d = a.editor.stream.exchange.display
+    x.destroy(d,a.pages)
+    a.pages = 0
+    a.generation += 1
+    // An invalid publication can have lost its suffix already.
+    if c.ready {
+        if !fr.detach_pages(f,&c.input) { return false }
+    } else { f.popup = false }
+    stack.draining = popup_buttons(stack)
+    if stack.draining { return release_keyboard(d,a.owner.grabs) }
+    return release_grabs(d,a.owner.grabs)
+}
+
+// Before host resize, scale, topology or model replacement. Keep the field
+// lifetime when the inline editor survives an ordinary layout publication.
+fn prepare(a: *Adapter,w: i64,h: i64,percent: i64) -> bool {
+    let c = a.client
+    if !dismiss(a) { return false }
+    save(a)
+    if site(a).window != 0 && (percent <= 0 || (w*100+49)/percent < 648) {
+        if !ed.retire_owned(&a.editor,a.owner,site(a)) { return false }
+        a.generation += 1
+    }
+    if w != c.pixels.width || h != c.pixels.height || percent != c.pixels.percent {
+        cancel_input(&c.input)
+        a.click = 0
+    }
+    if a.model.resume == null { a.model.resume = resume(a) }
+    else {
+        // An explicit history arrival supersedes our local snapshot,
+        // including when the arriving frame has no inline pane.
+        a.saved = *a.model.resume
+        if a.saved.filter.bytes[0] == 0 { a.browse = a.saved }
+    }
+    return true
+}
+fn published(a: *Adapter) {
+    let f = frame(a)
+    let s = &a.client.input
+    let v = a.model.resume
+    if v != null && !valid_key(s.focus) && !a.inactive { rs.restore_focus(f,s,v) }
+    a.model.resume = null
+    if f.split.collapsed && !valid_key(s.focus) && !a.inactive {
+        focus_input(s,f.nodes[..f.count],fr.frame_key(a.model,fr.Part.Pages,1))
+    }
+    sync(a)
+    save(a)
+}
+fn retire(a: *Adapter) -> bool {
+    if !dismiss(a) { return false }
+    if site(a).window != 0 && !ed.retire_owned(&a.editor,a.owner,site(a)) { return false }
+    return true
+}
+fn next_token(a: *Adapter) -> i64 { return max_i64(a.owner.stack.last_token,a.model.surface)+1 }
+fn open_pages(a: *Adapter) -> bool {
+    let c = a.client
+    let f = frame(a)
+    let stack = a.owner.stack
+    if !c.ready || !f.split.collapsed || f.popup || stack.count != 0 || stack.draining || a.inactive ||
+        a.owner.grabs.keyboard || a.owner.grabs.pointer || valid_key(c.input.capture) { return false }
+    let key = fr.frame_key(a.model,fr.Part.Pages,1)
+    var measure = a.placement
+    measure.anchor = fr.frame_bounds(f,&c.input,key)
+    if measure.anchor.w <= 0 { return false }
+    measure.anchor.x += a.root.x
+    measure.anchor.y += a.root.y
+    let percent = c.pixels.percent
+    measure.width = snap_edge(320,percent)
+    measure.height = snap_edge(480,percent)
+    let placed = place_popup(measure)
+    let b = placed.bounds
+    if !placed.ok || b.w < snap_edge(184,percent) || b.h < snap_edge(160,percent) { return false }
+    let v = Viewport { clip:Box { w:(b.w*100+49)/percent,h:(b.h*100+49)/percent },percent:percent,rtl:measure.rtl }
+    let token = next_token(a)
+    var m = *a.model
+    m.resume = resume(a)
+    let n = f.count
+    if !fr.attach_pages(&c.pixels.canvas,&c.theme,v,token,&m,&c.search,null,f) {
+        fr.close_pane(&f.pane)
+        f.count = n
+        return false
+    }
+    let req = PopupRequest { policy:PopupPolicy.Modal,token:token,anchor:key,measure:measure,initial:f.pane.search.spec.key }
+    if !open_popup(stack,&c.input,f.nodes[..f.count],stack.generation,req).opened {
+        fr.detach_pages(f,&c.input)
+        return false
+    }
+    let d = a.editor.stream.exchange.display
+    a.token = token
+    a.child = b
+    a.pages = x.window(d,d.screen.root,b.x as i16,b.y as i16,b.w as u16,b.h as u16,c.theme.base,ev.EXPOSURE,true)
+    if a.pages == 0 {
+        close_popup(stack,&c.input,f.nodes[..f.count],token)
+        fr.detach_pages(f,&c.input)
+        return false
+    }
+    if !x.map_window(d,a.pages) || !paint(a) || !acquire_grabs(d,a.owner.grabs,a.window,0) {
+        dismiss(a)
+        return false
+    }
+    sync(a)
+    save(a)
+    return true
+}
+
+// A modal scope can host the library's cascade. Transfer the same lease
+// synchronously and reacquire after the last suppressed release.
+fn lease(a: *Adapter) -> bool {
+    if a.pages == 0 || a.editor.popup != 0 || a.owner.stack.draining || a.owner.grabs.keyboard { return true }
+    if acquire_grabs(a.editor.stream.exchange.display,a.owner.grabs,a.window,0) { return true }
+    dismiss(a)
+    return false
+}
+fn context(a: *Adapter,anchor: Box,keyboard: bool) -> bool {
+    let f = frame(a)
+    let c = a.client
+    let pos = origin(a)
+    var m = a.placement
+    m.anchor = anchor
+    m.anchor.x += pos.x
+    m.anchor.y += pos.y
+    if a.pages != 0 && !release_grabs(a.editor.stream.exchange.display,a.owner.grabs) { return false }
+    if !ed.open_owned(&a.editor,a.owner,site(a),&c.pixels.canvas,&c.theme,&a.labels,m,next_token(a),keyboard,f.nodes[..]) {
+        lease(a)
+        return false
+    }
+    a.menu_start = f.count
+    f.count += ed.menu_nodes(&a.editor).len
+    return true
+}
+fn reduce(a: *Adapter,r: rs.Response) -> Response {
+    let f = frame(a)
+    let c = a.client
+    var out = Response { handled:r.action.handled || r.field.handled,paint:true }
+    sync(a)
+    save(a)
+    let k = r.action.target
+    if !current_input(&c.input,f.nodes[..f.count],r.action) {
+        if r.action.kind == IntentKind.Invoke { out.rejected = true; return out }
+        if a.pages != 0 {
+            out.handled = true
+            if r.action.kind == IntentKind.Cancel { out.failed = !dismiss(a) }
+        } else { out.action = r.action }
+        return out
+    }
+    if input_index(f.pane.tree.nodes,k) >= 0 {
+        out.visit = rs.destination(f,&c.input,&c.search,r)
+        if out.visit.intent.module != null && a.pages != 0 { out.failed = !dismiss(a) }
+    } else if k.page == 1 && k.name == fr.Part.Pages { out.rejected = !open_pages(a) }
+    else if k.page == 1 && k.name == fr.Part.Changed {
+        a.model.changed_only = !a.model.changed_only
+        out.failed = !refresh(a)
+    } else if a.pages == 0 && !same_key(k,f.divider) && !same_key(k,f.pane.track) {
+        out.action = r.action
+    }
+    return out
+}
+fn finish_edit(a: *Adapter,before: *const FieldState,r: FieldResult,keyboard: bool,mods: u32) -> Response {
+    let c = a.client
+    let f = frame(a)
+    var out = used()
+    trim(a)
+    if c.search.edit.line.text.len > 255 {
+        c.search = *before
+        if r.composition { edit_cancel(&c.search.edit) }
+        out.rejected = true
+    } else if r.action == FieldAction.Submit && mods == 0 {
+        let k = fr.enter_target(&f.pane,&c.search,&c.input)
+        if valid_key(k) && str_equal(&r.payload.bytes,&c.search.edit.line.text.bytes) {
+            var request = rs.response(&f.pane,FieldResult {},invoke_input(&c.input,k))
+            request.submit = true
+            return reduce(a,request)
+        }
+    } else if r.action == FieldAction.Context { out.rejected = !context(a,r.anchor,keyboard) }
+    else if r.action == FieldAction.Rejected { out.rejected = true }
+    if !lease(a) { out.rejected = true; return out }
+    if r.changed || r.composition || r.selection { out.failed = !refresh(a) }
+    else { sync(a) }
+    return out
+}
+fn complete(a: *Adapter,now: i64) -> Response {
+    clip.expire(a.editor.stream.exchange,now)
+    if site(a).window == 0 || a.editor.transfer.serial == 0 { return Response {} }
+    let before = a.client.search
+    let r = ed.complete(&a.editor,site(a),now)
+    if !r.handled { return Response {} }
+    return finish_edit(a,&before,r,false,0)
+}
+fn ime(a: *Adapter,epoch: i64,event: FieldEvent,time: u32,now: i64) -> Response {
+    let before = a.client.search
+    let r = fi.ime(&a.editor.stream,site(a),epoch,event,time,now)
+    return finish_edit(a,&before,r,false,0)
+}
+fn mutate(a: *Adapter,key: ControlKey,r: *const tx.TextRequest) -> bool {
+    if site(a).window == 0 { return false }
+    if r.replace && (r.start < 0 || r.end_byte < r.start || r.end_byte > a.client.search.edit.line.text.len ||
+        r.insert.len > 255-a.client.search.edit.line.text.len+r.end_byte-r.start) { return false }
+    return ed.mutate(&a.editor,site(a),key,r) && refresh(a)
+}
+fn menu_request(a: *Adapter,key: ControlKey,request: at.Request,now: i64) -> bool {
+    if site(a).window == 0 || !ed.owns(&a.editor,a.owner) { return false }
+    let before = a.client.search
+    let ok = ed.menu_request(&a.editor,a.owner,site(a),key,request,now)
+    trim(a)
+    if !lease(a) { return false }
+    if a.client.search.edit.line.text.len > 255 { a.client.search = before; return false }
+    return ok && (a.editor.popup != 0 || refresh(a))
+}
+fn width(a: *Adapter,value: i64) -> Response {
+    var r = used()
+    r.layout = a.model.preferred != value
+    a.model.preferred = value
+    return r
+}
+fn pointer(a: *Adapter,e: *const ev.Event,event: InputEvent,now: i64) -> Response {
+    let c = a.client
+    let f = frame(a)
+    let x = e.x as i64
+    let y = e.y as i64
+    let down = e.kind == 4
+    if down && (e.detail == 4 || e.detail == 5) && contains(f.pane.area.device,x,y) {
+        var delta = f.bar.metrics.field_height
+        if e.detail == 4 { delta = -delta }
+        if !valid_key(c.input.capture) && fr.scroll_pane(f,delta) {
+            c.input.hover = fr.pane_hit(&f.pane,x,y)
+            save(a)
+        }
+        return used()
+    }
+    if e.kind != 6 && e.detail != 1 { return Response { handled:a.pages != 0 } }
+    let captured = c.input.capture
+    let r = rs.dispatch(f,&c.input,&c.search,event,0)
+    if down && (same_key(c.input.capture,f.divider) || same_key(c.input.capture,f.pane.track)) && valid_key(c.input.capture) {
+        a.px = x
+        a.py = y
+        if same_key(c.input.capture,f.divider) {
+            a.split = f.split
+            if a.click > 0 && now-a.click <= 400 && abs_i64(x-a.last_x) <= 4 && abs_i64(y-a.last_y) <= 4 {
+                a.click = 0
+                cancel_input(&c.input)
+                return width(a,split_key(f.split,SplitCommand.Default,0))
+            }
+            a.click = now
+            a.last_x = x
+            a.last_y = y
+        } else {
+            a.thumb = f.pane.tree.scroll
+            if !contains(a.thumb.thumb,x,y) {
+                var delta = a.thumb.page
+                if y < a.thumb.thumb.y { delta = -delta }
+                fr.scroll_pane(f,delta)
+                a.thumb.enabled = false
+            }
+        }
+    }
+    if !down && valid_key(captured) {
+        if same_key(captured,f.divider) {
+            if x != a.px { a.click = 0 }
+            return width(a,split_drag(a.split,a.px,a.py,x,false))
+        }
+        if same_key(captured,f.pane.track) && a.thumb.enabled {
+            collection_window(&f.pane.tree,scroll_drag(a.thumb,a.px,a.py,y,false))
+        }
+    }
+    return reduce(a,r)
+}
+
+// Feed each event once, including selection and map traffic. body_hit is
+// the host's current hit for unclaimed owner pixels. Reserve sibling input.
+fn dispatch(a: *Adapter,raw: *const ev.Event,body_hit: ControlKey,reserved: bool,repeat: bool,now: i64) -> Response {
+    let c = a.client
+    let f = frame(a)
+    let s = &c.input
+    let stack = a.owner.stack
+    let ptr = raw.kind >= 4 && raw.kind <= 6
+    let mine = raw.window == a.window && !raw.synthetic
+    let menu = ed.owns(&a.editor,a.owner)
+    let drain = stack.draining && ptr
+    var e = *raw
+    if ptr && a.pages != 0 {
+        e.x = (raw.root_x as i64-a.child.x) as i16
+        e.y = (raw.root_y as i64-a.child.y) as i16
+    }
+    let outside = a.pages != 0 && ptr && e.kind == 4 && !contains(a.child,e.root_x as i64,e.root_y as i64)
+    let before = c.search
+    var old = s.focus
+    if menu && s.depth > 0 { old = s.parents[s.depth-1].key }
+    if a.pages != 0 && s.depth > 0 { old = s.parents[0].key }
+    let turn = ed.dispatch_owned(&a.editor,a.owner,site(a),&e,reserved || outside || a.inactive,repeat,now)
+    let mods = e.state as u32 & 77
+    if !c.ready || c.pending { return Response {} }
+    if mine && (e.kind == 9 || e.kind == 10) && e.state != 1 && e.state != 2 {
+        if e.kind == 10 {
+            a.inactive = true
+            trim(a)
+            if !dismiss(a) { return Response { failed:true } }
+            a.restore = s.focus
+            if !valid_key(a.restore) { a.restore = old }
+            dispatch_input(s,f.nodes[..f.count],InputEvent { kind:InputKind.Blur })
+            if before.edit.composing && site(a).window != 0 && !refresh(a) { return Response { failed:true } }
+        } else {
+            a.inactive = false
+            if !valid_key(s.focus) { focus_input(s,f.nodes[..f.count],a.restore) }
+            sync(a)
+        }
+        return used()
+    }
+    if mine && drain && !turn.result.handled && !reserved {
+        var kind = InputKind.Move
+        if e.kind == 4 { kind = InputKind.Down }
+        if e.kind == 5 { kind = InputKind.Up }
+        let change = route_popup(stack,s,f.nodes[..f.count],InputEvent { kind:kind },0,0,e.detail)
+        if change.release && !release_grabs(a.editor.stream.exchange.display,a.owner.grabs) { return Response { failed:true } }
+        return used()
+    }
+    if mine && !menu && !drain && a.pages != 0 && (e.kind == 4 || e.kind == 5) {
+        stack.buttons[e.detail] = e.kind == 4
+        if outside { return Response { handled:true,paint:true,failed:!dismiss(a) } }
+    }
+    if turn.result.handled || turn.result.composition {
+        return finish_edit(a,&before,turn.result,e.kind == 2,mods)
+    }
+    if !mine || reserved || a.inactive || menu || drain || stack.family != 0 || (stack.count != 0 && a.pages == 0) { return Response { handled:menu || drain } }
+    if ptr {
+        let kinds = [InputKind.Down,InputKind.Up,InputKind.Move]
+        let x = e.x as i64
+        let y = e.y as i64
+        var k = fr.frame_hit(f,x,y)
+        if f.popup { k = fr.pane_hit(&f.pane,x,y) }
+        else if !valid_key(k) { k = body_hit }
+        return pointer(a,&e,InputEvent { kind:kinds[e.kind-4],target:k },now)
+    }
+    if !turn.resolved || (e.kind != 2 && e.kind != 3) {
+        return Response { handled:a.pages != 0 && (e.kind == 2 || e.kind == 3) }
+    }
+    let sym = turn.key.sym
+    var event = InputEvent { kind:InputKind.KeyUp,sym:sym,repeat:repeat }
+    if e.kind == 2 {
+        event.kind = InputKind.KeyDown
+        if !valid_key(s.capture) && f.split.collapsed && !f.popup &&
+            ((sym == 'f' && mods == COMMAND_CTRL) || (sym == '/' && mods == 0)) {
+            return Response { handled:true,paint:true,rejected:!repeat && !open_pages(a) }
+        }
+        let value = fr.divider_key(f,s,sym)
+        if mods == 0 && value >= 0 { return width(a,value) }
+        if sym == 0xff1b && same_key(s.capture,f.pane.track) && valid_key(s.capture) {
+            cancel_input(s)
+            collection_window(&f.pane.tree,a.thumb.preferred)
+            save(a)
+            return used()
+        }
+        if sym == 0xff1b && same_key(s.capture,f.divider) && valid_key(s.capture) {
+            cancel_input(s)
+            return width(a,a.split.preferred)
+        }
+    }
+    let r = rs.dispatch(f,s,&c.search,event,mods)
+    if r.field.changed || r.field.composition || r.field.selection { return finish_edit(a,&before,r.field,true,mods) }
+    var out = reduce(a,r)
+    if a.pages == 0 && !out.handled { out.sym = sym; out.mods = mods }
+    return out
+}

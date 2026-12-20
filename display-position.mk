@@ -4,9 +4,10 @@ build/display-position: tests/display_position/run.fsc tests/workflows/driver.fs
 		tests/response/close.fsc $(wildcard tests/integration/*.fsc) $(SHARED_INPUTS) display-position.mk | build
 	$(COMPILE) -I tests $< -o $@
 
-.PHONY: display-position display-position-composite
-display-position-composite: POSITION_CM = --ro-bind "$(abspath $(COMPOSITE))" /composite
-display-position display-position-composite: all build/display-position
+.PHONY: display-position display-position-composite display-rate display-rate-composite
+display-rate display-rate-composite: POSITION_CASE = --setenv DISPLAY_RATE 1
+display-position-composite display-rate-composite: POSITION_CM = --ro-bind "$(abspath $(COMPOSITE))" /composite
+display-position display-position-composite display-rate display-rate-composite: all build/display-position
 	mkdir -p build/$@-shots
 	"$(BWRAP)" --unshare-all --new-session --clearenv --die-with-parent \
 		--ro-bind /usr /usr --ro-bind /etc /etc --dev /dev --proc /proc \
@@ -22,7 +23,7 @@ display-position display-position-composite: all build/display-position
 		--ro-bind "$(XLIBRE)" /Xorg --ro-bind "$(XINIT)" /xinit \
 		--ro-bind "$(XRANDR)" /xrandr --ro-bind "$(DBUS_RUN_SESSION)" /dbus-run-session \
 		--ro-bind "$(CURDIR)/build" /build --bind "$(CURDIR)/build/$@-shots" /gallery \
-		--ro-bind "$(CURDIR)/build/display-position" /probe $(POSITION_CM) \
+		--ro-bind "$(CURDIR)/build/display-position" /probe $(POSITION_CM) $(POSITION_CASE) \
 		--ro-bind "$(TIMEOUT)" /timeout -- /timeout 75 /dbus-run-session -- /xinit /probe \
 		-- /Xorg :99 -nolisten tcp -novtswitch -sharevts -logfile /tmp/x.log >build/$@-shots/run.log 2>&1
 	# xinit can succeed after a failed client. Require the probe result.

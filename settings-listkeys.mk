@@ -4,7 +4,7 @@ NATIVE_SETTINGS := build/lopix-settings-candidate
 LIST_SCENES := listkeys-graphite-plain listkeys-silver-cm listkeys-graphite-cm listkeys-silver-plain
 .PHONY: settings-listkeys $(LIST_SCENES)
 settings-listkeys: $(LIST_SCENES)
-build/listkeys: tests/settings_listkeys/run.fsc $(FLOW_INPUTS) tests/settings_collection_parity/ui.fsc tests/settings_listkeys/observe.fsc settings-listkeys.mk | build
+build/listkeys: tests/settings_listkeys/run.fsc $(FLOW_INPUTS) tests/settings_action_recovery/text.fsc tests/settings_collection_parity/ui.fsc tests/settings_listkeys/observe.fsc settings-listkeys.mk | build
 	$(COMPILE) -I tests -I tests/shortcuts --check $<
 	$(COMPILE) -I tests -I tests/shortcuts $< -o $@
 

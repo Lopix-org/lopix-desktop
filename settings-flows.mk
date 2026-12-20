@@ -9,14 +9,14 @@ build/flow-test: tests/settings_flows/run.fsc $(FLOW_INPUTS) | build
 
 FLOW_SCENES := $(foreach scheme,graphite silver,$(foreach scale,100 125,$(addprefix flow-$(scheme)-$(scale)-,plain cm)))
 FLOW_PROBES := flow-routes flow-access flow-loss flow-late flow-compete flow-scroll flow-expiry
-.PHONY: flow-stalled settings-flows settings-flows-stock $(FLOW_SCENES) $(FLOW_PROBES)
+.PHONY: flow-slowpng flow-stalled settings-flows settings-flows-stock $(FLOW_SCENES) $(FLOW_PROBES)
 settings-flows: $(FLOW_SCENES) $(FLOW_PROBES)
 settings-flows-stock:
 	$(MAKE) -f arch-routes.mk arch-routes
 	$(MAKE) -f settings-phrases.mk settings-phrases
 
-flow-stalled $(FLOW_SCENES) $(FLOW_PROBES): PRIVATE_EXTRA = --ro-bind "$(abspath $(COMPOSITE))" /composite \
+flow-slowpng flow-stalled $(FLOW_SCENES) $(FLOW_PROBES): PRIVATE_EXTRA = --ro-bind "$(abspath $(COMPOSITE))" /composite \
 	--ro-bind "$(CURDIR)/build/lopix-settings-candidate" /build/lopix-settings --bind "$(CURDIR)/build/$@" /gallery
-flow-stalled $(FLOW_SCENES) $(FLOW_PROBES): all build/lopix-settings-candidate build/flow-test
+flow-slowpng flow-stalled $(FLOW_SCENES) $(FLOW_PROBES): all build/lopix-settings-candidate build/flow-test
 	mkdir -p build/$@
 	$(PRIVATE) timeout 240 dbus-run-session -- /build/flow-test $(subst -, ,$(patsubst flow-%,%,$@))

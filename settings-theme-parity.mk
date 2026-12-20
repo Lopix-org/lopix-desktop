@@ -21,10 +21,10 @@ PARITY_INPUTS := $(wildcard tests/settings_theme_parity/*.fsc tests/integration/
 build/parity-style-test: PROFILE = -I tests --overlay tests/style_editor/profile.fsc tests/settings_theme_parity/style.fsc
 build/parity-live-test: PROFILE = -I tests/shortcuts -I tests --overlay tests/theme_session/profile.fsc tests/settings_theme_parity/live.fsc
 build/parity-style-test: tests/style_editor/run.fsc tests/style_editor/profile.fsc
-build/parity-live-test: tests/theme_session/run.fsc tests/theme_session/profile.fsc $(wildcard tests/shortcuts/*.fsc)
+build/parity-live-test: tests/theme_session/run.fsc tests/theme_session/profile.fsc tests/shortcuts/product.fsc tests/shortcuts/editor_test.fsc
 build/parity-style-test build/parity-live-test: $(PARITY_INPUTS) | build
-	$(COMPILE) $(PROFILE) --check $(filter %/run.fsc,$^)
-	$(COMPILE) $(PROFILE) $(filter %/run.fsc,$^) -o $@
+	$(COMPILE) $(PROFILE) --check $<
+	$(COMPILE) $(PROFILE) $< -o $@
 
 $(FIT_CASES): build/parity-style-test
 	mkdir -p build/$@

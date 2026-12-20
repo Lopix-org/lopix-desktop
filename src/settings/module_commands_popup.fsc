@@ -1,0 +1,239 @@
+// Borrow the host's current arena and leases for one turn. This adapter
+// never reads events, drives the watch or takes a navigation ticket.
+import std.mem
+import std.math
+import settings.module_commands as cmd
+import settings.frame as fr
+import settings.decision as owned
+import settings.controller as ctl
+import settings.registry as reg
+import settings.body_actions as act
+import shared.handler_bus as api
+import lopix.draw.canvas
+import lopix.draw.xcb as render
+import lopix.ui.layout
+import lopix.ui.state
+import lopix.ui.popup
+import lopix.ui.commands
+import lopix.ui.dialog
+import lopix.ui.menu
+import lopix.x11.grabs
+import lopix.x11.core as x
+import lopix.x11.properties as prop
+import lopix.x11.events as ev
+
+struct Site {
+    owner: owned.Owner, grabs: *ActiveGrabs, frame: *const fr.Frame, projection: *const cmd.Projection,
+}
+struct Popup {
+    child: owned.Decision, menu: [1]MenuView, window: u32,
+    gesture: ctl.Gesture, saved: api.Saved, removing: bool,
+    generation: i64, owner: u32, source: ControlKey,
+}
+fn failure() -> cmd.Result { return cmd.Result { kind:cmd.Kind.Failed,reason:"Could not show the command" } }
+fn closed() -> cmd.Result { return cmd.Result { kind:cmd.Kind.Closed } }
+fn handled() -> cmd.Result { return cmd.Result { kind:cmd.Kind.Handled } }
+fn draining(a: *const Popup,s: Site) -> bool {
+    let p = s.owner.stack
+    return p.draining && p.last_token == a.menu[0].request.token && p.generation == a.generation &&
+        a.owner == s.owner.window && p.owner == a.source.surface
+}
+fn active(a: *const Popup,s: Site) -> bool {
+    return a.window != 0 || a.child.window != 0 || draining(a,s)
+}
+fn release(a: *Popup,s: Site,c: PopupChange) -> bool {
+    let d = s.owner.display
+    for token in c.closed[..c.count] {
+        if token == a.menu[0].request.token && a.window != 0 { x.destroy(d,a.window); a.window = 0 }
+    }
+    if c.release { return release_grabs(d,s.grabs) }
+    if c.release_keyboard { return release_keyboard(d,s.grabs) }
+    return true
+}
+fn dismiss(a: *Popup,s: Site) -> bool {
+    let o = s.owner
+    let d = &a.child
+    let same = a.generation == o.stack.generation && a.owner == o.window && a.source.surface == o.stack.owner
+    if d.window != 0 {
+        if !same { d.owns_scope = false }
+        owned.close(d,o,owned.Outcome.Cancelled,null)
+    }
+    if a.window != 0 {
+        if !same || o.stack.family != a.menu[0].request.token {
+            x.destroy(o.display,a.window); a.window = 0
+        } else {
+            return release(a,s,close_popup(o.stack,o.input,d.arena[..d.count],a.menu[0].request.token))
+        }
+    }
+    return true
+}
+fn paint(a: *Popup,o: owned.Owner) -> bool {
+    let v = &a.menu[0]
+    var c: Canvas
+    if !render.target(o.display,a.window,v.bounds.w as i32,v.bounds.h as i32,o.theme.scale,&c) { return false }
+    defer canvas.finish(&c)
+    paint_menu(&c,o.theme,v,o.input,ControlKey {})
+    return render.present(o.display,&c)
+}
+fn more(a: *Popup,s: Site,token: i64,keyboard: bool) -> bool {
+    let o = s.owner
+    let v = &a.menu[0]
+    let d = &a.child
+    var items: [COMMAND_LIMIT]MenuItem
+    let count = menu_overflow(&s.frame.bar,items[..])
+    var m = o.measure
+    m.anchor = fr.frame_bounds(s.frame,o.input,a.source)
+    m.anchor.x += o.bounds.x; m.anchor.y += o.bounds.y
+    let request = PopupRequest { token:token,anchor:a.source,measure:m }
+    if !arrange_menu(o.canvas,o.theme,o.percent,o.compact,request,items[..count],keyboard,v) ||
+       o.nodes.len+v.node_count > INPUT_LIMIT { return false }
+    for i,node in o.nodes { d.arena[i] = node }
+    for i,node in v.nodes[..v.node_count] { d.arena[o.nodes.len+i] = node }
+    d.count = o.nodes.len+v.node_count
+    let nodes = d.arena[..d.count]
+    if !open_popup(o.stack,o.input,nodes,a.generation,v.request).opened { return false }
+    let b = v.bounds
+    a.window = x.window(o.display,o.display.screen.root,b.x as i16,b.y as i16,b.w as u16,b.h as u16,
+        o.theme.base,ev.EXPOSURE|ev.STRUCTURE,true)
+    let ok = a.window != 0 && x.map_window(o.display,a.window) && paint(a,o) && acquire_grabs(o.display,s.grabs,o.window,0)
+    return release(a,s,popup_acquired(o.stack,o.input,nodes,token,ok)) && ok
+}
+fn show(a: *Popup,s: Site,token: i64,anchor: ControlKey) -> bool {
+    let o = s.owner
+    let d = &a.child
+    d.state = DialogState {}
+    let module = o.controller.host.descriptor
+    var spec = DialogSpec { token:token,key:owned.key(o,token,1),title:module.label,body:module.help }
+    var buttons: [2]DialogButton
+    buttons[1] = DialogButton { key:owned.key(o,token,4),name:"Close",action:DialogAction.Cancel }
+    var first = 1
+    var caption: *const u8 = "Settings Help"
+    if a.removing {
+        first = 0
+        caption = "Remove override"
+        spec.title = "Remove the saved override for this association?"
+        spec.body = &a.saved.target.key
+        buttons[0] = DialogButton { key:owned.key(o,token,2),name:caption,action:DialogAction.Choose }
+        buttons[1].name = "Cancel"
+    }
+    let area = owned.area(o)
+    if o.percent <= 0 || area.work.h <= 0 { return false }
+    let limit = Viewport { percent:o.percent,rtl:o.rtl,clip:Box {
+        w:min_i64(440,area.work.w*100/o.percent),h:area.work.h*100/o.percent } }
+    if !preferred_dialog(o.canvas,o.theme,limit,o.compact,spec,buttons[first..],&d.view) ||
+       !owned.collect(d,o,&d.view) ||
+       !open_owned_dialog(&d.view,o.stack,o.input,d.arena[..d.count],a.generation,anchor,area,o.bounds).opened { return false }
+    d.owns_scope = true
+    d.generation = a.generation; d.owner = o.window
+    d.position = o.stack.entries[0].placement.bounds
+    let b = d.position
+    d.window = x.window(o.display,o.display.screen.root,b.x as i16,b.y as i16,b.w as u16,b.h as u16,
+        o.theme.face,ev.EXPOSURE|ev.KEYBOARD|ev.POINTER|ev.STRUCTURE|0x200000,false)
+    if d.window != 0 && owned.hints(d,o) && prop.put8(o.display,d.window,39,31,caption[0..str_len(caption)]) &&
+       owned.size(d,o,b) && x.map_window(o.display,d.window) && owned.paint(d,o) { return true }
+    owned.close(d,o,owned.Outcome.Failed,null)
+    return false
+}
+// Host dismisses other families first. Tokens share the owner's monotonic sequence.
+fn activate(a: *Popup,s: Site,g: ctl.Gesture,k: ControlKey,keyboard: bool,now: i64) -> cmd.Result {
+    let o = s.owner
+    if active(a,s) || o.stack.count != 0 || o.stack.draining || s.grabs.pointer || s.grabs.keyboard {
+        return cmd.reject("Close the current popup first")
+    }
+    let result = cmd.invoke(o.controller,s.frame,s.projection,g,k,now)
+    if result.kind != cmd.Kind.Help && result.kind != cmd.Kind.More && result.kind != cmd.Kind.AskRemoval { return result }
+    let token = max_i64(o.stack.last_token,o.stack.owner)+1
+    a.gesture = g; a.source = k; a.owner = o.window; a.generation = o.stack.generation
+    a.removing = result.kind == cmd.Kind.AskRemoval
+    a.saved = api.Saved {}
+    if a.removing { a.saved = s.projection.saved }
+    if result.kind == cmd.Kind.More {
+        if !more(a,s,token,keyboard) { return failure() }
+    } else {
+        var anchor = k
+        if current_overflow(&s.frame.bar,k) { anchor = cmd.key_for(s.frame,fr.Part.More,1) }
+        if !show(a,s,token,anchor) { return failure() }
+    }
+    return result
+}
+fn current(a: *const Popup,s: Site) -> bool {
+    let o = s.owner
+    let w = o.controller
+    if o.window != a.owner || o.stack.generation != a.generation || o.stack.owner != a.source.surface ||
+       !ctl.current(w,a.gesture) || input_index(s.frame.bar.nodes[..s.frame.bar.count],a.source) < 0 { return false }
+    if !a.removing { return true }
+    let state = ctl.status(w)
+    return !state.busy && !state.dirty && state.available && cmd.original(w,&a.saved)
+}
+fn decision(a: *Popup,s: Site,e: *const ev.Event,input: InputEvent,mods: u32,now: i64) -> cmd.Result {
+    let o = s.owner
+    let d = &a.child
+    if !dialog_top(&d.view,o.stack,o.input) { dismiss(a,s); return closed() }
+    if e.window != d.window { return handled() }
+    if e.kind == 33 && e.detail == 32 && e.atom == d.protocols && e.raw.words[3] == d.delete {
+        dismiss(a,s); return closed()
+    }
+    if e.kind == 22 && e.synthetic {
+        d.position.x = e.x as i64; d.position.y = e.y as i64
+        o.stack.entries[0].placement.bounds = d.position
+    }
+    if e.kind == 10 { cancel_input(o.input) }
+    if !e.synthetic && e.kind >= 2 && e.kind <= 6 {
+        var event = input
+        if e.kind >= 4 { event.target = command_hit(&d.view.strip,e.x as i64,e.y as i64) }
+        let nodes = d.arena[..d.count]
+        let r = dispatch_dialog(&d.view,&d.state,o.stack,o.input,nodes,event,mods,e.root_x as i64,e.root_y as i64,e.detail)
+        if r.action == DialogAction.Cancel { dismiss(a,s); return closed() }
+        if r.request.serial != 0 {
+            let valid = a.removing && r.request.target.name == 2 && current(a,s) &&
+                current_dialog(&d.view,&d.state,o.stack,o.input,nodes,r.request)
+            if valid { finish_dialog(&d.view,&d.state,o.stack,o.input,nodes,r.request,true) }
+            dismiss(a,s)
+            if !valid { return closed() }
+            return cmd.outcome(o.controller,act.send(o.controller,act.command(a.gesture,reg.Op.ConfirmRemoval),now))
+        }
+    }
+    if !owned.paint(d,o) { dismiss(a,s); return failure() }
+    return handled()
+}
+// Feed only decoded transitions. Continue routing through the outside release.
+fn event(a: *Popup,s: Site,e: *const ev.Event,input: InputEvent,mods: u32,now: i64) -> cmd.Result {
+    let o = s.owner
+    let d = &a.child
+    if !active(a,s) { return cmd.Result {} }
+    if (e.kind == 17 || e.kind == 18) && (e.window == a.owner || e.window == a.window || e.window == d.window) {
+        if e.window == a.owner {
+            if a.generation == o.stack.generation && a.owner == o.window {
+                release(a,s,reconcile_popups(o.stack,o.input,d.arena[..d.count],0,0,0))
+            }
+        }
+        dismiss(a,s); return closed()
+    }
+    var n = 0
+    if !draining(a,s) {
+        if !current(a,s) || o.stack.count == 0 || o.stack.entries[0].request.measure.monitor != o.measure.monitor ||
+           o.stack.entries[0].request.measure.topology != o.measure.topology {
+            dismiss(a,s); return closed()
+        }
+        if d.window != 0 { return decision(a,s,e,input,mods,now) }
+        if o.stack.family != a.menu[0].request.token { dismiss(a,s); return closed() }
+        n = 1
+    }
+    if e.synthetic { return handled() }
+    if (e.kind >= 2 && e.kind <= 6) || (e.kind == 10 && e.state == 0) {
+        var transition = input
+        if e.kind == 10 { transition.kind = InputKind.Blur }
+        let nodes = d.arena[..d.count]
+        let r = dispatch_menu(o.stack,o.input,nodes,a.menu[..n],transition,mods,e.root_x as i64,e.root_y as i64,e.detail,now)
+        let invoke = n == 1 && r.action == MenuAction.Invoke && current_menu(&a.menu[0],o.input,nodes,r) &&
+            current_overflow(&s.frame.bar,r.target)
+        if !release(a,s,r.change) { return failure() }
+        if invoke {
+            if !dismiss(a,s) { return failure() }
+            return activate(a,s,a.gesture,r.target,e.kind <= 3,now)
+        }
+        if a.window == 0 { return closed() }
+    }
+    if a.window != 0 && !paint(a,o) { dismiss(a,s); return failure() }
+    return handled()
+}

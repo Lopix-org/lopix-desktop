@@ -7,7 +7,8 @@ $(SESSION_CASES): PRIVATE_EXTRA = \
     $(if $(filter-out build/lopix-settings,$(SESSION_EDITOR)),--ro-bind "$(abspath $(SESSION_EDITOR))" /build/lopix-settings) \
     $(if $(filter settings-session-composite,$@),--ro-bind "$(abspath $(COMPOSITE))" /composite) \
     --bind "$(CURDIR)/build/$@" /gallery
-$(SESSION_CASES): $(SESSION_EDITOR) build/settings-session-test build/session-test build/lopix-session build/lopix-wm build/lopix-shell
+# The read-only build mount needs an existing bind destination on clean exports.
+$(SESSION_CASES): build/lopix-settings $(SESSION_EDITOR) build/settings-session-test build/session-test build/lopix-session build/lopix-wm build/lopix-shell
 	mkdir -p build/$@
 	$(PRIVATE) timeout 100 dbus-run-session -- /build/settings-session-test $(if $(filter settings-session-recovery,$@),recovery)
 

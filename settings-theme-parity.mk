@@ -1,7 +1,7 @@
 include settings-candidate.mk
 
 THEME_EDITOR ?= build/lopix-settings-candidate
-FIT_CASES := parity-graphite-100 parity-silver-100 parity-graphite-150 parity-silver-150 parity-graphite-75 parity-silver-400
+FIT_CASES := parity-loss-100 parity-graphite-100 parity-silver-100 parity-graphite-150 parity-silver-150 parity-graphite-75 parity-silver-400
 PARITY_CASES := parity-style parity-expiry parity-live $(FIT_CASES)
 .PHONY: settings-theme-parity $(PARITY_CASES)
 settings-theme-parity: $(PARITY_CASES)
@@ -23,8 +23,8 @@ build/parity-live-test: PROFILE = -I tests/shortcuts -I tests --overlay tests/th
 build/parity-style-test: tests/style_editor/run.fsc tests/style_editor/profile.fsc
 build/parity-live-test: tests/theme_session/run.fsc tests/theme_session/profile.fsc $(wildcard tests/shortcuts/*.fsc)
 build/parity-style-test build/parity-live-test: $(PARITY_INPUTS) | build
-	$(COMPILE) $(PROFILE) --check $(firstword $(filter %/run.fsc,$^))
-	$(COMPILE) $(PROFILE) $(firstword $(filter %/run.fsc,$^)) -o $@
+	$(COMPILE) $(PROFILE) --check $(filter %/run.fsc,$^)
+	$(COMPILE) $(PROFILE) $(filter %/run.fsc,$^) -o $@
 
 $(FIT_CASES): build/parity-style-test
 	mkdir -p build/$@

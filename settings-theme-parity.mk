@@ -1,0 +1,26 @@
+include settings-candidate.mk
+
+THEME_EDITOR ?= build/lopix-settings-candidate
+PARITY_CASES := parity-style parity-expiry parity-live
+.PHONY: settings-theme-parity $(PARITY_CASES)
+settings-theme-parity: $(PARITY_CASES)
+
+$(PARITY_CASES): PRIVATE_EXTRA = \
+    $(if $(filter-out build/lopix-settings,$(THEME_EDITOR)),--ro-bind "$(abspath $(THEME_EDITOR))" /build/lopix-settings) \
+    --bind "$(CURDIR)/build/$@" /gallery
+$(PARITY_CASES): build/lopix-settings $(THEME_EDITOR) build/lopix-session
+parity-style parity-expiry: build/parity-style-test
+	mkdir -p build/$@
+	$(PRIVATE) timeout 60 dbus-run-session -- /build/parity-style-test $(if $(filter parity-expiry,$@),expiry)
+parity-live: all build/parity-live-test
+	mkdir -p build/$@
+	$(PRIVATE) timeout 60 dbus-run-session -- /build/parity-live-test
+
+PARITY_INPUTS := $(wildcard tests/settings_theme_parity/*.fsc tests/integration/xlib.fsc src/session/*.fsc src/settings/*.fsc) $(SHARED_INPUTS) settings-theme-parity.mk
+build/parity-style-test: PROFILE = -I tests --overlay tests/style_editor/profile.fsc tests/settings_theme_parity/style.fsc
+build/parity-live-test: PROFILE = -I tests/shortcuts -I tests --overlay tests/theme_session/profile.fsc tests/settings_theme_parity/live.fsc
+build/parity-style-test: tests/style_editor/run.fsc tests/style_editor/profile.fsc
+build/parity-live-test: tests/theme_session/run.fsc tests/theme_session/profile.fsc $(wildcard tests/shortcuts/*.fsc)
+build/parity-style-test build/parity-live-test: $(PARITY_INPUTS) | build
+	$(COMPILE) $(PROFILE) --check $(firstword $(filter %/run.fsc,$^))
+	$(COMPILE) $(PROFILE) $(firstword $(filter %/run.fsc,$^)) -o $@

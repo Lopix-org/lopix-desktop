@@ -1,0 +1,23 @@
+include arch-scenes.mk
+
+GALLERY_TARGETS := $(addprefix gallery-,$(SCENES))
+.PHONY: gallery-scenes $(GALLERY_TARGETS)
+gallery-scenes: $(GALLERY_TARGETS)
+
+build/gallery-scenes: tests/gallery_scenes/run.fsc tests/workflows/driver.fsc $(wildcard tests/integration/*.fsc) gallery-scenes.mk $(SHARED_INPUTS) | build
+	$(COMPILE) -I tests --check $<
+	$(COMPILE) -I tests $< -o $@.tmp
+	mv $@.tmp $@
+
+$(GALLERY_TARGETS): PRIVATE_EXTRA = --bind "$(CURDIR)/build/$@" /gallery \
+	--ro-bind "$(abspath $(SHEET))" /sheet --setenv LOPIX_ISOLATED 1 \
+	--ro-bind "$(abspath $(COMPOSITE))" /composite --perms 0700 --dir /tmp/runtime \
+	--setenv XDG_RUNTIME_DIR /tmp/runtime --setenv GDK_BACKEND x11 \
+	--setenv GSK_RENDERER cairo --setenv LIBGL_ALWAYS_SOFTWARE 1 --setenv TZ UTC
+$(GALLERY_TARGETS): all build/lopix-shell build/gallery-scenes
+	test -f "$(SHEET)" -a -x "$(SHEET)"
+	mkdir -p build/$@
+	@echo '$@ $(FLAGS) libs=$(LOPIX_LIBS_REV)' >build/$@/trace
+	$(FICSHC) --version >>build/$@/trace 2>&1
+	$(PRIVATE) timeout -k 3 120 dbus-run-session -- /build/gallery-scenes $(subst -, ,$(patsubst gallery-%,%,$@)) >>build/$@/trace
+	@tail -1 build/$@/trace

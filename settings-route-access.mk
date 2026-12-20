@@ -23,4 +23,5 @@ access-speech access-search access-cli: PRIVATE_EXTRA += \
 	--perms 0700 --dir /tmp/runtime --setenv XDG_RUNTIME_DIR /tmp/runtime
 $(ACCESS_RUNS): all build/lopix-settings-candidate build/route-access
 	mkdir -p build/$@
+	rm -f build/$@/orca.log build/$@/actions.log build/$@/bus.log
 	$(PRIVATE) timeout 240 dbus-run-session -- /build/route-access $(subst -, ,$(patsubst access-%,%,$@))

@@ -1,0 +1,179 @@
+import shared.appearance
+import shared.theme
+import shared.xsettings_wire
+import lopix.x11.core
+import lopix.x11.properties
+import lopix.x11.windows
+import lopix.x11.events
+
+// Single event thread, one dedicated connection per successful acquisition.
+// Keep this object in place across retries. Only disconnect its own resources.
+struct Manager {
+    d: Display, id: u32, key: u32, name: u32, time: u32,
+    targets: u32, timestamp: u32, multiple: u32, pair: u32,
+    generation: u64, sequence: u64, current: Publication,
+}
+enum Result { Published, Unchanged, Ignored, Stale, Invalid, Busy, Lost, Failed }
+struct Input { committed: bool, sequence: u64, base: Snapshot, styles: ThemeSnapshot }
+
+fn retire(m: *Manager, status: i64) -> i64 {
+    // Synchronize normal teardown without ever clearing a successor selection.
+    if m.id != 0 && xcb_connection_has_error(m.d.conn) == 0 { destroy(&m.d,m.id) }
+    disconnect(&m.d)
+    *m = Manager { generation: m.generation }
+    return status
+}
+fn stop(m: *Manager, generation: u64) {
+    if generation == m.generation { retire(m,Result.Lost) }
+}
+fn descriptor(m: *const Manager) -> i32 {
+    if m.d.conn == null { return -1 }
+    return xcb_get_file_descriptor(m.d.conn)
+}
+fn write_packet(m: *const Manager, p: *const Packet) -> bool {
+    return put8(&m.d,m.id,m.key,m.key,p.bytes[..p.n])
+}
+fn owns(m: *const Manager) -> bool {
+    var id: u32
+    return owner(&m.d,m.name,&id) && id == m.id
+}
+fn claim_locked(m: *Manager, manager: u32) -> i64 {
+    let d = &m.d
+    var prior: u32
+    if !owner(d,m.name,&prior) { return Result.Failed }
+    if prior != 0 { return Result.Busy }
+    if check(d,xcb_set_selection_owner_checked(d.conn,m.id,m.name,m.time)) != 0 ||
+       !owns(m) { return Result.Failed }
+    let root = d.screen.root
+    let msg = Message { window: root, atom: manager, data: [m.time,m.name,m.id,0,0] }
+    if send_message(d,root,STRUCTURE,&msg) != 0 { return Result.Failed }
+    return Result.Published
+}
+fn start(m: *Manager, display: *const u8, input: *const Input) -> i64 {
+    if m.d.conn != null { return Result.Busy }
+    if !input.committed { return Result.Ignored }
+    var v: Values
+    if input.sequence == 0 || !project(&input.base,&input.styles,&v) { return Result.Invalid }
+    let d = &m.d
+    if !connect(display,d) { return Result.Failed }
+    var name: [24]u8
+    var pos = 24
+    var screen = d.number
+    loop {
+        pos -= 1
+        name[pos] = (48+screen%10) as u8
+        screen /= 10
+        if screen == 0 { break }
+    }
+    let prefix = "_XSETTINGS_S"[..]
+    pos -= prefix.len
+    for i, c in prefix { name[pos+i] = c }
+    m.name = atom(d,name[pos..])
+    m.key = atom(d,"_XSETTINGS_SETTINGS"[..])
+    m.targets = atom(d,"TARGETS"[..])
+    m.timestamp = atom(d,"TIMESTAMP"[..])
+    m.multiple = atom(d,"MULTIPLE"[..])
+    m.pair = atom(d,"ATOM_PAIR"[..])
+    let manager = atom(d,"MANAGER"[..])
+    if m.name == 0 || m.key == 0 || m.targets == 0 || m.timestamp == 0 ||
+       m.multiple == 0 || m.pair == 0 || manager == 0 { return retire(m,Result.Failed) }
+    m.id = window(d,d.screen.root,0,0,1,1,0,PROPERTY | STRUCTURE,true)
+    advance(&m.current,v)
+    let packet = encode(&m.current)
+    // The checked write synchronizes the initial PropertyNotify before the grab.
+    var e: Event
+    if m.id == 0 || !write_packet(m,&packet) || next(d,false,&e) != 1 ||
+       e.synthetic || e.kind != 28 || e.window != m.id || e.atom != m.key || e.time == 0 {
+        return retire(m,Result.Failed)
+    }
+    m.time = e.time
+    if check(d,xcb_grab_server_checked(d.conn)) != 0 { return retire(m,Result.Failed) }
+    let result = claim_locked(m,manager)
+    if check(d,xcb_ungrab_server_checked(d.conn)) != 0 { return retire(m,Result.Failed) }
+    if result != Result.Published { return retire(m,result) }
+    m.generation += 1
+    m.sequence = input.sequence
+    return result
+}
+
+fn update(m: *Manager, generation: u64, input: *const Input) -> i64 {
+    if m.d.conn == null || generation != m.generation { return Result.Stale }
+    if !input.committed { return Result.Ignored }
+    if input.sequence <= m.sequence { return Result.Stale }
+    var v: Values
+    if !project(&input.base,&input.styles,&v) { return Result.Invalid }
+    var candidate = m.current
+    let changed = advance(&candidate,v)
+    let packet = encode(&candidate)
+    let d = &m.d
+    if check(d,xcb_grab_server_checked(d.conn)) != 0 { return retire(m,Result.Failed) }
+    let active = owns(m)
+    let ok = active && (!changed || write_packet(m,&packet))
+    if check(d,xcb_ungrab_server_checked(d.conn)) != 0 { return retire(m,Result.Failed) }
+    if !active { return retire(m,Result.Lost) }
+    if !ok { return retire(m,Result.Failed) }
+    m.sequence = input.sequence
+    m.current = candidate
+    if !changed { return Result.Unchanged }
+    return Result.Published
+}
+
+fn convert(m: *const Manager, id: u32, target: u32, key: u32) -> bool {
+    if key == 0 { return false }
+    if target == m.timestamp {
+        let times = [m.time]
+        return put32(&m.d,id,key,19,times[..])
+    }
+    if target == m.targets {
+        let supported = [m.targets,m.timestamp,m.multiple]
+        return put32(&m.d,id,key,4,supported[..])
+    }
+    return false
+}
+fn respond(m: *const Manager, q: *const Selection) -> u32 {
+    if q.requestor == m.id || q.requestor == m.d.screen.root || (q.time != 0 && (q.time-m.time) as i32 < 0) { return 0 }
+    var key = q.property
+    if q.target != m.multiple {
+        if key == 0 { key = q.target }
+        if convert(m,q.requestor,q.target,key) { return key }
+        return 0
+    }
+    if key == 0 { return 0 }
+    var pairs: [32]u32
+    let n = get32(&m.d,q.requestor,key,m.pair,pairs[..])
+    if n < 0 || n%2 != 0 { return 0 }
+    for i in 0..n by 2 {
+        if pairs[i+1] == key || !convert(m,q.requestor,pairs[i],pairs[i+1]) { pairs[i] = 0 }
+    }
+    if put32(&m.d,q.requestor,key,m.pair,pairs[..n]) { return key }
+    return 0
+}
+
+// Drain before blocking on descriptor(). Positive means schedule another turn,
+// zero means idle, negative means retired or obsolete.
+fn dispatch(m: *Manager, generation: u64) -> i64 {
+    if generation != m.generation || m.d.conn == null { return -1 }
+    let d = &m.d
+    for i in 0..32 {
+        var e: Event
+        let n = next(d,false,&e)
+        if n == 0 { return 0 }
+        if n < 0 || e.kind == 0 || (!e.synthetic && e.window == m.id &&
+            (e.kind == 17 || (e.kind == 29 && e.atom == m.name))) {
+            retire(m,Result.Lost)
+            return -1
+        }
+        var q: Selection
+        if e.synthetic || e.kind != 30 || !selection(&e,&q) ||
+           q.owner != m.id || q.selection != m.name { continue }
+        if check(d,xcb_grab_server_checked(d.conn)) != 0 { retire(m,Result.Failed); return -1 }
+        let active = owns(m)
+        // A requestor can disappear. Its X error does not invalidate the manager.
+        if active { notify_selection(d,&q,respond(m,&q)) }
+        if check(d,xcb_ungrab_server_checked(d.conn)) != 0 || !active {
+            retire(m,Result.Lost)
+            return -1
+        }
+    }
+    return 1
+}

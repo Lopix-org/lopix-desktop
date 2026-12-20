@@ -1,6 +1,6 @@
 include settings-candidate.mk
 
-INPUT := $(foreach case,save focus menu map cancel,$(addprefix input-$(case)-,graphite silver graphite-cm silver-cm))
+INPUT := $(foreach case,save focus menu map cancel paste listpaste query text,$(addprefix input-$(case)-,graphite silver graphite-cm silver-cm))
 .PHONY: settings-input $(INPUT)
 settings-input: $(INPUT)
 

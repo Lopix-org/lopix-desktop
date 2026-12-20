@@ -1,6 +1,9 @@
 include settings-candidate.mk
 
-build/small-observer: tests/settings_small/run.fsc $(wildcard tests/settings_small/*.fsc tests/settings_flows/*.fsc tests/arch_routes/*.fsc tests/integration/*.fsc tests/response/*.fsc) $(SHARED_INPUTS) settings-small.mk | build
+SMALL_INPUTS := $(wildcard tests/settings_small/*.fsc tests/settings_flows/*.fsc tests/arch_routes/*.fsc \
+    tests/integration/*.fsc tests/response/*.fsc tests/settings_decision/reader.fsc tests/settings_frame_access/reader.fsc \
+    tests/workflows/driver.fsc tests/shortcuts/product.fsc src/session/*.fsc)
+build/small-observer: tests/settings_small/run.fsc $(SMALL_INPUTS) $(SHARED_INPUTS) settings-small.mk | build
 	$(COMPILE) -I tests -I tests/shortcuts --check $<
 	$(COMPILE) -I tests -I tests/shortcuts $< -o $@
 

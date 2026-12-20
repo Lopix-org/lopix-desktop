@@ -1,0 +1,223 @@
+// Private read-only connection. One in-flight serial and one coalesced
+// refresh per domain. Only the host thread touches this state.
+import shared.session_owner as owner
+import shared.bus
+import shared.patch
+import shared.workspace_plan
+import shared.workspace_bus as ws
+import shared.shortcuts as sc
+import shared.shortcut_bus as keys
+import shared.handlers as mime
+import shared.handler_bus as api
+import shared.display_bus as displays
+import settings.monitors as mon
+import lopix.x11.core as x
+import lopix.x11.outputs as rr
+import std.mem
+import std.os
+
+extern "libdbus-1.so.3" fn dbus_connection_get_unix_fd(c: *void, fd: *i32) -> i32
+extern "libdbus-1.so.3" fn dbus_connection_has_messages_to_send(c: *void) -> i32
+extern "libdbus-1.so.3" fn dbus_message_get_reply_serial(m: *void) -> u32
+
+enum Read { Spaces, Keys, Web, Folder, Plain, Profile, Health, Count }
+struct Slot { serial: u32, deadline: i64, again: bool, superseded: bool }
+struct Reader {
+    connection: *void, fd: i32, identity: owner.Identity, more: bool,
+    slots: [Read.Count]Slot, display: mon.Draft,
+}
+struct Observations {
+    keys: sc.Shortcuts, spaces: Plan, handlers: [3]api.Saved, display: mon.Draft,
+    supervised: bool, associations: bool, key_revision: u32, plan_revision: u32,
+}
+var reader: Reader
+var cache: Observations
+var repaint: bool
+
+fn close() {
+    if reader.connection != null { close_bus(reader.connection) }
+    reader = Reader {}
+    cache = Observations {}
+    repaint = false
+}
+
+fn attach(job: owner.Job) {
+    close()
+    reader.identity = job.ticket.owner
+    reader.connection = owner.open_job(&job)
+    if reader.connection != null && dbus_connection_get_unix_fd(reader.connection,&reader.fd) == 0 { close() }
+}
+
+fn target(i: i64) -> mime.Association {
+    if i == Read.Web { return mime.scheme("https") }
+    if i == Read.Folder { return mime.mime("inode/directory") }
+    return mime.mime("text/plain")
+}
+
+fn profile(m: *void,d: *const x.Display) -> bool {
+    var live: rr.State
+    reader.display = mon.Draft {}
+    mon.observe(&reader.display,&live,rr.read(d,&live),null)
+    if reader.display.mode < 0 { return false }
+    var snap: displays.Observation
+    let n = displays.observe(&reader.display.before,&snap,true)
+    if n == 0 { return false }
+    var it: Iter
+    var list: Iter
+    dbus_message_iter_init_append(m,&it)
+    let data = &snap.words[0]
+    if dbus_message_iter_open_container(&it,97,"x",&list) == 0 { return false }
+    if displays.dbus_message_iter_append_fixed_array(&list,120,&data as *const void,n as i32) == 0 {
+        dbus_message_iter_abandon_container(&it,&list)
+        return false
+    }
+    return dbus_message_iter_close_container(&it,&list) != 0
+}
+
+fn send(i: i64,d: *const x.Display) -> bool {
+    let methods = ["GetWorkspaces","GetShortcuts",api.GET,api.GET,api.GET,displays.PROFILE,"ShortcutHealth"]
+    let m = session_call(reader.connection,methods[i])
+    if m == null { return false }
+    defer dbus_message_unref(m)
+    if i >= Read.Web && i <= Read.Plain {
+        let a = target(i)
+        var it: Iter
+        dbus_message_iter_init_append(m,&it)
+        if !api.append_text(&it,&a.key) { return false }
+    }
+    if i == Read.Profile && !profile(m,d) { return false }
+    let slot = &reader.slots[i]
+    if dbus_connection_send(reader.connection,m,&slot.serial) == 0 { return false }
+    slot.deadline = os_clock_ns()/1000+1500000
+    return true
+}
+
+// A mounted editor's newer observation wins even after navigation away.
+fn supersede(i: i64) {
+    let s = &reader.slots[i]
+    if s.serial != 0 { s.superseded = true; s.again = false }
+}
+
+fn clear(i: i64) {
+    if i == Read.Spaces { cache.spaces = Plan {} }
+    if i == Read.Keys { cache.keys = sc.Shortcuts {} }
+    if i >= Read.Web && i <= Read.Plain { cache.handlers[i-Read.Web] = api.Saved {} }
+    if i == Read.Profile { cache.display = mon.Draft {} }
+    if i == Read.Health { cache.supervised = false }
+    if i == Read.Plain { cache.associations = false }
+}
+
+fn queue(i: i64,d: *const x.Display) {
+    let s = &reader.slots[i]
+    if s.serial != 0 { s.again = true; return }
+    if reader.connection == null || !send(i,d) { clear(i); repaint = true }
+}
+
+fn observe(d: *const x.Display) {
+    for i in 0..Read.Count { queue(i,d) }
+}
+
+fn shortcuts(m: *void,health: bool) {
+    var it: Iter
+    if dbus_message_has_signature(m,"ussuuus") == 0 || dbus_message_iter_init(m,&it) == 0 { return }
+    let code = keys.read_uint(&it) as i64
+    if code == sc.Status.Ok {
+        for j in 0..5 { dbus_message_iter_next(&it) }
+        let text = keys.read_string(&it)
+        let n = api.length(text,255)
+        var value: sc.Shortcuts
+        if n < 0 || keys.parse_shortcuts(text[..n],&value).status != sc.Status.Ok { return }
+        if !health && value.revision >= cache.key_revision {
+            cache.keys = value
+            cache.key_revision = value.revision
+        }
+    }
+    if health {
+        cache.supervised = code == sc.Status.Ok || code == sc.Status.Grab || code == sc.Status.Unmapped ||
+            code == sc.Status.Mapping || code == sc.Status.Conflict || code == sc.Status.Reserved || code == sc.Status.Cleanup
+    }
+}
+
+fn decode(i: i64,m: *void,d: *const x.Display) {
+    var it: Iter
+    if i == Read.Spaces {
+        var value: Plan
+        if ws.unpack_plan(m,&value) && value.revision >= cache.plan_revision {
+            cache.spaces = value
+            cache.plan_revision = value.revision
+        }
+    } else if i == Read.Keys || i == Read.Health { shortcuts(m,i == Read.Health) }
+    else if i == Read.Profile {
+        var live: rr.State
+        if dbus_message_has_signature(m,"u") == 0 || dbus_message_iter_init(m,&it) == 0 ||
+           !rr.read(d,&live) || !rr.same(&live,&reader.display.before) { return }
+        let value = keys.read_uint(&it) as i64
+        if value <= mon.Profile.Unsupported {
+            cache.display = reader.display
+            cache.display.profile = value
+        }
+    } else if i >= Read.Web && i <= Read.Plain {
+        var next = api.Saved { target:target(i) }
+        if dbus_message_has_signature(m,"ubs") != 0 && dbus_message_iter_init(m,&it) != 0 &&
+           keys.read_uint(&it) == 0 && api.read_saved(&it,&next) {
+            cache.handlers[i-Read.Web] = next
+            if i == Read.Plain { cache.associations = true }
+        }
+    }
+}
+
+fn finish(i: i64,m: *void,d: *const x.Display) {
+    let s = reader.slots[i]
+    reader.slots[i] = Slot {}
+    if s.again { queue(i,d); return }
+    if s.superseded { return }
+    clear(i)
+    if m != null && dbus_message_get_type(m) == 2 && os_clock_ns()/1000 < s.deadline { decode(i,m,d) }
+    repaint = true
+}
+
+fn receive(m: *void,d: *const x.Display) {
+    let sender = dbus_message_get_sender(m)
+    let serial = dbus_message_get_reply_serial(m)
+    if serial == 0 || sender == null || !str_equal(sender,&reader.identity.unique) { return }
+    for i,&s in reader.slots {
+        if s.serial == serial { finish(i,m,d); return }
+    }
+}
+
+fn pump(e: *const owner.Endpoint,d: *const x.Display) {
+    if reader.connection == null { return }
+    if !owner.current(e,&reader.identity) || dbus_connection_read_write(reader.connection,0) == 0 {
+        close()
+        repaint = true
+        return
+    }
+    reader.more = true
+    for j in 0..32 {
+        let m = dbus_connection_pop_message(reader.connection)
+        if m == null { reader.more = false; break }
+        receive(m,d)
+        dbus_message_unref(m)
+    }
+    let now = os_clock_ns()/1000
+    for i,&s in reader.slots {
+        if s.serial != 0 && now >= s.deadline { finish(i,null,d) }
+    }
+}
+
+fn timeout(now: i64) -> i64 {
+    if reader.more { return 0 }
+    var ms = -1
+    for &s in reader.slots {
+        if s.serial == 0 { continue }
+        if s.deadline <= now { return 0 }
+        let delay = (s.deadline-now+999)/1000
+        if ms < 0 || delay < ms { ms = delay }
+    }
+    return ms
+}
+
+fn events() -> i32 {
+    if dbus_connection_has_messages_to_send(reader.connection) != 0 { return 5 }
+    return 1
+}

@@ -1,13 +1,14 @@
-include settings-search-parity.mk
+include settings-flows.mk
+NATIVE_SETTINGS := build/lopix-settings-candidate
 
 LIST_SCENES := listkeys-graphite-plain listkeys-silver-cm listkeys-graphite-cm listkeys-silver-plain
 .PHONY: settings-listkeys $(LIST_SCENES)
 settings-listkeys: $(LIST_SCENES)
-build/listkeys: tests/settings_listkeys/run.fsc $(FLOW_INPUTS) tests/settings_collection_parity/ui.fsc $(wildcard tests/settings_search_parity/*.fsc) settings-listkeys.mk | build
+build/listkeys: tests/settings_listkeys/run.fsc $(FLOW_INPUTS) tests/settings_collection_parity/ui.fsc tests/settings_listkeys/observe.fsc settings-listkeys.mk | build
 	$(COMPILE) -I tests -I tests/shortcuts --check $<
 	$(COMPILE) -I tests -I tests/shortcuts $< -o $@
 
-$(LIST_SCENES): PRIVATE_EXTRA = --ro-bind "$(abspath $(COMPOSITE))" /composite $(SEARCH_BIND) \
+$(LIST_SCENES): PRIVATE_EXTRA = --ro-bind "$(abspath $(COMPOSITE))" /composite --ro-bind "$(abspath $(NATIVE_SETTINGS))" /build/lopix-settings \
 	--bind "$(CURDIR)/build/$@" /gallery --ro-bind "$(ORCA_ROOT)" /reader \
 	--setenv PATH /reader/usr/bin:/usr/bin --setenv LD_LIBRARY_PATH /reader/usr/lib \
 	--setenv PYTHONPATH /reader/usr/lib/python3.14/site-packages --setenv GI_TYPELIB_PATH /reader/usr/lib/girepository-1.0 \

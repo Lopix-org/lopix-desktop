@@ -15,6 +15,7 @@ import shared.shortcuts as sc
 import shared.search as search
 import shell.search as destinations
 import shared.shortcut_x11 as sx
+import shared.guarded_key as guard
 import std.env as env
 import std.os as os
 import lopix.config.values as values
@@ -564,18 +565,33 @@ fn draw_menu() -> bool {
     return blit(&d,menu,popup.w,popup.h,&c)
 }
 
-fn dismiss() {
+fn clear_menu() {
     ax.auxiliary = 0
     popup_hit = live.Hit {}
     actions.view.visible = false
     live.launcher = 0
     held = sx.Held {}
     kb.reset(&keys)
-    xcb_ungrab_pointer(d.conn,0)
-    xcb_ungrab_keyboard(d.conn,0)
+    leased = false
+    trigger = 0
+    overlap_count = 0
     unmap(&d,menu)
     open_menu = false
     dirty = true
+}
+
+fn dismiss() {
+    // A stalled Shell may have lost its lease to another activation.
+    if !leased || guard.renew(&d,0) {
+        xcb_ungrab_pointer(d.conn,0)
+        xcb_ungrab_keyboard(d.conn,0)
+    }
+    clear_menu()
+}
+
+fn capture_start() -> bool {
+    if leased { return guard.renew(&d,menu) }
+    return capture(&d,menu)
 }
 
 fn toggle_menu() {
@@ -590,11 +606,46 @@ fn toggle_menu() {
     unavailable = false
     filter()
     stack(&d,menu,0,0)
-    if !map_window(&d,menu) || !capture(&d,menu) { dismiss(); return }
+    if !map_window(&d,menu) || !capture_start() { dismiss(); return }
     open_menu = true
 }
 
 fn key_event(e: *const Event) {
+    if e.synthetic { return }
+    if trigger != 0 {
+        if e.detail != trigger {
+            if overlap_count == overlap[..].len { dismiss(); return }
+            overlap[overlap_count] = *e
+            overlap_count += 1
+        } else if e.kind == 3 {
+            trigger = 0
+            toggle_menu()
+            for i in 0..overlap_count {
+                heartbeat()
+                if !leased || !open_menu { break }
+                menu_key(&overlap[i])
+            }
+            overlap_count = 0
+        }
+        return
+    }
+    if !open_menu && !actions.view.visible && !editor.active && e.window == d.screen.root {
+        // Root events queued behind dismissal or expiry cannot start a
+        // second action. Standalone must prove a fresh passive activation.
+        if channel >= 0 { return }
+        if grabs.guard_start {
+            var offer: guard.Offer
+            if e.kind == 2 && sx.dispatch(&grabs,e) == sc.Action.Start && guard.offer(&d,e.detail,e.time,&offer) {
+                adopt(&offer)
+            }
+            return
+        }
+    }
+    if e.window == menu && !open_menu && !actions.view.visible && !editor.active { return }
+    menu_key(e)
+}
+
+fn menu_key(e: *const Event) {
     let action = sx.released(&grabs,&held,e)
     if action >= 0 { perform(action,e.time); return }
     if held.code != 0 && held.code == e.detail { return }
@@ -922,8 +973,26 @@ fn prepare_press(e: *const Event) -> bool {
     return !stale && old.id == v.bar[i].id && placement.same_screen(old.bounds,v.bar[i].bounds)
 }
 
+// Compare the low 16 bits of the X request serial only while crossing
+// the adoption boundary. Socket delivery can overtake queued X events.
+fn before_adoption(e: *const Event) -> bool {
+    return awaiting_input && ((e.raw.shorts[1] as i64 - adoption as i64) & 65535) >= 32768
+}
+
 fn dispatch(e: *const Event) -> bool {
-    if sx.changed(&keys,e) && channel < 0 { standalone() }
+    if leased && e.kind >= 2 && e.kind <= 6 {
+        if e.synthetic { return true }
+        heartbeat()
+        if leased && before_adoption(e) { return true }
+        awaiting_input = false
+        if trigger != 0 && e.kind >= 4 { return true }
+    }
+    if sx.changed(&keys,e) {
+        // Observe earlier maps normally. A change during the hold would
+        // reinterpret buffered input through a different layout.
+        if trigger != 0 && !before_adoption(e) { dismiss() }
+        if channel < 0 { standalone() }
+    }
     if screens.monitor_event(&watch,e) { screen_dirty = true; return true }
     if screen_dirty && e.kind >= 2 && e.kind <= 8 && !refresh_screen() { return false }
     if notifications && notices.event(&d,&keys,e) { return true }
@@ -1038,6 +1107,7 @@ fn run() -> bool {
     if ax.online && select_events(&d,desktop,mask | STRUCTURE | KEYBOARD | 0x200000) != 0 { ax.stop() }
     var last = -1
     while @atomic_load(&stopping,relaxed) == 0 {
+        heartbeat()
         if channel >= 0 && !receive_actions() { return true }
         var e: Event
         var pending = next(&d,false,&e)
@@ -1053,7 +1123,7 @@ fn run() -> bool {
         var drain = false
         if notifications {
             if notices.ready { notices.pump(&d); drain = true }
-            if notices.host.suspended && !open_menu && !actions.view.visible && !editor.active {
+            if notices.host.suspended && !leased && !open_menu && !actions.view.visible && !editor.active {
                 notices.resume(&d); drain = true
             }
             if available != notices.host.bus.available || quiet != notices.host.bus.quiet {
@@ -1600,7 +1670,38 @@ fn sections(c: *const Canvas,w: i64,h: i64) {
 var channel: i32 = -1
 var grabs: sx.Grabs
 var held: sx.Held
+var leased: bool
+var trigger: u8
+var refresh_lease: i64
+var held_until: i64
+var adoption: u16
+var awaiting_input: bool
+var overlap: [128]Event
+var overlap_count: i64
+
+fn heartbeat() {
+    if !leased { return }
+    let now = os.os_clock_ns()
+    if trigger != 0 && now >= held_until { dismiss(); return }
+    if now < refresh_lease { return }
+    refresh_lease = now+400000000
+    if !guard.renew(&d,0) { clear_menu() }
+}
+
+fn adopt(offer: *const guard.Offer) {
+    if leased || open_menu || actions.view.visible || editor.active || notices.host.grabbed { return }
+    if !guard.adopt(&d,offer,&adoption) { return }
+    awaiting_input = true
+    held_until = os.os_clock_ns()+5000000000
+    leased = true
+    refresh_lease = 0
+    held = sx.Held {}
+    trigger = offer.code as u8
+    if notifications { notices.pause(&d) }
+}
+
 fn standalone() {
+    grabs.guard_start = guard.available(&d)
     let initial = sc.initial_shortcuts()
     if sx.apply(&grabs,&keys,&initial.bindings).status != sc.Status.Ok {
         io_eprintln("lopix-shell cannot acquire Start shortcut")
@@ -1622,6 +1723,7 @@ fn receive_actions() -> bool {
         let n = os.os_read(channel as i64,&data as *u8,65536)
         if n == -11 || n == -4 { return true }
         if n == 65536 { mem_copy_bytes(&grabs.active as *u8,&data as *u8,n) }
+        else if n == sizeof(guard.Offer) { adopt(&data as *const guard.Offer) }
         else if n == 8 { perform(data[0] as i64,data[1]) }
         else { return false }
     }

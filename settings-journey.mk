@@ -4,9 +4,12 @@ include settings-candidate.mk
 JOURNEYS := journey-graphite-48-100-plain-orca journey-silver-36-125-plain-off \
  journey-graphite-36-125-cm-orca journey-silver-48-100-cm-off \
  journey-graphite-36-100-xcompmgr-off journey-silver-48-125-xcompmgr-orca
+KEY_JOURNEYS := journey-graphite-48-100-plain-orca-keys journey-silver-36-125-plain-orca-keys \
+ journey-silver-48-100-cm-off-keys
 .NOTPARALLEL:
-.PHONY: settings-journey $(JOURNEYS)
-settings-journey: journey-sources $(JOURNEYS)
+.PHONY: settings-journey journey-keyboard $(JOURNEYS) $(KEY_JOURNEYS)
+journey-keyboard: $(KEY_JOURNEYS)
+settings-journey: journey-sources $(JOURNEYS) journey-keyboard
 .PHONY: journey-sources
 journey-sources:
 	$(MAKE) -f settings-panel-sources.mk settings-panel-sources
@@ -15,7 +18,7 @@ build/journey: tests/settings_journey/run.fsc $(wildcard tests/arch_routes/* tes
 	$(COMPILE) -I tests -I tests/shortcuts --check $<
 	$(COMPILE) -I tests -I tests/shortcuts $< -o $@
 
-$(JOURNEYS): PRIVATE_EXTRA = --bind "$(CURDIR)/build/$@" /gallery \
+$(JOURNEYS) $(KEY_JOURNEYS): PRIVATE_EXTRA = --bind "$(CURDIR)/build/$@" /gallery \
 	--ro-bind "$(CURDIR)/build/lopix-settings-candidate" /build/lopix-settings \
 	--ro-bind "$(abspath $(COMPOSITE))" /composite --ro-bind "$(abspath $(XCOMPMGR))" /manager \
 	--ro-bind "$(ORCA_ROOT)" /reader --setenv PATH /reader/usr/bin:/usr/bin --setenv LD_LIBRARY_PATH /reader/usr/lib \
@@ -23,7 +26,7 @@ $(JOURNEYS): PRIVATE_EXTRA = --bind "$(CURDIR)/build/$@" /gallery \
 	--setenv XDG_DATA_DIRS /reader/usr/share:/usr/share --setenv GSETTINGS_BACKEND memory \
 	--perms 0700 --dir /tmp/runtime --setenv XDG_RUNTIME_DIR /tmp/runtime \
 	--setenv GDK_BACKEND x11 --setenv GSK_RENDERER cairo --setenv LIBGL_ALWAYS_SOFTWARE 1 --setenv TZ UTC
-$(JOURNEYS): all build/journey-manager build/journey-document build/lopix-shell build/lopix-settings-candidate build/journey
+$(JOURNEYS) $(KEY_JOURNEYS): all build/journey-manager build/journey-document build/lopix-shell build/lopix-settings-candidate build/journey
 	test -x "$(XCOMPMGR)" -a -x "$(COMPOSITE)" -a -x "$(ORCA_ROOT)/usr/bin/orca"
 	mkdir -p build/$@
 	@echo '$@ $(FLAGS) libs=$(LOPIX_LIBS_REV)' >build/$@/trace

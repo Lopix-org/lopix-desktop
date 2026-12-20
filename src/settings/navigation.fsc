@@ -1,0 +1,182 @@
+// Window-local values only. Catalog pointers are rebound to static strings
+// before storage. No references into a publication or a search buffer survive.
+import shared.catalog as c
+import shared.handlers as handlers
+import lopix.ui.state as ui
+import lopix.ui.collection as list
+import lopix.ui.layout as layout
+import std.mem
+
+const CAPACITY = 32
+struct Intent { module: *const u8, id: *const u8, route: c.Route, choice: u32 }
+struct Filter { bytes: [256]u8, selected: ui.ControlKey, changed_only: bool }
+struct Anchor { key: ui.ControlKey, within: i64 }
+// Root to leaf, excluding the mounted module itself.
+struct Path { keys: [4]ui.ControlKey, depth: i64 }
+struct View {
+    association: handlers.Association, path: Path, focus: ui.ControlKey,
+    filter: Filter, expanded: [16]ui.ControlKey, tree: Anchor, body: Anchor,
+}
+struct Visit { intent: Intent, view: View }
+
+fn link(id: *const u8) -> Visit {
+    let entries = c.destinations()
+    let i = c.lookup(entries[..],id)
+    if i < 0 { return Visit {} }
+    let d = entries[i]
+    var v = Visit { intent:Intent { id:d.id, module:d.route.module, route:d.route, choice:d.choice } }
+    if d.route.scope.unit == c.EditUnit.Association {
+        v.view.association = handlers.mime(d.route.target)
+        if !handlers.valid(&v.view.association) { v.view.association = handlers.scheme(d.route.target) }
+    }
+    return v
+}
+
+fn module_visit(id: *const u8) -> Visit {
+    let rows = c.modules()
+    let i = c.module_lookup(rows[..],id)
+    if i < 0 { return Visit {} }
+    return Visit { intent:Intent { module:rows[i].id } }
+}
+
+extern "libglib-2.0.so.0" fn g_utf8_validate(text: *const u8, size: i64, end: **const u8) -> i32
+fn filter(f: *Filter, query: []const u8, selected: ui.ControlKey) -> bool {
+    if query.len >= 256 || (query.len > 0 && g_utf8_validate(query.ptr,query.len,null) == 0) { return false }
+    var next = Filter { selected:selected, changed_only:f.changed_only }
+    for i,b in query { next.bytes[i] = b }
+    *f = next
+    return true
+}
+
+fn capture(a: *const list.Collection) -> Anchor {
+    for j in a.first..a.end {
+        let row = a.rows[a.order[j]]
+        let delta = a.scroll.offset-row.top
+        if delta >= 0 && delta < row.height { return Anchor { key:row.item.key, within:delta } }
+    }
+    return Anchor {}
+}
+
+fn restore(a: *list.Collection, saved: Anchor) -> bool {
+    let i = ui.input_index(a.nodes,saved.key)
+    if i < 0 || a.nodes[i].hidden || a.rows[i].height <= 0 { return false }
+    let row = a.rows[i]
+    list.collection_window(a,row.top+layout.layout_clamp(saved.within,0,row.height-1))
+    return true
+}
+
+enum Notice { None, MissingObject }
+// Supply the live identity set for the destination, before revealing focus.
+// A replacement with the same object number and a new generation is distinct.
+fn reconcile(v: *Visit, live: []const ui.InputNode) -> Notice {
+    let p = &v.view.path
+    let depth = p.depth
+    while p.depth > 0 && ui.input_index(live,p.keys[p.depth-1]) < 0 {
+        p.depth -= 1
+        p.keys[p.depth] = ui.ControlKey {}
+    }
+    if depth == p.depth { return Notice.None }
+    v.view.focus = ui.ControlKey {}
+    v.view.body = Anchor {}
+    if p.depth > 0 { v.view.focus = p.keys[p.depth-1] }
+    return Notice.MissingObject
+}
+
+enum Move { Push, Replace, Back, Forward, Close }
+struct Ticket { window: i64, serial: i64 }
+struct Proposal { ticket: Ticket, move: Move, source: Visit, target: Visit }
+struct History {
+    visits: [CAPACITY]Visit, count: i64, pos: i64,
+    window: i64, serial: i64, pending: Proposal,
+}
+
+fn valid_view(v: *const View, module: *const u8) -> bool {
+    if v.path.depth < 0 || v.path.depth > 4 { return false }
+    for i in 0..v.path.depth { if !ui.valid_key(v.path.keys[i]) { return false } }
+    if v.association.key[0] != 0 && (!str_equal(module,c.DEFAULT_APPS) || !handlers.valid(&v.association)) { return false }
+    for i,b in v.filter.bytes {
+        if b == 0 { return g_utf8_validate(&v.filter.bytes,i,null) != 0 }
+    }
+    return false
+}
+
+fn canonical(v: Visit) -> Visit {
+    var dest: Visit
+    if v.intent.id != null { dest = link(v.intent.id) }
+    else { dest = module_visit(v.intent.module) }
+    if dest.intent.module == null || !valid_view(&v.view,dest.intent.module) { return Visit {} }
+    let initial = dest.view.association
+    dest.view = v.view
+    if dest.view.association.key[0] == 0 { dest.view.association = initial }
+    return dest
+}
+
+fn start(h: *History, window: i64, initial: Visit) -> bool {
+    let v = canonical(initial)
+    if h.count != 0 || window <= 0 || v.intent.module == null { return false }
+    h.window = window
+    h.visits[0] = v
+    h.count = 1
+    return true
+}
+
+fn same_place(a: *const Visit, b: *const Visit) -> bool {
+    if !str_equal(a.intent.module,b.intent.module) || (a.intent.id == null) != (b.intent.id == null) ||
+        (a.intent.id != null && !str_equal(a.intent.id,b.intent.id)) ||
+        !str_equal(&a.view.association.key,&b.view.association.key) || a.view.path.depth != b.view.path.depth { return false }
+    for i in 0..a.view.path.depth {
+        if !ui.same_key(a.view.path.keys[i],b.view.path.keys[i]) { return false }
+    }
+    return true
+}
+
+// Take the mounted view at dispatch, including any edits to the search.
+// Freeze it with the proposed target until the single host guard completes.
+fn propose(h: *History, move: Move, mounted: View, destination: Visit) -> Ticket {
+    if h.count == 0 || h.pending.ticket.serial != 0 || h.serial == 9223372036854775807 { return Ticket {} }
+    let source = canonical(Visit { intent:h.visits[h.pos].intent, view:mounted })
+    if source.intent.module == null { return Ticket {} }
+    var p = Proposal { move:move, source:source }
+    if move == Move.Push || move == Move.Replace {
+        p.target = canonical(destination)
+        if p.target.intent.module == null { return Ticket {} }
+        if move == Move.Push && same_place(&source,&p.target) && source.view.filter.bytes[0] == 0 &&
+            !source.view.filter.changed_only { p.move = Move.Replace }
+    } else if move == Move.Back && h.pos > 0 { p.target = h.visits[h.pos-1] }
+    else if move == Move.Forward && h.pos+1 < h.count { p.target = h.visits[h.pos+1] }
+    else if move != Move.Close { return Ticket {} }
+    h.serial += 1
+    p.ticket = Ticket { window:h.window, serial:h.serial }
+    h.pending = p
+    return p.ticket
+}
+
+fn matches(h: *const History, t: Ticket) -> bool {
+    return t.serial > 0 && t.window == h.window && t.serial == h.pending.ticket.serial
+}
+
+fn cancel(h: *History, t: Ticket) -> bool {
+    if !matches(h,t) { return false }
+    h.pending = Proposal {}
+    return true
+}
+
+enum Outcome { Stale, Arrived, Closed }
+struct Arrival { outcome: Outcome, notice: Notice }
+fn commit(h: *History, t: Ticket, live: []const ui.InputNode) -> Arrival {
+    if !matches(h,t) { return Arrival {} }
+    var p = h.pending
+    h.pending = Proposal {}
+    if p.move == Move.Close { return Arrival { outcome:Outcome.Closed } }
+    let notice = reconcile(&p.target,live)
+    h.visits[h.pos] = p.source
+    if p.move == Move.Push {
+        if h.pos == CAPACITY-1 {
+            for i in 1..CAPACITY { h.visits[i-1] = h.visits[i] }
+        } else { h.pos += 1 }
+        h.count = h.pos+1
+    } else if p.move == Move.Back { h.pos -= 1 }
+    else if p.move == Move.Forward { h.pos += 1 }
+    h.visits[h.pos] = p.target
+    return Arrival { outcome:Outcome.Arrived, notice:notice }
+}

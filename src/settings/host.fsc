@@ -1,0 +1,749 @@
+import lopix.draw.canvas
+import std.io
+import std.os
+import std.mem
+import shared.preferences
+import shared.appearance
+import shared.theme
+import shared.bus as bus
+import shared.catalog as cat
+import settings.controller as ctl
+import settings.navigation as nav
+import settings.registry as r
+import settings.editor as ed
+import settings.apps as apps
+import settings.body as body
+import settings.body_actions as act
+import settings.frame as fr
+import settings.window as win
+import lopix.theme.layers
+import lopix.ui.state
+import lopix.x11.core as x
+import lopix.x11.events as ev
+import lopix.x11.properties as prop
+import lopix.x11.keyboard as kb
+import lopix.x11.windows as windows
+import settings.pane as pane
+import settings.placement as fit
+import lopix.ui.popup
+import lopix.ui.fields
+import lopix.ui.edit_menu
+import lopix.x11.grabs
+import lopix.x11.selection as clip
+import lopix.platform.editor as editor
+import lopix.platform.field_input as fi
+import std.math
+import settings.decision as leave
+import settings.results as results
+import shared.session_owner as watch
+import shared.shortcut_x11 as sx
+import shared.shortcut_bus as shortcuts
+import shared.shortcuts as sc
+import shared.handlers as mime
+import shared.handler_bus as handlers
+import shared.workspace_plan
+import shared.theme_bus
+import lopix.x11.outputs as rr
+import lopix.service.client as svc
+import lopix.ui.scroll
+import lopix.ui.layout
+import lopix.ui.control
+
+// Single-window process. The toolkit and watched endpoint retain addresses.
+var s: win.Client
+var d: x.Display
+var id: u32
+var m: fr.FrameModel
+var w: ctl.Controller
+var b: body.Body
+var ids: body.Identities
+var a: pane.Adapter
+var stack: PopupStack
+var lease: ActiveGrabs
+var keys: kb.Keyboard
+var exchange: clip.Exchange
+var endpoint: watch.Endpoint
+var prompt: leave.Decision
+var services: r.Services
+var status: r.Description
+var box: Box
+var caption: i64
+var protocols: u32
+var delete: u32
+var appearance_atom: u32
+var theme_atom: u32
+var plan_atom: u32
+var work_atom: u32
+var extents: u32
+var tick: i64
+var closing: bool
+var gone: bool
+var message: *const u8
+var problem: ControlKey
+var recovery: bool
+var arrival: bool
+var pressed: ctl.Gesture
+var part: i64
+var held: [256]bool
+var dragging: bool
+var thumb: ScrollView
+var origin: Box
+
+fn now() -> i64 { return os_clock_ns()/1000 }
+fn owner() -> leave.Owner {
+    let f = pane.frame(&a)
+    return leave.Owner { controller:&w,display:&d,window:id,stack:&stack,input:&s.input,
+        nodes:f.nodes[..f.count],canvas:&s.pixels.canvas,theme:&s.theme,percent:s.pixels.percent,
+        compact:m.compact,bounds:box,measure:a.placement,caption:caption,
+        fallback:fr.frame_key(&m,fr.Part.Reset,1) }
+}
+
+fn locate() -> bool {
+    var child = id
+    var pos: Box
+    for i in 0..8 {
+        var tree: windows.Tree; var g: windows.Geometry; var buf: [1]u32
+        let rc = windows.query_tree(&d,child,buf[..],&tree)
+        if (rc != 0 && rc != -2) || windows.geometry(&d,child,&g) != 0 { return false }
+        pos.x += g.x as i64+g.border as i64
+        pos.y += g.y as i64+g.border as i64
+        if child == id { pos.w = g.width as i64; pos.h = g.height as i64 }
+        child = tree.parent
+        if child == d.screen.root {
+            box = pos
+            a.root = pos
+            return true
+        }
+    }
+    return false
+}
+
+fn placement() {
+    var app = to_appearance(&s.requested)
+    if s.styles.density != PanelDensity.Inherit { app.compact = s.styles.density == PanelDensity.Compact }
+    let work = fit.available(&d,app)
+    let bounds = Box { x:work.x,y:work.y,w:work.w,h:work.h }
+    var frame: [4]u32
+    caption = 0
+    if prop.get32(&d,id,extents,6,frame[..]) == 4 && frame[2] as i64 < work.h { caption = frame[2] as i64 }
+    let old = a.placement.work
+    var topology = a.placement.topology
+    if old.x != bounds.x || old.y != bounds.y || old.w != bounds.w || old.h != bounds.h { topology += 1 }
+    a.placement = PopupMeasure { monitor:1,topology:topology,work:bounds,anchor:box }
+}
+
+fn capabilities() {
+    services = r.Services { generation:endpoint.owner.generation }
+    let sender = w.host.editor.bus
+    if sender == null { return }
+    services.supervised = shortcuts.shortcut_health(sender).status == sc.Status.Ok
+    var saved: handlers.Saved
+    let target = mime.mime("text/plain")
+    services.associations = handlers.get(sender,&target,&saved) == handlers.Status.Ok
+    var live: rr.State
+    if rr.read(&d,&live) && live.count > 0 { services.display = &d }
+}
+
+fn reason(cap: i64) -> *const u8 {
+    if services.generation == 0 { return "Session unavailable" }
+    if cap == cat.Capability.Supervised && !services.supervised { return "Requires a supervised session" }
+    if cap == cat.Capability.Associations && !services.associations { return "Associations unavailable" }
+    if cap == cat.Capability.RandR && services.display == null { return "Displays unavailable" }
+    return null
+}
+
+fn model() {
+    status = ctl.status(&w)
+    m.active = status.descriptor.id
+    let modules = cat.modules()
+    // Remounting a module preserves history keys. The controller serial
+    // independently invalidates every gesture from a previous mount.
+    m.generation = 1+cat.module_lookup(modules[..],m.active)
+    m.back = w.history.pos > 0
+    m.forward = w.history.pos+1 < w.history.count
+    m.dirty = status.dirty
+    m.status = message
+    m.invalid = null
+    m.unavailable = null
+    if str_equal(m.active,cat.SHORTCUTS) { m.status = "Recording unavailable" }
+    if str_equal(m.active,cat.DISPLAYS) { m.status = "Read only" }
+    if status.preview { m.status = ed.PREVIEW_NOTICE }
+    if status.saved { m.status = "Changes saved" }
+    if !status.available { m.unavailable = "Unavailable" }
+    if status.busy { m.unavailable = "Working…" }
+    if status.dirty && !ctl.can_apply(&w) { m.invalid = "Check changes" }
+    if status.conflict { m.unavailable = "Changes unconfirmed · Reset to reload" }
+    if message != null && status.conflict { m.unavailable = message }
+    for i,item in modules {
+        m.reasons[i] = reason(item.capability)
+    }
+    for i,item in ed.SETTINGS {
+        m.result_reasons[i] = m.reasons[cat.module_lookup(modules[..],item.route.module)]
+    }
+}
+
+// Disable deferred commands in both the painter and the actual input arena.
+fn commands(f: *fr.Frame) {
+    for i,&cell in f.bar.cells[..f.bar.count] {
+        let k = cell.item.key
+        if k.name == fr.Part.Help || k.name == fr.Part.More { cell.item.reason = "Unavailable in this build" }
+        else if k.name == fr.Part.Reset && status.busy { cell.item.reason = "Working…" }
+        else { continue }
+        f.bar.nodes[i].disabled = true
+        let row = input_index(f.nodes[..f.count],k)
+        if row >= 0 { f.nodes[row].disabled = true }
+    }
+    for i,&node in b.nodes[..b.count] {
+        let row = &b.rows[i]
+        let action = act.translate(&b,node.key,0)
+        if action.kind == act.Kind.Record || row.readonly || row.id == ed.Id.Output {
+            node.space = false; node.enter = false
+            row.readonly = true
+        } else if (action.kind == act.Kind.None && row.numeric == null) ||
+            action.kind == act.Kind.Type || action.kind == act.Kind.Name ||
+            (ed.monitor_page(b.editor) && row.id != ed.Id.Output) {
+            node.disabled = true
+            disable(&b.editor.items[row.id],true)
+        }
+    }
+}
+
+fn paint() -> bool {
+    // The separate changed-values adapter supplies this projection at C2.
+    // Pane refresh and Pages can both republish the choice independently.
+    let f = pane.frame(&a)
+    let filter = input_index(f.nodes[..f.count],fr.frame_key(&m,fr.Part.Changed,1))
+    if filter >= 0 {
+        f.nodes[filter].disabled = true
+        f.pane.filter.items[0].model.reason = "Unavailable in this build"
+    }
+    let c = win.begin_paint(&s)
+    if c == null { return false }
+    body.paint(&b,c,&s.theme,&s.input)
+    return win.end_paint(&s) && pane.paint(&a)
+}
+
+fn publish(position: body.Position) -> bool {
+    if gone || w.phase == ctl.Phase.Closed { return true }
+    // A redirected ConfigureWindow may still be queued at the WM.
+    if box.w == 1 && box.h == 1 && !s.ready { return true }
+    model()
+    let prior = s.input
+    let app = to_appearance(&s.requested)
+    if !pane.prepare(&a,box.w,box.h,win.percent_for(box.w,box.h,app.scale)) { return false }
+    let f = win.arrange(&s,&d,id,box.w,box.h,false,&m)
+    if f == null { return false }
+    let e = &w.host.editor
+    if !resolve_theme(&s.requested,&s.styles,&e.styles.effective) { win.discard(&s); return false }
+    let observed = e.value
+    let styles = e.styles.current
+    if status.unresolved {
+        if str_equal(m.active,cat.STYLES) { e.styles.current = w.host.draft.styles }
+        else { e.value = w.host.draft.proposed }
+    }
+    let mode = body.arrange(&b,&ids,&w,&m,f,&s.pixels.canvas,&s.theme,position)
+    e.value = observed
+    e.styles.current = styles
+    if mode != body.Mode.Document { win.discard(&s); return false }
+    commands(f)
+    if !win.publish(&s,b.nodes[..b.count]) { return false }
+    let arena = f.nodes[..f.count]
+    if prompt.window != 0 {
+        s.input = prior
+        m.resume = null
+        let result = leave.reflow(&prompt,owner())
+        if result == leave.Outcome.Failed { recovery = true; message = prompt.message }
+    } else {
+        if arrival {
+            if !results.restore_focus(f,&s.input,&w.view) { focus_input(&s.input,arena,b.arrival) }
+            arrival = !valid_key(s.input.focus) && status.busy
+        } else if recovery {
+            leave.recovery_focus(owner(),problem)
+            recovery = false
+        } else if !a.inactive && !valid_key(s.input.focus) { focus_input(&s.input,arena,b.arrival) }
+        pane.published(&a)
+    }
+    return paint()
+}
+fn refresh() -> bool {
+    return publish(body.Position { focus:s.input.focus,anchor:body.anchor(&b),reveal:true })
+}
+
+// Capture history by value. Remounts only restore keys that still exist.
+fn save_view() {
+    w.view.filter = a.saved.filter
+    w.view.expanded = a.saved.expanded
+    w.view.tree = a.saved.tree
+    w.view.focus = a.saved.focus
+    if valid_key(s.input.focus) && s.input.focus.page >= 100 { w.view.focus = s.input.focus }
+    w.view.body = body.anchor(&b)
+}
+fn settle(result: leave.Outcome) -> bool {
+    if result == leave.Outcome.Open || result == leave.Outcome.Waiting { return true }
+    if result == leave.Outcome.Cancelled || result == leave.Outcome.Failed {
+        message = prompt.message
+        recovery = result == leave.Outcome.Failed
+        return refresh()
+    }
+    let ticket = w.history.pending.ticket
+    if w.phase == ctl.Phase.Prompt {
+        if !pane.dismiss(&a) { ctl.cancel(&w,ticket); return false }
+        // A persistent command is the popup anchor. The stack separately
+        // remembers the editor focus to restore on Cancel.
+        var key = fr.frame_key(&m,fr.Part.Reset,1)
+        if input_target(&s.input,owner().nodes,key) < 0 { key = s.input.focus }
+        return settle(leave.show(&prompt,owner(),ticket,pane.next_token(&a),key))
+    }
+    if w.phase != ctl.Phase.Ready { return refresh() }
+    let move = w.history.pending.move
+    var empty: []InputNode
+    let entered = ctl.arrive(&w,ticket,empty)
+    if w.phase == ctl.Phase.Closed { return true }
+    if entered.outcome != nav.Outcome.Arrived {
+        message = "Could not open settings"
+        return refresh()
+    }
+    cancel_input(&s.input)
+    message = null
+    if !results.restore_query(&w.view,&m,&s.search) { return false }
+    arrival = true
+    var position = body.Position { reveal:true }
+    if move == nav.Move.Back || move == nav.Move.Forward {
+        position.focus = w.view.focus
+        position.anchor = w.view.body
+    }
+    return publish(position)
+}
+fn visit(g: ctl.Gesture,move: nav.Move,target: nav.Visit) -> bool {
+    if move == nav.Move.Close && ctl.status(&w).busy {
+        closing = true
+        if w.phase == ctl.Phase.Reading { ctl.cancel(&w,w.history.pending.ticket) }
+        return true
+    }
+    if !ctl.current(&w,g) { return true }
+    save_view()
+    problem = b.arrival
+    let ticket = ctl.propose(&w,g,move,target)
+    if ticket.serial == 0 {
+        message = "Destination unavailable"
+        return refresh()
+    }
+    return settle(leave.Outcome.None)
+}
+fn move(g: ctl.Gesture,how: nav.Move) -> bool { return visit(g,how,nav.Visit {}) }
+
+fn edit(action: act.Action) -> bool {
+    if action.kind == act.Kind.Visit { return visit(action.gesture,nav.Move.Push,nav.link(action.link)) }
+    if action.kind != act.Kind.Edit || !ctl.current(&w,action.gesture) { return true }
+    // No display test may start before the emergency host is installed.
+    if ed.monitor_page(&w.host.editor) { return true }
+    save_view()
+    message = null
+    if !act.send(&w,action,now()) {
+        message = "Could not make that change"
+        if ctl.status(&w).conflict { recovery = true; problem = b.arrival }
+    }
+    return refresh()
+}
+fn invoke(g: ctl.Gesture,k: ControlKey,step: i64) -> bool {
+    if !ctl.current(&w,g) { return true }
+    if k.page >= 100 {
+        let action = act.translate(&b,k,step)
+        if action.kind == act.Kind.None { return paint() }
+        return edit(action)
+    }
+    if k.page != 1 { return true }
+    if k.name == fr.Part.Back { return move(g,nav.Move.Back) }
+    if k.name == fr.Part.Forward { return move(g,nav.Move.Forward) }
+    if k.name == fr.Part.Defaults { return edit(act.command(g,r.Op.Defaults)) }
+    if k.name != fr.Part.Reset && k.name != fr.Part.Apply { return true }
+    var decision = r.Decision.Discard
+    if k.name == fr.Part.Apply { decision = r.Decision.Apply }
+    message = null
+    if !ctl.finish(&w,g,decision) {
+        problem = b.arrival
+        recovery = true
+        message = "Could not confirm changes"
+    }
+    return refresh()
+}
+
+fn cycle(reverse: bool) -> bool {
+    let f = pane.frame(&a)
+    let k = s.input.focus
+    var group = 0
+    if k.page >= 100 { group = 1 }
+    else if k.name >= fr.Part.Back && k.name <= fr.Part.Apply { group = 2 }
+    var delta = 1
+    if reverse { delta = 2 }
+    for i in 0..3 {
+        group = (group+delta)%3
+        for node in f.nodes[..f.count] {
+            let key = node.key
+            var zone = 0
+            if key.page >= 100 { zone = 1 }
+            else if key.name >= fr.Part.Back && key.name <= fr.Part.Apply { zone = 2 }
+            if zone == group && !node.skip_tab && focus_input(&s.input,f.nodes[..f.count],key) {
+                pane.sync(&a)
+                if group == 1 { return refresh() }
+                return paint()
+            }
+        }
+    }
+    return true
+}
+fn scroll_body(offset: i64) -> bool {
+    s.input.hover = ControlKey {}
+    return publish(body.Position { offset:offset })
+}
+
+// One input stream. A sibling popup takes exclusive dispatch before the
+// pane. Resolve each physical key only once, including trailing releases.
+fn input(e: *const ev.Event) -> bool {
+    let x = e.x as i64
+    let y = e.y as i64
+    var repeat = false
+    if e.kind == 2 || e.kind == 3 {
+        repeat = e.kind == 2 && held[e.detail]
+        held[e.detail] = e.kind == 2
+    }
+    if e.kind == 10 { for &flag in held { *flag = false }; dragging = false }
+    if prompt.window != 0 {
+        kb.observe(&keys,e)
+        var event: InputEvent
+        if (e.kind == 2 || e.kind == 3) && !e.synthetic && e.window == prompt.window {
+            var key: kb.Key
+            if (e.kind == 2 && !kb.press(&keys,e,&key)) || (e.kind == 3 && !kb.resolve(&keys,e,&key)) { return true }
+            event = InputEvent { kind:InputKind.KeyUp,sym:key.sym,repeat:repeat,backwards:(e.state & 1) != 0 }
+            if e.kind == 2 { event.kind = InputKind.KeyDown }
+        }
+        if e.kind == 4 { event.kind = InputKind.Down }
+        if e.kind == 5 { event.kind = InputKind.Up }
+        return settle(leave.event(&prompt,owner(),e,event,e.state as u32 & 77))
+    }
+    let mine = !e.synthetic && e.window == id && !a.inactive
+    let free = mine && stack.count == 0 && !stack.draining && w.phase == ctl.Phase.Idle
+    let hit = body.hit(&b,x,y)
+    let before = s.input.focus
+    let capture = s.input.capture
+    let g = ctl.gesture(&w)
+    if free && e.kind == 4 && !valid_key(capture) && b.scroll.enabled && e.detail == 1 && contains(b.scroll.track.device,x,y) {
+        thumb = b.scroll
+        origin = Box { x:x,y:y }
+        dragging = contains(thumb.thumb,x,y)
+        if dragging { return true }
+        var delta = thumb.page
+        if y < thumb.thumb.y { delta = -delta }
+        return scroll_body(scroll.scroll_by(thumb,delta).preferred)
+    }
+    if dragging && mine && (e.kind == 5 || e.kind == 6) {
+        if e.kind == 5 { dragging = false }
+        return scroll_body(scroll_drag(thumb,origin.x,origin.y,y,false))
+    }
+    if free && e.kind == 8 && !valid_key(capture) {
+        s.input.hover = ControlKey {}
+        return paint()
+    }
+    let out = pane.dispatch(&a,e,hit,w.phase != ctl.Phase.Idle || closing,repeat,now()/1000)
+    if out.failed { return refresh() }
+    if out.layout { return refresh() }
+    if !valid_key(capture) && valid_key(s.input.capture) {
+        pressed = g
+        part = body.step_at(&b,hit,x,y)
+    }
+    var gesture = g
+    if valid_key(capture) { gesture = pressed }
+    if out.visit.intent.module != null { return visit(gesture,nav.Move.Push,out.visit) }
+    if out.action.kind == IntentKind.Cancel {
+        if dragging { dragging = false; return scroll_body(thumb.offset) }
+        if s.search.edit.line.text.len != 0 {
+            let empty = nav.View {}
+            if !results.restore_query(&empty,&m,&s.search) { return false }
+            return refresh()
+        }
+        return move(g,nav.Move.Close)
+    }
+    if current_input(&s.input,owner().nodes,out.action) {
+        var step = 0
+        if e.kind == 5 && out.action.target.page >= 100 {
+            step = body.step_at(&b,hit,x,y)
+            if part != step { return paint() }
+        }
+        return invoke(gesture,out.action.target,step)
+    }
+    if free && !out.handled && !valid_key(capture) {
+        if e.kind == 4 {
+            if e.detail == 8 { return move(g,nav.Move.Back) }
+            if e.detail == 9 { return move(g,nav.Move.Forward) }
+            if (e.detail == 4 || e.detail == 5) && contains(pane.frame(&a).bar.content.device,x,y) {
+                var delta = 54
+                if e.detail == 4 { delta = -delta }
+                return scroll_body(scroll.scroll_by(b.scroll,delta).preferred)
+            }
+        }
+        if e.kind == 2 && !repeat {
+            if out.mods == 4 && out.sym == 'w' { return move(g,nav.Move.Close) }
+            if out.sym == 0xffc3 && out.mods <= 1 { return cycle(out.mods == 1) }
+            if out.mods == 0 && before.page >= 100 {
+                if out.sym == 0xff51 || out.sym == 0xff54 { return invoke(g,before,-1) }
+                if out.sym == 0xff53 || out.sym == 0xff52 { return invoke(g,before,1) }
+                if out.sym == 0xff55 { return scroll_body(scroll.scroll_by(b.scroll,-b.scroll.page).preferred) }
+                if out.sym == 0xff56 { return scroll_body(scroll.scroll_by(b.scroll,b.scroll.page).preferred) }
+            }
+        }
+    }
+    if e.kind == 2 && s.input.focus.page >= 100 && !same_key(before,s.input.focus) { return refresh() }
+    return !out.paint || paint()
+}
+
+extern "libglib-2.0.so.0" fn g_timeout_add(ms: u32, cb: fn(*void) -> i32, data: *void) -> u32
+fn wake(data: *void) -> i32 { return 1 }
+
+// GLib owns the worker callback and application monitor. Attach the
+// current interests only for the blocking iteration; XCB can also have
+// events buffered in userspace after a synchronous request.
+fn wait(mapped: bool) -> bool {
+    var interest: svc.Interest
+    if !watch.interest(&endpoint,&interest) { return false }
+    var ms = watch.timeout_ms(interest.deadline_us,now() as u64) as i64
+    if mapped {
+        let due = clip.deadline(&exchange)
+        if due > 0 && (ms < 0 || due-now()/1000 < ms) { ms = max_i64(0,due-now()/1000) }
+        if ed.monitor_page(&w.host.editor) {
+            let delay = max_i64(0,(tick-now()+999)/1000)
+            if ms < 0 || delay < ms { ms = delay }
+        }
+    }
+    if ms == 0 { return true }
+    var timer: u32
+    if ms > 0 { timer = g_timeout_add(ms as u32,wake,null) }
+    defer { if timer != 0 { apps.g_source_remove(timer) } }
+    let bus_source = apps.g_unix_fd_add(interest.fd,interest.events as i32,apps.wake,null)
+    defer apps.g_source_remove(bus_source)
+    var x_source: u32
+    if mapped { x_source = apps.g_unix_fd_add(x.xcb_get_file_descriptor(d.conn),1,apps.wake,null) }
+    defer { if x_source != 0 { apps.g_source_remove(x_source) } }
+    apps.g_main_context_iteration(null,1)
+    return true
+}
+
+fn end() -> bool {
+    status = ctl.status(&w)
+    let ok = ctl.end_turn(&w)
+    ctl.dispatch(&w)
+    return ok
+}
+fn changed() -> bool {
+    let serial = w.host.serial
+    ctl.change(&w,w.host.editor.bus,services,now())
+    if gone { return true }
+    if w.host.serial == serial { return true }
+    cancel_input(&s.input)
+    if prompt.window != 0 || prompt.draining {
+        let outcome = leave.sync(&prompt,owner())
+        if outcome != leave.Outcome.Open && outcome != leave.Outcome.Waiting { return settle(outcome) }
+    }
+    return refresh()
+}
+fn watch_owner() -> bool {
+    loop {
+        let rc = watch.dispatch(&endpoint)
+        if endpoint.owner.generation != services.generation {
+            if !ctl.begin_turn(&w,&endpoint) { return false }
+            capabilities()
+            let ok = changed()
+            if !end() || !ok { return false }
+        }
+        if rc <= 0 { return rc == 0 }
+    }
+}
+fn complete() -> bool {
+    if !ctl.complete(&w,ctl.gesture(&w)) { return false }
+    let outcome = leave.sync(&prompt,owner())
+    if gone { return true }
+    if closing && !ctl.status(&w).busy {
+        closing = false
+        return move(ctl.gesture(&w),nav.Move.Close)
+    }
+    if w.phase == ctl.Phase.Idle && outcome == leave.Outcome.None && ctl.status(&w).conflict {
+        problem = b.arrival
+        recovery = true
+        message = "Check the result before trying again"
+    }
+    return settle(outcome)
+}
+fn event(e: *const ev.Event) -> bool {
+    if e.window == id && e.kind == 17 {
+        gone = true
+        leave.lost(&prompt,owner())
+        return true
+    }
+    if e.window == d.screen.root && e.kind == 28 {
+        if e.atom == appearance_atom || e.atom == theme_atom {
+            var base: Snapshot
+            var style: ThemeSnapshot
+            if !read_appearance(&d,appearance_atom,&base) || !read_theme(&d,theme_atom,&style) { return true }
+            let scale = s.requested.words[Word.Scale] != base.words[Word.Scale]
+            s.requested = base
+            s.styles = style
+            if scale { win.request_fit(&s,&d,id,base,style,false); placement() }
+            let unit = w.host.descriptor.scope.unit
+            if (unit == cat.EditUnit.AppearancePatch && e.atom == appearance_atom) ||
+               (unit == cat.EditUnit.ThemeDocument && e.atom == theme_atom) {
+                return changed()
+            }
+            return refresh()
+        }
+        if e.atom == plan_atom && ed.workspace_page(&w.host.editor) { return changed() }
+        if e.atom == work_atom { placement(); return refresh() }
+    }
+    if e.window == id {
+        if e.kind == 28 && e.atom == extents { placement(); return refresh() }
+        if e.kind == 22 || e.kind == 21 {
+            let prior = box
+            if !locate() { return false }
+            let resized = prior.w != box.w || prior.h != box.h
+            if !resized && prior.x == box.x && prior.y == box.y { return true }
+            dragging = false
+            placement()
+            if !resized && prompt.window == 0 && stack.count == 0 { return true }
+            return refresh()
+        }
+        if e.kind == 12 {
+            if !s.ready { return true }
+            return win.repair(&s,Box { x:e.x as i64,y:e.y as i64,w:e.width as i64,h:e.height as i64 })
+        }
+        if prompt.window == 0 && !prompt.draining {
+            if e.kind == 33 && e.detail == 32 && e.atom == protocols && e.raw.words[3] == delete {
+                return move(ctl.gesture(&w),nav.Move.Close)
+            }
+            if e.kind == 9 && e.state != 1 && e.state != 2 && w.phase == ctl.Phase.Idle && !closing {
+                if !changed() { return false }
+            }
+        }
+    }
+    if !s.ready { return true }
+    return input(e)
+}
+
+fn pump() -> bool {
+    var e: ev.Event
+    while !gone && w.phase != ctl.Phase.Closed {
+        apps.g_main_context_iteration(null,0)
+        if !watch_owner() { return false }
+        if apps.finished || w.watch.flight.rejected {
+            if !ctl.begin_turn(&w,&endpoint) { return false }
+            let ok = complete()
+            if !end() || !ok { return false }
+            continue
+        }
+        if apps.changed || (ed.monitor_page(&w.host.editor) && now() >= tick) {
+            let observe = (apps.changed && ed.apps_page(&w.host.editor)) || ed.monitor_page(&w.host.editor)
+            apps.changed = false
+            tick = now()+200000
+            if observe && !closing {
+                if !ctl.begin_turn(&w,&endpoint) { return false }
+                let ok = changed()
+                if !end() || !ok { return false }
+            }
+        }
+        let rc = ev.next(&d,false,&e)
+        if rc < 0 { return false }
+        if rc == 0 {
+            let result = pane.complete(&a,now()/1000)
+            if result.failed { return false }
+            if result.paint { if !paint() { return false }; continue }
+            if !wait(true) { return false }
+            continue
+        }
+        if !ctl.begin_turn(&w,&endpoint) { return false }
+        let ok = event(&e)
+        if !end() || !ok { return false }
+    }
+    return true
+}
+fn retire() {
+    gone = true
+    if prompt.window != 0 && ctl.begin_turn(&w,&endpoint) {
+        leave.lost(&prompt,owner())
+        end()
+    }
+    while w.watch.flight.running || w.watch.flight.rejected {
+        if !apps.finished && !w.watch.flight.rejected { apps.g_main_context_iteration(null,1); continue }
+        watch_owner()
+        if !ctl.begin_turn(&w,&endpoint) { watch.close(&endpoint); continue }
+        let consumed = complete()
+        end()
+        if !consumed { break }
+    }
+    pane.retire(&a)
+    reconcile_popups(&stack,&s.input,owner().nodes,0,0,0)
+    release_grabs(&d,&lease)
+    win.close_client(&s)
+}
+
+fn run(route: *const u8) -> i64 {
+    if !x.connect(null,&d) { io_eprintln("Cannot open display"); return 1 }
+    defer x.disconnect(&d)
+    if !kb.open(&d,null,&keys) { io_eprintln("Keyboard unavailable"); return 1 }
+    defer kb.close(&keys)
+    sx.detectable(&keys)
+    if !clip.open_exchange(&exchange,&d) { io_eprintln("Clipboard unavailable"); return 1 }
+    defer clip.close_exchange(&exchange)
+    if !watch.open(&endpoint) { io_println("Settings requires a session bus"); return 1 }
+    defer watch.close(&endpoint)
+    while endpoint.owner.generation == 0 {
+        let rc = watch.dispatch(&endpoint)
+        if rc < 0 || endpoint.watch.state == svc.State.Absent { io_println("Cannot reach lopix-session"); return 1 }
+        if rc == 0 && endpoint.owner.generation == 0 && !wait(false) { return 1 }
+    }
+    appearance_atom = prop.atom(&d,APPEARANCE_KEY[..])
+    theme_atom = prop.atom(&d,THEME_KEY[..])
+    plan_atom = prop.atom(&d,PLAN_KEY[..])
+    work_atom = prop.atom(&d,"_NET_WORKAREA"[..])
+    extents = prop.atom(&d,"_NET_FRAME_EXTENTS"[..])
+    if x.select_events(&d,d.screen.root,ev.PROPERTY) != 0 { return 1 }
+    id = x.window(&d,d.screen.root,0,0,1,1,d.screen.black,
+        ev.EXPOSURE|ev.STRUCTURE|ev.KEYBOARD|ev.POINTER|ev.PROPERTY|0x200000,false)
+    if id == 0 { return 1 }
+    defer x.destroy(&d,id)
+    protocols = prop.atom(&d,"WM_PROTOCOLS"[..])
+    delete = prop.atom(&d,"WM_DELETE_WINDOW"[..])
+    let names = [delete]
+    if !prop.put8(&d,id,39,31,"Lopix Settings"[..]) ||
+       !prop.put8(&d,id,prop.atom(&d,"_NET_WM_NAME"[..]),prop.atom(&d,"UTF8_STRING"[..]),"Lopix Settings"[..]) ||
+       !prop.put8(&d,id,67,31,"lopix-settings\0LopixSettings\0"[..]) ||
+       !prop.put32(&d,id,protocols,4,names[..]) { return 1 }
+    m = fr.FrameModel { surface:1,generation:1,index:ed.index_fields[..] }
+    stack = PopupStack { owner:1,generation:1 }
+    a.client = &s
+    a.model = &m
+    a.window = id
+    a.generation = 1
+    a.owner = editor.Owner { stack:&stack,grabs:&lease }
+    a.editor.stream = fi.Stream { keys:&keys,exchange:&exchange }
+    a.labels = EditLabels { names:["Undo","Redo","Cut","Copy","Paste","Select all","Clear"],
+        shortcuts:["Ctrl+Z","Ctrl+Y","Ctrl+X","Ctrl+C","Ctrl+V","Ctrl+A","Esc"],
+        no_history:"No history",no_selection:"No selection",no_text:"No text",no_clipboard:"Clipboard empty" }
+    defer retire()
+    let monitor = apps.g_app_info_monitor_get()
+    defer mime.g_object_unref(monitor)
+    let handler = apps.g_signal_connect_data(monitor,"changed",apps.notify,null,null,0)
+    defer apps.g_signal_handler_disconnect(monitor,handler)
+    if !ctl.begin_turn(&w,&endpoint) { io_eprintln("Session changed during startup"); return 1 }
+    capabilities()
+    var base: Snapshot
+    var style: ThemeSnapshot
+    let sender = w.host.editor.bus
+    let loaded = bus.request(sender,"Get",null,&base) && theme_request(sender,"GetTheme",null,&style) &&
+        ctl.mount(&w,1,route,sender,services)
+    if !end() || !loaded { io_eprintln("Cannot load settings"); return 1 }
+    if !win.request_fit(&s,&d,id,base,style,true) || !locate() { io_eprintln("Cannot place Settings"); return 1 }
+    placement()
+    arrival = true
+    if !ctl.begin_turn(&w,&endpoint) { io_eprintln("Session changed during startup"); return 1 }
+    let ready = refresh()
+    if !end() || !ready || !x.map_window(&d,id) { io_eprintln("Cannot present Settings"); return 1 }
+    if !pump() { io_eprintln("Settings event processing failed"); return 1 }
+    return 0
+}

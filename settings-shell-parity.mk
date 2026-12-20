@@ -17,5 +17,5 @@ $(PARITY_NATIVE): build/parity-observe build/lopix-shell build/lopix-wm build/sh
 	mkdir -p build/$@
 	$(PRIVATE) timeout 45 dbus-run-session -- /build/shell-test $(lastword $(subst -, ,$@))
 
-build/parity-observe: tests/settings_shell_parity/observe.fsc tests/settings_frame_access/reader.fsc tests/integration/xlib.fsc $(SHARED_INPUTS) | build
+build/parity-observe: tests/settings_shell_parity/observe.fsc tests/settings_shell_parity/pixels.fsc tests/settings_frame_access/reader.fsc tests/integration/xlib.fsc $(SHARED_INPUTS) | build
 	$(COMPILE) -I tests $< -o $@

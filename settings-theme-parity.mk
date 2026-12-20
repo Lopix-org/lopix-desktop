@@ -1,7 +1,8 @@
 include settings-candidate.mk
 
 THEME_EDITOR ?= build/lopix-settings-candidate
-PARITY_CASES := parity-style parity-expiry parity-live
+FIT_CASES := parity-graphite-100 parity-silver-100 parity-graphite-150 parity-silver-150 parity-graphite-75 parity-silver-400
+PARITY_CASES := parity-style parity-expiry parity-live $(FIT_CASES)
 .PHONY: settings-theme-parity $(PARITY_CASES)
 settings-theme-parity: $(PARITY_CASES)
 
@@ -24,3 +25,7 @@ build/parity-live-test: tests/theme_session/run.fsc tests/theme_session/profile.
 build/parity-style-test build/parity-live-test: $(PARITY_INPUTS) | build
 	$(COMPILE) $(PROFILE) --check $(firstword $(filter %/run.fsc,$^))
 	$(COMPILE) $(PROFILE) $(firstword $(filter %/run.fsc,$^)) -o $@
+
+$(FIT_CASES): build/parity-style-test
+	mkdir -p build/$@
+	$(PRIVATE) timeout 60 dbus-run-session -- /build/parity-style-test $(subst -, ,$(patsubst parity-%,%,$@))

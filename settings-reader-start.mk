@@ -9,7 +9,7 @@ build/reader-start: tests/settings_reader_start/run.fsc $(wildcard tests/setting
 
 START_ROWS := start-desktop start-gtk pair-desktop pair-gtk
 .PHONY: $(START_ROWS) reader-start-build
-reader-start-build: build/lopix-wm build/lopix-session build/lopix-shell build/lopix-settings-candidate build/reader-button build/reader-start
+reader-start-build: build/lopix-settings build/lopix-wm build/lopix-session build/lopix-shell build/lopix-settings-candidate build/reader-button build/reader-start
 
 $(START_ROWS): PRIVATE_EXTRA = --bind "$(CURDIR)/build/$@" /gallery \
 	--ro-bind "$(CURDIR)/build/lopix-settings-candidate" /build/lopix-settings \

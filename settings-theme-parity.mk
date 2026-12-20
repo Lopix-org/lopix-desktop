@@ -29,3 +29,8 @@ build/parity-style-test build/parity-live-test: $(PARITY_INPUTS) | build
 $(FIT_CASES): build/parity-style-test
 	mkdir -p build/$@
 	$(PRIVATE) timeout 60 dbus-run-session -- /build/parity-style-test $(subst -, ,$(patsubst parity-%,%,$@))
+
+parity-silver-100: build/parity-translated
+build/parity-translated: tests/settings_theme_parity/translated.fsc $(wildcard src/settings/modules/*.fsc) $(PARITY_INPUTS) | build
+	$(COMPILE) -I tests --check $<
+	$(COMPILE) -I tests $< -o $@

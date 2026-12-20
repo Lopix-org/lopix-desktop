@@ -1,5 +1,8 @@
 include settings-candidate.mk
 
+# Both recursive observer runs use the same build directory under -B.
+.NOTPARALLEL:
+
 build/settings-startup: tests/settings_startup/run.fsc settings-startup.mk $(SHARED_INPUTS) | build
 	$(COMPILE) --check $<
 	$(COMPILE) $< -o $@

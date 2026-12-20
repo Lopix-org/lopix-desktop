@@ -2,7 +2,9 @@ include Makefile
 
 .PHONY: settings-appearance
 APPEARANCE_SCENES ?= graphite-48-100-opaque graphite-48-125-cm graphite-36-100-cm graphite-36-125-opaque \
-               silver-48-100-cm silver-48-125-opaque silver-36-100-opaque silver-36-125-cm
+               silver-48-100-cm silver-48-125-opaque silver-36-100-opaque silver-36-125-cm \
+               graphite-48-100-cm graphite-48-125-opaque graphite-36-100-opaque graphite-36-125-cm \
+               silver-48-100-opaque silver-48-125-cm silver-36-100-cm silver-36-125-opaque
 APPEARANCE_TARGETS := $(addprefix appearance-,$(APPEARANCE_SCENES))
 .PHONY: $(APPEARANCE_TARGETS)
 settings-appearance: $(APPEARANCE_TARGETS)

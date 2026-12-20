@@ -19,3 +19,22 @@ build/candidate-%: tests/settings_candidate/%.fsc $(wildcard tests/settings_cand
 build/lopix-settings-candidate: src/settings/candidate.fsc $(wildcard src/settings/*.fsc) $(SHARED_INPUTS) settings-candidate.mk | build
 	$(COMPILE) --check $<
 	$(COMPILE) $< -o $@
+
+CANDIDATE_DISPLAY := candidate-display-graphite-48-100-opaque candidate-display-silver-48-125-cm \
+                     candidate-display-graphite-36-125-cm candidate-display-silver-36-100-opaque
+.PHONY: settings-candidate-display $(CANDIDATE_DISPLAY)
+settings-candidate-display: $(CANDIDATE_DISPLAY)
+$(CANDIDATE_DISPLAY): PRIVATE_EXTRA = --ro-bind "$(abspath $(COMPOSITE))" /composite --bind "$(CURDIR)/build/$@" /gallery
+$(CANDIDATE_DISPLAY): build/lopix-settings-candidate build/candidate-observer build/lopix-session build/lopix-wm build/lopix-shell
+	mkdir -p build/$@
+	$(PRIVATE) timeout 90 dbus-run-session -- /build/candidate-observer $(subst -, ,$(patsubst candidate-display-%,%,$@)) display
+
+.PHONY: candidate-display-dual
+candidate-display-dual: PRIVATE_EXTRA = --dir /var/lib/xkb --tmpfs /etc/X11 --tmpfs /usr/share/X11/xorg.conf.d \
+	--dir /etc/X11/xorg.conf.d --ro-bind "$(CURDIR)/tests/display_drivers/dummy.conf" /etc/X11/xorg.conf \
+	--tmpfs /usr/lib/xorg/modules/xlibre-25/drivers \
+	--ro-bind "$(DUMMY_DRIVERS)/dummy_drv.so" /usr/lib/xorg/modules/xlibre-25/drivers/dummy_drv.so \
+	--bind "$(CURDIR)/build/$@" /gallery
+candidate-display-dual: build/lopix-settings-candidate build/candidate-observer build/lopix-session build/lopix-wm build/lopix-shell
+	mkdir -p build/$@
+	$(PRIVATE) timeout 60 dbus-run-session -- /build/candidate-observer graphite 48 100 opaque dual

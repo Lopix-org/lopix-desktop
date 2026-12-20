@@ -1,0 +1,329 @@
+// The host owns dispatch, controller observations, popup tokens and arrival.
+// Pass a fresh Owner on each turn. Never keep a frame slice across reflow.
+import std.math
+import std.mem
+import settings.controller as ctl
+import settings.navigation as nav
+import settings.registry as reg
+import shared.catalog as catalog
+import lopix.theme.index
+import lopix.draw.canvas
+import lopix.draw.backing
+import lopix.ui.state
+import lopix.ui.layout
+import lopix.ui.popup
+import lopix.ui.dialog
+import lopix.ui.commands
+import lopix.x11.core as x
+import lopix.x11.events as ev
+import lopix.x11.windows as native
+import lopix.x11.properties as prop
+import lopix.access.bridge as at
+
+struct Owner {
+    controller: *ctl.Controller, display: *const x.Display, window: u32,
+    stack: *PopupStack, input: *InputState, nodes: []const InputNode,
+    canvas: *const Canvas, theme: *const Theme, percent: i64, compact: bool, rtl: bool,
+    bounds: Box, measure: PopupMeasure, caption: i64, bridge: *at.Bridge, fallback: ControlKey,
+}
+enum Outcome { None, Open, Waiting, Ready, Cancelled, Failed, Revert }
+struct Decision {
+    window: u32, protocols: u32, delete: u32, owner: u32, generation: i64,
+    ticket: nav.Ticket, state: DialogState, view: DialogView, pixels: Backing,
+    arena: [INPUT_LIMIT]InputNode, count: i64, outcome: Outcome, message: *const u8,
+    position: Box, published: bool, owns_scope: bool,
+}
+fn key(o: Owner,token: i64,name: i64) -> ControlKey {
+    return ControlKey { surface:o.stack.owner,page:7,object:token,generation:o.stack.generation,name:name }
+}
+
+fn measure(o: Owner,token: i64,waiting: bool,v: *DialogView) -> bool {
+    let s = ctl.status(o.controller)
+    let unit = s.descriptor.scope.unit
+    let special = unit == catalog.EditUnit.WorkspaceCommand || unit == catalog.EditUnit.OutputPreview
+    var spec = DialogSpec { key:key(o,token,1),token:token,title:s.descriptor.label,
+        body:"Save changes before leaving? Cancel keeps your edits." }
+    if unit == catalog.EditUnit.ThemeDocument {
+        spec.body = "Save changes to all Component styles tabs?"
+    }
+    if special { spec.body = "Discard pending changes? Cancel to return to the editor." }
+    var reason: *const u8
+    if !ctl.can_apply(o.controller) { reason = "Apply is unavailable. Return to the editor to check your changes." }
+    if s.conflict {
+        spec.body = "Discard to reload, or Cancel to review your changes."
+        spec.failure = "The saved state could not be confirmed."
+        reason = "Apply is unavailable until the conflict is resolved."
+    }
+    if waiting { spec.body = "Waiting for the save to finish."; reason = null }
+    var choices: [3]DialogButton
+    choices[0] = DialogButton { key:key(o,token,2),name:"Apply",reason:reason,action:DialogAction.Choose }
+    choices[1] = DialogButton { key:key(o,token,3),name:"Discard",action:DialogAction.Choose }
+    if !waiting && o.controller.host.uncertain && !reg.online(&o.controller.host) {
+        choices[1].reason = "Reconnect to Session before discarding an unconfirmed change."
+    }
+    choices[2] = DialogButton { key:key(o,token,4),name:"Cancel",action:DialogAction.Cancel }
+    var first = 0
+    if special { first = 1 }
+    let work = o.measure.work
+    if o.percent <= 0 || work.w <= 0 || work.h <= o.caption || o.caption < 0 { return false }
+    let limit = Viewport { percent:o.percent,rtl:o.rtl,
+        clip:Box { w:min_i64(420,work.w*100/o.percent),h:(work.h-o.caption)*100/o.percent } }
+    return preferred_dialog(o.canvas,o.theme,limit,o.compact,spec,choices[first..],v)
+}
+
+fn area(o: Owner) -> PopupMeasure {
+    var m = o.measure
+    m.work.y += o.caption
+    m.work.h -= o.caption
+    return m
+}
+fn collect(d: *Decision,o: Owner,v: *const DialogView) -> bool {
+    if o.nodes.len+v.strip.count > INPUT_LIMIT { return false }
+    for i,node in o.nodes { d.arena[i] = node }
+    for i in 0..v.strip.count { d.arena[o.nodes.len+i] = v.strip.nodes[i] }
+    d.count = o.nodes.len+v.strip.count
+    return true
+}
+
+// Bridge coordinates are relative to the owner frame, including when the
+// transient protrudes beyond it. The host updates its screen origin.
+fn relative(b: Box,d: *const Decision,o: Owner) -> Box {
+    var r = b
+    r.x += d.position.x-o.bounds.x
+    r.y += d.position.y-o.bounds.y
+    return r
+}
+fn publish(d: *Decision,o: Owner) -> bool {
+    let b = o.bridge
+    if b == null { return true }
+    let info = describe_dialog(&d.view)
+    var value = info.description
+    let waiting = d.outcome == Outcome.Waiting
+    if waiting { value = "Waiting for the save to finish." }
+    if !at.publish_key(b,at.Publication { key:info.key,name:info.name,role:at.NativeRole.Dialog,
+        value:value,error:info.error,modal:true,device:relative(info.bounds,d,o),
+        state:InputSemantics { enabled:true,visible:true } }) { return false }
+    d.published = true
+    for i in 0..info.count {
+        var a = describe_command(&d.view.strip,o.input,d.view.strip.nodes[i].key)
+        if waiting { a.state.enabled = false; a.reason = value }
+        if !at.publish_key(b,at.Publication { key:a.key,parent:info.key,role:at.NativeRole.Command,
+            name:a.name,reason:a.reason,state:a.state,device:relative(a.bounds,d,o) }) { return false }
+    }
+    return true
+}
+fn paint(d: *Decision,o: Owner) -> bool {
+    let b = &d.pixels
+    if !backing_damage(b,Box {},d.view.bounds) { return false }
+    let c = backing_begin(b)
+    if c == null { return false }
+    if d.outcome == Outcome.Waiting {
+        // Keep the original request enabled for finish_dialog validation only.
+        var busy = d.view
+        for i in 0..busy.strip.count { busy.strip.nodes[i].disabled = true }
+        paint_dialog(c,o.theme,&busy,o.input)
+    } else { paint_dialog(c,o.theme,&d.view,o.input) }
+    if backing_submit(b) != Submission.Copied { return false }
+    // An optional reader failure must never trap the user in the dialog.
+    publish(d,o)
+    return true
+}
+fn close(d: *Decision,o: Owner,result: Outcome,why: *const u8) -> Outcome {
+    if d.published && o.bridge != null { at.remove_key(o.bridge,d.view.spec.key) }
+    d.published = false
+    if d.view.spec.token > 0 && d.owns_scope {
+        close_popup(o.stack,o.input,d.arena[..d.count],d.view.spec.token)
+        if o.stack.generation == d.generation && !valid_key(o.input.focus) && valid_key(o.fallback) {
+            focus_input(o.input,o.nodes,o.fallback)
+        }
+    }
+    d.owns_scope = false
+    if result != Outcome.Ready && nav.matches(&o.controller.history,d.ticket) {
+        ctl.cancel(o.controller,d.ticket)
+    }
+    backing_close(&d.pixels)
+    if d.window != 0 { x.destroy(o.display,d.window) }
+    d.window = 0
+    d.outcome = result
+    d.message = why
+    return result
+}
+fn failed(d: *Decision,o: Owner) -> Outcome {
+    return close(d,o,Outcome.Failed,"Could not show the decision. Your changes remain in the editor.")
+}
+fn hints(d: *Decision,o: Owner) -> bool {
+    let display = o.display
+    let id = d.window
+    let owner = [o.window]
+    let modal = [prop.atom(display,"_NET_WM_STATE_MODAL"[..])]
+    let kind = [prop.atom(display,"_NET_WM_WINDOW_TYPE_DIALOG"[..])]
+    d.protocols = prop.atom(display,"WM_PROTOCOLS"[..])
+    d.delete = prop.atom(display,"WM_DELETE_WINDOW"[..])
+    let protocols = [d.delete]
+    let title = "Unsaved changes"
+    return d.delete != 0 && modal[0] != 0 && kind[0] != 0 &&
+        prop.put32(display,id,68,33,owner[..]) && prop.put32(display,id,d.protocols,4,protocols[..]) &&
+        prop.put32(display,id,prop.atom(display,"_NET_WM_STATE"[..]),4,modal[..]) &&
+        prop.put32(display,id,prop.atom(display,"_NET_WM_WINDOW_TYPE"[..]),4,kind[..]) &&
+        prop.put8(display,id,39,31,title[0..str_len(title)])
+}
+fn size(d: *Decision,o: Owner,b: Box) -> bool {
+    var hints: [18]u32
+    hints[0] = 52
+    hints[5] = b.w as u32; hints[6] = b.h as u32
+    hints[7] = hints[5]; hints[8] = hints[6]
+    return prop.put32(o.display,d.window,40,41,hints[..]) &&
+        backing_configure(&d.pixels,o.display,d.window,b.w,b.h,o.percent) == 0
+}
+
+fn show(d: *Decision,o: Owner,t: nav.Ticket,token: i64,anchor: ControlKey) -> Outcome {
+    if d.window != 0 { return d.outcome }
+    let w = o.controller
+    if w.phase != ctl.Phase.Prompt || !nav.matches(&w.history,t) { return Outcome.None }
+    d.ticket = t
+    d.owner = o.window
+    d.generation = o.stack.generation
+    d.state = DialogState {}
+    d.message = null
+    if w.host.editor.monitors.seconds > 0 {
+        return close(d,o,Outcome.Revert,"Return to Displays to keep or revert the preview.")
+    }
+    if o.stack.count != 0 || !measure(o,token,false,&d.view) || !collect(d,o,&d.view) ||
+        !open_owned_dialog(&d.view,o.stack,o.input,d.arena[..d.count],d.generation,anchor,area(o),o.bounds).opened {
+        return failed(d,o)
+    }
+    d.owns_scope = true
+    let b = o.stack.entries[0].placement.bounds
+    d.position = b
+    d.window = x.window(o.display,o.display.screen.root,b.x as i16,b.y as i16,b.w as u16,b.h as u16,
+        o.theme.face,ev.EXPOSURE|ev.KEYBOARD|ev.POINTER|ev.STRUCTURE|0x200000,false)
+    d.outcome = Outcome.Open
+    if d.window == 0 || !hints(d,o) || !size(d,o,b) || !x.map_window(o.display,d.window) || !paint(d,o) {
+        return failed(d,o)
+    }
+    return d.outcome
+}
+
+fn lost(d: *Decision,o: Owner) -> Outcome {
+    if d.window == 0 { return Outcome.None }
+    reconcile_popups(o.stack,o.input,d.arena[..d.count],0,0,0)
+    return close(d,o,Outcome.Cancelled,null)
+}
+fn sync(d: *Decision,o: Owner) -> Outcome {
+    if d.window == 0 { return Outcome.None }
+    if d.owner != o.window || d.generation != o.stack.generation {
+        // The successor may already have mounted its own popup family.
+        d.owns_scope = false
+        return close(d,o,Outcome.Cancelled,null)
+    }
+    if !collect(d,o,&d.view) { return failed(d,o) }
+    let nodes = d.arena[..d.count]
+    reconcile_popups(o.stack,o.input,nodes,d.generation,o.measure.monitor,o.measure.topology)
+    if !dialog_top(&d.view,o.stack,o.input) { return close(d,o,Outcome.Cancelled,null) }
+    refresh_dialog(&d.view,&d.state,o.stack,o.input,nodes)
+    let w = o.controller
+    if !nav.matches(&w.history,d.ticket) {
+        return close(d,o,Outcome.Failed,"Settings changed. Review the draft before leaving.")
+    }
+    if d.outcome == Outcome.Waiting {
+        if w.phase == ctl.Phase.Saving { return Outcome.Waiting }
+        if w.phase == ctl.Phase.Ready && current_dialog(&d.view,&d.state,o.stack,o.input,nodes,d.state.pending) {
+            finish_dialog(&d.view,&d.state,o.stack,o.input,nodes,d.state.pending,true)
+            return close(d,o,Outcome.Ready,null)
+        }
+        return close(d,o,Outcome.Failed,"Could not confirm the save. Review the draft.")
+    }
+    if w.phase != ctl.Phase.Prompt { return close(d,o,Outcome.Cancelled,null) }
+    return Outcome.Open
+}
+
+fn reflow(d: *Decision,o: Owner) -> Outcome {
+    let result = sync(d,o)
+    if result != Outcome.Open && result != Outcome.Waiting { return result }
+    var view: DialogView
+    var stack = *o.stack
+    stack.entries[0].request.measure = area(o)
+    if !measure(o,d.view.spec.token,result == Outcome.Waiting,&view) || !reflow_dialog(&view,&stack,o.input,d.generation,o.bounds) {
+        return failed(d,o)
+    }
+    let b = stack.entries[0].placement.bounds
+    cancel_input(o.input)
+    if !size(d,o,b) || native.configure(o.display,d.window,native.POSITION|native.SIZE,
+        native.Changes { x:b.x as i16,y:b.y as i16,width:b.w as u16,height:b.h as u16 }) != 0 {
+        return failed(d,o)
+    }
+    *o.stack = stack
+    d.position = b
+    d.view = view
+    if !collect(d,o,&d.view) { return failed(d,o) }
+    refresh_dialog(&d.view,&d.state,o.stack,o.input,d.arena[..d.count])
+    if !paint(d,o) { return failed(d,o) }
+    return result
+}
+
+fn respond(d: *Decision,o: Owner,r: DialogResult) -> Outcome {
+    if r.action == DialogAction.Cancel {
+        ctl.decide(o.controller,d.ticket,reg.Decision.Cancel)
+        return close(d,o,Outcome.Cancelled,null)
+    }
+    let q = r.request
+    if current_dialog(&d.view,&d.state,o.stack,o.input,d.arena[..d.count],q) {
+        var choice = reg.Decision.Discard
+        if q.target.name == 2 { choice = reg.Decision.Apply }
+        if !ctl.decide(o.controller,d.ticket,choice) {
+            finish_dialog(&d.view,&d.state,o.stack,o.input,d.arena[..d.count],q,false)
+            return close(d,o,Outcome.Failed,"Could not confirm the change. Review your draft or discard it.")
+        }
+        d.outcome = Outcome.Waiting
+        if o.controller.phase == ctl.Phase.Ready { return sync(d,o) }
+        return reflow(d,o)
+    }
+    if !paint(d,o) { return failed(d,o) }
+    return d.outcome
+}
+
+fn access(d: *Decision,o: Owner,k: ControlKey,request: at.Request) -> bool {
+    if sync(d,o) != Outcome.Open || input_target(o.input,d.arena[..d.count],k) < 0 { return false }
+    if request == at.Request.Focus { return focus_input(o.input,d.arena[..d.count],k) && paint(d,o) }
+    if request != at.Request.Activate { return false }
+    let r = dispatch_dialog(&d.view,&d.state,o.stack,o.input,d.arena[..d.count],
+        InputEvent { kind:InputKind.Invoke,target:k },0,0,0,0)
+    respond(d,o,r)
+    return r.action == DialogAction.Cancel || r.request.serial != 0
+}
+
+// The host resolves XKB and supplies the transition, modifiers and repeat flag.
+// Consume owner input while mapped. Never pass retired-window input to the owner.
+fn event(d: *Decision,o: Owner,e: *const ev.Event,input: InputEvent,mods: u32) -> Outcome {
+    let result = sync(d,o)
+    if result != Outcome.Open && result != Outcome.Waiting { return result }
+    if e.window == o.window && (e.kind == 17 || e.kind == 18) { return lost(d,o) }
+    if e.window != d.window { return result }
+    if e.kind == 17 || e.kind == 18 {
+        if e.kind == 17 { d.window = 0 }
+        return close(d,o,Outcome.Cancelled,null)
+    }
+    if e.kind == 12 {
+        backing_expose(&d.pixels,Box { x:e.x as i64,y:e.y as i64,w:e.width as i64,h:e.height as i64 })
+        if backing_submit(&d.pixels) == Submission.Failed { return failed(d,o) }
+    }
+    if e.kind == 22 && e.synthetic {
+        d.position.x = e.x as i64; d.position.y = e.y as i64
+        o.stack.entries[0].placement.bounds = d.position
+        publish(d,o)
+    }
+    if result == Outcome.Waiting { return result }
+    if e.kind == 33 && e.detail == 32 && e.atom == d.protocols && e.raw.words[3] == d.delete {
+        return respond(d,o,cancel_dialog(&d.view,o.stack,o.input,d.arena[..d.count]))
+    }
+    if e.synthetic || (e.kind != 10 && (e.kind < 2 || e.kind > 6)) { return result }
+    var action = input
+    if e.kind == 10 {
+        cancel_input(o.input)
+        o.input.hover = ControlKey {}
+        return respond(d,o,DialogResult {})
+    }
+    if e.kind >= 4 { action.target = command_hit(&d.view.strip,e.x as i64,e.y as i64) }
+    return respond(d,o,dispatch_dialog(&d.view,&d.state,o.stack,o.input,d.arena[..d.count],
+        action,mods,e.root_x as i64,e.root_y as i64,e.detail))
+}

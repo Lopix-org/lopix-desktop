@@ -12,11 +12,11 @@ $(CANDIDATE_TARGETS): build/lopix-settings-candidate build/candidate-observer bu
 	mkdir -p build/$@
 	$(PRIVATE) timeout 150 dbus-run-session -- /build/candidate-observer $(subst -, ,$(patsubst candidate-%,%,$@))
 
-build/candidate-%: tests/settings_candidate/%.fsc $(wildcard tests/settings_candidate/*.fsc tests/arch_routes/* tests/integration/*.fsc tests/response/*.fsc src/settings/*.fsc src/session/*.fsc) $(SHARED_INPUTS) settings-candidate.mk | build
+build/candidate-%: tests/settings_candidate/%.fsc $(wildcard tests/settings_candidate/*.fsc tests/arch_routes/* tests/integration/*.fsc tests/response/*.fsc src/settings/*.fsc src/settings/modules/*.fsc src/session/*.fsc) $(SHARED_INPUTS) settings-candidate.mk | build
 	$(COMPILE) -I tests --check $<
 	$(COMPILE) -I tests $< -o $@
 
-build/lopix-settings-candidate: src/settings/candidate.fsc $(wildcard src/settings/*.fsc) $(SHARED_INPUTS) settings-candidate.mk | build
+build/lopix-settings-candidate: src/settings/candidate.fsc $(wildcard src/settings/*.fsc src/settings/modules/*.fsc) $(SHARED_INPUTS) settings-candidate.mk | build
 	$(COMPILE) --check $<
 	$(COMPILE) $< -o $@
 

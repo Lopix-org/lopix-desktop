@@ -1,0 +1,151 @@
+import lopix.service.client as svc
+import lopix.service.bus as sd
+import shared.bus as bus
+import shared.appearance as base
+import std.mem
+import std.env
+
+// Stable event-thread storage. Only Identity and Ticket cross queue boundaries.
+struct Identity { generation: u64, server: [33]u8, watcher: [256]u8, unique: [256]u8 }
+struct Ticket { owner: Identity, serial: u64 }
+struct Endpoint {
+    watch: svc.Client, observed: u64, epoch: u64, owner: Identity,
+    editor: *void, serial: u64, pending: u64, reading: bool,
+}
+extern "libsystemd.so.0" fn sd_bus_get_unique_name(c: *void, name: **const u8) -> i32
+extern "libsystemd.so.0" fn sd_bus_get_bus_id(c: *void, id: *void) -> i32
+extern "libdbus-1.so.3" fn dbus_connection_get_server_id(c: *void) -> *u8
+
+fn open(e: *Endpoint) -> bool {
+    return env_has("DBUS_SESSION_BUS_ADDRESS") && svc.open(&e.watch,bus.SERVICE,false) == svc.Error.None
+}
+fn retire(e: *Endpoint) {
+    e.owner = Identity {}
+    e.pending = 0
+    e.reading = false
+    if e.editor != null { bus.close_bus(e.editor); e.editor = null }
+}
+fn close(e: *Endpoint) {
+    retire(e)
+    svc.close(&e.watch)
+    e.observed = 0
+}
+
+// Read the completed handshake only after discovery. Unique names are
+// scoped to a bus instance, including on a worker opening a new connection.
+fn identify(e: *Endpoint) -> bool {
+    var watcher: *const u8
+    var id: [2]u64
+    if sd_bus_get_unique_name(e.watch.bus,&watcher) < 0 || watcher == null || str_len(watcher) > 255 ||
+       sd_bus_get_bus_id(e.watch.bus,&id) < 0 { return false }
+    var next = Identity { generation:e.epoch,unique:e.watch.owner }
+    mem_copy_bytes(&next.watcher,watcher,str_len(watcher)+1)
+    let hex = "0123456789abcdef"
+    let bytes = &id as *const u8
+    for i in 0..16 {
+        next.server[2*i] = hex[bytes[i] >> 4]
+        next.server[2*i+1] = hex[bytes[i] & 15]
+    }
+    e.owner = next
+    return true
+}
+fn dispatch(e: *Endpoint) -> i32 {
+    let rc = svc.dispatch(&e.watch)
+    if rc < 0 { retire(e); return -1 }
+    if e.observed != e.watch.generation {
+        retire(e)
+        e.observed = e.watch.generation
+        e.epoch += 1
+        if svc.available(&e.watch) && !identify(e) {
+            svc.fail(&e.watch,svc.Error.Transport)
+            return -1
+        }
+    }
+    return rc
+}
+fn interest(e: *Endpoint, out: *svc.Interest) -> bool {
+    if svc.interest(&e.watch,out) { return true }
+    retire(e)
+    return false
+}
+fn timeout_ms(deadline: u64, now: u64) -> i32 {
+    if deadline == 0xffffffffffffffffu64 { return -1 }
+    if deadline <= now { return 0 }
+    if deadline-now > 2147483647000u64 { return 2147483647 }
+    return ((deadline-now+999)/1000) as i32
+}
+
+fn current(e: *const Endpoint, token: *const Identity) -> bool {
+    return token.generation != 0 && token.generation == e.owner.generation &&
+        svc.available(&e.watch) && e.watch.generation == e.observed &&
+        mem_cmp_bytes(&token.unique,&e.watch.owner,256) == 0 &&
+        mem_cmp_bytes(&token.watcher,&e.owner.watcher,256) == 0 &&
+        mem_cmp_bytes(&token.server,&e.owner.server,33) == 0
+}
+
+fn begin(e: *Endpoint, token: *const Identity) -> Ticket {
+    if e.pending != 0 || !current(e,token) { return Ticket {} }
+    e.serial += 1
+    e.pending = e.serial
+    return Ticket { owner:*token,serial:e.serial }
+}
+fn active(e: *const Endpoint, t: *const Ticket) -> bool {
+    return t.serial != 0 && e.pending == t.serial && current(e,&t.owner)
+}
+fn finish(e: *Endpoint, t: *const Ticket) -> bool {
+    if !active(e,t) { return false }
+    if e.reading { svc.cancel(&e.watch); e.reading = false }
+    e.pending = 0
+    return true
+}
+
+// A single nonblocking baseline read. The host explicitly requests every
+// refresh and retains its previous good value on error or replacement.
+fn fetch(e: *Endpoint, t: *const Ticket) -> bool {
+    if !active(e,t) || e.reading { return false }
+    let method = svc.Method { path:bus.OBJECT,interface:bus.SERVICE,member:"Get",signature:"uuuuuuuuu" }
+    e.reading = svc.request(&e.watch,method,1500) == svc.Error.None
+    return e.reading
+}
+fn take(e: *Endpoint, t: *const Ticket, out: *base.Snapshot) -> bool {
+    if !active(e,t) || !e.reading || e.watch.state != svc.State.Complete { return false }
+    finish(e,t)
+    if e.watch.error != svc.Error.None { return false }
+    var next: base.Snapshot
+    for i in 0..9 {
+        if sd.sd_bus_message_read_basic(e.watch.reply,'u',&next.words[i]) <= 0 { return false }
+    }
+    if !base.valid(&next) { return false }
+    *out = next
+    return true
+}
+
+// Copy the complete job into the worker queue. No borrowed endpoint data.
+struct Job { ticket: Ticket }
+fn prepare(e: *const Endpoint, t: *const Ticket) -> Job {
+    if !active(e,t) || e.reading { return Job {} }
+    return Job { ticket:*t }
+}
+fn open_job(job: *const Job) -> *void {
+    let t = &job.ticket
+    if t.serial == 0 || t.owner.generation == 0 || t.owner.unique[255] != 0 || t.owner.server[32] != 0 { return null }
+    let c = bus.open_target(&t.owner.unique)
+    if c == null { return null }
+    let server = dbus_connection_get_server_id(c)
+    if server != null {
+        defer bus.dbus_free(server)
+        if str_equal(server,&t.owner.server) { return c }
+    }
+    bus.close_bus(c)
+    return null
+}
+
+// Borrow only for this synchronous dispatch, never across an event turn.
+fn connection(e: *Endpoint, t: *const Ticket) -> *void {
+    if !active(e,t) || e.reading { return null }
+    if e.editor == null {
+        let job = prepare(e,t)
+        e.editor = open_job(&job)
+    }
+    return e.editor
+}

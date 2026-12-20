@@ -1,0 +1,257 @@
+import lopix.config.file as config
+import shared.session_owner as o
+import shared.bus as b
+import shared.appearance as a
+import shared.patch as patch
+import shared.theme as theme
+import shared.theme_bus as themes
+import shared.workspace_bus as ws
+import shared.workspace_plan as plan
+import shared.shortcut_bus as shortcuts
+import shared.shortcuts as keys
+import shared.handlers as handlers
+import shared.handler_bus as app
+import shared.display_bus as display
+import lopix.x11.outputs as rr
+import lopix.service.client as svc
+import integration.process as proc
+import std.mem
+import std.os
+import std.fs
+import std.env
+import std.io
+import std.testing
+
+struct Poll { fd: i32, events: i16, returned: i16 }
+extern "libc.so.6" fn poll(fd: *Poll, n: u64, ms: i32) -> i32
+extern "libdbus-1.so.3" fn dbus_bus_get_unique_name(c: *void) -> *const u8
+extern "libdbus-1.so.3" fn dbus_bus_release_name(c: *void, name: *const u8, err: *void) -> i32
+extern "libdbus-1.so.3" fn dbus_connection_get_unix_fd(c: *void, fd: *i32) -> i32
+
+fn wait(e: *o.Endpoint, state: svc.State) -> bool {
+    let end = os_clock_ns()/1000+3000000
+    while os_clock_ns()/1000 < end {
+        let rc = o.dispatch(e)
+        if rc < 0 { return false }
+        if rc > 0 { continue }
+        var w: svc.Interest
+        if !o.interest(e,&w) { return false }
+        if e.watch.state == state { return true }
+        var p = Poll { fd:w.fd,events:w.events }
+        var until = end as u64
+        if w.deadline_us < until { until = w.deadline_us }
+        if poll(&p,1,o.timeout_ms(until,(os_clock_ns()/1000) as u64)) < 0 { return false }
+    }
+    return false
+}
+fn next_call(c: *void) -> *void {
+    loop {
+        if b.dbus_connection_read_write(c,0) == 0 { return null }
+        let m = b.dbus_connection_pop_message(c)
+        if m == null || b.dbus_message_get_type(m) == 1 { return m }
+        b.dbus_message_unref(m)
+    }
+}
+fn held(c: *void) -> *void {
+    for i in 0..10 {
+        let m = next_call(c)
+        if m != null { return m }
+        b.dbus_connection_read_write(c,100)
+    }
+    return null
+}
+fn answer(c: *void, m: *void) -> bool {
+    let reply = b.dbus_message_new_method_return(m)
+    if reply == null { return false }
+    defer b.dbus_message_unref(reply)
+    let value = a.defaults()
+    if !b.encode(reply,&value) || b.dbus_connection_send(c,reply,null) == 0 { return false }
+    b.dbus_connection_flush(c)
+    return true
+}
+fn read_mock(e: *o.Endpoint,c: *void) -> bool {
+    let t = o.begin(e,&e.owner)
+    if !o.fetch(e,&t) { return false }
+    let m = held(c)
+    if m == null { return false }
+    defer b.dbus_message_unref(m)
+    var value: a.Snapshot
+    return b.dbus_message_is_method_call(m,b.SERVICE,"Get") != 0 &&
+        str_equal(b.dbus_message_get_destination(m),dbus_bus_get_unique_name(c)) &&
+        answer(c,m) && wait(e,svc.State.Complete) && o.take(e,&t,&value) &&
+        value.words[1] == 1 && value.words[4] == 0 && !o.take(e,&t,&value)
+}
+
+fn transitions(e: *o.Endpoint) -> bool {
+    let first = b.open_bus()
+    if first == null { return false }
+    defer b.close_bus(first)
+    let second = b.open_bus()
+    if second == null { return false }
+    defer b.close_bus(second)
+    if b.dbus_bus_request_name(first,b.SERVICE,5,null) != 1 || !wait(e,svc.State.Ready) || !read_mock(e,first) { return false }
+    let old = e.owner
+    var other: o.Endpoint
+    if !o.open(&other) || !wait(&other,svc.State.Ready) { return false }
+    defer o.close(&other)
+    var wrong = old
+    wrong.watcher = other.owner.watcher
+    test_expect(!o.current(e,&wrong) && o.current(e,&old),"watcher identity")
+    let t = o.begin(e,&old)
+    let job = o.prepare(e,&t)
+    let editor = o.connection(e,&t)
+    if editor == null { return false }
+    var fd: i32
+    if dbus_connection_get_unix_fd(editor,&fd) == 0 { return false }
+    let prepared = b.session_call(editor,"Apply")
+    if prepared == null { return false }
+    defer b.dbus_message_unref(prepared)
+    let value = a.defaults()
+    if !b.encode(prepared,&value) || !o.finish(e,&t) || o.finish(e,&t) { return false }
+    let pending = o.begin(e,&old)
+    if !o.fetch(e,&pending) { return false }
+    let late = held(first)
+    if late == null { return false }
+    defer b.dbus_message_unref(late)
+    if b.dbus_bus_request_name(second,b.SERVICE,6,null) != 1 || !wait(e,svc.State.Ready) { return false }
+    var p = Poll { fd:fd,events:1 }
+    test_expect(poll(&p,1,0) == 1 && (p.returned & 32) != 0 && e.editor == null,"retired editor fd")
+    test_expect(e.owner.generation == old.generation+1 && str_equal(&e.owner.unique,dbus_bus_get_unique_name(second)) &&
+        o.begin(e,&old).serial == 0 && !o.finish(e,&pending) && o.connection(e,&t) == null &&
+        o.prepare(e,&pending).ticket.serial == 0,"direct replacement invalidates old commands")
+    if !answer(first,late) || !read_mock(e,second) { return false }
+    let fresh = o.begin(e,&e.owner)
+    let c = o.connection(e,&fresh)
+    if c == null { return false }
+    test_expect(b.session_reply(c,prepared) == null && !o.finish(e,&job.ticket) && o.finish(e,&fresh),"prepared call and callback rejected")
+    let worker = o.open_job(&job)
+    if worker == null { return false }
+    defer b.close_bus(worker)
+    test_expect(str_equal(b.destination(worker),dbus_bus_get_unique_name(first)) &&
+        str_equal(b.destination(c),dbus_bus_get_unique_name(second)),"independent immutable job")
+    var saved = app.Saved { target:handlers.folder() }
+    test_expect(app.reset(worker,&saved) == app.Status.Uncertain &&
+        wire(first,worker,&old,"ResetHandler","sbs") && next_call(first) == null,"delayed worker timeout reaches old unique once")
+    var bad = job
+    bad.ticket.owner.server[0] = 0
+    test_expect(o.open_job(&bad) == null,"reject different bus instance")
+    if dbus_bus_release_name(second,b.SERVICE,null) != 1 || !wait(e,svc.State.Absent) { return false }
+    test_expect(e.owner.generation == 0 && next_call(second) == null,"loss and no replay")
+    if b.dbus_bus_request_name(second,b.SERVICE,4,null) != 1 || !wait(e,svc.State.Ready) || !read_mock(e,second) { return false }
+    test_expect(!o.current(e,&fresh.owner),"same unique name and revision still stale")
+    let previous = e.owner
+    o.close(e)
+    if !o.open(e) || !wait(e,svc.State.Ready) || o.current(e,&previous) || !read_mock(e,second) { return false }
+    return true
+}
+
+// Independent passive wire observations. Check both sender and destination.
+fn wire(observer: *void,c: *void,id: *const o.Identity,method: *const u8,sig: *const u8) -> bool {
+    let m = held(observer)
+    if m == null { return false }
+    defer b.dbus_message_unref(m)
+    return b.dbus_message_is_method_call(m,b.SERVICE,method) != 0 &&
+        b.dbus_message_has_path(m,b.OBJECT) != 0 && b.dbus_message_has_signature(m,sig) != 0 &&
+        str_equal(b.dbus_message_get_sender(m),dbus_bus_get_unique_name(c)) &&
+        str_equal(b.dbus_message_get_destination(m),&id.unique)
+}
+
+fn domains(c: *void,observer: *void,id: *const o.Identity) {
+    var styles = theme.ThemeSnapshot { revision:1 }
+    test_expect(themes.theme_request(c,"PreviewTheme",&styles,&styles) &&
+        wire(observer,c,id,"PreviewTheme","uuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuu"),"theme preview")
+    test_expect(themes.theme_request(c,"CancelTheme",&styles,&styles) &&
+        wire(observer,c,id,"CancelTheme","uuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuu"),"theme reset")
+    var spaces: plan.Plan
+    ws.workspace_request(c,ws.WorkspaceEdit { op:ws.WorkspaceOp.Rename,revision:10,id:1,name:"Test" },&spaces)
+    test_expect(wire(observer,c,id,"RenameWorkspace","uus"),"workspace")
+    var bindings = keys.initial_shortcuts()
+    shortcuts.shortcut_request(c,&bindings,&bindings)
+    test_expect(wire(observer,c,id,"SetShortcuts","s"),"shortcuts")
+    var state = rr.State { count:1 }
+    display.preview(c,&state,1,1,1,1)
+    test_expect(wire(observer,c,id,"PreviewDisplay","uuuuax"),"display preview")
+    display.revert(c)
+    test_expect(wire(observer,c,id,"RevertDisplay",""),"display resolution")
+    var saved = app.Saved { target:handlers.folder() }
+    app.choose(c,&saved,"missing.desktop")
+    test_expect(wire(observer,c,id,"ChooseHandler","sbss"),"handler")
+}
+
+fn lease(e: *o.Endpoint) -> bool {
+    let cmd = ["/build/lopix-session","--preferences-only"]
+    let pid = proc.start(cmd[..])
+    if pid == 0 || !wait(e,svc.State.Ready) { return false }
+    let id = e.owner
+    let read = o.begin(e,&id)
+    var value: a.Snapshot
+    if !o.fetch(e,&read) || !wait(e,svc.State.Complete) || !o.take(e,&read,&value) { return false }
+    let observer = b.open_bus()
+    if observer == null { return false }
+    defer b.close_bus(observer)
+    b.dbus_bus_add_match(observer,"eavesdrop='true',type='method_call',interface='org.lopix.Session1'",null)
+    b.dbus_connection_flush(observer)
+    let edits = [patch.Edit { id:"appearance_accent",kind:1,value:4 }]
+    let start = o.begin(e,&id)
+    let c = o.connection(e,&start)
+    if c == null { return false }
+    domains(c,observer,&id)
+    test_expect(patch.patch_request(c,"PreviewPatch",value.words[1],edits[..],&value) &&
+        wire(observer,c,&id,"PreviewPatch","ua(suu)") && value.words[4] == 4 && o.finish(e,&start),"preview")
+    let reset = o.begin(e,&id)
+    test_expect(o.connection(e,&reset) == c && b.request(c,"Cancel",&value,&value) &&
+        wire(observer,c,&id,"Cancel","uuuuuuuuu") && value.words[4] == 0 && o.finish(e,&reset),"same sender reset")
+    let again = o.begin(e,&id)
+    test_expect(o.connection(e,&again) == c && patch.patch_request(c,"PreviewPatch",value.words[1],edits[..],&value) &&
+        wire(observer,c,&id,"PreviewPatch","ua(suu)") && o.finish(e,&again),"second preview")
+    let apply = o.begin(e,&id)
+    test_expect(o.connection(e,&apply) == c && patch.patch_request(c,"ApplyPatch",value.words[1],edits[..0],&value) &&
+        wire(observer,c,&id,"ApplyPatch","ua(suu)") && value.words[4] == 4 && o.finish(e,&apply),"same sender apply")
+    let file = "/tmp/home/.config/lopix/desktop.conf"
+    var before: [1025]u8
+    let n = config.read_file(file,before[..])
+    if n <= 0 { return false }
+    let last = o.begin(e,&id)
+    let job = o.prepare(e,&last)
+    value.words[4] = 2
+    test_expect(b.request(c,"Preview",&value,&value) && wire(observer,c,&id,"Preview","uuuuuuuuu"),"disconnect preview")
+    o.close(e)
+    var actual: a.Snapshot
+    for i in 0..30 {
+        if b.request(observer,"Get",null,&actual) && actual.words[4] == 4 { break }
+        os_sleep_ms(10)
+    }
+    test_expect(actual.words[4] == 4,"independent rollback read")
+    if !o.open(e) || !wait(e,svc.State.Ready) || !proc.stop(pid,15) || !wait(e,svc.State.Absent) { return false }
+    let successor = proc.start(cmd[..])
+    if successor == 0 || !wait(e,svc.State.Ready) { return false }
+    let stale = o.open_job(&job)
+    if stale == null { return false }
+    defer b.close_bus(stale)
+    test_expect(!b.request(stale,"Apply",&value,&actual) && !o.finish(e,&last) && !o.current(e,&id),"lost owner no fallback")
+    let refresh = o.begin(e,&e.owner)
+    test_expect(o.fetch(e,&refresh) && wait(e,svc.State.Complete) && o.take(e,&refresh,&actual) &&
+        actual.words[4] == 4,"fresh read after restart")
+    if !proc.stop(successor,15) || !wait(e,svc.State.Absent) { return false }
+    var after: [1025]u8
+    test_expect(config.read_file(file,after[..]) == n && mem_cmp_bytes(&before,&after,n) == 0,"unchanged durable bytes")
+    return true
+}
+
+fn main() -> i64 {
+    if !fs_exists("/server") || !fs_exists("/build/settings-owner") || !env_has("DBUS_SESSION_BUS_ADDRESS") { return 2 }
+    var e: o.Endpoint
+    if !o.open(&e) { return 3 }
+    defer o.close(&e)
+    if !wait(&e,svc.State.Absent) || o.begin(&e,&e.owner).serial != 0 { return 4 }
+    test_expect(o.timeout_ms(1001,1) == 1 && o.timeout_ms(1002,1) == 2 &&
+        o.timeout_ms(1,2) == 0 && o.timeout_ms(0xffffffffffffffffu64,1) == -1,"poll deadline")
+    var idle: svc.Interest
+    test_expect(o.interest(&e,&idle) && idle.deadline_us == 0xffffffffffffffffu64,"no idle timeout")
+    if !transitions(&e) || !wait(&e,svc.State.Absent) { return 5 }
+    let server = ["/server",":91","--headless","--width","1024","--height","768","--auth-out","/tmp/auth"]
+    if proc.start(server[..]) == 0 { return 6 }
+    for i in 0..200 { if fs_exists("/tmp/auth") { break }; os_sleep_ms(10) }
+    if !lease(&e) { return 7 }
+    return test_finish()
+}

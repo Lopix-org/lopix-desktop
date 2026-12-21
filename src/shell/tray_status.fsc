@@ -25,6 +25,7 @@ import lopix.ui.state as st
 import lopix.ui.popup as popup_ui
 import lopix.x11.core
 import lopix.x11.events as ev
+import lopix.x11.grabs as xgrabs
 import lopix.x11.windows as win
 import std.os
 
@@ -44,6 +45,7 @@ struct PendingMenu {
     keyboard: bool,
     anchor: Box,
     started: i64,
+    opened: bool,
 }
 
 var live: tl.TrayLive
@@ -83,8 +85,12 @@ var popup_timer: u32
 var popup_wake_at: i64
 var popup_was_live: bool
 var open_menu_gen: u64
-var release_gen: u64
-var release_since: i64
+const MAX_RELEASES = 8
+var rel_active: [MAX_RELEASES]bool
+var rel_gen: [MAX_RELEASES]u64
+var rel_since: [MAX_RELEASES]i64
+var ov_grabs: xgrabs.ActiveGrabs
+var input_blocked: bool
 var screen_box: Box
 
 var ov_win: u32
@@ -146,6 +152,9 @@ fn set_cfg_zero() {
 }
 
 fn close_overflow_window() {
+    if display_ptr != null && (ov_grabs.pointer || ov_grabs.keyboard) {
+        xgrabs.release_grabs(display_ptr,&ov_grabs)
+    }
     if ov_win != 0 && ov_visible && display_ptr != null {
         win.unmap(display_ptr, ov_win)
     }
@@ -156,7 +165,7 @@ fn hide_popup() {
     if popup.live || popup.stack.count > 0 || popup.stack.draining {
         tp.tray_popup_dispose(&popup)
     }
-    pending.active = false
+    drop_pending()
 }
 
 fn tray_status_start(d: *const Display) {
@@ -227,6 +236,10 @@ fn make_view_ctx(out: *ta.TrayAccessView) {
         cat: tl.tray_live_catalog(&live),
         cfg: &cfg,
         metrics: &metrics,
+        overflow_separate: true,
+        overflow_mapped: ov_visible,
+        overflow_x: ov_x,
+        overflow_y: ov_y,
     }
 }
 
@@ -239,6 +252,7 @@ fn poison_access() {
 
 fn tray_status_access_sync() {
     if !ax.online || access_failed || !acc_ready { return }
+    if !input_blocked && display_ptr != null && host_panel != 0 { overflow_sync() }
     var ctx: ta.TrayAccessView
     make_view_ctx(&ctx)
     if !ta.tray_access_sync(&acc, &ctx, &popup) { poison_access() }
@@ -256,10 +270,15 @@ fn tray_status_set_host(panel_id: i64) {
     host_xid = 0
     host_dock = Box {}
     host_work = Box {}
+    hover_inside = false
     set_cfg_zero()
+    tv.tray_view_sync(&view, tl.tray_live_catalog(&live), &cfg, &metrics)
+    needs_redraw = true
 }
 
 fn tray_status_host() -> i64 { return host_panel }
+
+fn tray_status_set_modal(blocked: bool) { input_blocked = blocked }
 
 fn sni_count() -> i64 {
     let cat = tl.tray_live_catalog(&live)
@@ -369,6 +388,18 @@ fn overflow_sync() {
         if !map_window(display_ptr, ov_win) { return }
         ov_visible = true
         ov_x = b.x; ov_y = b.y; ov_w = b.w; ov_h = b.h
+        if !(ov_grabs.pointer || ov_grabs.keyboard) &&
+           !xgrabs.acquire_grabs(display_ptr,&ov_grabs,ov_win,0) {
+            // Roll back this popup rather than leaving it without its bounded
+            // input lease; never release grabs owned by another surface.
+            if cfg_valid {
+                let cat = tl.tray_live_catalog(&live)
+                tv.tray_view_key(&view, cat, &cfg, &metrics, 0xff1b, true, false)
+            }
+            close_overflow_window()
+            needs_redraw = true
+            return
+        }
     }
 }
 
@@ -478,9 +509,40 @@ fn tray_status_draw_overflow() {
     draw_overflow()
 }
 
+// Deferred menu releases: at most one slot per live application generation,
+// reclaimed from the service path only after queued work has drained.
+fn cancel_release(gen: u64) {
+    for i in 0..MAX_RELEASES {
+        if rel_active[i] && rel_gen[i] == gen {
+            rel_active[i] = false
+            rel_gen[i] = 0
+        }
+    }
+}
+
+fn enqueue_release(gen: u64) {
+    if gen == 0 { return }
+    var free: i64 = -1
+    for i in 0..MAX_RELEASES {
+        if rel_active[i] && rel_gen[i] == gen { return }
+        if !rel_active[i] && free < 0 { free = i }
+    }
+    if free < 0 { free = 0 }
+    rel_active[free] = true
+    rel_gen[free] = gen
+    rel_since[free] = now_ms()
+}
+
+fn drop_pending() {
+    if pending.active && pending.opened { enqueue_release(pending.generation) }
+    pending.active = false
+    pending.opened = false
+}
+
 // Actions and popup requests.
 fn request_menu(item: *const ti.TrayItem, anchor: Box, keyboard: bool) {
     if item == null || !item.snapshot.has_menu { return }
+    if pending.active { drop_pending() }
     next_token += 8
     if next_token > 2000000000 { next_token = 100008 }
     pending = PendingMenu {
@@ -491,6 +553,7 @@ fn request_menu(item: *const ti.TrayItem, anchor: Box, keyboard: bool) {
         keyboard: keyboard,
         anchor: anchor,
         started: now_ms(),
+        opened: false,
     }
     needs_redraw = true
 }
@@ -572,6 +635,7 @@ fn overflow_local(e: *const ev.Event) -> Box {
 
 fn overflow_event(e: *const ev.Event) -> bool {
     if ov_win == 0 || e.window != ov_win { return false }
+    if e.kind == 2 || e.kind == 3 { return false }
     if e.kind == 12 { needs_redraw = true; return true }
     if e.kind == 8 {
         if cfg_valid {
@@ -584,6 +648,10 @@ fn overflow_event(e: *const ev.Event) -> bool {
     if e.kind != 4 && e.kind != 5 && e.kind != 6 { return true }
     if !cfg_valid { return true }
     let pt = overflow_local(e)
+    if e.kind == 4 && !contains(cfg.popup,pt.x,pt.y) {
+        tray_status_dismiss()
+        return true
+    }
     var action = Pointer.Move
     if e.kind == 4 { action = Pointer.Down }
     if e.kind == 5 { action = Pointer.Up }
@@ -614,7 +682,7 @@ fn tray_status_event(e: *const ev.Event) -> bool {
     return false
 }
 
-fn tray_status_dismiss() -> bool {
+fn dismiss_overflow_only() -> bool {
     if !tv.tray_view_overflow_open(&view) {
         close_overflow_window()
         return false
@@ -627,6 +695,14 @@ fn tray_status_dismiss() -> bool {
     overflow_sync()
     needs_redraw = true
     return true
+}
+
+fn tray_status_dismiss() -> bool {
+    var had = false
+    if pending.active { drop_pending(); had = true }
+    if dismiss_overflow_only() { had = true }
+    if had { needs_redraw = true }
+    return had
 }
 
 fn tray_status_mouse(panel_id: i64, xid: u32, action: i64, button: i64,
@@ -650,6 +726,10 @@ fn tray_status_mouse(panel_id: i64, xid: u32, action: i64, button: i64,
                 tray_status_dismiss()
                 return true
             }
+        }
+        if action == Pointer.Down && pending.active {
+            drop_pending()
+            needs_redraw = true
         }
         return false
     }
@@ -733,6 +813,9 @@ fn popup_click(action: *const ta.TrayAccessAction) -> bool {
 
 fn access_key(context: *void, key: ControlKey, req: at.Request) -> bool {
     if access_failed || !ax.online || !acc_ready { return false }
+    if input_blocked { return false }
+    let tray_menu_open = popup.live || tp.tray_popup_live(&popup)
+    if !tray_menu_open && display_ptr != null && host_panel != 0 { overflow_sync() }
     var ctx: ta.TrayAccessView
     make_view_ctx(&ctx)
     if !ta.tray_access_sync(&acc, &ctx, &popup) { poison_access(); return false }
@@ -749,23 +832,36 @@ fn access_key(context: *void, key: ControlKey, req: at.Request) -> bool {
     var ok = false
     if made {
         if action.kind == ta.TrayAccessActionKind.TrayProposal {
+            // Another popup on this connection owns the input lease.
+            if tray_menu_open { return false }
             let cat = tl.tray_live_catalog(&live)
             if tv.tray_view_commit(&view, cat, &cfg, &metrics, &action.proposal) {
                 dispatch_proposal(&action.proposal, false)
                 ok = true
             }
         } else if action.kind == ta.TrayAccessActionKind.ToggleOverflow {
+            if tray_menu_open { return false }
             let cat = tl.tray_live_catalog(&live)
             let cx = action.logical.x + action.logical.w / 2
             let cy = action.logical.y + action.logical.h / 2
+            let was_open = tv.tray_view_overflow_open(&view)
             var p = tv.tray_view_pointer(&view, cat, &cfg, &metrics, Pointer.Down, 1, cx, cy)
             p = tv.tray_view_pointer(&view, cat, &cfg, &metrics, Pointer.Up, 1, cx, cy)
+            var committed = true
             if p.action != tv.TrayViewAction.None {
-                if tv.tray_view_commit(&view, cat, &cfg, &metrics, &p) { dispatch_proposal(&p, false) }
+                if tv.tray_view_commit(&view, cat, &cfg, &metrics, &p) {
+                    dispatch_proposal(&p, false)
+                } else {
+                    committed = false
+                }
             }
             overflow_sync()
-            ok = true
+            let now_open = tv.tray_view_overflow_open(&view)
+            if !committed { ok = false }
+            else if was_open { ok = !now_open }
+            else { ok = now_open && ov_visible }
         } else if action.kind == ta.TrayAccessActionKind.PopupRow {
+            if !tray_menu_open { return false }
             ok = popup_click(&action)
             if !popup.live && popup.stack.count == 0 && !popup.stack.draining {
                 // The committed menu write still needs a service turn to flush.
@@ -780,27 +876,31 @@ fn access_key(context: *void, key: ControlKey, req: at.Request) -> bool {
 fn service_pending_menu(out: *TrayService) {
     if !pending.active { return }
     if now_ms() - pending.started > 4000 {
-        pending.active = false
+        drop_pending()
         return
     }
     let it = tl.tray_live_item(&live, pending.generation)
     if it == null || !it.available || it.owner_gone ||
        it.revision != pending.revision || !it.snapshot.has_menu {
-        pending.active = false
+        drop_pending()
         return
     }
     var menu = tl.tray_live_menu(&live, pending.generation)
     if menu == null {
         // Explicit on-demand menu connection open, outside input dispatch.
         menu = tl.tray_live_menu_open(&live, pending.generation)
+        if menu != null { pending.opened = true }
+    } else {
+        pending.opened = true
     }
     if menu == null { return }
-    if !tm.menu_item_matches(menu, it) { pending.active = false; return }
+    if pending.opened { cancel_release(pending.generation) }
+    if !tm.menu_item_matches(menu, it) { drop_pending(); return }
     if !menu.available {
         // Fetch still in flight; keep the request until the menu arrives.
         return
     }
-    if menu.layout.count <= 1 { pending.active = false; return }
+    if menu.layout.count <= 1 { drop_pending(); return }
     var scale = host_scale
     if scale < 75 || scale > 400 { return }
     let wb = root_work()
@@ -808,7 +908,7 @@ fn service_pending_menu(out: *TrayService) {
     var edge = popup_edge()
     let surface: i64 = 1
     let gen = it.snapshot.generation
-    if gen == 0 || gen > 9007199254740991u64 { pending.active = false; return }
+    if gen == 0 || gen > 9007199254740991u64 { drop_pending(); return }
     let anchor_key = ControlKey { surface: surface, page: 1, object: gen as i64,
         generation: gen as i64, name: 1, part: 0 }
     var measure = popup_ui.PopupMeasure {
@@ -827,14 +927,16 @@ fn service_pending_menu(out: *TrayService) {
         compact: compact_ui,
         measure: measure,
     }
+    if tv.tray_view_overflow_open(&view) || ov_visible { dismiss_overflow_only() }
     if tp.tray_popup_open(&popup, menu, it, &pcfg, pending.keyboard) {
         open_menu_gen = pending.generation
         popup_was_live = true
         pending.active = false
+        pending.opened = false
         out.dirty = true
     } else {
         // If the family is still draining another close, retry next turn.
-        if !popup.live && popup.stack.count == 0 && !popup.stack.draining { pending.active = false }
+        if !popup.live && popup.stack.count == 0 && !popup.stack.draining { drop_pending() }
     }
 }
 
@@ -845,9 +947,14 @@ fn tray_status_service() -> TrayService {
     if tl.tray_live_active(&live) && tl.tray_live_failed(&live) {
         tl.tray_live_cleanup(&live)
         hide_popup()
+        close_overflow_window()
+        set_cfg_zero()
+        tv.tray_view_sync(&view, tl.tray_live_catalog(&live), &cfg, &metrics)
         need_refill = false
         open_menu_gen = 0
-        release_gen = 0
+        for i in 0..MAX_RELEASES { rel_active[i] = false; rel_gen[i] = 0 }
+        out.layout = true
+        out.dirty = true
         if attach_live() { out.dirty = true }
     }
     if !tl.tray_live_active(&live) {
@@ -888,27 +995,6 @@ fn tray_status_service() -> TrayService {
         last_sni = reserved
         out.layout = true
     }
-    // Release a closed menu's slot only after its accepted Event has had
-    // pump turns to leave the process.
-    if release_gen != 0 && !popup.live {
-        var done = false
-        let rm = tl.tray_live_menu(&live, release_gen)
-        if rm == null {
-            done = true
-        } else if rm.phase == tm.TrayMenuPhase.Idle && !rm.more && !rm.dirty {
-            done = true
-        } else if now_ms() - release_since > 800 {
-            done = true
-        }
-        if done {
-            tl.tray_live_menu_release(&live, release_gen)
-            release_gen = 0
-            out.dirty = true
-        }
-    }
-    if tl.tray_live_active(&live) {
-        service_pending_menu(&out)
-    }
     let nowp = now_ms()
     if popup.live {
         if !tp.tray_popup_sync(&popup) {
@@ -945,13 +1031,38 @@ fn tray_status_service() -> TrayService {
     let live_now = popup.live || tp.tray_popup_live(&popup)
     if popup_was_live && !live_now {
         if open_menu_gen != 0 {
-            release_gen = open_menu_gen
-            release_since = nowp
+            enqueue_release(open_menu_gen)
             open_menu_gen = 0
         }
         out.dirty = true
     }
     popup_was_live = live_now
+    // Reclaim abandoned/superseded menus and closed menu slots only after
+    // pump turns have given queued work, including accepted Events, a chance
+    // to drain.
+    for i in 0..MAX_RELEASES {
+        if !rel_active[i] { continue }
+        let gen = rel_gen[i]
+        if popup.live && open_menu_gen == gen { continue }
+        let rm = tl.tray_live_menu(&live, gen)
+        var done = false
+        if rm == null {
+            done = true
+        } else if rm.phase == tm.TrayMenuPhase.Idle && !rm.more && !rm.dirty {
+            done = true
+        } else if nowp - rel_since[i] > 900 {
+            done = true
+        }
+        if done {
+            tl.tray_live_menu_release(&live, gen)
+            rel_active[i] = false
+            rel_gen[i] = 0
+            out.dirty = true
+        }
+    }
+    if tl.tray_live_active(&live) {
+        service_pending_menu(&out)
+    }
     if display_ptr != null && host_panel != 0 {
         let was = ov_visible
         overflow_sync()

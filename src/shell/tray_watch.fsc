@@ -21,6 +21,7 @@ const MATCH_OWNER_CHANGE = "type='signal',sender='org.freedesktop.DBus',interfac
 const NAME_FLAG_DO_NOT_QUEUE = 4
 const CALL_TIMEOUT_MS = 1200
 const RETRY_DELAY_MS = 100
+const MAX_ACQUIRE_FAILURES = 3
 const TURN_MESSAGES = 32
 const MAX_NAME = 256
 const MAX_PATH = 257
@@ -74,6 +75,8 @@ struct TrayWatch {
     call_kind: i64,
     deadline: i64,
     retry_at: i64,
+    acquire_attempts: i64,
+    acquire_failures: i64,
     more: bool,
     owned: bool,
     unique: [MAX_NAME]u8,
@@ -381,6 +384,7 @@ fn send_request_name_call(w: *TrayWatch) -> bool {
         dbus_message_unref(m)
         return false
     }
+    w.acquire_attempts += 1
     return send_call_msg(w,m,CallKind.RequestName)
 }
 
@@ -407,6 +411,7 @@ fn become_owned(w: *TrayWatch) {
     w.call_kind = CallKind.None
     w.deadline = 0
     w.retry_at = 0
+    w.acquire_failures = 0
     w.active_epoch = 0
     // Never carry registrations across an ownership transaction.
     w.item_count = 0
@@ -432,14 +437,39 @@ fn connection_lost(w: *TrayWatch) {
     if touched { w.revision += 1 }
 }
 
-fn lose_ownership(w: *TrayWatch) {
+fn request_failure(w: *TrayWatch) {
+    w.owned = false
+    w.acquire_failures += 1
+    if w.acquire_failures >= MAX_ACQUIRE_FAILURES {
+        connection_lost(w)
+        return
+    }
+    w.phase = WatchPhase.Acquire
+    w.retry_at = watch_now() + RETRY_DELAY_MS
+}
+
+// A foreign owner exists. Wait for its confirmed release through
+// NameOwnerChanged with no timer or polling attempt.
+fn enter_contended(w: *TrayWatch) {
     w.owned = false
     w.phase = WatchPhase.Contended
+    w.retry_at = 0
+    w.acquire_failures = 0
+}
+
+fn lose_ownership(w: *TrayWatch, new: *const u8) {
+    w.owned = false
     w.serial = 0
     w.call_kind = CallKind.None
     w.deadline = 0
     w.active_epoch = 0
-    w.retry_at = watch_now() + RETRY_DELAY_MS
+    w.retry_at = 0
+    w.acquire_failures = 0
+    if new[0] == 0 {
+        w.phase = WatchPhase.Acquire
+    } else {
+        w.phase = WatchPhase.Contended
+    }
     w.pending_count = 0
     retire_all_emit(w)
 }
@@ -464,6 +494,8 @@ fn watch_attach(w: *TrayWatch, c: *void) -> bool {
     w.call_kind = CallKind.None
     w.deadline = 0
     w.retry_at = 0
+    w.acquire_attempts = 0
+    w.acquire_failures = 0
     w.more = false
     w.active_epoch = 0
     w.unique = name
@@ -517,12 +549,12 @@ fn watch_timeout(w: *const TrayWatch) -> i32 {
         if left <= 0 { return 0 }
         return left as i32
     }
-    if w.phase == WatchPhase.WatchMatch || w.phase == WatchPhase.Acquire ||
-       w.phase == WatchPhase.Contended {
+    if w.phase == WatchPhase.WatchMatch || w.phase == WatchPhase.Acquire {
         let left = w.retry_at - watch_now()
         if left <= 0 { return 0 }
         return left as i32
     }
+    if w.phase == WatchPhase.Contended { return -1 }
     if w.phase == WatchPhase.Owned {
         if w.pending_count > 0 { return 0 }
         return -1
@@ -538,11 +570,9 @@ fn issue(w: *TrayWatch) {
         if !send_add_match_call(w) { connection_lost(w) }
         return
     }
-    if w.phase == WatchPhase.Acquire || w.phase == WatchPhase.Contended {
+    if w.phase == WatchPhase.Acquire {
         if now < w.retry_at { return }
-        if !send_request_name_call(w) {
-            w.retry_at = now + RETRY_DELAY_MS
-        }
+        if !send_request_name_call(w) { request_failure(w) }
         return
     }
     if w.phase == WatchPhase.Owned && w.call_kind == CallKind.None && w.pending_count > 0 {
@@ -597,7 +627,16 @@ fn retire_matching(w: *TrayWatch, name: *const u8, old: *const u8, new: *const u
 fn handle_owner_change(w: *TrayWatch, name: *const u8, old: *const u8, new: *const u8) {
     if str_equal(name,WATCHER_SERVICE) {
         if w.owned && str_equal(old,&w.unique[0]) && !str_equal(new,&w.unique[0]) {
-            lose_ownership(w)
+            lose_ownership(w,new)
+            return
+        }
+        // A rival watcher released the name: retry once immediately instead
+        // of polling while a valid foreign owner remains present.
+        if !w.owned && w.phase == WatchPhase.Contended && new[0] == 0 && old[0] != 0 &&
+           !str_equal(old,&w.unique[0]) {
+            w.phase = WatchPhase.Acquire
+            w.retry_at = 0
+            w.acquire_failures = 0
         }
         return
     }
@@ -632,12 +671,14 @@ fn handle_request_reply(w: *TrayWatch, m: *void, ok: bool) {
                 become_owned(w)
                 return
             }
+            if code == 3 {
+                enter_contended(w)
+                return
+            }
         }
     }
-    // Existing owner, queued refusal, error or malformed reply: never take over.
-    w.owned = false
-    w.phase = WatchPhase.Contended
-    w.retry_at = watch_now() + RETRY_DELAY_MS
+    // Error, malformed reply or unexpected reply code: bounded retry, then inactive.
+    request_failure(w)
 }
 
 fn handle_get_owner_reply(w: *TrayWatch, m: *void, ok: bool) {
@@ -975,14 +1016,13 @@ fn watch_pump(w: *TrayWatch) {
             connection_lost(w)
             return
         } else if kind == CallKind.RequestName {
-            w.owned = false
-            w.phase = WatchPhase.Contended
-            w.retry_at = now + RETRY_DELAY_MS
+            request_failure(w)
         } else if kind == CallKind.GetOwner {
             w.active_epoch = 0
             remove_pending_at(w,0)
         }
     }
+    if w.connection == null { return }
     expire_pending(w)
     if dbus_connection_read_write(w.connection,0) == 0 ||
        dbus_connection_get_is_connected(w.connection) == 0 {

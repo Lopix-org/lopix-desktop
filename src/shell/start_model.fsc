@@ -1,0 +1,1191 @@
+// Production Start result source for shell.start_view.
+//
+// The model bridges the presentation-only start_view Event/Rows/Proposal API
+// with the real desktop catalog, category discovery, pin document, optional
+// recent-file model, ranked settings destinations and host-supplied task
+// identities. It never opens services, loads icons, launches applications,
+// writes pins or persists history: those are host side effects. The host
+// supplies availability flags and task snapshots, and commits any returned
+// pin plans.
+//
+// Projection owns no stable identity across changes: all borrow from the
+// catalog, the recent model or model-owned copies. Call project() again after
+// any state change. resolve_proposal() validates a held start_view.Proposal against the
+// model generation, state revision and current target before the host acts.
+import shell.start_view as view
+import shell.catalog as catalog
+import shell.start_categories as categories
+import shell.start_recent as recent
+import shell.pins as pins
+import shell.search as destinations
+import shared.search as search
+import shared.pins as contract
+import shell.art as art
+import std.mem
+
+const ROW_CAP = view.ROW_CAP
+const MAX_TASKS = 4096
+const MAX_PINS = 128
+const MAX_PLACES = 8
+const MAX_RECENT = 64
+const MAX_CANDS = 8448
+
+enum Command { Notifications, EditWidgets, EditPanel, Settings, EditPins, Browse }
+enum Kind { App, Destination, Task, Command, Recent, MissingPin }
+enum TargetAction { None, App, Destination, Task, Command, Recent, Place, TogglePin, MovePin }
+
+struct Availability {
+    settings: bool, notifications: bool, widgets: bool, edit_panel: bool,
+}
+
+struct Target {
+    action: i64,
+    command: i64,
+    app: i64,
+    link: i64,
+    task: u32,
+    place: i64,
+    row: i64,
+    pin: i64,
+    direction: i64,
+    pinned: bool,
+    id: *const u8,
+    name: *const u8,
+}
+
+struct TaskIdText { text: [32]u8 }
+struct PinIdText { text: [256]u8 }
+struct DestIdText { text: [64]u8 }
+struct TaskSlot {
+    id: u32, title: [512]u8, entry_id: [32]u8, key: *u8,
+    app: i64, glyph: i64, iconic: bool,
+}
+struct TaskInput {
+    id: u32, title: *const u8, app: i64, glyph: i64, iconic: bool,
+}
+
+struct Result {
+    kind: i64,
+    ref: i64,
+    pin: i64,
+    task_id: u32,
+    recent_generation: u64,
+    glyph: i64,
+    exact: bool,
+}
+struct Candidate {
+    kind: i64, ref: i64, pin: i64, exact: bool,
+}
+struct Capacity {
+    truncated: bool,
+    requested: i64, kept: i64, omitted: i64,
+    apps_requested: i64, apps_kept: i64, apps_omitted: i64,
+    tasks_requested: i64, tasks_kept: i64, tasks_omitted: i64,
+    commands_requested: i64, commands_kept: i64, commands_omitted: i64,
+    destinations_requested: i64, destinations_kept: i64, destinations_omitted: i64,
+    recent_requested: i64, recent_kept: i64, recent_omitted: i64,
+    missing_requested: i64, missing_kept: i64, missing_omitted: i64,
+    exact_omitted: i64,
+}
+
+struct Model {
+    initialized: bool,
+    generation: i64,
+    links_loaded: bool,
+    cat_view: categories.View,
+    avail: Availability,
+
+    members: [4096]bool,
+    app_pin_slot: [4096]i64,
+    app_id_keys: [4096]*u8,
+    app_id_key_count: i64,
+
+    pin_count: i64,
+    pin_apps: [MAX_PINS]i64,
+    pin_ids: [MAX_PINS]PinIdText,
+
+    task_count: i64,
+    tasks: [MAX_TASKS]TaskSlot,
+
+    recent_model: recent.Model,
+    recent_name_keys: [MAX_RECENT]*u8,
+    recent_path_keys: [MAX_RECENT]*u8,
+    recent_key_count: i64,
+    recent_cached_generation: u64,
+
+    k_notifications: *u8,
+    k_widgets: *u8,
+    k_edit_widgets: *u8,
+    k_edit_panel: *u8,
+    k_settings: *u8,
+    k_appearance: *u8,
+    k_preferences: *u8,
+    k_lopix_settings: *u8,
+    k_system_settings: *u8,
+    k_desktop_settings: *u8,
+    k_settings_phrase: *u8,
+    dest_ids: [48]DestIdText,
+
+    query_text: [256]u8,
+    query_cache_len: i64,
+    needle: *u8,
+
+    cands: [MAX_CANDS]Candidate,
+    cand_count: i64,
+    keep: [MAX_CANDS]bool,
+
+    entries: [ROW_CAP]view.Entry,
+    results: [ROW_CAP]Result,
+    entry_count: i64,
+    rows: view.Rows,
+    places_out: [MAX_PLACES]view.Place,
+    place_out_count: i64,
+    cap: Capacity,
+
+    projected: bool,
+    proj_filtered: bool,
+    proj_query: [256]u8,
+    proj_query_len: i64,
+    proj_show_all: bool,
+
+    activated_path: [4097]u8,
+    activated_name: [256]u8,
+}
+
+fn empty_place() -> view.Place { return view.Place { name: null, path: null } }
+
+// ---- cached key helpers ----
+
+fn eq_key(a: *const u8, b: *const u8) -> bool {
+    return a != null && b != null && str_equal(a, b)
+}
+
+fn key_prefix(phrase: *const u8, needle: *const u8, query_len: i64, min_len: i64) -> bool {
+    if phrase == null || needle == null || query_len < min_len { return false }
+    let n = str_len(needle)
+    if n <= 0 || n > str_len(phrase) { return false }
+    return mem_cmp_bytes(phrase, needle, n) == 0
+}
+
+fn free_key(k: *u8) {
+    if k != null { search.g_free(k) }
+}
+
+// ---- availability, tasks, category, pins ----
+
+fn set_availability(m: *Model, a: *const Availability) -> bool {
+    if a == null { return false }
+    var same = m.avail.settings == a.settings && m.avail.notifications == a.notifications &&
+        m.avail.widgets == a.widgets && m.avail.edit_panel == a.edit_panel
+    if same { return false }
+    m.avail = *a
+    m.generation += 1
+    m.projected = false
+    return true
+}
+
+fn command_available(m: *const Model, command: i64) -> bool {
+    match command {
+        Command.Notifications => { return m.avail.notifications }
+        Command.EditWidgets => { return m.avail.widgets }
+        Command.EditPanel => { return m.avail.edit_panel }
+        Command.Settings => { return m.avail.settings }
+        Command.EditPins => { return true }
+        Command.Browse => { return true }
+        _ => { return false }
+    }
+}
+
+fn command_name(command: i64) -> *const u8 {
+    match command {
+        Command.Notifications => { return "Notifications" }
+        Command.EditWidgets => { return "Edit widgets" }
+        Command.EditPanel => { return "Edit panel" }
+        Command.Settings => { return "Lopix Settings" }
+        Command.EditPins => { return "Edit pins" }
+        Command.Browse => { return "Browse" }
+        _ => { return "" }
+    }
+}
+
+fn command_id(command: i64) -> *const u8 {
+    match command {
+        Command.Notifications => { return "cmd:notifications" }
+        Command.EditWidgets => { return "cmd:edit-widgets" }
+        Command.EditPanel => { return "cmd:edit-panel" }
+        Command.Settings => { return "cmd:settings" }
+        Command.EditPins => { return "cmd:edit-pins" }
+        Command.Browse => { return "cmd:browse" }
+        _ => { return "cmd:unknown" }
+    }
+}
+
+fn command_glyph(command: i64) -> i64 {
+    match command {
+        Command.Notifications => { return art.Glyph.Window }
+        Command.Settings => { return art.Glyph.Settings }
+        Command.EditWidgets => { return art.Glyph.Settings }
+        Command.EditPanel => { return art.Glyph.App }
+        Command.EditPins => { return art.Glyph.App }
+        _ => { return art.Glyph.App }
+    }
+}
+
+fn task_text(slot: *TaskSlot, text: *const u8) {
+    if text == null { slot.title[0] = 0; return }
+    var n = str_len(text)
+    if n > 511 { n = 511 }
+    // Keep the last complete UTF-8 character inside the fixed title buffer.
+    while n > 0 && (text[n] & 0xc0) == 0x80 { n -= 1 }
+    if n > 511 { n = 511 }
+    mem_copy_bytes(&slot.title[0], text, n)
+    slot.title[n] = 0
+}
+
+fn format_task_id(slot: *TaskSlot) {
+    let prefix = "task:"
+    var pos: i64 = 0
+    for i in 0..5 { slot.entry_id[i] = prefix[i]; pos += 1 }
+    var value = slot.id as i64
+    if value < 0 { value = 0 }
+    var digits: [16]u8
+    var n: i64 = 0
+    if value == 0 { digits[0] = '0' as u8; n = 1 }
+    else { while value > 0 { digits[n] = ('0' as u8) + (value % 10) as u8; n += 1; value = value / 10 } }
+    var i: i64 = 0
+    while i < n && pos < 31 { slot.entry_id[pos] = digits[n - 1 - i]; pos += 1; i += 1 }
+    slot.entry_id[pos] = 0
+}
+
+fn same_task_slot(slot: *const TaskSlot, t: *const TaskInput) -> bool {
+    if slot.id != t.id || slot.app != t.app || slot.glyph != t.glyph || slot.iconic != t.iconic { return false }
+    if t.title == null { return slot.title[0] == 0 }
+    var n = str_len(t.title)
+    if n > 511 { n = 511 }
+    while n > 0 && (t.title[n] & 0xc0) == 0x80 { n -= 1 }
+    if n > 511 { n = 511 }
+    if str_len(&slot.title[0]) != n { return false }
+    return mem_cmp_bytes(&slot.title[0], t.title, n) == 0
+}
+
+// Copies a host task snapshot into model-owned strings and cached folded
+// keys. Returns true when any identity, title or icon input changed.
+fn set_tasks(m: *Model, tasks: []const TaskInput) -> bool {
+    var n = tasks.len
+    if n < 0 { n = 0 }
+    if n > MAX_TASKS { n = MAX_TASKS }
+    let old = m.task_count
+    var changed = n != old
+    var i: i64 = 0
+    while i < n {
+        let t = &tasks[i]
+        let slot = &m.tasks[i]
+        if i >= old || !same_task_slot(slot, t) {
+            changed = true
+            free_key(slot.key)
+            slot.id = t.id
+            slot.app = t.app
+            slot.glyph = t.glyph
+            slot.iconic = t.iconic
+            task_text(slot, t.title)
+            slot.key = search.key(&slot.title[0])
+            format_task_id(slot)
+        }
+        i += 1
+    }
+    while i < old {
+        free_key(m.tasks[i].key)
+        m.tasks[i] = TaskSlot {}
+        i += 1
+    }
+    m.task_count = n
+    if changed {
+        m.generation += 1
+        m.projected = false
+    }
+    return changed
+}
+
+fn set_category(m: *Model, category: i64) -> bool {
+    if !categories.valid_category(category) { return false }
+    let previous = categories.view_current_category(&m.cat_view)
+    if previous == category { return false }
+    if !categories.view_set_category(&m.cat_view, category) { return false }
+    m.generation += 1
+    m.projected = false
+    return true
+}
+
+fn category_of(m: *const Model) -> i64 { return m.cat_view.category }
+
+// ---- pins ----
+
+fn copy_pin_ids(m: *Model) {
+    let order = &pins.order
+    var n = order.size
+    if n < 0 { n = 0 }
+    if n > MAX_PINS { n = MAX_PINS }
+    m.pin_count = n
+    for i in 0..n {
+        let src = &order.ids[i].text
+        let dst = &m.pin_ids[i].text
+        let len = str_len(src)
+        var c = len
+        if c > 255 { c = 255 }
+        mem_copy_bytes(dst, src, c)
+        dst[c] = 0
+        m.pin_apps[i] = catalog.pin_apps[i]
+    }
+}
+
+fn pins_snapshot_changed(m: *const Model) -> bool {
+    let order = &pins.order
+    if order.size != m.pin_count { return true }
+    for i in 0..order.size {
+        if !str_equal(&order.ids[i].text[0], &m.pin_ids[i].text[0]) { return true }
+        if catalog.pin_apps[i] != m.pin_apps[i] { return true }
+    }
+    return false
+}
+
+// Refreshes the borrowed pin snapshot. Any pin document or mapping change
+// advances the model generation so proposals captured earlier cannot activate
+// a replacement row or pin slot.
+fn sync_pins(m: *Model) -> bool {
+    if !pins_snapshot_changed(m) { return false }
+    copy_pin_ids(m)
+    m.generation += 1
+    m.projected = false
+    return true
+}
+
+fn pins_changed(m: *Model) -> bool {
+    return sync_pins(m)
+}
+
+fn pin_count(m: *const Model) -> i64 { return m.pin_count }
+fn pin_app_at(m: *const Model, slot: i64) -> i64 {
+    if slot < 0 || slot >= m.pin_count { return -1 }
+    return m.pin_apps[slot]
+}
+fn pin_id(m: *const Model, slot: i64) -> *const u8 {
+    if slot < 0 || slot >= m.pin_count { return null }
+    return &m.pin_ids[slot].text[0]
+}
+fn missing_pin_id(m: *const Model, slot: i64) -> *const u8 {
+    if slot < 0 || slot >= m.pin_count || m.pin_apps[slot] >= 0 { return null }
+    return &m.pin_ids[slot].text[0]
+}
+
+// Produces a pure copy of the current pin document without slot. The caller
+// commits it (a host side effect) and then calls pins_changed(). An explicit
+// empty result stays empty; defaults are never regenerated here.
+fn pins_without(m: *Model, slot: i64, out: *contract.Pins) -> bool {
+    sync_pins(m)
+    if slot < 0 || slot >= m.pin_count || slot >= pins.order.size { return false }
+    *out = pins.order
+    var j = slot
+    while j + 1 < out.size {
+        out.ids[j] = out.ids[j + 1]
+        j += 1
+    }
+    if out.size > 0 {
+        out.ids[out.size - 1] = contract.DesktopId {}
+        out.size -= 1
+    }
+    return true
+}
+
+// ---- recent integration (explicit consent only) ----
+
+fn clear_recent_keys(m: *Model) {
+    for i in 0..m.recent_key_count {
+        free_key(m.recent_name_keys[i])
+        free_key(m.recent_path_keys[i])
+        m.recent_name_keys[i] = null
+        m.recent_path_keys[i] = null
+    }
+    m.recent_key_count = 0
+}
+
+fn rebuild_recent_keys(m: *Model) {
+    clear_recent_keys(m)
+    if !recent.is_loaded(&m.recent_model) { m.recent_cached_generation = recent.generation(&m.recent_model); return }
+    var n = recent.count(&m.recent_model)
+    if n < 0 { n = 0 }
+    if n > MAX_RECENT { n = MAX_RECENT }
+    for i in 0..n {
+        m.recent_name_keys[i] = search.key(recent.entry_name(&m.recent_model, i))
+        m.recent_path_keys[i] = search.key(recent.entry_path(&m.recent_model, i))
+    }
+    m.recent_key_count = n
+    m.recent_cached_generation = recent.generation(&m.recent_model)
+}
+
+// Explicit consent: the host supplies a user-approved source and optional
+// durable cutoff. No file is read until refresh_recent() is called.
+fn enable_recent(m: *Model, source: *const u8, cutoff: i64) -> bool {
+    if source == null || str_len(source) <= 0 || cutoff < 0 { return false }
+    if !recent.restore_cutoff(&m.recent_model, cutoff) { return false }
+    if !recent.enable(&m.recent_model, source) { return false }
+    clear_recent_keys(m)
+    m.recent_cached_generation = recent.generation(&m.recent_model)
+    m.generation += 1
+    m.projected = false
+    return true
+}
+
+fn refresh_recent(m: *Model) -> recent.Status {
+    if !recent.is_enabled(&m.recent_model) { return recent.Status.Disabled }
+    let status = recent.refresh(&m.recent_model)
+    rebuild_recent_keys(m)
+    m.generation += 1
+    m.projected = false
+    return status
+}
+
+fn disable_recent(m: *Model) {
+    recent.disable(&m.recent_model)
+    clear_recent_keys(m)
+    m.recent_cached_generation = recent.generation(&m.recent_model)
+    m.generation += 1
+    m.projected = false
+}
+
+// Returns the new monotone clear cutoff for the host to persist. Nothing is
+// written by this module.
+fn clear_recent(m: *Model) -> i64 {
+    let cutoff = recent.clear_history(&m.recent_model)
+    rebuild_recent_keys(m)
+    m.generation += 1
+    m.projected = false
+    return cutoff
+}
+
+fn recent_enabled(m: *const Model) -> bool { return recent.is_enabled(&m.recent_model) }
+fn recent_loaded(m: *const Model) -> bool { return recent.is_loaded(&m.recent_model) }
+fn recent_count(m: *const Model) -> i64 { return recent.count(&m.recent_model) }
+fn recent_cutoff(m: *const Model) -> i64 { return recent.clear_cutoff(&m.recent_model) }
+
+// ---- catalogs, command keys and id surfaces ----
+
+fn release_app_cache(m: *Model) {
+    for i in 0..m.app_id_key_count {
+        free_key(m.app_id_keys[i])
+        m.app_id_keys[i] = null
+    }
+    m.app_id_key_count = 0
+}
+
+fn rebuild_app_cache(m: *Model) {
+    release_app_cache(m)
+    var n = catalog.installed
+    if n < 0 { n = 0 }
+    if n > 4096 { n = 4096 }
+    for i in 0..n {
+        let id = catalog.apps[i].id
+        if id != null && id[0] != 0 { m.app_id_keys[i] = search.key(id) }
+    }
+    m.app_id_key_count = n
+}
+
+fn build_static_keys(m: *Model) {
+    m.k_notifications = search.key("Notifications")
+    m.k_widgets = search.key("Widgets")
+    m.k_edit_widgets = search.key("Edit widgets")
+    m.k_edit_panel = search.key("Edit panel")
+    m.k_settings = search.key("Settings")
+    m.k_appearance = search.key("Appearance")
+    m.k_preferences = search.key("Preferences")
+    m.k_lopix_settings = search.key("Lopix Settings")
+    m.k_system_settings = search.key("System Settings")
+    m.k_desktop_settings = search.key("Desktop Settings")
+    m.k_settings_phrase = search.key("Lopix Settings Appearance")
+}
+
+fn release_static_keys(m: *Model) {
+    free_key(m.k_notifications); m.k_notifications = null
+    free_key(m.k_widgets); m.k_widgets = null
+    free_key(m.k_edit_widgets); m.k_edit_widgets = null
+    free_key(m.k_edit_panel); m.k_edit_panel = null
+    free_key(m.k_settings); m.k_settings = null
+    free_key(m.k_appearance); m.k_appearance = null
+    free_key(m.k_preferences); m.k_preferences = null
+    free_key(m.k_lopix_settings); m.k_lopix_settings = null
+    free_key(m.k_system_settings); m.k_system_settings = null
+    free_key(m.k_desktop_settings); m.k_desktop_settings = null
+    free_key(m.k_settings_phrase); m.k_settings_phrase = null
+}
+
+fn build_dest_ids(m: *Model) {
+    for i in 0..48 {
+        let id = destinations.entries[i].id
+        let dst = &m.dest_ids[i].text
+        var pos: i64 = 0
+        for k in 0..5 { dst[pos] = "link:"[k]; pos += 1 }
+        if id != null {
+            var n = str_len(id)
+            if n > 63 - pos { n = 63 - pos }
+            mem_copy_bytes(dst + pos, id, n)
+            pos += n
+        }
+        dst[pos] = 0
+    }
+}
+
+fn refresh_places(m: *Model) {
+    m.place_out_count = 0
+    var n = catalog.locations
+    if n < 0 { n = 0 }
+    if n > MAX_PLACES { n = MAX_PLACES }
+    for i in 0..n {
+        m.places_out[i] = view.Place { name: catalog.places[i].name, path: catalog.places[i].path }
+    }
+    m.place_out_count = n
+}
+
+fn init(m: *Model) {
+    *m = Model {}
+    recent.init(&m.recent_model)
+    categories.view_init(&m.cat_view)
+    categories.load()
+    categories.view_set_category(&m.cat_view, 0)
+    destinations.load_links()
+    m.links_loaded = true
+    build_static_keys(m)
+    build_dest_ids(m)
+    rebuild_app_cache(m)
+    refresh_places(m)
+    copy_pin_ids(m)
+    m.recent_cached_generation = recent.generation(&m.recent_model)
+    m.generation = 1
+    m.initialized = true
+}
+
+fn unload(m: *Model) {
+    if m.initialized {
+        var i: i64 = 0
+        while i < m.task_count {
+            free_key(m.tasks[i].key)
+            i += 1
+        }
+        clear_recent_keys(m)
+        release_static_keys(m)
+        free_key(m.needle)
+        m.needle = null
+        release_app_cache(m)
+        if m.links_loaded {
+            destinations.release_links()
+            m.links_loaded = false
+        }
+        categories.view_unload(&m.cat_view)
+    }
+    *m = Model {}
+}
+
+// Call after catalog.reload_catalog(). Reloads category discovery and cached
+// ID keys, updates places and pin mappings, and advances the generation.
+fn catalog_changed(m: *Model) {
+    release_app_cache(m)
+    categories.load()
+    categories.view_refresh(&m.cat_view)
+    rebuild_app_cache(m)
+    refresh_places(m)
+    copy_pin_ids(m)
+    m.generation += 1
+    m.projected = false
+}
+
+// Explicit invalidation for any host-observed change not carried by a setter
+// (for example notification service loss or a replaced external document).
+fn invalidate(m: *Model) {
+    m.generation += 1
+    m.projected = false
+}
+
+fn generation(m: *const Model) -> i64 { return m.generation }
+fn capacity(m: *const Model) -> *const Capacity { return &m.cap }
+fn entry_count(m: *const Model) -> i64 { return m.entry_count }
+fn entries(m: *Model) -> []const view.Entry { return m.entries[..m.entry_count] }
+fn rows(m: *Model) -> *const view.Rows { return &m.rows }
+fn places(m: *Model) -> []const view.Place { return m.places_out[..m.place_out_count] }
+fn result_at(m: *const Model, entry: i64) -> *const Result {
+    if entry < 0 || entry >= m.entry_count { return null }
+    return &m.results[entry]
+}
+fn entry_app(m: *const Model, entry: i64) -> i64 {
+    if entry < 0 || entry >= m.entry_count { return -1 }
+    let r = &m.results[entry]
+    match r.kind {
+        Kind.App => { return r.ref }
+        Kind.Task => {
+            if r.ref >= 0 && r.ref < m.task_count { return m.tasks[r.ref].app }
+            return -1
+        }
+        _ => { return -1 }
+    }
+}
+
+// ---- query key cache ----
+
+fn ensure_needle(m: *Model, text: *const u8, len: i64) {
+    var same = len == m.query_cache_len
+    if same && len > 0 {
+        for i in 0..len { if m.query_text[i] != text[i] { same = false; break } }
+    }
+    if same { return }
+    free_key(m.needle)
+    m.needle = null
+    m.query_cache_len = len
+    if len > 0 {
+        mem_copy_bytes(&m.query_text[0], text, len)
+        m.query_text[len] = 0
+        m.needle = search.key(&m.query_text[0])
+    } else {
+        m.query_text[0] = 0
+    }
+}
+
+// ---- candidate ordering ----
+
+fn add_cand(m: *Model, kind: i64, ref: i64, pin: i64, exact: bool) {
+    if m.cand_count >= MAX_CANDS { return }
+    m.cands[m.cand_count] = Candidate { kind: kind, ref: ref, pin: pin, exact: exact }
+    m.cand_count += 1
+}
+
+fn dest_exact(link: i64, needle: *const u8) -> bool {
+    if needle == null { return false }
+    let f = &destinations.fields[link]
+    if f.words[search.SearchWord.Id] != null && str_equal(f.words[search.SearchWord.Id], needle) { return true }
+    if f.preference != null && str_equal(f.preference, needle) { return true }
+    for word in f.words[..search.SearchWord.Synonyms] {
+        if word != null && str_equal(word, needle) { return true }
+    }
+    return false
+}
+
+fn settings_preferred(m: *const Model, needle: *const u8, query_len: i64) -> bool {
+    if !m.avail.settings || needle == null || query_len < 3 { return false }
+    return key_prefix(m.k_settings, needle, query_len, 3) ||
+        key_prefix(m.k_appearance, needle, query_len, 3) ||
+        key_prefix(m.k_preferences, needle, query_len, 3) ||
+        key_prefix(m.k_lopix_settings, needle, query_len, 3) ||
+        eq_key(m.k_system_settings, needle) || eq_key(m.k_desktop_settings, needle)
+}
+
+// Builds all candidates in legacy filter order without capacity truncation.
+fn build_candidates(m: *Model, show_all: bool, query_len: i64, filter_query: bool) {
+    m.cand_count = 0
+    var use_len: i64 = 0
+    var needle: *u8 = null
+    if filter_query {
+        use_len = query_len
+        if query_len > 0 { needle = m.needle }
+    }
+    let phrase_needle = needle
+
+    // Top commands, in the legacy main filter order.
+    if m.avail.notifications && use_len >= 3 && key_prefix(m.k_notifications, needle, use_len, 3) {
+        add_cand(m, Kind.Command, Command.Notifications, -1, eq_key(m.k_notifications, needle))
+    }
+    if m.avail.widgets && ((use_len >= 3 && key_prefix(m.k_widgets, needle, use_len, 3)) ||
+       (use_len >= 6 && key_prefix(m.k_edit_widgets, needle, use_len, 6))) {
+        add_cand(m, Kind.Command, Command.EditWidgets, -1,
+            eq_key(m.k_widgets, needle) || eq_key(m.k_edit_widgets, needle))
+    }
+    if m.avail.edit_panel && use_len >= 4 && key_prefix(m.k_edit_panel, needle, use_len, 4) {
+        add_cand(m, Kind.Command, Command.EditPanel, -1, eq_key(m.k_edit_panel, needle))
+    }
+    let prefer = settings_preferred(m, needle, use_len)
+    if prefer {
+        var exact = eq_key(m.k_settings, needle) || eq_key(m.k_appearance, needle) ||
+            eq_key(m.k_preferences, needle) || eq_key(m.k_lopix_settings, needle) ||
+            eq_key(m.k_system_settings, needle) || eq_key(m.k_desktop_settings, needle)
+        add_cand(m, Kind.Command, Command.Settings, -1, exact)
+    }
+
+    // Apps: pinned rows for empty pinned view, otherwise all catalog apps in
+    // catalog order filtered by category and cached name/id keys.
+    if !show_all && use_len == 0 {
+        for slot in 0..m.pin_count {
+            let app = m.pin_apps[slot]
+            if app < 0 || app >= catalog.installed {
+                add_cand(m, Kind.MissingPin, slot, slot, false)
+            } else if m.members[app] {
+                add_cand(m, Kind.App, app, slot, false)
+            }
+        }
+    } else {
+        for i in 0..catalog.installed {
+            if !m.members[i] { continue }
+            if use_len > 0 {
+                if needle == null { continue }
+                let name_key = catalog.apps[i].key
+                let id_key = m.app_id_keys[i]
+                if !search.includes_key(name_key, needle) && !search.includes_key(id_key, needle) { continue }
+                let exact = eq_key(name_key, needle) || eq_key(id_key, needle)
+                add_cand(m, Kind.App, i, m.app_pin_slot[i], exact)
+            } else {
+                add_cand(m, Kind.App, i, m.app_pin_slot[i], false)
+            }
+        }
+    }
+
+    // Ranked settings destinations for every non-empty query when the settings
+    // service is available. shared.search.ranked preserves exact-only
+    // preference aliases and stable ranking.
+    if m.avail.settings && use_len > 0 && needle != null {
+        let ranked = search.ranked(destinations.fields[..], needle)
+        for i in 0..ranked.count {
+            let link = ranked.slots[i]
+            add_cand(m, Kind.Destination, link, -1, dest_exact(link, needle))
+        }
+    }
+
+    // Running windows, in the legacy condition (!all_apps || query non-empty).
+    if !show_all || use_len > 0 {
+        for i in 0..m.task_count {
+            let t = &m.tasks[i]
+            if use_len > 0 {
+                if t.key == null || !search.includes_key(t.key, needle) { continue }
+                add_cand(m, Kind.Task, i, -1, eq_key(t.key, needle))
+            } else {
+                add_cand(m, Kind.Task, i, -1, false)
+            }
+        }
+        // Optional recent files, only when the host explicitly enabled and
+        // refreshed them. No history is read in this module.
+        if recent.is_enabled(&m.recent_model) && recent.is_loaded(&m.recent_model) {
+            for i in 0..m.recent_key_count {
+                if use_len > 0 {
+                    if needle == null { continue }
+                    let name_key = m.recent_name_keys[i]
+                    let path_key = m.recent_path_keys[i]
+                    if !search.includes_key(name_key, needle) && !search.includes_key(path_key, needle) { continue }
+                    let exact = eq_key(name_key, needle) || eq_key(path_key, needle)
+                    add_cand(m, Kind.Recent, i, -1, exact)
+                } else {
+                    add_cand(m, Kind.Recent, i, -1, false)
+                }
+            }
+        }
+    }
+
+    // Bottom Settings row from the legacy phrase match, only for non-empty
+    // queries; the start_view footer already provides the same Settings command
+    // when the query is empty.
+    if m.avail.settings && !prefer && use_len > 0 && phrase_needle != null &&
+       search.includes_key(m.k_settings_phrase, phrase_needle) {
+        let exact = eq_key(m.k_lopix_settings, phrase_needle) || eq_key(m.k_settings_phrase, phrase_needle)
+        add_cand(m, Kind.Command, Command.Settings, -1, exact)
+    }
+}
+
+fn count_kind(m: *const Model, kind: i64) -> i64 {
+    var n: i64 = 0
+    for i in 0..m.cand_count { if m.cands[i].kind == kind { n += 1 } }
+    return n
+}
+
+fn capacity_select(m: *Model) {
+    m.cap = Capacity {}
+    let total = m.cand_count
+    m.cap.requested = total
+    m.cap.apps_requested = count_kind(m, Kind.App)
+    m.cap.tasks_requested = count_kind(m, Kind.Task)
+    m.cap.commands_requested = count_kind(m, Kind.Command)
+    m.cap.destinations_requested = count_kind(m, Kind.Destination)
+    m.cap.recent_requested = count_kind(m, Kind.Recent)
+    m.cap.missing_requested = count_kind(m, Kind.MissingPin)
+    for i in 0..MAX_CANDS { m.keep[i] = false }
+    if total <= ROW_CAP {
+        for i in 0..total { m.keep[i] = true }
+        m.cap.kept = total
+        return
+    }
+    m.cap.truncated = true
+    var used: i64 = 0
+    // Keep every small bounded class first so a whole class cannot vanish.
+    for i in 0..total {
+        let kind = m.cands[i].kind
+        if kind == Kind.Command || kind == Kind.Destination || kind == Kind.Recent || kind == Kind.MissingPin {
+            if used < ROW_CAP {
+                m.keep[i] = true
+                used += 1
+            }
+        }
+    }
+    // Preserve exact matches in the two large classes.
+    for i in 0..total {
+        if used >= ROW_CAP { break }
+        if m.keep[i] { continue }
+        let kind = m.cands[i].kind
+        if (kind == Kind.App || kind == Kind.Task) && m.cands[i].exact {
+            m.keep[i] = true
+            used += 1
+        }
+    }
+    // Guarantee at least one row from each non-empty large class.
+    for kind in [Kind.App, Kind.Task] {
+        var present = false
+        for i in 0..total { if m.keep[i] && m.cands[i].kind == kind { present = true; break } }
+        if !present && used < ROW_CAP {
+            for i in 0..total {
+                if !m.keep[i] && m.cands[i].kind == kind {
+                    m.keep[i] = true
+                    used += 1
+                    break
+                }
+            }
+        }
+    }
+    // Fill the remaining capacity in legacy order.
+    for i in 0..total {
+        if used >= ROW_CAP { break }
+        if !m.keep[i] {
+            m.keep[i] = true
+            used += 1
+        }
+    }
+    m.cap.kept = used
+    m.cap.omitted = total - used
+    m.cap.apps_kept = 0; m.cap.tasks_kept = 0; m.cap.commands_kept = 0
+    m.cap.destinations_kept = 0; m.cap.recent_kept = 0; m.cap.missing_kept = 0
+    for i in 0..total {
+        if !m.keep[i] {
+            if m.cands[i].exact { m.cap.exact_omitted += 1 }
+            continue
+        }
+        match m.cands[i].kind {
+            Kind.App => { m.cap.apps_kept += 1 }
+            Kind.Task => { m.cap.tasks_kept += 1 }
+            Kind.Command => { m.cap.commands_kept += 1 }
+            Kind.Destination => { m.cap.destinations_kept += 1 }
+            Kind.Recent => { m.cap.recent_kept += 1 }
+            Kind.MissingPin => { m.cap.missing_kept += 1 }
+            _ => {}
+        }
+    }
+    m.cap.apps_omitted = m.cap.apps_requested - m.cap.apps_kept
+    m.cap.tasks_omitted = m.cap.tasks_requested - m.cap.tasks_kept
+    m.cap.commands_omitted = m.cap.commands_requested - m.cap.commands_kept
+    m.cap.destinations_omitted = m.cap.destinations_requested - m.cap.destinations_kept
+    m.cap.recent_omitted = m.cap.recent_requested - m.cap.recent_kept
+    m.cap.missing_omitted = m.cap.missing_requested - m.cap.missing_kept
+}
+
+fn emit_candidates(m: *Model) {
+    m.entry_count = 0
+    m.rows.count = 0
+    for i in 0..m.cand_count {
+        if !m.keep[i] { continue }
+        let c = &m.cands[i]
+        var row_index = m.rows.count
+        match c.kind {
+            Kind.MissingPin => {
+                if row_index >= ROW_CAP { continue }
+                m.rows.slots[row_index] = view.Row { entry: -1, pin: c.pin, missing: true }
+                m.rows.count += 1
+            }
+            Kind.App => {
+                if m.entry_count >= ROW_CAP || row_index >= ROW_CAP { continue }
+                let app = c.ref
+                if app < 0 || app >= catalog.installed { continue }
+                let e = m.entry_count
+                let item = &catalog.apps[app]
+                m.entries[e] = view.Entry { id: item.id, name: item.name, glyph: item.glyph }
+                m.results[e] = Result { kind: Kind.App, ref: app, pin: c.pin, glyph: item.glyph, exact: c.exact }
+                m.rows.slots[row_index] = view.Row { entry: e, pin: c.pin, missing: false }
+                m.entry_count += 1
+                m.rows.count += 1
+            }
+            Kind.Command => {
+                if m.entry_count >= ROW_CAP || row_index >= ROW_CAP { continue }
+                let e = m.entry_count
+                let cmd = c.ref
+                m.entries[e] = view.Entry { id: command_id(cmd), name: command_name(cmd), glyph: command_glyph(cmd) }
+                m.results[e] = Result { kind: Kind.Command, ref: cmd, pin: -1, glyph: command_glyph(cmd), exact: c.exact }
+                m.rows.slots[row_index] = view.Row { entry: e, pin: -1, missing: false }
+                m.entry_count += 1
+                m.rows.count += 1
+            }
+            Kind.Destination => {
+                if m.entry_count >= ROW_CAP || row_index >= ROW_CAP { continue }
+                let link = c.ref
+                if link < 0 || link >= 48 { continue }
+                let e = m.entry_count
+                let d = &destinations.entries[link]
+                m.entries[e] = view.Entry { id: &m.dest_ids[link].text[0], name: d.name, glyph: art.Glyph.Settings }
+                m.results[e] = Result { kind: Kind.Destination, ref: link, pin: -1, glyph: art.Glyph.Settings, exact: c.exact }
+                m.rows.slots[row_index] = view.Row { entry: e, pin: -1, missing: false }
+                m.entry_count += 1
+                m.rows.count += 1
+            }
+            Kind.Task => {
+                if m.entry_count >= ROW_CAP || row_index >= ROW_CAP { continue }
+                let ti = c.ref
+                if ti < 0 || ti >= m.task_count { continue }
+                let t = &m.tasks[ti]
+                let e = m.entry_count
+                m.entries[e] = view.Entry { id: &t.entry_id[0], name: &t.title[0], glyph: t.glyph }
+                m.results[e] = Result { kind: Kind.Task, ref: ti, pin: -1, task_id: t.id, glyph: t.glyph, exact: c.exact }
+                m.rows.slots[row_index] = view.Row { entry: e, pin: -1, missing: false }
+                m.entry_count += 1
+                m.rows.count += 1
+            }
+            Kind.Recent => {
+                if m.entry_count >= ROW_CAP || row_index >= ROW_CAP { continue }
+                let ri = c.ref
+                if ri < 0 || ri >= recent.count(&m.recent_model) { continue }
+                let e = m.entry_count
+                m.entries[e] = view.Entry {
+                    id: recent.entry_path(&m.recent_model, ri),
+                    name: recent.entry_name(&m.recent_model, ri),
+                    glyph: art.Glyph.Document,
+                }
+                m.results[e] = Result {
+                    kind: Kind.Recent, ref: ri, pin: -1,
+                    recent_generation: recent.generation(&m.recent_model),
+                    glyph: art.Glyph.Document, exact: c.exact,
+                }
+                m.rows.slots[row_index] = view.Row { entry: e, pin: -1, missing: false }
+                m.entry_count += 1
+                m.rows.count += 1
+            }
+            _ => {}
+        }
+    }
+}
+
+// Builds the projection for the current state. When filter_query is false the
+// query is ignored (used to expose the unfiltered rows start_view.clear_query
+// restores from). The state generation is synchronized to the model.
+fn project(m: *Model, state: *view.State, filter_query: bool) {
+    if !m.initialized { return }
+    sync_pins(m)
+    if recent.generation(&m.recent_model) != m.recent_cached_generation {
+        rebuild_recent_keys(m)
+        m.generation += 1
+    }
+    categories.view_refresh(&m.cat_view)
+    let installed = catalog.installed
+    for i in 0..installed { m.members[i] = false }
+    let visible = categories.view_count(&m.cat_view)
+    for j in 0..visible {
+        let app = categories.view_app_at(&m.cat_view, j)
+        if app >= 0 && app < installed { m.members[app] = true }
+    }
+    for i in 0..installed {
+        m.app_pin_slot[i] = -1
+    }
+    for slot in 0..m.pin_count {
+        let app = m.pin_apps[slot]
+        if app >= 0 && app < installed { m.app_pin_slot[app] = slot }
+    }
+
+    let query_len = state.query_len
+    if filter_query {
+        ensure_needle(m, &state.query[0], query_len)
+    }
+    build_candidates(m, state.show_all, query_len, filter_query)
+    capacity_select(m)
+    emit_candidates(m)
+    refresh_places(m)
+
+    m.proj_query_len = query_len
+    if query_len > 0 { mem_copy_bytes(&m.proj_query[0], &state.query[0], query_len) }
+    m.proj_query[query_len] = 0
+    m.proj_show_all = state.show_all
+    m.proj_filtered = filter_query
+    m.projected = true
+    state.generation = m.generation
+}
+
+fn project_unfiltered(m: *Model, state: *view.State) {
+    project(m, state, false)
+}
+
+// ---- proposal resolution ----
+
+fn projection_matches(m: *const Model, state: *const view.State) -> bool {
+    if !m.projected || !m.proj_filtered { return false }
+    if m.proj_query_len != state.query_len || m.proj_show_all != state.show_all { return false }
+    if state.query_len > 0 {
+        for i in 0..state.query_len {
+            if m.proj_query[i] != state.query[i] { return false }
+        }
+    }
+    return true
+}
+
+fn valid_app_target(m: *const Model, app: i64, entry_id: *const u8) -> bool {
+    if app < 0 || app >= catalog.installed { return false }
+    let id = catalog.apps[app].id
+    if id == null || entry_id == null || !str_equal(id, entry_id) { return false }
+    return true
+}
+
+// Validates a held start_view.Proposal and fills the typed target for the
+// host. Returns false for stale generations, changed rows or unavailable
+// services/commands. No side effects except recent activation validation.
+fn resolve_proposal(m: *Model, state: *view.State, p: *const view.Proposal, out: *Target) -> bool {
+    *out = Target {}
+    if !m.initialized { return false }
+    if recent.generation(&m.recent_model) != m.recent_cached_generation {
+        rebuild_recent_keys(m)
+        m.generation += 1
+        m.projected = false
+    }
+    sync_pins(m)
+    if p.action == view.Action.None || p.action == view.Action.ClearSearch ||
+       p.action == view.Action.Cancel || p.action == view.Action.FocusSearch ||
+       p.action == view.Action.ToggleView { return false }
+    if p.generation != m.generation || state.generation != m.generation || p.revision != state.revision { return false }
+    if p.action != view.Action.Settings && p.action != view.Action.EditPins {
+        if !projection_matches(m, state) { return false }
+    }
+    if p.entry >= 0 && (p.entry >= m.entry_count || p.entry >= ROW_CAP) {
+        if p.action == view.Action.Activate { return false }
+    }
+    match p.action {
+        view.Action.Activate => {
+            if p.entry < 0 || p.entry >= m.entry_count { return false }
+            let r = &m.results[p.entry]
+            let e = &m.entries[p.entry]
+            match r.kind {
+                Kind.App => {
+                    let app = r.ref
+                    if !valid_app_target(m, app, e.id) { return false }
+                    if r.pin >= 0 && (r.pin >= m.pin_count || m.pin_apps[r.pin] != app) { return false }
+                    out.action = TargetAction.App
+                    out.app = app
+                    out.pin = r.pin
+                    out.pinned = r.pin >= 0
+                    out.id = e.id
+                    out.name = e.name
+                    return true
+                }
+                Kind.Destination => {
+                    let link = r.ref
+                    if !m.avail.settings || link < 0 || link >= 48 { return false }
+                    let id = destinations.entries[link].id
+                    if id == null { return false }
+                    out.action = TargetAction.Destination
+                    out.link = link
+                    out.id = id
+                    out.name = destinations.entries[link].name
+                    return true
+                }
+                Kind.Task => {
+                    let ti = r.ref
+                    if ti < 0 || ti >= m.task_count { return false }
+                    let t = &m.tasks[ti]
+                    if t.id != r.task_id { return false }
+                    out.action = TargetAction.Task
+                    out.task = t.id
+                    out.app = t.app
+                    out.id = e.id
+                    out.name = &t.title[0]
+                    return true
+                }
+                Kind.Command => {
+                    let cmd = r.ref
+                    if !command_available(m, cmd) { return false }
+                    out.action = TargetAction.Command
+                    out.command = cmd
+                    out.id = command_id(cmd)
+                    out.name = command_name(cmd)
+                    return true
+                }
+                Kind.Recent => {
+                    if !recent.is_enabled(&m.recent_model) || !recent.is_loaded(&m.recent_model) { return false }
+                    if r.recent_generation != recent.generation(&m.recent_model) { return false }
+                    let row = r.ref
+                    if row < 0 || row >= recent.count(&m.recent_model) { return false }
+                    let path = recent.entry_path(&m.recent_model, row)
+                    let name = recent.entry_name(&m.recent_model, row)
+                    if path == null || name == null || e.id == null || !str_equal(path, e.id) { return false }
+                    if !recent.select(&m.recent_model, row) { return false }
+                    let status = recent.activate_selected(&m.recent_model, m.activated_path[..])
+                    if status != recent.Status.Ok { return false }
+                    var nn = str_len(name)
+                    if nn > 255 { nn = 255 }
+                    mem_copy_bytes(&m.activated_name[0], name, nn)
+                    m.activated_name[nn] = 0
+                    out.action = TargetAction.Recent
+                    out.row = row
+                    out.id = &m.activated_path[0]
+                    out.name = &m.activated_name[0]
+                    return true
+                }
+                _ => { return false }
+            }
+        }
+        view.Action.OpenPlace => {
+            if p.place < 0 || p.place >= m.place_out_count || p.place >= catalog.locations { return false }
+            let place = &catalog.places[p.place]
+            if place.path == null || place.name == null { return false }
+            if !str_equal(place.path, m.places_out[p.place].path) { return false }
+            out.action = TargetAction.Place
+            out.place = p.place
+            out.id = place.path
+            out.name = place.name
+            return true
+        }
+        view.Action.Settings => {
+            if !m.avail.settings { return false }
+            out.action = TargetAction.Command
+            out.command = Command.Settings
+            out.id = command_id(Command.Settings)
+            out.name = command_name(Command.Settings)
+            return true
+        }
+        view.Action.EditPins => {
+            out.action = TargetAction.Command
+            out.command = Command.EditPins
+            out.id = command_id(Command.EditPins)
+            out.name = command_name(Command.EditPins)
+            return true
+        }
+        view.Action.PinToggle => {
+            if p.entry < 0 || p.entry >= m.entry_count { return false }
+            let r = &m.results[p.entry]
+            let e = &m.entries[p.entry]
+            if r.kind != Kind.App { return false }
+            let app = r.ref
+            if !valid_app_target(m, app, e.id) { return false }
+            if p.pin >= 0 {
+                if p.pin >= m.pin_count || m.pin_apps[p.pin] != app { return false }
+                if !str_equal(&m.pin_ids[p.pin].text[0], e.id) { return false }
+            }
+            out.action = TargetAction.TogglePin
+            out.app = app
+            out.pin = p.pin
+            out.pinned = p.pin >= 0
+            out.id = e.id
+            out.name = e.name
+            return true
+        }
+        view.Action.PinMove => {
+            if p.entry < 0 || p.entry >= m.entry_count { return false }
+            let r = &m.results[p.entry]
+            let e = &m.entries[p.entry]
+            if r.kind != Kind.App || p.pin < 0 { return false }
+            let app = r.ref
+            if !valid_app_target(m, app, e.id) { return false }
+            if p.pin >= m.pin_count || m.pin_apps[p.pin] != app { return false }
+            if !str_equal(&m.pin_ids[p.pin].text[0], e.id) { return false }
+            if p.direction != -1 && p.direction != 1 { return false }
+            out.action = TargetAction.MovePin
+            out.app = app
+            out.pin = p.pin
+            out.direction = p.direction
+            out.pinned = true
+            out.id = e.id
+            out.name = e.name
+            return true
+        }
+        _ => { return false }
+    }
+}

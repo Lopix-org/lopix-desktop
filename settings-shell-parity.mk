@@ -5,13 +5,14 @@ PARITY_POINTER := parity-pointer-search parity-pointer-narrow
 PARITY_NATIVE := $(PARITY_POINTER) parity-keyboard parity-search parity-narrow \
                  parity-settings parity-pins parity-relist parity-layout
 .PHONY: $(PARITY_NATIVE) parity-stock parity-native settings-shell-parity
-# The two profiles replace the same public executable. Re-evaluate the
-# build graph after the stock run and finish on the requested selector.
-.NOTPARALLEL:
-settings-shell-parity: parity-stock
-	$(MAKE) -f settings-shell-parity.mk parity-native
+settings-shell-parity: parity-stock parity-native
+ifeq ($(SETTINGS_HOST),legacy)
+parity-stock: shell-session-test
+else
 parity-stock:
-	$(MAKE) SETTINGS_HOST=legacy shell-session-test
+	+$(call run_stock,settings-shell-parity.mk)
+endif
+
 parity-native: shell-check $(PARITY_NATIVE)
 
 $(PARITY_NATIVE): private PRIVATE_EXTRA = --setenv LOPIX_TEST_NATIVE 1 --bind "$(CURDIR)/build/$@" /gallery \

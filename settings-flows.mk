@@ -11,9 +11,14 @@ FLOW_SCENES := $(foreach scheme,graphite silver,$(foreach scale,100 125,$(addpre
 FLOW_PROBES := flow-routes flow-access flow-loss flow-late flow-compete flow-scroll flow-expiry
 .PHONY: flow-scrollwait flow-slowpng flow-stalled settings-flows settings-flows-stock $(FLOW_SCENES) $(FLOW_PROBES)
 settings-flows: $(FLOW_SCENES) $(FLOW_PROBES)
+ifeq ($(SETTINGS_HOST),legacy)
 settings-flows-stock:
-	$(MAKE) SETTINGS_HOST=legacy -f arch-routes.mk arch-routes
-	$(MAKE) SETTINGS_HOST=legacy -f settings-phrases.mk settings-phrases
+	$(MAKE) -f arch-routes.mk arch-routes
+	$(MAKE) -f settings-phrases.mk settings-phrases
+else
+settings-flows-stock:
+	+$(call run_stock,settings-flows.mk)
+endif
 
 flow-scrollwait flow-slowpng flow-stalled $(FLOW_SCENES) $(FLOW_PROBES): PRIVATE_EXTRA = --ro-bind "$(abspath $(COMPOSITE))" /composite \
 	$(NATIVE_BIND) --bind "$(CURDIR)/build/$@" /gallery

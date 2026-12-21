@@ -5,10 +5,15 @@ SEARCH_KEYS := $(addsuffix -keys,$(SEARCH_SCENES))
 SEARCH_FLOWS := flow-routes flow-access flow-scroll $(FLOW_SCENES)
 
 .PHONY: settings-search-keys $(SEARCH_KEYS) settings-search-stock settings-search-native $(SEARCH_SCENES)
+ifeq ($(SETTINGS_HOST),legacy)
 settings-search-stock:
-	$(MAKE) SETTINGS_HOST=legacy -f settings-search.mk settings-search
-	$(MAKE) SETTINGS_HOST=legacy -f settings-filter.mk settings-filter
-	$(MAKE) SETTINGS_HOST=legacy -f settings-phrases.mk settings-phrases
+	$(MAKE) -f settings-search.mk settings-search
+	$(MAKE) -f settings-filter.mk settings-filter
+	$(MAKE) -f settings-phrases.mk settings-phrases
+else
+settings-search-stock:
+	+$(call run_stock,settings-search-parity.mk)
+endif
 
 settings-search-keys: $(SEARCH_KEYS)
 settings-search-native: $(SEARCH_SCENES) $(SEARCH_FLOWS)

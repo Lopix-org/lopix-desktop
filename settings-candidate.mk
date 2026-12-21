@@ -5,6 +5,17 @@ include Makefile
 NATIVE_SETTINGS ?= $(if $(filter legacy,$(SETTINGS_HOST)),build/lopix-settings-candidate,build/lopix-settings)
 NATIVE_BIND = $(if $(filter-out build/lopix-settings,$(NATIVE_SETTINGS)),--ro-bind "$(abspath $(NATIVE_SETTINGS))" /build/lopix-settings)
 
+# Stock suites replace the same sibling as native observers. Serialize mixed
+# goals and restore the public host even if a diagnostic fails. The legacy
+# submake runs the original suite directly, without another selector change.
+ifneq ($(filter settings-flows-stock settings-search-stock parity-stock settings-shell-parity,$(MAKECMDGOALS)),)
+.NOTPARALLEL:
+endif
+define run_stock
+status=0; $(MAKE) -f $(1) SETTINGS_HOST=legacy $@ || status=$$?; \
+$(MAKE) SETTINGS_HOST=native build/lopix-settings && exit $$status
+endef
+
 .PHONY: settings-candidate
 CANDIDATE_SCENES ?= graphite-48-100-opaque graphite-48-125-cm graphite-36-100-cm graphite-36-125-opaque \
                silver-48-100-cm silver-48-125-opaque silver-36-100-opaque silver-36-125-cm

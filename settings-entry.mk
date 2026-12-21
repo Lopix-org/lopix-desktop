@@ -15,7 +15,7 @@ $(ENTRY): PRIVATE_EXTRA = --bind "$(CURDIR)/build/$@" /gallery \
 	--setenv XDG_DATA_DIRS /reader/usr/share:/usr/share --setenv GSETTINGS_BACKEND memory \
 	--perms 0700 --dir /tmp/runtime --setenv XDG_RUNTIME_DIR /tmp/runtime \
 	--setenv XDG_DATA_HOME /tmp/data --setenv $(word 2,$(subst -, ,$@)) 1
-$(filter entry-keys-%,$(ENTRY)): PRIVATE_EXTRA += $(NATIVE_BIND)
+$(filter entry-keys-% entry-types-% entry-handoff-%,$(ENTRY)): PRIVATE_EXTRA += $(NATIVE_BIND)
 $(ENTRY_HANDOFF): PRIVATE_EXTRA += --setenv types 1
 $(filter %silver,$(ENTRY)): PRIVATE_EXTRA += --ro-bind "$(abspath $(COMPOSITE))" /composite
 $(ENTRY): build/entry-observer build/lopix-settings-candidate all build/lopix-shell

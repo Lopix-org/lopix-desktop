@@ -1,0 +1,677 @@
+import shell.tray_view as tv
+import shell.tray_item as ti
+import lopix.theme.index as th
+import lopix.theme.metrics
+import lopix.draw.canvas
+import lopix.draw.text
+import lopix.draw.xcb
+import lopix.ui.control
+import lopix.ui.state as st
+import lopix.access.bridge as at
+import lopix.x11.core
+import lopix.x11.events as ev
+import lopix.x11.keyboard as kb
+import lopix.x11.properties
+import shared.bus as bus
+import shared.notification_bus as nb
+import std.env
+import std.io
+import std.mem
+import std.os
+
+extern "libglib-2.0.so.0" fn g_file_get_contents(path: *const u8, contents: **u8, length: *i64, error: **void) -> i32
+extern "libglib-2.0.so.0" fn g_file_set_contents(path: *const u8, data: *const u8, size: i64, error: **void) -> i32
+extern "libglib-2.0.so.0" fn g_free(p: *void)
+extern "libc.so.6" fn open(path: *const u8, flags: i32, mode: i32) -> i32
+extern "libc.so.6" fn close(fd: i32) -> i32
+extern "libc.so.6" fn write(fd: i32, buf: *const u8, n: i64) -> i64
+
+const WIN_X = 40
+const WIN_Y = 40
+const TITLE = "Lopix Tray View"
+const CONTROL_PATH = "/tmp/tray-view-control"
+const LOG_PATH = "/tmp/tray-view-log"
+const SLOT_MAX = 8
+const KEY_OVERFLOW = 1000000
+const BRIDGE_NAME = "Lopix Tray View"
+
+var d: Display
+var win: u32
+var root: u32
+var keys: kb.Keyboard
+var theme: th.Theme
+var nm: NativeMetrics
+var cfg: tv.TrayConfig
+var catalog: tv.TrayCatalog
+var view: tv.TrayView
+var items: [SLOT_MAX]ti.TrayItem
+var slot_conn: [SLOT_MAX]*void
+var slot_bound: [SLOT_MAX]bool
+var last_present: [SLOT_MAX]bool
+var last_gen: [SLOT_MAX]u64
+var last_rev: [SLOT_MAX]u64
+var next_generation: u64 = 100
+var ctrl: *void
+var win_w: i64
+var win_h: i64
+var scale: i64
+var last_seq: i64
+var dirty: bool
+var pending: tv.TrayProposal
+var pending_valid: bool
+var bridge: at.Bridge
+var nodes: [64]at.Node
+var pub_keys: [64]ControlKey
+var pub_n: i64
+var log_fd: i32 = -1
+var log_buf: [1024]u8
+var log_len: i64
+var shift_flag: bool
+
+fn parse_i(text: *const u8, out: *i64) -> bool {
+    var n = str_len(text)
+    if n <= 0 { return false }
+    var i: i64 = 0
+    var neg = false
+    if text[0] == '-' as u8 { neg = true; i = 1; if n == 1 { return false } }
+    var value: i64 = 0
+    while i < n {
+        let c = text[i]
+        if c < '0' as u8 || c > '9' as u8 { return false }
+        value = value * 10 + (c - '0' as u8) as i64
+        i += 1
+    }
+    if neg { value = -value }
+    out[0] = value
+    return true
+}
+
+fn dev(v: i64) -> i64 {
+    return (v * scale + 50) / 100
+}
+fn device_w() -> i64 { return dev(win_w) }
+fn device_h() -> i64 { return dev(win_h) }
+
+fn log_reset() {
+    var s: [1]u8
+    s[0] = 0
+    g_file_set_contents(LOG_PATH, &s[0], 0, null)
+}
+
+fn log_begin() { log_len = 0 }
+fn log_ch(ch: u8) {
+    if log_len < 1023 { log_buf[log_len] = ch; log_len += 1 }
+}
+fn log_text(s: *const u8) {
+    if s == null { return }
+    var i: i64 = 0
+    while s[i] != 0 {
+        log_ch(s[i]); i += 1
+    }
+}
+fn log_i(v: i64) {
+    var digits: [32]u8
+    var n: i64 = 0
+    var x = v
+    if x < 0 { log_ch('-' as u8); x = -x }
+    if x == 0 { digits[0] = '0' as u8; n = 1 }
+    else { while x > 0 { digits[n] = ('0' as u8) + (x % 10) as u8; n += 1; x /= 10 } }
+    while n > 0 { n -= 1; log_ch(digits[n]) }
+}
+fn log_u(v: u64) {
+    if v == 0 { log_ch('0' as u8); return }
+    var digits: [32]u8
+    var n: i64 = 0
+    var x = v
+    while x > 0 { digits[n] = ('0' as u8) + (x % 10) as u8; n += 1; x /= 10 }
+    while n > 0 { n -= 1; log_ch(digits[n]) }
+}
+fn log_b(v: bool) { if v { log_text("1") } else { log_text("0") } }
+fn log_end() {
+    log_ch('\n' as u8)
+    if log_fd >= 0 { write(log_fd, &log_buf[0], log_len) }
+}
+
+fn next_token(text: *const u8, n: i64, pos: *i64, out: *u8, cap: i64) -> bool {
+    var i = pos[0]
+    while i < n && (text[i] == ' ' as u8 || text[i] == '\n' as u8 || text[i] == '\r' as u8 || text[i] == '\t' as u8) { i += 1 }
+    if i >= n { pos[0] = i; return false }
+    var j = i
+    while j < n && text[j] != ' ' as u8 && text[j] != '\n' as u8 && text[j] != '\r' as u8 && text[j] != '\t' as u8 { j += 1 }
+    var len = j - i
+    if len > cap - 1 { len = cap - 1 }
+    for k in 0..len { out[k] = text[i+k] }
+    out[len] = 0
+    pos[0] = j
+    return true
+}
+
+fn host_bind(slot: i64, svc: *const u8, path: *const u8) -> bool {
+    if slot < 0 || slot >= SLOT_MAX || svc == null || path == null { return false }
+    if slot_bound[slot] {
+        let old = slot_conn[slot]
+        ti.tray_unbind(&items[slot])
+        ti.tray_detach(&items[slot])
+        if old != null { bus.close_bus(old) }
+        slot_conn[slot] = null
+        slot_bound[slot] = false
+    }
+    var owner: nb.BusName
+    if !nb.lookup(ctrl, svc, &owner, null) { return false }
+    let c = bus.open_bus()
+    if c == null { return false }
+    if !ti.tray_attach(&items[slot], c) { bus.close_bus(c); return false }
+    next_generation += 1
+    if !ti.tray_bind(&items[slot], svc, &owner.value[0], path, next_generation) {
+        ti.tray_detach(&items[slot])
+        bus.close_bus(c)
+        return false
+    }
+    slot_conn[slot] = c
+    slot_bound[slot] = true
+    return true
+}
+
+fn host_unbind(slot: i64) -> bool {
+    if slot < 0 || slot >= SLOT_MAX { return false }
+    if !slot_bound[slot] { return false }
+    let old = slot_conn[slot]
+    ti.tray_unbind(&items[slot])
+    ti.tray_detach(&items[slot])
+    if old != null { bus.close_bus(old) }
+    slot_conn[slot] = null
+    slot_bound[slot] = false
+    return true
+}
+
+fn rebuild_catalog() -> bool {
+    var present: [SLOT_MAX]bool
+    var gens: [SLOT_MAX]u64
+    var revs: [SLOT_MAX]u64
+    for i in 0..SLOT_MAX {
+        var p = false
+        var g: u64 = 0
+        var r: u64 = 0
+        if slot_bound[i] {
+            let it = &items[i]
+            if it.available && !it.owner_gone && it.snapshot.generation != 0 &&
+               it.snapshot.generation == it.generation && it.snapshot.revision == it.revision {
+                p = true
+                g = it.snapshot.generation
+                r = it.snapshot.revision
+            }
+        }
+        present[i] = p; gens[i] = g; revs[i] = r
+    }
+    var changed = false
+    for i in 0..SLOT_MAX {
+        if present[i] != last_present[i] || gens[i] != last_gen[i] || revs[i] != last_rev[i] { changed = true }
+    }
+    if !changed { return false }
+    var rev = catalog.revision
+    if rev == 0 { rev = 1 }
+    rev += 1
+    tv.tray_catalog_begin(&catalog, 1u64, rev)
+    for i in 0..SLOT_MAX {
+        if present[i] {
+            tv.tray_catalog_add(&catalog, &items[i].snapshot)
+        }
+        last_present[i] = present[i]
+        last_gen[i] = gens[i]
+        last_rev[i] = revs[i]
+    }
+    return true
+}
+
+fn dispatch_action(p: *const tv.TrayProposal) -> bool {
+    if p == null || !p.has_item || p.item_generation == 0 { return false }
+    for i in 0..SLOT_MAX {
+        if !slot_bound[i] { continue }
+        let it = &items[i]
+        if it.snapshot.generation != p.item_generation { continue }
+        var ok = false
+        if p.action == tv.TrayViewAction.Activate {
+            ok = ti.tray_activate(it, p.item_revision, 0, 0)
+        } else if p.action == tv.TrayViewAction.Menu {
+            ok = ti.tray_context(it, p.item_revision, 0, 0)
+        } else if p.action == tv.TrayViewAction.Secondary {
+            ok = ti.tray_secondary(it, p.item_revision, 0, 0)
+        }
+        log_begin()
+        log_text("dispatch action="); log_i(p.action)
+        log_text(" gen="); log_u(p.item_generation)
+        log_text(" ok="); log_b(ok)
+        log_end()
+        return ok
+    }
+    return false
+}
+
+fn on_host_pointer(action: i64, button: i64, x: i64, y: i64) {
+    var p = tv.tray_view_pointer(&view, &catalog, &cfg, &nm, action, button, x, y)
+    if action == Pointer.Down {
+        var fk: i64; var fg: u64
+        tv.tray_view_focus(&view, &fk, &fg)
+        log_begin()
+        log_text("pointer down x="); log_i(x)
+        log_text(" y="); log_i(y)
+        log_text(" focus_kind="); log_i(fk)
+        log_text(" focus_gen="); log_u(fg)
+        log_text(" rev="); log_u(tv.tray_view_revision(&view))
+        log_end()
+    } else if action == Pointer.Up {
+        var committed = false
+        if p.action != tv.TrayViewAction.None {
+            committed = tv.tray_view_commit(&view, &catalog, &cfg, &nm, &p)
+            if committed { dispatch_action(&p) }
+        }
+        log_begin()
+        log_text("pointer up action="); log_i(p.action)
+        log_text(" commit="); log_b(committed)
+        log_text(" gen="); log_u(p.item_generation)
+        log_end()
+    }
+    dirty = true
+}
+
+fn on_host_key(sym: u32, down: bool, shift: bool) {
+    var p = tv.tray_view_key(&view, &catalog, &cfg, &nm, sym, down, shift)
+    if p.action != tv.TrayViewAction.None {
+        let committed = tv.tray_view_commit(&view, &catalog, &cfg, &nm, &p)
+        if committed { dispatch_action(&p) }
+        log_begin()
+        log_text("key sym="); log_i(sym as i64)
+        log_text(" down="); log_b(down)
+        log_text(" action="); log_i(p.action)
+        log_text(" commit="); log_b(committed)
+        log_text(" gen="); log_u(p.item_generation)
+        log_end()
+    }
+    dirty = true
+}
+
+fn key_dispatch(ctx: *void, key: ControlKey, req: at.Request) -> bool {
+    if !st.valid_key(key) { return false }
+    if key.object == KEY_OVERFLOW {
+        if req != at.Request.Activate && req != at.Request.Select { return false }
+        var b: Box
+        if !tv.tray_view_overflow_box(&view, &b) { return false }
+        let cx = b.x + b.w / 2
+        let cy = b.y + b.h / 2
+        var p = tv.tray_view_pointer(&view, &catalog, &cfg, &nm, Pointer.Down, 1, cx, cy)
+        p = tv.tray_view_pointer(&view, &catalog, &cfg, &nm, Pointer.Up, 1, cx, cy)
+        if p.action != tv.TrayViewAction.None {
+            if tv.tray_view_commit(&view, &catalog, &cfg, &nm, &p) { dispatch_action(&p) }
+        }
+        log_begin()
+        log_text("atspi overflow")
+        log_text(" open="); log_b(tv.tray_view_overflow_open(&view))
+        log_end()
+        dirty = true
+        return true
+    }
+    if req != at.Request.Activate && req != at.Request.Select { return false }
+    var p: tv.TrayProposal
+    let bare = tv.tray_view_propose_command(&view, &catalog, &cfg, &nm,
+        tv.TrayViewAction.Activate, key.object as u64, &p)
+    var ok = false
+    if bare {
+        ok = tv.tray_view_commit(&view, &catalog, &cfg, &nm, &p)
+        if ok { dispatch_action(&p) }
+    }
+    log_begin()
+    log_text("atspi action gen="); log_u(key.object as u64)
+    log_text(" propose="); log_b(bare)
+    log_text(" commit="); log_b(ok)
+    log_text(" action="); log_i(p.action)
+    log_end()
+    dirty = true
+    return ok
+}
+
+fn desc_box(d: *const tv.TrayDesc) -> Box {
+    return Box { x: dev(d.bounds.x), y: dev(d.bounds.y), w: dev(d.bounds.w), h: dev(d.bounds.h) }
+}
+
+fn key_in(keys_arr: *const ControlKey, n: i64, key: ControlKey) -> bool {
+    for i in 0..n {
+        if st.same_key(keys_arr[i], key) { return true }
+    }
+    return false
+}
+
+fn publish_all() {
+    var seen: [64]ControlKey
+    var seen_n: i64 = 0
+    let n = tv.tray_view_desc_count(&view, &catalog, &cfg, &nm)
+    var i: i64 = 0
+    while i < n && seen_n < 64 {
+        var dsc: tv.TrayDesc
+        if tv.tray_view_describe(&view, &catalog, &cfg, &nm, i, &dsc) {
+            var obj = KEY_OVERFLOW
+            if dsc.kind == tv.TrayViewFocus.Item || dsc.kind == tv.TrayViewFocus.OverflowItem {
+                if dsc.item_generation == 0 || dsc.item_generation > 90000000 { i += 1; continue }
+                obj = dsc.item_generation as i64
+            }
+            let key = ControlKey { surface: 1, page: 1, object: obj, generation: 1, name: 1, part: 0 }
+            var role = at.NativeRole.Command
+            if dsc.kind == tv.TrayViewFocus.OverflowButton { role = at.NativeRole.MenuButton }
+            var p = at.Publication {}
+            p.key = key
+            p.role = role
+            p.name = dsc.name
+            p.value = dsc.description
+            p.state = st.InputSemantics { visible: true, enabled: true, actionable: dsc.actionable,
+                focused: dsc.focused, hovered: dsc.hovered, pressed: dsc.pressed,
+                selected: dsc.selected, checked: false }
+            p.device = desc_box(&dsc)
+            if at.publish_key(&bridge, p) {
+                seen[seen_n] = key
+                seen_n += 1
+            }
+        }
+        i += 1
+    }
+    for j in 0..pub_n {
+        if !key_in(&seen[0], seen_n, pub_keys[j]) {
+            at.remove_key(&bridge, pub_keys[j])
+        }
+    }
+    for j in 0..seen_n { pub_keys[j] = seen[j] }
+    pub_n = seen_n
+}
+
+fn paint() {
+    var c: Canvas
+    if !target(&d, win, device_w() as i32, device_h() as i32, scale as f64 / 100.0, &c) { return }
+    defer finish(&c)
+    fill(&c, Box { x: 0, y: 0, w: win_w, h: win_h }, 0, theme.face)
+    tv.tray_view_paint(&c, &theme, &view, &catalog, &cfg, &nm)
+    present(&d, &c)
+}
+
+fn handle_command(text: *const u8, n: i64) -> bool {
+    var pos: i64 = 0
+    var tok: [512]u8
+    if !next_token(text, n, &pos, &tok[0], 512) { return true }
+    var seq: i64 = 0
+    if !parse_i(&tok[0], &seq) { return true }
+    if seq <= last_seq { return true }
+    last_seq = seq
+    if !next_token(text, n, &pos, &tok[0], 512) { return true }
+    if str_equal(&tok[0], "quit") { return false }
+    if str_equal(&tok[0], "bind") {
+        var slot: i64 = -1
+        var svcbuf: [256]u8
+        var pathbuf: [256]u8
+        if !next_token(text, n, &pos, &tok[0], 512) || !parse_i(&tok[0], &slot) { return true }
+        if !next_token(text, n, &pos, &svcbuf[0], 256) || !next_token(text, n, &pos, &pathbuf[0], 256) { return true }
+        let ok = host_bind(slot, &svcbuf[0], &pathbuf[0])
+        log_begin(); log_text("bind slot="); log_i(slot); log_text(" ok="); log_b(ok); log_end()
+        dirty = true
+        return true
+    }
+    if str_equal(&tok[0], "unbind") {
+        var slot: i64 = -1
+        if !next_token(text, n, &pos, &tok[0], 512) || !parse_i(&tok[0], &slot) { return true }
+        let ok = host_unbind(slot)
+        log_begin(); log_text("unbind slot="); log_i(slot); log_text(" ok="); log_b(ok); log_end()
+        dirty = true
+        return true
+    }
+    if str_equal(&tok[0], "refresh") {
+        var ok = false
+        for i in 0..SLOT_MAX { if slot_bound[i] && ti.tray_refresh(&items[i]) { ok = true } }
+        log_begin(); log_text("refresh ok="); log_b(ok); log_end()
+        dirty = true
+        return true
+    }
+    if str_equal(&tok[0], "propose-cmd") {
+        var act: i64 = 0
+        var gen: i64 = 0
+        if !next_token(text, n, &pos, &tok[0], 512) || !parse_i(&tok[0], &act) { return true }
+        if !next_token(text, n, &pos, &tok[0], 512) || !parse_i(&tok[0], &gen) { return true }
+        pending = tv.TrayProposal {}
+        pending_valid = tv.tray_view_propose_command(&view, &catalog, &cfg, &nm, act, gen as u64, &pending)
+        log_begin(); log_text("propose ok="); log_b(pending_valid)
+        log_text(" action="); log_i(pending.action)
+        log_text(" token="); log_u(pending.token)
+        log_text(" gen="); log_u(pending.item_generation)
+        log_end()
+        dirty = true
+        return true
+    }
+    if str_equal(&tok[0], "commit-cmd") {
+        var ok1 = false
+        var ok2 = false
+        if pending_valid {
+            ok1 = tv.tray_view_commit(&view, &catalog, &cfg, &nm, &pending)
+            ok2 = tv.tray_view_commit(&view, &catalog, &cfg, &nm, &pending)
+            if ok1 { dispatch_action(&pending) }
+        }
+        log_begin(); log_text("commit ok1="); log_b(ok1); log_text(" ok2="); log_b(ok2)
+        log_text(" action="); log_i(pending.action)
+        log_text(" gen="); log_u(pending.item_generation)
+        log_end()
+        pending_valid = false
+        dirty = true
+        return true
+    }
+    if str_equal(&tok[0], "ptr") {
+        var act: i64 = 0; var btn: i64 = 1; var x: i64 = 0; var y: i64 = 0
+        if !next_token(text, n, &pos, &tok[0], 512) || !parse_i(&tok[0], &act) { return true }
+        if !next_token(text, n, &pos, &tok[0], 512) || !parse_i(&tok[0], &btn) { return true }
+        if !next_token(text, n, &pos, &tok[0], 512) || !parse_i(&tok[0], &x) { return true }
+        if !next_token(text, n, &pos, &tok[0], 512) || !parse_i(&tok[0], &y) { return true }
+        on_host_pointer(act, btn, x, y)
+        return true
+    }
+    if str_equal(&tok[0], "key") {
+        var sym: i64 = 0; var down: i64 = 0; var shift: i64 = 0
+        if !next_token(text, n, &pos, &tok[0], 512) || !parse_i(&tok[0], &sym) { return true }
+        if !next_token(text, n, &pos, &tok[0], 512) || !parse_i(&tok[0], &down) { return true }
+        if !next_token(text, n, &pos, &tok[0], 512) || !parse_i(&tok[0], &shift) { return true }
+        on_host_key(sym as u32, down != 0, shift != 0)
+        return true
+    }
+    if str_equal(&tok[0], "status") {
+        log_begin(); log_text("status count="); log_i(view.layout.count)
+        log_text(" strip="); log_i(view.layout.strip_count)
+        log_text(" hidden="); log_i(view.layout.hidden_count)
+        log_text(" overflow="); log_b(view.layout.has_overflow)
+        log_text(" open="); log_b(view.layout.overflow_open)
+        log_text(" rev="); log_u(view.revision)
+        log_text(" valid="); log_b(view.layout.valid)
+        log_end()
+        return true
+    }
+    if str_equal(&tok[0], "sync") {
+        let ok = tv.tray_view_sync(&view, &catalog, &cfg, &nm)
+        log_begin(); log_text("sync ok="); log_b(ok); log_text(" rev="); log_u(view.revision); log_end()
+        return true
+    }
+    return true
+}
+
+fn poll_control() -> bool {
+    var contents: *u8
+    var length: i64
+    if g_file_get_contents(CONTROL_PATH, &contents, &length, null) == 0 || contents == null { return true }
+    defer g_free(contents as *void)
+    return handle_command(contents, length)
+}
+
+fn run_host() -> i64 {
+    rebuild_catalog()
+    publish_all()
+    paint()
+    var contents: *u8
+    var length: i64
+    if g_file_get_contents(CONTROL_PATH, &contents, &length, null) != 0 && contents != null {
+        g_free(contents as *void)
+    }
+    while true {
+        var changed = false
+        for i in 0..SLOT_MAX {
+            if slot_bound[i] {
+                ti.tray_pump(&items[i])
+            }
+        }
+        if rebuild_catalog() { changed = true }
+        var handled = false
+        var loop_count: i64 = 0
+        while loop_count < 32 {
+            var e: ev.Event
+            let pending_ev = ev.next(&d, false, &e)
+            if pending_ev < 0 { return 3 }
+            if pending_ev == 0 { break }
+            loop_count += 1
+            handled = true
+            if e.kind == 2 || e.kind == 3 {
+                kb.observe(&keys, &e)
+                var key: kb.Key
+                if kb.resolve(&keys, &e, &key) {
+                    var sym = key.sym
+                    if sym == 0xfe20 { sym = 0xff09 }
+                    let shift = (e.state & 1) != 0
+                    if e.kind == 2 {
+                        if kb.press(&keys, &e, &key) { on_host_key(sym, true, shift) }
+                    } else {
+                        on_host_key(sym, false, shift)
+                    }
+                }
+            } else if e.window == win && e.kind == 4 {
+                var act = Pointer.Down
+                if e.detail == 1 || e.detail == 2 || e.detail == 3 {
+                    let lx = (e.x as i64 * 100) / scale
+                    let ly = (e.y as i64 * 100) / scale
+                    on_host_pointer(act, e.detail as i64, lx, ly)
+                }
+            } else if e.window == win && e.kind == 5 {
+                if e.detail == 1 || e.detail == 2 || e.detail == 3 {
+                    let lx = (e.x as i64 * 100) / scale
+                    let ly = (e.y as i64 * 100) / scale
+                    on_host_pointer(Pointer.Up, e.detail as i64, lx, ly)
+                }
+            } else if e.window == win && e.kind == 6 {
+                let lx = (e.x as i64 * 100) / scale
+                let ly = (e.y as i64 * 100) / scale
+                on_host_pointer(Pointer.Move, 0, lx, ly)
+            } else if e.window == win && e.kind == 7 {
+                let lx = (e.x as i64 * 100) / scale
+                let ly = (e.y as i64 * 100) / scale
+                on_host_pointer(Pointer.Move, 0, lx, ly)
+            } else if e.window == win && e.kind == 8 {
+                on_host_pointer(Pointer.Leave, 0, 0, 0)
+            } else if e.kind == 12 && e.window == win {
+                dirty = true
+            }
+        }
+        if !handled {
+            if !poll_control() { return 0 }
+            let rc = at.pump(&bridge)
+            if rc < 0 { return 4 }
+            if rebuild_catalog() { changed = true }
+            handled = true
+        }
+        if changed { dirty = true }
+        if dirty {
+            publish_all()
+            paint()
+            dirty = false
+        }
+        if !handled { os_sleep_ms(2) }
+    }
+    return 0
+}
+
+fn main(argc: i64, argv: **u8) -> i64 {
+    if argc < 9 { io_println("usage: tray-view-host h|v thickness light compact scale strip_len popup_w popup_h"); return 1 }
+    var v: i64 = 0
+    var horizontal = true
+    if str_equal(argv[1], "v") { horizontal = false }
+    else if !str_equal(argv[1], "h") { return 1 }
+    var thickness: i64 = 48
+    if !parse_i(argv[2], &thickness) { return 1 }
+    var light = false
+    if !parse_i(argv[3], &v) { return 1 }
+    light = v != 0
+    var compact_ui = false
+    if !parse_i(argv[4], &v) { return 1 }
+    compact_ui = v != 0
+    if !parse_i(argv[5], &scale) || scale < 75 || scale > 400 { return 1 }
+    var strip_len: i64 = 0
+    if !parse_i(argv[6], &strip_len) || strip_len <= 0 { return 1 }
+    var popup_w: i64 = 0
+    if !parse_i(argv[7], &popup_w) || popup_w <= 0 { return 1 }
+    var popup_h: i64 = 0
+    if !parse_i(argv[8], &popup_h) || popup_h <= 0 { return 1 }
+
+    var appearance = th.Appearance { light: light, compact: compact_ui, accent: 0, scale: scale,
+        reduced_motion: false, high_contrast: false, large_text: false }
+    if !th.resolve(appearance, &theme) { return 2 }
+    var scratch: Canvas
+    if !image(1, 1, 1.0, &scratch) { return 2 }
+    let measured = measure_text(&scratch, "Ag", text_style(&theme, 0), TextOptions {})
+    finish(&scratch)
+    var line = measured.logical.h
+    if line < 1 { line = 18 }
+    nm = native_metrics(&theme, line, compact_ui)
+
+    if horizontal {
+        cfg = tv.TrayConfig { orientation: ti.TrayOrientation.Horizontal, thickness: thickness,
+            strip: Box { x: 8, y: 4, w: strip_len, h: thickness },
+            popup: Box { x: 8, y: 4 + thickness + 12, w: popup_w, h: popup_h } }
+        win_w = cfg.strip.x + cfg.strip.w + 8
+        if cfg.popup.x + cfg.popup.w + 8 > win_w { win_w = cfg.popup.x + cfg.popup.w + 8 }
+        if win_w < 360 { win_w = 360 }
+        win_h = cfg.popup.y + cfg.popup.h + 8
+        if cfg.strip.y + cfg.strip.h + 12 > win_h { win_h = cfg.strip.y + cfg.strip.h + 12 }
+    } else {
+        cfg = tv.TrayConfig { orientation: ti.TrayOrientation.Vertical, thickness: thickness,
+            strip: Box { x: 4, y: 8, w: thickness, h: strip_len },
+            popup: Box { x: 4 + thickness + 12, y: 8, w: popup_w, h: popup_h } }
+        win_w = cfg.popup.x + cfg.popup.w + 8
+        if cfg.strip.x + cfg.strip.w + 12 > win_w { win_w = cfg.strip.x + cfg.strip.w + 12 }
+        win_h = cfg.strip.y + cfg.strip.h + 8
+        if cfg.popup.y + cfg.popup.h + 8 > win_h { win_h = cfg.popup.y + cfg.popup.h + 8 }
+    }
+    if win_w > 1400 || win_h > 900 || win_w <= 0 || win_h <= 0 { return 1 }
+    tv.tray_view_init(&view)
+    tv.tray_catalog_begin(&catalog, 1u64, 1u64)
+    log_reset()
+    var logpath: [128]u8
+    for i in 0..str_len(LOG_PATH) { logpath[i] = LOG_PATH[i] }
+    logpath[str_len(LOG_PATH)] = 0
+    log_fd = open(&logpath[0], 1089, 420)
+
+    if !connect(null, &d) { return 3 }
+    root = d.screen.root
+    let events: u32 = 0x2800F
+    win = window(&d, root, WIN_X as i16, WIN_Y as i16, device_w() as u16, device_h() as u16, 0, events, true)
+    if win == 0 { return 3 }
+    put8(&d, win, 39, 31, TITLE[..])
+    if !kb.open(&d, null, &keys) { return 3 }
+    if !map_window(&d, win) { return 3 }
+
+    ctrl = bus.open_bus()
+    if ctrl == null { return 5 }
+    var address: [4096]u8
+    let an = env_get("AT_SPI_BUS_ADDRESS", address[..])
+    if an <= 0 || an >= 4096 { return 5 }
+    if !at.open_keyed(&bridge, &address, BRIDGE_NAME, nodes[..], key_dispatch, null) { return 5 }
+    if !at.frame(&bridge, BRIDGE_NAME, device_w(), device_h(), true, true) { return 5 }
+    if !at.geometry(&bridge, WIN_X, WIN_Y, scale as f64 / 100.0) { return 5 }
+
+    let rc = run_host()
+    at.close(&bridge)
+    if ctrl != null { bus.close_bus(ctrl) }
+    for i in 0..SLOT_MAX {
+        if slot_conn[i] != null { bus.close_bus(slot_conn[i]) }
+    }
+    if log_fd >= 0 { close(log_fd) }
+    kb.close(&keys)
+    destroy(&d, win)
+    disconnect(&d)
+    return rc
+}

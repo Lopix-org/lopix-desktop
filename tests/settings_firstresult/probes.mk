@@ -21,7 +21,7 @@ stock_editor = $(call after,$(stock_rank),stamp.mark(3),$(call before,$(stock_ra
 
 host_key = let ok = event(&e)
 host_draw = let c = win.begin_paint(&s)
-host_body = if sheets.kind == sheets.Kind.Legacy { entry.paint(c) }
+host_body = sheets.paint(c)
 host_flush = return win.end_paint(&s) && pane.paint(&a)
 host_done = stamp.mark(9); let submitted = win.end_paint(&s); stamp.flush_first(&d); return submitted && pane.paint(&a)
 host_a = $(call before,$(host_key),if e.kind == 2 { stamp.receive_first() },$(call overlay,host))

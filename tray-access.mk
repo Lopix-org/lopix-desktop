@@ -1,8 +1,9 @@
 include Makefile
 
-TRAY_ACCESS_INPUTS = $(wildcard src/shell/tray_access*.fsc) $(wildcard src/shell/tray_view*.fsc) \
-	$(wildcard src/shell/tray_popup*.fsc) $(wildcard src/shell/tray_menu*.fsc) \
-	$(wildcard src/shell/tray_item*.fsc) $(wildcard src/notifications/*.fsc) $(SHARED_INPUTS) tray-access.mk
+TRAY_ACCESS_INPUTS = $(wildcard src/shell/tray_access*.fsc) $(wildcard src/shell/access*.fsc) \
+	$(wildcard src/shell/tray_view*.fsc) $(wildcard src/shell/tray_popup*.fsc) \
+	$(wildcard src/shell/tray_menu*.fsc) $(wildcard src/shell/tray_item*.fsc) \
+	$(wildcard src/notifications/*.fsc) $(SHARED_INPUTS) tray-access.mk
 
 build/tray-access-menu-fixture: tests/tray_menu/fixture.fsc $(TRAY_ACCESS_INPUTS) | build
 	$(COMPILE) -I tests $< -o $@

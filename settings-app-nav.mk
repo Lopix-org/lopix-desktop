@@ -13,10 +13,10 @@ app-nav-close: private PRIVATE_EXTRA = --bind "$(CURDIR)/build/$@" /gallery \
 	--setenv XDG_CONFIG_HOME /tmp/home/.config --setenv XDG_CONFIG_DIRS /tmp/etc \
 	--setenv XDG_DATA_HOME /tmp/data --setenv XDG_DATA_DIRS /tmp/share --setenv XDG_CACHE_HOME /tmp/cache \
 	--dir /tmp/share --ro-bind /usr/share/mime /tmp/share/mime --setenv GIO_USE_VFS local --setenv XDG_CURRENT_DESKTOP Lopix
-app-nav-close: build/lopix-wm build/lopix-settings build/app-depart build/app-nav-close
+app-nav-close: build/lopix-wm build/lopix-settings build/app-depart build/app-nav-close-observer
 	mkdir -p build/$@
-	$(PRIVATE) timeout 20 dbus-run-session -- /build/app-nav-close
+	$(PRIVATE) timeout 20 dbus-run-session -- /build/app-nav-close-observer
 
-build/app-nav-close: tests/settings_app_nav/close.fsc build/app-depart settings-app-nav.mk | build
+build/app-nav-close-observer: tests/settings_app_nav/close.fsc build/app-depart settings-app-nav.mk | build
 	$(COMPILE) -I tests -I tests/shortcuts --check $<
 	$(COMPILE) -I tests -I tests/shortcuts $< -o $@

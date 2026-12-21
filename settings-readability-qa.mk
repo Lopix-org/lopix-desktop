@@ -1,17 +1,20 @@
 include Makefile
 
 READABILITY := readability-graphite-plain readability-silver-plain readability-graphite-cm readability-silver-cm
-.PHONY: settings-readability-qa $(READABILITY)
-.NOTPARALLEL: settings-readability-qa
+RAPID := readability-rapid-plain readability-rapid-cm
+.PHONY: settings-readability-qa settings-readability-rapid $(READABILITY) $(RAPID)
+.NOTPARALLEL: settings-readability-qa settings-readability-rapid
+settings-readability-rapid: $(RAPID)
 settings-readability-qa: $(READABILITY)
-$(READABILITY): PRIVATE_EXTRA = --bind "$(CURDIR)/build/$@" /gallery \
+$(READABILITY) $(RAPID): PRIVATE_EXTRA = --bind "$(CURDIR)/build/$@" /gallery \
 	--ro-bind "$(ORCA_ROOT)" /reader --setenv PATH /reader/usr/bin:/usr/bin --setenv LD_LIBRARY_PATH /reader/usr/lib \
 	--setenv PYTHONPATH /reader/usr/lib/python3.14/site-packages --setenv GI_TYPELIB_PATH /reader/usr/lib/girepository-1.0 \
 	--setenv XDG_DATA_DIRS /reader/usr/share:/usr/share --setenv GSETTINGS_BACKEND memory \
 	--perms 0700 --dir /tmp/runtime --setenv XDG_RUNTIME_DIR /tmp/runtime
-$(filter %-cm,$(READABILITY)): PRIVATE_EXTRA += --ro-bind "$(abspath $(COMPOSITE))" /composite
-$(filter readability-silver-%,$(READABILITY)): PRIVATE_EXTRA += --setenv SILVER 1
-$(READABILITY): build/readability-qa build/lopix-settings build/lopix-session build/lopix-wm build/lopix-shell
+$(filter %-cm,$(READABILITY) $(RAPID)): PRIVATE_EXTRA += --ro-bind "$(abspath $(COMPOSITE))" /composite
+$(filter readability-silver-%,$(READABILITY)) $(RAPID): PRIVATE_EXTRA += --setenv SILVER 1
+$(RAPID): PRIVATE_EXTRA += --setenv RAPID 1
+$(READABILITY) $(RAPID): build/readability-qa build/lopix-settings build/lopix-session build/lopix-wm build/lopix-shell
 	test -x "$(ORCA_ROOT)/usr/bin/orca"
 	mkdir -p build/$@
 	rm -f build/$@/orca.log

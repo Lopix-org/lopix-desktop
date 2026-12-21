@@ -5,7 +5,7 @@ ADDVOICE_CASES := recovery-addvoice-graphite recovery-addvoice-silver recovery-a
 .PHONY: settings-action-recovery recovery-addvoice $(ADDVOICE_CASES) $(RECOVERY_CASES)
 recovery-addvoice: $(ADDVOICE_CASES)
 settings-action-recovery: $(RECOVERY_CASES) recovery-addvoice
-RECOVERY_SOURCES := $(wildcard tests/settings_action_recovery/*.fsc tests/workspace_editor/*.fsc tests/shortcuts/*.fsc tests/settings_collection_parity/ui.fsc tests/settings_collection_parity/owned.fsc tests/settings_frame_access/reader.fsc)
+RECOVERY_SOURCES := $(wildcard tests/settings_action_recovery/*.fsc tests/workspace_editor/*.fsc tests/shortcuts/*.fsc tests/settings_collection_parity/ui.fsc tests/settings_collection_parity/binding_row.fsc tests/settings_collection_parity/owned.fsc tests/settings_frame_access/reader.fsc)
 build/action-recovery: tests/workspace_editor/run.fsc $(RECOVERY_SOURCES) settings-action-recovery.mk $(SHARED_INPUTS) | build
 	$(COMPILE) -I tests -I tests/shortcuts --overlay tests/workspace_editor/workspace_profile.fsc tests/settings_action_recovery/profile.fsc $< -o $@
 
@@ -16,6 +16,7 @@ $(filter-out %-off,$(RECOVERY_CASES)) $(ADDVOICE_CASES): PRIVATE_EXTRA += \
 	--setenv PYTHONPATH /reader/usr/lib/python3.14/site-packages --setenv GI_TYPELIB_PATH /reader/usr/lib/girepository-1.0 \
 	--setenv XDG_DATA_DIRS /reader/usr/share:/usr/share --setenv GSETTINGS_BACKEND memory \
 	--perms 0700 --dir /tmp/runtime --setenv XDG_RUNTIME_DIR /tmp/runtime
+$(filter recovery-keys-%,$(RECOVERY_CASES)) recovery-owner-keys: PRIVATE_EXTRA += $(NATIVE_BIND)
 $(RECOVERY_CASES) $(ADDVOICE_CASES): all build/lopix-settings-candidate build/lopix-shell build/action-recovery
 	mkdir -p build/$@
 	rm -f build/$@/orca.log

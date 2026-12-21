@@ -1,0 +1,385 @@
+import shared.bus
+import std.mem
+
+// Quick Settings control order is an independent, versioned document
+// owned by the Session service. The wire form is six unsigned 32-bit
+// words: version, revision and the four stable control IDs Audio,
+// Network, Power and Accessibility in display order. The document form
+// is canonical ASCII key=value lines followed by an end marker.
+//
+// The order is always a complete permutation of the four stable IDs.
+// It records the user's explicit choice independently of which service
+// backends happen to be available. GetQuickPreferences never writes.
+// SetQuickPreferences is a checked edit: the caller supplies the last
+// observed revision, and the service rejects stale revisions, invalid
+// or incomplete orders, malformed or future documents and failed
+// writes. The revision advances by one on every accepted save and
+// never wraps.
+
+const GET = "GetQuickPreferences"
+const SET = "SetQuickPreferences"
+const DOCUMENT_VERSION = 1u32
+const AUDIO = 1u32
+const NETWORK = 2u32
+const POWER = 3u32
+const ACCESSIBILITY = 4u32
+const ORDER_COUNT = 4
+const MAX_VALUE = 4294967295u32
+const MAX_DOCUMENT = 256
+
+enum Status { Ok, Unavailable, Invalid, Stale, Rejected }
+
+struct QuickPreferences {
+    version: u32, revision: u32, order: [ORDER_COUNT]u32,
+}
+
+extern "libdbus-1.so.3" fn dbus_bus_get_unique_name(c: *void) -> *const u8
+extern "libdbus-1.so.3" fn dbus_message_get_error_name(m: *void) -> *const u8
+
+fn defaults() -> QuickPreferences {
+    return QuickPreferences {
+        version: DOCUMENT_VERSION,
+        revision: 1,
+        order: [AUDIO, NETWORK, POWER, ACCESSIBILITY],
+    }
+}
+
+fn valid_order(order: [ORDER_COUNT]u32) -> bool {
+    var seen: u32
+    for id in order {
+        if id < AUDIO || id > ACCESSIBILITY { return false }
+        var bit: u32 = 1
+        match id {
+            AUDIO => { bit = 1 }
+            NETWORK => { bit = 2 }
+            POWER => { bit = 4 }
+            ACCESSIBILITY => { bit = 8 }
+            _ => { return false }
+        }
+        if (seen & bit) != 0 { return false }
+        seen |= bit
+    }
+    return seen == 15
+}
+
+fn valid_values(p: *const QuickPreferences) -> bool {
+    return p.version == DOCUMENT_VERSION && p.revision >= 1 && p.revision <= MAX_VALUE &&
+        valid_order(p.order)
+}
+
+fn same_order(a: [ORDER_COUNT]u32, b: [ORDER_COUNT]u32) -> bool {
+    for i in 0..ORDER_COUNT {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+// Returns the next revision, or 0 when the current revision is exhausted.
+fn next_revision(revision: u32) -> u32 {
+    if revision == MAX_VALUE { return 0 }
+    return revision + 1
+}
+
+fn find_control(p: *const QuickPreferences, control: u32) -> i64 {
+    if !valid_values(p) { return -1 }
+    for i in 0..ORDER_COUNT {
+        if p.order[i] == control { return i }
+    }
+    return -1
+}
+
+// Copies p with one control moved delta positions: negative moves it
+// earlier and positive moves it later. Returns false, leaving out
+// untouched, when the document, control or target position is invalid.
+fn move_control(p: *const QuickPreferences, control: u32, delta: i64, out: *QuickPreferences) -> bool {
+    if !valid_values(p) || delta == 0 { return false }
+    let from = find_control(p, control)
+    if from < 0 { return false }
+    let to = from + delta
+    if to < 0 || to >= ORDER_COUNT { return false }
+    var order = p.order
+    if to > from {
+        var i = from
+        while i < to {
+            order[i] = order[i + 1]
+            i += 1
+        }
+    } else {
+        var i = from
+        while i > to {
+            order[i] = order[i - 1]
+            i -= 1
+        }
+    }
+    order[to] = control
+    var result = p[0]
+    result.order = order
+    *out = result
+    return true
+}
+
+fn append_u32(dst: *u8, pos: *i64, value: u32) {
+    if value >= 10 { append_u32(dst, pos, value / 10) }
+    dst[*pos] = (value % 10 + 48) as u8
+    *pos += 1
+}
+
+fn append_field(dst: []u8, pos: *i64, key: *const u8, value: u32) -> bool {
+    let n = str_len(key)
+    if *pos + n + 12 > dst.len { return false }
+    mem_copy_bytes(dst.ptr + *pos, key, n)
+    *pos += n
+    dst[*pos] = 61
+    *pos += 1
+    append_u32(dst.ptr, pos, value)
+    dst[*pos] = 10
+    *pos += 1
+    return true
+}
+
+// Encodes the canonical document. Returns its length, or -1 if the
+// values are invalid or the buffer is too small.
+fn encode_document(p: *const QuickPreferences, dst: []u8) -> i64 {
+    if !valid_values(p) || dst.len < 64 { return -1 }
+    var pos: i64
+    if !append_field(dst, &pos, "version", p.version) ||
+       !append_field(dst, &pos, "revision", p.revision) { return -1 }
+    if pos + 18 > dst.len { return -1 }
+    mem_copy_bytes(dst.ptr + pos, "order=", 6)
+    pos += 6
+    for i in 0..ORDER_COUNT {
+        if i > 0 {
+            if pos + 1 > dst.len { return -1 }
+            dst[pos] = 44
+            pos += 1
+        }
+        if pos + 12 > dst.len { return -1 }
+        append_u32(dst.ptr, &pos, p.order[i])
+    }
+    if pos + 5 > dst.len { return -1 }
+    dst[pos] = 10
+    pos += 1
+    mem_copy_bytes(dst.ptr + pos, "end\n", 4)
+    return pos + 4
+}
+
+// Parses a decimal value without leading zeros. Advances pos past the
+// digits, or returns false leaving the caller to reject the document.
+// Accumulates in i64 and preflights each step against max, so values
+// above the bound reject cleanly instead of wrapping or trapping.
+fn parse_u32(data: []const u8, pos: *i64, max: u32, out: *u32) -> bool {
+    if *pos >= data.len || data[*pos] < 48 || data[*pos] > 57 { return false }
+    if data[*pos] == 48 && *pos + 1 < data.len && data[*pos + 1] >= 48 && data[*pos + 1] <= 57 { return false }
+    var value: i64
+    while *pos < data.len && data[*pos] >= 48 && data[*pos] <= 57 {
+        let digit = (data[*pos] - 48) as i64
+        if value > ((max as i64) - digit) / 10 { return false }
+        value = value * 10 + digit
+        *pos += 1
+    }
+    *out = value as u32
+    return true
+}
+
+fn expect_line(data: []const u8, pos: *i64, key: *const u8, max: u32, out: *u32) -> bool {
+    let n = str_len(key)
+    if *pos + n >= data.len || mem_cmp_bytes(data.ptr + *pos, key, n) != 0 { return false }
+    *pos += n
+    if *pos >= data.len || data[*pos] != 61 { return false }
+    *pos += 1
+    if !parse_u32(data, pos, max, out) { return false }
+    if *pos >= data.len || data[*pos] != 10 { return false }
+    *pos += 1
+    return true
+}
+
+// Strict decode: exactly version, revision and order in canonical
+// order, then the end marker and nothing else. Future versions,
+// duplicates, missing or extra fields, non-canonical values, leading
+// zeros and incomplete orders are all rejected.
+fn decode_document(data: []const u8, out: *QuickPreferences) -> bool {
+    if data.len < 39 || data.len > MAX_DOCUMENT { return false }
+    var pos: i64
+    var p: QuickPreferences
+    if !expect_line(data, &pos, "version", MAX_VALUE, &p.version) ||
+       !expect_line(data, &pos, "revision", MAX_VALUE, &p.revision) { return false }
+    if pos + 6 >= data.len || mem_cmp_bytes(data.ptr + pos, "order=", 6) != 0 { return false }
+    pos += 6
+    for i in 0..ORDER_COUNT {
+        if i > 0 {
+            if pos >= data.len || data[pos] != 44 { return false }
+            pos += 1
+        }
+        if !parse_u32(data, &pos, ACCESSIBILITY, &p.order[i]) { return false }
+    }
+    if pos >= data.len || data[pos] != 10 { return false }
+    pos += 1
+    if pos + 4 != data.len || mem_cmp_bytes(data.ptr + pos, "end\n", 4) != 0 { return false }
+    if !valid_values(&p) { return false }
+    *out = p
+    return true
+}
+
+fn append_quick_preferences(m: *void, p: *const QuickPreferences) -> bool {
+    var it: Iter
+    dbus_message_iter_init_append(m, &it)
+    let words = [p.version, p.revision, p.order[0], p.order[1], p.order[2], p.order[3]]
+    for w in words {
+        if dbus_message_iter_append_basic(&it, 117, &w as *const void) == 0 { return false }
+    }
+    return true
+}
+
+fn unpack_quick_preferences(m: *void, out: *QuickPreferences) -> bool {
+    if dbus_message_has_signature(m, "uuuuuu") == 0 { return false }
+    var it: Iter
+    if dbus_message_iter_init(m, &it) == 0 { return false }
+    var words: [6]u32
+    for i in 0..6 {
+        dbus_message_iter_get_basic(&it, &words[i] as *void)
+        if i < 5 { dbus_message_iter_next(&it) }
+    }
+    let p = QuickPreferences {
+        version: words[0],
+        revision: words[1],
+        order: [words[2], words[3], words[4], words[5]],
+    }
+    if !valid_values(&p) { return false }
+    *out = p
+    return true
+}
+
+// Client state. The main connection is used for reads. A successful
+// read binds the client to the unique bus name of the Session owner
+// that answered, and opens a second connection targeted at that owner
+// (see shared.bus open_target / session_reply, which verify the reply
+// sender). Saves go only through the targeted connection, so a
+// replaced Session owner is rejected even when the revision is
+// unchanged. Any lost or failed observation clears the binding, and
+// the next save requires an explicit reread. The service remains
+// authoritative and re-checks every write.
+struct Client {
+    bus: *void, editor: *void, unique: [256]u8, owner: [256]u8,
+    known: QuickPreferences, has_known: bool,
+}
+
+fn drop_binding(c: *Client) {
+    if c.editor != null { close_bus(c.editor); c.editor = null }
+    c.owner[0] = 0
+    c.has_known = false
+}
+
+fn open_client(c: *Client) -> bool {
+    *c = Client {}
+    let bus = open_bus()
+    if bus == null { return false }
+    let unique = dbus_bus_get_unique_name(bus)
+    if unique == null || unique[0] != ':' || str_len(unique) > 255 {
+        close_bus(bus)
+        return false
+    }
+    mem_copy_bytes(&c.unique, unique, str_len(unique) + 1)
+    c.bus = bus
+    return true
+}
+
+fn close_client(c: *Client) {
+    drop_binding(c)
+    if c.bus != null { close_bus(c.bus) }
+    *c = Client {}
+}
+
+// Records the reply sender as the bound owner and opens the targeted
+// connection. Returns false when the sender is not a unique name or
+// the targeted connection cannot be opened.
+fn bind(c: *Client, reply: *void) -> bool {
+    let sender = dbus_message_get_sender(reply)
+    if sender == null || sender[0] != ':' || str_len(sender) > 255 { return false }
+    var owner: [256]u8
+    mem_copy_bytes(&owner, sender, str_len(sender) + 1)
+    let editor = open_target(&owner)
+    if editor == null { return false }
+    if c.editor != null { close_bus(c.editor) }
+    c.editor = editor
+    mem_copy_bytes(&c.owner, &owner, str_len(&owner) + 1)
+    return true
+}
+
+fn same_state(a: *const QuickPreferences, b: *const QuickPreferences) -> bool {
+    return a.version == b.version && a.revision == b.revision &&
+        same_order(a.order, b.order)
+}
+
+// Returns Status.Ok and fills out, or a nonzero Status. Never writes.
+// Any failure, including an early request failure, clears any previous
+// owner binding.
+fn fetch(c: *Client, out: *QuickPreferences) -> i64 {
+    if c.bus == null || c.unique[0] == 0 { drop_binding(c); return Status.Unavailable }
+    let m = session_call(c.bus, GET)
+    if m == null { drop_binding(c); return Status.Unavailable }
+    defer dbus_message_unref(m)
+    let reply = session_reply(c.bus, m)
+    if reply == null { drop_binding(c); return Status.Unavailable }
+    defer dbus_message_unref(reply)
+    if dbus_message_get_error_name(reply) != null { drop_binding(c); return Status.Rejected }
+    var p: QuickPreferences
+    if !unpack_quick_preferences(reply, &p) { drop_binding(c); return Status.Invalid }
+    if !bind(c, reply) { drop_binding(c); return Status.Unavailable }
+    c.known = p
+    c.has_known = true
+    *out = p
+    return Status.Ok
+}
+
+// A pure availability probe: one read-only Get. It creates no file, no
+// state and no new authorization. Without an existing binding it leaves
+// the client unbound. An existing binding is preserved only when the
+// reply comes from the same owner with exactly the same state; an owner
+// change, state change or any failed observation clears it.
+fn probe(c: *Client) -> bool {
+    if c.bus == null || c.unique[0] == 0 { drop_binding(c); return false }
+    let m = session_call(c.bus, GET)
+    if m == null { drop_binding(c); return false }
+    defer dbus_message_unref(m)
+    let reply = session_reply(c.bus, m)
+    if reply == null { drop_binding(c); return false }
+    defer dbus_message_unref(reply)
+    if dbus_message_get_error_name(reply) != null { drop_binding(c); return false }
+    var p: QuickPreferences
+    if !unpack_quick_preferences(reply, &p) { drop_binding(c); return false }
+    let sender = dbus_message_get_sender(reply)
+    if sender == null || sender[0] != ':' || str_len(sender) > 255 { drop_binding(c); return false }
+    if !c.has_known || c.owner[0] == 0 || c.editor == null { drop_binding(c); return true }
+    if !str_equal(sender, &c.owner[0]) || !same_state(&p, &c.known) { drop_binding(c) }
+    return true
+}
+
+// Saves desired, whose revision is the last observed revision. On
+// success out holds the real saved state returned by the service.
+// Saves require a live owner binding from a previous successful read
+// or save; a stale expected revision, a missing binding, or a reply
+// from any other owner rejects the write and clears the binding. A
+// successful save keeps the already sender-verified targeted
+// connection and bound owner instead of opening another connection.
+fn save(c: *Client, desired: *const QuickPreferences, out: *QuickPreferences) -> i64 {
+    if c.bus == null || c.unique[0] == 0 { drop_binding(c); return Status.Unavailable }
+    if !valid_values(desired) { drop_binding(c); return Status.Invalid }
+    if !c.has_known || c.owner[0] == 0 || c.editor == null { drop_binding(c); return Status.Stale }
+    if desired.revision != c.known.revision { drop_binding(c); return Status.Stale }
+    if next_revision(desired.revision) == 0 { drop_binding(c); return Status.Rejected }
+    let m = session_call(c.editor, SET)
+    if m == null { drop_binding(c); return Status.Unavailable }
+    defer dbus_message_unref(m)
+    if !append_quick_preferences(m, desired) { drop_binding(c); return Status.Unavailable }
+    let reply = session_reply(c.editor, m)
+    if reply == null { drop_binding(c); return Status.Unavailable }
+    defer dbus_message_unref(reply)
+    if dbus_message_get_error_name(reply) != null { drop_binding(c); return Status.Rejected }
+    var p: QuickPreferences
+    if !unpack_quick_preferences(reply, &p) || p.revision != next_revision(desired.revision) ||
+       !same_order(p.order, desired.order) { drop_binding(c); return Status.Invalid }
+    c.known = p
+    c.has_known = true
+    *out = p
+    return Status.Ok
+}

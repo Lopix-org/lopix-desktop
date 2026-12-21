@@ -1,5 +1,5 @@
-include Makefile
-SCENES := taskbarhost-preferences-48-100-plain taskbarhost-graphite-48-100-plain taskbarhost-silver-36-125-cm taskbarhost-silver-48-100-plain taskbarhost-graphite-36-125-cm taskbarhost-mono-48-100-plain taskbarhost-mono-36-125-cm
+include settings-reads.mk
+SCENES := taskbarhost-delay-48-100-plain taskbarhost-preferences-48-100-plain taskbarhost-graphite-48-100-plain taskbarhost-silver-36-125-cm taskbarhost-silver-48-100-plain taskbarhost-graphite-36-125-cm taskbarhost-mono-48-100-plain taskbarhost-mono-36-125-cm
 .NOTPARALLEL: settings-taskbar-host
 .PHONY: settings-taskbar-host $(SCENES)
 settings-taskbar-host: $(SCENES)
@@ -10,6 +10,7 @@ $(SCENES): PRIVATE_EXTRA = --ro-bind "$(abspath $(COMPOSITE))" /composite \
 	--setenv XDG_DATA_HOME /tmp/data --setenv XDG_DATA_DIRS /reader/usr/share:/tmp/share \
 	--dir /tmp/share --ro-bind /usr/share/mime /tmp/share/mime --setenv GSETTINGS_BACKEND memory \
 	--perms 0700 --dir /tmp/runtime --setenv XDG_RUNTIME_DIR /tmp/runtime
+taskbarhost-delay-48-100-plain: build/reads-test
 $(SCENES): build/lopix-settings build/taskbarhost-observer build/lopix-session build/lopix-wm build/lopix-shell
 	mkdir -p build/$@
 	rm -f build/$@/orca.log

@@ -1,0 +1,829 @@
+import std.fs
+import std.mem
+import std.os
+
+extern "libglib-2.0.so.0" fn g_bookmark_file_new() -> *void
+extern "libglib-2.0.so.0" fn g_bookmark_file_free(bookmark: *void)
+extern "libglib-2.0.so.0" fn g_bookmark_file_load_from_data(bookmark: *void, data: *const u8, length: i64, error: **void) -> i32
+extern "libglib-2.0.so.0" fn g_bookmark_file_get_uris(bookmark: *void, length: *i64) -> **u8
+extern "libglib-2.0.so.0" fn g_bookmark_file_get_is_private(bookmark: *void, uri: *const u8, error: **void) -> i32
+extern "libglib-2.0.so.0" fn g_bookmark_file_get_title(bookmark: *void, uri: *const u8, error: **void) -> *u8
+extern "libglib-2.0.so.0" fn g_date_time_new_from_iso8601(text: *const u8, default_tz: *void) -> *void
+extern "libglib-2.0.so.0" fn g_date_time_to_unix(dt: *void) -> i64
+extern "libglib-2.0.so.0" fn g_date_time_unref(dt: *void)
+extern "libglib-2.0.so.0" fn g_strfreev(list: **u8)
+extern "libglib-2.0.so.0" fn g_free(data: *void)
+extern "libglib-2.0.so.0" fn g_get_real_time() -> i64
+
+// Bounded recent-file model for Start. The caller supplies an explicitly
+// enabled per-user desktop bookmark file. Nothing is read while disabled.
+// The model never writes, deletes or launches local files and never logs
+// paths, URIs or titles.
+const MAX_ENTRIES = 64
+const MAX_SCAN = 4096
+const MAX_SOURCE_BYTES = 1048576
+const MAX_URI = 4096
+const MAX_PATH = 4096
+const MAX_NAME = 255
+const MAX_SOURCE_PATH = 4096
+const MAX_RAW = 4096
+
+enum Status {
+    Ok = 0,
+    Disabled,
+    NoSource,
+    Missing,
+    NotRegular,
+    TooLarge,
+    Malformed,
+    IoError,
+    NoSelection,
+    Stale,
+    Unavailable,
+    OutputTooSmall,
+}
+
+// Identity is the decoded absolute local path. Names are UTF-8 display text
+// bounded to MAX_NAME bytes without splitting a code point. Timestamp is the
+// newest of the bookmark's added, modified and visited UTC seconds.
+struct Entry {
+    identity: [MAX_PATH+1]u8,
+    identity_len: i64,
+    name: [MAX_NAME+1]u8,
+    name_len: i64,
+    timestamp: i64,
+}
+
+// GLib synthesizes load-time values for omitted bookmark timestamps, which
+// would make a cleared row reappear as new activity. The bounded XBEL scan
+// records only timestamps explicitly present on each bookmark element.
+struct RawMeta {
+    href_off: i64,
+    href_len: i64,
+    href_hash: u64,
+    href_decoded_len: i64,
+    added: i64,
+    modified: i64,
+    visited: i64,
+}
+
+// A model starts disabled with no source and a zero clear cutoff. Cutoff is a
+// durable per-user UTC second value owned by the configuration owner; a
+// positive cutoff hides entries whose activity timestamp is at or before it.
+struct Model {
+    enabled: bool,
+    loaded: bool,
+    generation: u64,
+    cutoff: i64,
+    source: [MAX_SOURCE_PATH+1]u8,
+    source_len: i64,
+    count: i64,
+    entries: [MAX_ENTRIES]Entry,
+    selected: bool,
+    selected_generation: u64,
+    selected_identity: [MAX_PATH+1]u8,
+    selected_identity_len: i64,
+    selected_timestamp: i64,
+}
+
+fn init(m: *Model) {
+    *m = Model {}
+}
+
+fn scrub_entries(m: *Model) {
+    for i in 0..MAX_ENTRIES {
+        m.entries[i] = Entry {}
+    }
+}
+
+fn scrub_selected(m: *Model) {
+    mem_set_bytes(&m.selected_identity[0], 0, MAX_PATH + 1)
+    m.selected_identity_len = 0
+    m.selected_timestamp = 0
+}
+
+fn scrub_source(m: *Model) {
+    mem_set_bytes(&m.source[0], 0, MAX_SOURCE_PATH + 1)
+    m.source_len = 0
+}
+
+fn invalidate_selection(m: *Model) {
+    if m.selected {
+        m.selected_generation = 0
+        scrub_selected(m)
+    }
+}
+
+fn copy_name_bytes(dst: []u8, src: *const u8, len: i64) -> i64 {
+    var n = len
+    if n > MAX_NAME { n = MAX_NAME }
+    if n == MAX_NAME && n < len {
+        // Back up to the start of a split UTF-8 sequence.
+        while n > 0 && (src[n] & 0xC0) == 0x80 { n -= 1 }
+    }
+    if n <= 0 || n > MAX_NAME || n > dst.len - 1 { return -1 }
+    mem_copy_bytes(dst.ptr, src, n)
+    dst[n] = 0
+    return n
+}
+
+fn copy_name_cstr(dst: []u8, src: *const u8) -> i64 {
+    if src == null { return -1 }
+    var n: i64 = 0
+    while n < MAX_NAME && src[n] != 0 { n += 1 }
+    if n == 0 { return -1 }
+    if n < MAX_NAME { return copy_name_bytes(dst, src, n) }
+    // Check whether the source continues past the bounded prefix.
+    if src[n] == 0 { return copy_name_bytes(dst, src, n) }
+    var cut = n
+    while cut > 0 && (src[cut] & 0xC0) == 0x80 { cut -= 1 }
+    return copy_name_bytes(dst, src, cut)
+}
+
+fn copy_basename(dst: []u8, path: *const u8, len: i64) -> i64 {
+    var start: i64 = 0
+    for i in 0..len {
+        if path[i] == '/' { start = i + 1 }
+    }
+    let n = len - start
+    if n <= 0 { return -1 }
+    return copy_name_bytes(dst, path + start, n)
+}
+
+fn ascii_lower(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { return (c + 32) as u8 }
+    return c
+}
+
+fn hex_value(c: u8) -> i64 {
+    if c >= '0' && c <= '9' { return (c - '0') as i64 }
+    if c >= 'a' && c <= 'f' { return (c - 'a') as i64 + 10 }
+    if c >= 'A' && c <= 'F' { return (c - 'A') as i64 + 10 }
+    return -1
+}
+
+// Accept only local file URIs. Remote authorities are rejected before any
+// filesystem probe. Percent escapes must be complete and cannot encode NUL,
+// slash or control bytes.
+fn decode_local_uri(uri: *const u8, out: []u8) -> i64 {
+    if uri == null { return -1 }
+    let scheme = "file://"
+    for i in 0..7 {
+        let c = uri[i]
+        if c == 0 { return -1 }
+        if ascii_lower(c) != scheme[i] { return -1 }
+    }
+    var pos: i64 = 7
+    let auth_start = pos
+    var auth_len: i64 = 0
+    loop {
+        let c = uri[pos]
+        if c == 0 || c == '?' || c == '#' { return -1 }
+        if c == '/' { break }
+        auth_len += 1
+        if auth_len > 255 { return -1 }
+        pos += 1
+    }
+    if auth_len > 0 {
+        if auth_len != 9 { return -1 }
+        let local = "localhost"
+        for i in 0..9 {
+            if ascii_lower(uri[auth_start + i]) != local[i] { return -1 }
+        }
+    }
+    var out_len: i64 = 0
+    while uri[pos] != 0 {
+        let c = uri[pos]
+        pos += 1
+        if c == '?' || c == '#' { return -1 }
+        if c <= 0x20 || c == 0x7F { return -1 }
+        var decoded = c
+        if c == '%' {
+            let h1 = hex_value(uri[pos])
+            if h1 < 0 { return -1 }
+            pos += 1
+            let h2 = hex_value(uri[pos])
+            if h2 < 0 { return -1 }
+            pos += 1
+            decoded = (h1 * 16 + h2) as u8
+            if decoded == 0 || decoded == '/' || decoded < 0x20 || decoded == 0x7F { return -1 }
+        }
+        if out_len >= MAX_PATH { return -1 }
+        out[out_len] = decoded
+        out_len += 1
+    }
+    if out_len == 0 || out[0] != '/' { return -1 }
+    if out_len >= out.len { return -1 }
+    out[out_len] = 0
+    return out_len
+}
+
+fn source_length(src: *const u8) -> i64 {
+    if src == null { return -1 }
+    var n: i64 = 0
+    while n <= MAX_SOURCE_PATH {
+        if src[n] == 0 { break }
+        n += 1
+    }
+    if n <= 0 || n > MAX_SOURCE_PATH { return -1 }
+    if src[0] != '/' { return -1 }
+    return n
+}
+
+fn range_eq(text: *const u8, off: i64, len: i64, lit: *const u8) -> bool {
+    let n = str_len(lit)
+    if len != n { return false }
+    for i in 0..n {
+        if text[off + i] != lit[i] { return false }
+    }
+    return true
+}
+
+fn hash_bytes(data: *const u8, len: i64) -> u64 {
+    var h = 1469598103934665603u64
+    for i in 0..len {
+        h = h ^ (data[i] as u64)
+        h = h * 1099511628211u64
+    }
+    return h
+}
+
+fn utf8_append(out: []u8, pos: i64, cp: i64) -> i64 {
+    if cp < 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF) { return -1 }
+    if cp < 0x80 {
+        if pos + 1 > out.len { return -1 }
+        out[pos] = cp as u8
+        return pos + 1
+    }
+    if cp < 0x800 {
+        if pos + 2 > out.len { return -1 }
+        out[pos] = (0xC0 | (cp >> 6)) as u8
+        out[pos + 1] = (0x80 | (cp & 0x3F)) as u8
+        return pos + 2
+    }
+    if cp < 0x10000 {
+        if pos + 3 > out.len { return -1 }
+        out[pos] = (0xE0 | (cp >> 12)) as u8
+        out[pos + 1] = (0x80 | ((cp >> 6) & 0x3F)) as u8
+        out[pos + 2] = (0x80 | (cp & 0x3F)) as u8
+        return pos + 3
+    }
+    if pos + 4 > out.len { return -1 }
+    out[pos] = (0xF0 | (cp >> 18)) as u8
+    out[pos + 1] = (0x80 | ((cp >> 12) & 0x3F)) as u8
+    out[pos + 2] = (0x80 | ((cp >> 6) & 0x3F)) as u8
+    out[pos + 3] = (0x80 | (cp & 0x3F)) as u8
+    return pos + 4
+}
+
+fn xml_unescape_into(buf: *const u8, off: i64, len: i64, out: []u8) -> i64 {
+    var i: i64 = 0
+    var w: i64 = 0
+    while i < len {
+        let c = buf[off + i]
+        if c != '&' {
+            if w + 1 >= out.len { return -1 }
+            out[w] = c
+            w += 1
+            i += 1
+            continue
+        }
+        var j = i + 1
+        while j < len && buf[off + j] != ';' && j - i <= 12 { j += 1 }
+        if j >= len || buf[off + j] != ';' { return -1 }
+        let ent_off = off + i + 1
+        let ent_len = j - i - 1
+        var cp: i64 = -1
+        if range_eq(buf, ent_off, ent_len, "amp") { cp = '&' as i64 }
+        else if range_eq(buf, ent_off, ent_len, "lt") { cp = '<' as i64 }
+        else if range_eq(buf, ent_off, ent_len, "gt") { cp = '>' as i64 }
+        else if range_eq(buf, ent_off, ent_len, "quot") { cp = '"' as i64 }
+        else if range_eq(buf, ent_off, ent_len, "apos") { cp = '\'' as i64 }
+        else if ent_len >= 2 && buf[ent_off] == '#' {
+            var k: i64 = 1
+            var base: i64 = 10
+            if ent_len > 2 && (buf[ent_off + 1] == 'x' || buf[ent_off + 1] == 'X') {
+                k = 2
+                base = 16
+            }
+            if k >= ent_len { return -1 }
+            cp = 0
+            while k < ent_len {
+                let h = hex_value(buf[ent_off + k])
+                if h < 0 || h >= base || cp > 0x10FFFF { return -1 }
+                cp = cp * base + h
+                k += 1
+            }
+        } else {
+            return -1
+        }
+        let next = utf8_append(out, w, cp)
+        if next < 0 { return -1 }
+        w = next
+        i = j + 1
+    }
+    if w >= out.len { return -1 }
+    out[w] = 0
+    return w
+}
+
+fn parse_iso_attribute(buf: *const u8, off: i64, len: i64) -> i64 {
+    if len <= 0 || len > 63 { return 0 }
+    var tmp: [64]u8
+    let n = xml_unescape_into(buf, off, len, tmp[..])
+    if n <= 0 || n > 63 { return 0 }
+    tmp[n] = 0
+    let dt = g_date_time_new_from_iso8601(&tmp[0], null)
+    if dt == null { return 0 }
+    defer g_date_time_unref(dt)
+    let ts = g_date_time_to_unix(dt)
+    if ts <= 0 { return 0 }
+    return ts
+}
+
+fn is_space(c: u8) -> bool {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r'
+}
+
+fn name_char(c: u8) -> bool {
+    return c != 0 && !is_space(c) && c != '>' && c != '/' && c != '<' && c != '=' && c != '"' && c != '\''
+}
+
+fn skip_tag(buf: *const u8, n: i64, pos: i64) -> i64 {
+    var p = pos
+    var quote: u8 = 0
+    while p < n {
+        let c = buf[p]
+        p += 1
+        if quote != 0 {
+            if c == quote { quote = 0 }
+        } else if c == '"' || c == '\'' {
+            quote = c
+        } else if c == '>' {
+            return p
+        }
+    }
+    return p
+}
+
+// Scan only bookmark start tags for explicitly present timestamp attributes.
+// Comments, CDATA, processing instructions and other elements are skipped
+// with XML quote awareness. The input length is already bounded.
+fn raw_scan(buf: *const u8, n: i64, raw: *RawMeta) -> i64 {
+    var scratch: [MAX_URI+1]u8
+    var count: i64 = 0
+    var pos: i64 = 0
+    while pos < n && count < MAX_RAW {
+        while pos < n && buf[pos] != '<' { pos += 1 }
+        if pos >= n { break }
+        pos += 1
+        if pos >= n { break }
+        let c = buf[pos]
+        if c == '!' {
+            if pos + 2 < n && buf[pos + 1] == '-' && buf[pos + 2] == '-' {
+                pos += 3
+                loop {
+                    if pos + 2 >= n { pos = n; break }
+                    if buf[pos] == '-' && buf[pos + 1] == '-' && buf[pos + 2] == '>' {
+                        pos += 3
+                        break
+                    }
+                    pos += 1
+                }
+            } else if pos + 7 < n && range_eq(buf, pos + 1, 7, "[CDATA[") {
+                pos += 8
+                loop {
+                    if pos + 2 >= n { pos = n; break }
+                    if buf[pos] == ']' && buf[pos + 1] == ']' && buf[pos + 2] == '>' {
+                        pos += 3
+                        break
+                    }
+                    pos += 1
+                }
+            } else {
+                pos = skip_tag(buf, n, pos)
+            }
+            continue
+        }
+        if c == '?' {
+            pos += 1
+            loop {
+                if pos + 1 >= n { pos = n; break }
+                if buf[pos] == '?' && buf[pos + 1] == '>' {
+                    pos += 2
+                    break
+                }
+                pos += 1
+            }
+            continue
+        }
+        if c == '/' {
+            pos = skip_tag(buf, n, pos)
+            continue
+        }
+        let name_off = pos
+        while pos < n && name_char(buf[pos]) { pos += 1 }
+        let name_len = pos - name_off
+        if !(name_len == 8 && range_eq(buf, name_off, 8, "bookmark")) {
+            pos = skip_tag(buf, n, pos)
+            continue
+        }
+        var meta = RawMeta {}
+        var has_href = false
+        var bad = false
+        loop {
+            while pos < n && is_space(buf[pos]) { pos += 1 }
+            if pos >= n { bad = true; break }
+            let ch = buf[pos]
+            if ch == '>' {
+                pos += 1
+                break
+            }
+            if ch == '/' {
+                pos += 1
+                if pos < n && buf[pos] == '>' { pos += 1 } else { bad = true }
+                break
+            }
+            let attr_off = pos
+            while pos < n && name_char(buf[pos]) { pos += 1 }
+            let attr_len = pos - attr_off
+            if attr_len == 0 { bad = true; break }
+            while pos < n && is_space(buf[pos]) { pos += 1 }
+            if pos >= n || buf[pos] != '=' { bad = true; break }
+            pos += 1
+            while pos < n && is_space(buf[pos]) { pos += 1 }
+            if pos >= n || (buf[pos] != '"' && buf[pos] != '\'') { bad = true; break }
+            let quote = buf[pos]
+            pos += 1
+            let val_off = pos
+            while pos < n && buf[pos] != quote { pos += 1 }
+            if pos >= n { bad = true; break }
+            let val_len = pos - val_off
+            pos += 1
+            if range_eq(buf, attr_off, attr_len, "href") {
+                let dlen = xml_unescape_into(buf, val_off, val_len, scratch[..])
+                if dlen >= 0 && dlen <= MAX_URI {
+                    meta.href_off = val_off
+                    meta.href_len = val_len
+                    meta.href_decoded_len = dlen
+                    meta.href_hash = hash_bytes(&scratch[0], dlen)
+                    has_href = true
+                }
+            } else if range_eq(buf, attr_off, attr_len, "added") {
+                meta.added = parse_iso_attribute(buf, val_off, val_len)
+            } else if range_eq(buf, attr_off, attr_len, "modified") {
+                meta.modified = parse_iso_attribute(buf, val_off, val_len)
+            } else if range_eq(buf, attr_off, attr_len, "visited") {
+                meta.visited = parse_iso_attribute(buf, val_off, val_len)
+            }
+        }
+        if !bad && has_href {
+            raw[count] = meta
+            count += 1
+        }
+    }
+    return count
+}
+
+fn raw_timestamp_for(buf: *const u8, raw: *const RawMeta, count: i64, uri: *const u8) -> i64 {
+    let ulen = str_len(uri)
+    if ulen < 0 || ulen > MAX_URI { return 0 }
+    let h = hash_bytes(uri, ulen)
+    var scratch: [MAX_URI+1]u8
+    var best: i64 = 0
+    for i in 0..count {
+        let m = &raw[i]
+        if m.href_hash != h || m.href_decoded_len != ulen { continue }
+        let dlen = xml_unescape_into(buf, m.href_off, m.href_len, scratch[..])
+        if dlen != ulen || mem_cmp_bytes(&scratch[0], uri, ulen) != 0 { continue }
+        if m.added > best { best = m.added }
+        if m.modified > best { best = m.modified }
+        if m.visited > best { best = m.visited }
+    }
+    return best
+}
+
+fn entry_before(a: *const Entry, b: *const Entry) -> bool {
+    if a.timestamp != b.timestamp { return a.timestamp > b.timestamp }
+    var n = a.identity_len
+    if b.identity_len < n { n = b.identity_len }
+    let cmp = mem_cmp_bytes(&a.identity[0], &b.identity[0], n)
+    if cmp != 0 { return cmp < 0 }
+    return a.identity_len < b.identity_len
+}
+
+fn candidate_before(ts: i64, path: *const u8, plen: i64, e: *const Entry) -> bool {
+    if ts != e.timestamp { return ts > e.timestamp }
+    var n = plen
+    if e.identity_len < n { n = e.identity_len }
+    let cmp = mem_cmp_bytes(path, &e.identity[0], n)
+    if cmp != 0 { return cmp < 0 }
+    return plen < e.identity_len
+}
+
+fn fill_entry(e: *Entry, path: *const u8, plen: i64, name: *const u8, nlen: i64, ts: i64) {
+    e.identity_len = plen
+    mem_copy_bytes(&e.identity[0], path, plen)
+    e.identity[plen] = 0
+    e.name_len = nlen
+    mem_copy_bytes(&e.name[0], name, nlen)
+    e.name[nlen] = 0
+    e.timestamp = ts
+}
+
+fn insert_candidate(m: *Model, path: *const u8, plen: i64, name: *const u8, nlen: i64, ts: i64) {
+    var existing: i64 = -1
+    for i in 0..m.count {
+        if m.entries[i].identity_len == plen &&
+            mem_cmp_bytes(&m.entries[i].identity[0], path, plen) == 0 {
+            existing = i
+            break
+        }
+    }
+    if existing >= 0 {
+        let old = &m.entries[existing]
+        var replace = false
+        if ts > old.timestamp {
+            replace = true
+        } else if ts == old.timestamp {
+            var n = nlen
+            if old.name_len < n { n = old.name_len }
+            let cmp = mem_cmp_bytes(name, &old.name[0], n)
+            if cmp < 0 || (cmp == 0 && nlen < old.name_len) { replace = true }
+        }
+        if !replace { return }
+        fill_entry(old, path, plen, name, nlen, ts)
+        var i = existing
+        while i > 0 {
+            if !entry_before(&m.entries[i], &m.entries[i - 1]) { break }
+            let tmp = m.entries[i]
+            m.entries[i] = m.entries[i - 1]
+            m.entries[i - 1] = tmp
+            i -= 1
+        }
+        return
+    }
+    var pos: i64 = 0
+    while pos < m.count {
+        if candidate_before(ts, path, plen, &m.entries[pos]) { break }
+        pos += 1
+    }
+    if pos >= MAX_ENTRIES { return }
+    if m.count < MAX_ENTRIES { m.count += 1 }
+    var i = m.count - 1
+    while i > pos {
+        m.entries[i] = m.entries[i - 1]
+        i -= 1
+    }
+    m.entries[pos] = Entry {}
+    fill_entry(&m.entries[pos], path, plen, name, nlen, ts)
+}
+
+fn apply_cutoff(m: *Model) {
+    var write: i64 = 0
+    for i in 0..m.count {
+        let hidden = m.cutoff > 0 && m.entries[i].timestamp <= m.cutoff
+        if !hidden {
+            if write != i { m.entries[write] = m.entries[i] }
+            write += 1
+        }
+    }
+    for i in write..m.count {
+        m.entries[i] = Entry {}
+    }
+    m.count = write
+}
+
+fn is_enabled(m: *const Model) -> bool { return m.enabled }
+fn is_loaded(m: *const Model) -> bool { return m.loaded }
+fn generation(m: *const Model) -> u64 { return m.generation }
+fn clear_cutoff(m: *const Model) -> i64 { return m.cutoff }
+fn count(m: *const Model) -> i64 { return m.count }
+
+fn entry_path(m: *const Model, row: i64) -> *const u8 {
+    if row < 0 || row >= m.count { return null }
+    return &m.entries[row].identity[0]
+}
+
+fn entry_name(m: *const Model, row: i64) -> *const u8 {
+    if row < 0 || row >= m.count { return null }
+    return &m.entries[row].name[0]
+}
+
+fn entry_timestamp(m: *const Model, row: i64) -> i64 {
+    if row < 0 || row >= m.count { return -1 }
+    return m.entries[row].timestamp
+}
+
+fn enable(m: *Model, source: *const u8) -> bool {
+    let n = source_length(source)
+    if n <= 0 { return false }
+    m.generation += 1
+    invalidate_selection(m)
+    scrub_entries(m)
+    m.count = 0
+    m.loaded = false
+    scrub_source(m)
+    mem_copy_bytes(&m.source[0], source, n)
+    m.source[n] = 0
+    m.source_len = n
+    m.enabled = true
+    return true
+}
+
+fn disable(m: *Model) {
+    scrub_entries(m)
+    m.count = 0
+    m.loaded = false
+    m.enabled = false
+    scrub_source(m)
+    m.generation += 1
+    invalidate_selection(m)
+}
+
+fn forget(m: *Model) {
+    scrub_entries(m)
+    m.count = 0
+    m.loaded = false
+    m.enabled = false
+    m.cutoff = 0
+    scrub_source(m)
+    m.selected = false
+    m.selected_generation = 0
+    scrub_selected(m)
+    m.generation += 1
+}
+
+fn restore_cutoff(m: *Model, cutoff: i64) -> bool {
+    if cutoff < 0 { return false }
+    if cutoff == m.cutoff { return true }
+    m.cutoff = cutoff
+    m.generation += 1
+    invalidate_selection(m)
+    apply_cutoff(m)
+    return true
+}
+
+fn clear_history(m: *Model) -> i64 {
+    var now = g_get_real_time() / 1000000
+    if now < 0 { now = 0 }
+    if now < m.cutoff { now = m.cutoff }
+    if now != m.cutoff {
+        m.cutoff = now
+        m.generation += 1
+        invalidate_selection(m)
+        apply_cutoff(m)
+    }
+    return m.cutoff
+}
+
+fn refresh(m: *Model) -> Status {
+    if !m.enabled { return Status.Disabled }
+    if m.source_len <= 0 { return Status.NoSource }
+    m.generation += 1
+    invalidate_selection(m)
+    scrub_entries(m)
+    m.count = 0
+    m.loaded = false
+
+    var st: FsStat
+    let ls = fs_lstat(&m.source[0], &st)
+    if ls == -2 { return Status.Missing }
+    if ls != 0 { return Status.IoError }
+    if st.kind != FS_KIND_FILE { return Status.NotRegular }
+    if st.size > MAX_SOURCE_BYTES { return Status.TooLarge }
+
+    let fd = os_open(&m.source[0], 0x80800, 0)
+    if fd < 0 {
+        if fd == -2 { return Status.Missing }
+        return Status.IoError
+    }
+    defer os_close(fd)
+    if fs_fstat(fd, &st) != 0 { return Status.IoError }
+    if st.kind != FS_KIND_FILE { return Status.NotRegular }
+    if st.size > MAX_SOURCE_BYTES { return Status.TooLarge }
+
+    let buf = heap_alloc(MAX_SOURCE_BYTES + 1)
+    if buf == null { return Status.IoError }
+    defer heap_free(buf)
+    var pos: i64 = 0
+    while pos < MAX_SOURCE_BYTES {
+        let n = os_read(fd, buf + pos, MAX_SOURCE_BYTES - pos)
+        if n == -4 { continue }
+        if n < 0 { return Status.IoError }
+        if n == 0 { break }
+        pos += n
+    }
+    var extra: u8
+    var ex = os_read(fd, &extra, 1)
+    while ex == -4 { ex = os_read(fd, &extra, 1) }
+    if ex < 0 { return Status.IoError }
+    if ex > 0 { return Status.TooLarge }
+
+    let bookmarks = g_bookmark_file_new()
+    if bookmarks == null { return Status.IoError }
+    defer g_bookmark_file_free(bookmarks)
+    if g_bookmark_file_load_from_data(bookmarks, buf, pos, null) == 0 {
+        return Status.Malformed
+    }
+    let raw = heap_alloc(sizeof(RawMeta) * MAX_RAW) as *RawMeta
+    if raw == null { return Status.IoError }
+    defer heap_free(raw as *u8)
+    let raw_count = raw_scan(buf, pos, raw)
+    var uri_count: i64 = 0
+    let uris = g_bookmark_file_get_uris(bookmarks, &uri_count)
+    if uris == null {
+        m.loaded = true
+        return Status.Ok
+    }
+    defer g_strfreev(uris)
+    var scan = uri_count
+    if scan < 0 { scan = 0 }
+    if scan > MAX_SCAN { scan = MAX_SCAN }
+    for i in 0..scan {
+        let uri = uris[i]
+        if uri == null { break }
+        if g_bookmark_file_get_is_private(bookmarks, uri, null) != 0 { continue }
+        var path: [MAX_PATH+1]u8
+        let plen = decode_local_uri(uri, path[..])
+        if plen <= 0 { continue }
+        var target: FsStat
+        if fs_stat(&path[0], &target) != 0 || target.kind != FS_KIND_FILE { continue }
+
+        let ts = raw_timestamp_for(buf, raw, raw_count, uri)
+        if m.cutoff > 0 && ts <= m.cutoff { continue }
+
+        var name: [MAX_NAME+1]u8
+        var nlen: i64 = 0
+        let title = g_bookmark_file_get_title(bookmarks, uri, null)
+        if title != null {
+            nlen = copy_name_cstr(name[..], title)
+            g_free(title as *void)
+        }
+        if nlen <= 0 { nlen = copy_basename(name[..], &path[0], plen) }
+        if nlen <= 0 { continue }
+        insert_candidate(m, &path[0], plen, &name[0], nlen, ts)
+    }
+    m.loaded = true
+    return Status.Ok
+}
+
+fn select(m: *Model, row: i64) -> bool {
+    if row < 0 || row >= m.count { return false }
+    let e = &m.entries[row]
+    if m.cutoff > 0 && e.timestamp <= m.cutoff { return false }
+    scrub_selected(m)
+    mem_copy_bytes(&m.selected_identity[0], &e.identity[0], e.identity_len)
+    m.selected_identity[e.identity_len] = 0
+    m.selected_identity_len = e.identity_len
+    m.selected_timestamp = e.timestamp
+    m.selected_generation = m.generation
+    m.selected = true
+    return true
+}
+
+fn cancel_selection(m: *Model) {
+    m.selected = false
+    m.selected_generation = 0
+    scrub_selected(m)
+}
+
+fn has_selection(m: *const Model) -> bool {
+    return m.selected && m.selected_generation != 0 &&
+        m.selected_generation == m.generation && m.selected_identity_len > 0
+}
+
+fn activate_selected(m: *Model, out: []u8) -> Status {
+    if !m.selected { return Status.NoSelection }
+    if !m.enabled || m.selected_generation == 0 || m.selected_generation != m.generation ||
+        m.selected_identity_len <= 0 {
+        cancel_selection(m)
+        return Status.Stale
+    }
+    var found: i64 = -1
+    for i in 0..m.count {
+        if m.entries[i].identity_len == m.selected_identity_len &&
+            m.entries[i].timestamp == m.selected_timestamp &&
+            mem_cmp_bytes(&m.entries[i].identity[0], &m.selected_identity[0], m.selected_identity_len) == 0 {
+            found = i
+            break
+        }
+    }
+    if found < 0 || (m.cutoff > 0 && m.entries[found].timestamp <= m.cutoff) {
+        cancel_selection(m)
+        return Status.Stale
+    }
+    if out.len <= m.selected_identity_len {
+        cancel_selection(m)
+        return Status.OutputTooSmall
+    }
+    var st: FsStat
+    if fs_stat(&m.entries[found].identity[0], &st) != 0 || st.kind != FS_KIND_FILE {
+        cancel_selection(m)
+        return Status.Unavailable
+    }
+    mem_copy_bytes(out.ptr, &m.entries[found].identity[0], m.selected_identity_len)
+    out[m.selected_identity_len] = 0
+    cancel_selection(m)
+    return Status.Ok
+}

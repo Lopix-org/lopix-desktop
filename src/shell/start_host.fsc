@@ -1,0 +1,1472 @@
+// Public Start host controller. Composes the existing Start model and view
+// with the options overlay, pin edits, recent-file consent/preferences and
+// generation-checked side effects. The host owns the large model off the
+// stack and never performs Session or file discovery on an activation path:
+// a background worker talks to Session and the recent source refreshes only
+// while the shell is idle.
+import shell.start_model as sm
+import shell.start_view as sv
+import shell.start_options as opts
+import shell.catalog as catalog
+import shell.pins as pins
+import shell.tasks as tasks
+import shell.art as art
+import shared.start_preferences as sp
+import shared.pins as contract
+import lopix.draw.canvas
+import lopix.draw.text
+import lopix.theme.index
+import lopix.theme.metrics
+import lopix.ui.control
+import std.mem
+import std.sync
+import std.os as os
+import std.env as env
+
+extern "libglib-2.0.so.0" fn g_idle_add(cb: fn(*void) -> i32, data: *void) -> u32
+extern "libglib-2.0.so.0" fn g_filename_to_uri(filename: *const u8, hostname: *const u8, error: **void) -> *u8
+extern "libglib-2.0.so.0" fn g_free(data: *void)
+extern "libgio-2.0.so.0" fn g_app_info_launch_default_for_uri(uri: *const u8, context: *void, error: **void) -> i32
+
+enum Mode { Main, Options }
+enum SaveTag { None, Layout, RecentOn, RecentOff, RecentCleared }
+enum AccessResult { None, Changed }
+
+struct PendingTarget {
+    action: i64, command: i64, app: i64, link: i64, task: u32, place: i64, row: i64,
+    pin: i64, direction: i64, pinned: bool, id: *const u8, name: *const u8,
+}
+struct Access {
+    name: *const u8, bounds: Box, role: i64, checked: bool, focused: bool,
+    enabled: bool, actionable: bool, kind: i64, index: i64,
+}
+struct Host {
+    model: sm.Model,
+    state: sv.State,
+    geo: sv.Geometry,
+    opts_state: opts.State,
+    mode: i64,
+    layout: i64,
+    open_flag: bool,
+    ready: bool,
+    pending: bool,
+    pending_target: sm.Target,
+    pending_flags: i64,
+    pending_stamp: u32,
+    gen: i64,
+    panel_w: i64, panel_h: i64,
+    // preferences
+    known: sp.StartPreferences,
+    want: sp.StartPreferences,
+    binding_ok: bool,
+    inflight: bool,
+    inflight_kind: i64,
+    fetch_user: bool,
+    save_want: bool,
+    save_tag: i64,
+    layout_unsaved: bool,
+    recent_opt_out: bool,
+    recent_dirty: bool,
+    recent_source_ok: bool,
+    recent_source: [4097]u8,
+    // status line
+    status: [512]u8, status_len: i64,
+    // selection identity across catalog/pin changes
+    sel_active: bool,
+    sel_id: [4096]u8, sel_id_len: i64,
+    // pointer capture for missing pins (the view intentionally ignores them)
+    miss_active: bool,
+    miss_row: i64,
+    miss_gen: i64,
+    miss_rev: i64,
+    // options snapshot structure
+    opts_structure: i64,
+    // scratch conditions
+    last_counts_rows: i64,
+}
+var h: Host
+var task_scratch: [4096]sm.TaskInput
+
+// Background Session preferences worker. It owns its private connection and
+// only exchanges fixed-size values under one mutex. Main polls results and
+// wakes through g_idle_add; no activation path waits for Session.
+var pref_mutex: Mutex
+var pref_stop: i64
+var pref_cmd_seq: i64
+var pref_cmd_kind: i64
+var pref_cmd_prefs: sp.StartPreferences
+var pref_res_seq: i64
+var pref_res_kind: i64
+var pref_res_status: i64
+var pref_res_prefs: sp.StartPreferences
+var pref_worker: Thread
+var pref_ctx_token: i64
+var pref_next_seq: i64
+var pref_adopted_seq: i64
+
+fn pref_wake(data: *void) -> i32 { return 0 }
+
+fn pref_thread(ctx: *i64) {
+    var c: sp.Client
+    var processed: i64 = 0
+    var stop = false
+    while !stop {
+        var has = false
+        var seq: i64 = 0
+        var kind: i64 = 0
+        var desired: sp.StartPreferences
+        mutex_lock(&pref_mutex)
+        seq = pref_cmd_seq
+        if seq > processed {
+            kind = pref_cmd_kind
+            desired = pref_cmd_prefs
+            has = true
+            processed = seq
+        }
+        if pref_stop != 0 { stop = true }
+        mutex_unlock(&pref_mutex)
+        if has {
+            var status: i64 = sp.Status.Unavailable
+            var out = sp.defaults()
+            if kind == 1 {
+                if c.bus == null { sp.open_client(&c) }
+                if c.bus != null { status = sp.fetch(&c, &out) }
+            } else {
+                if c.bus != null { status = sp.save(&c, &desired, &out) }
+            }
+            mutex_lock(&pref_mutex)
+            pref_res_kind = kind
+            pref_res_status = status
+            pref_res_prefs = out
+            pref_res_seq = seq
+            mutex_unlock(&pref_mutex)
+            g_idle_add(pref_wake, null)
+        }
+        if !stop { os.os_sleep_ms(5) }
+    }
+    sp.close_client(&c)
+}
+
+fn pref_submit(kind: i64, prefs: *const sp.StartPreferences) {
+    pref_next_seq += 1
+    mutex_lock(&pref_mutex)
+    pref_cmd_seq = pref_next_seq
+    pref_cmd_kind = kind
+    pref_cmd_prefs = *prefs
+    mutex_unlock(&pref_mutex)
+    h.inflight = true
+    h.inflight_kind = kind
+}
+
+fn mx64(a: i64, b: i64) -> i64 { if a > b { return a } return b }
+fn mn64(a: i64, b: i64) -> i64 { if a < b { return a } return b }
+fn max_u32(a: u32, b: u32) -> u32 { if a > b { return a } return b }
+
+fn recent_source_path() -> bool {
+    var buf: [2048]u8
+    var n: i64 = 0
+    let suffix = "/recently-used.xbel"
+    var base_ok = false
+    if env.env_has("XDG_DATA_HOME") {
+        var raw: [1024]u8
+        let rn = env.env_get("XDG_DATA_HOME", raw[..])
+        if rn > 0 && raw[0] == '/' && rn < 1900 {
+            for i in 0..rn { buf[n] = raw[i]; n += 1 }
+            base_ok = true
+        }
+    }
+    if !base_ok {
+        n = 0
+        var home: [1024]u8
+        let hn = env.env_get("HOME", home[..])
+        if hn <= 0 || home[0] != '/' || hn > 1000 { return false }
+        let mid = "/.local/share"
+        if hn + 13 + 20 >= 4096 { return false }
+        for i in 0..hn { buf[n] = home[i]; n += 1 }
+        for i in 0..13 { buf[n] = mid[i]; n += 1 }
+        let sn0 = str_len(suffix)
+        for i in 0..sn0 { buf[n] = suffix[i]; n += 1 }
+        for i in 0..n { h.recent_source[i] = buf[i] }
+        h.recent_source[n] = 0
+        h.recent_source_ok = n > 0 && n <= 4096
+        return h.recent_source_ok
+    }
+    let sn = str_len(suffix)
+    if n + sn + 1 >= 4096 { return false }
+    for i in 0..sn { buf[n] = suffix[i]; n += 1 }
+    for i in 0..n { h.recent_source[i] = buf[i] }
+    h.recent_source[n] = 0
+    h.recent_source_ok = n > 0 && n <= 4096
+    return h.recent_source_ok
+}
+
+fn set_status_buf(text: *const u8, len: i64) {
+    var n = len
+    if n < 0 { n = 0 }
+    if n > 400 { n = 400 }
+    var same = h.status_len == n
+    if same {
+        for i in 0..n { if h.status[i] != text[i] { same = false; break } }
+    }
+    if same { return }
+    h.status_len = n
+    for i in 0..n { h.status[i] = text[i] }
+    h.status[n] = 0
+    h.gen += 1
+    if h.mode == Mode.Options { sync_options() }
+}
+
+fn set_status(text: *const u8) {
+    if text == null { set_status_buf("", 0); return }
+    set_status_buf(text, str_len(text))
+}
+
+fn clear_status() {
+    if h.status_len != 0 {
+        h.status_len = 0
+        h.status[0] = 0
+        h.gen += 1
+        if h.mode == Mode.Options { sync_options() }
+    }
+}
+
+fn count_rows() -> i64 { return sm.rows(&h.model).count }
+fn count_places() -> i64 { return sm.places(&h.model).len }
+
+fn counts() -> sv.Counts {
+    return sv.Counts { rows: count_rows(), places: count_places() }
+}
+
+fn ensure_visible_now() {
+    let c = counts()
+    sv.ensure_visible(&h.state, &h.geo, &c)
+}
+
+fn clamp_focus() {
+    let c = counts()
+    let visp = sv.visible_place_count(&h.geo, c.places)
+    let sf = sv.settings_focus(&c, &h.geo)
+    let ef = sv.edit_focus(&c, &h.geo)
+    let f = h.state.focus
+    if f == -1 || f == -2 { return }
+    if f >= 0 && f < c.rows { return }
+    if f >= c.rows && f < c.rows + visp { return }
+    if f == sf || f == ef { return }
+    h.state.focus = -1
+}
+
+fn project_now(filter_query: bool) {
+    if filter_query { sm.project(&h.model, &h.state, true) }
+    else { sm.project_unfiltered(&h.model, &h.state) }
+    clamp_focus()
+}
+
+fn capture_selection() {
+    h.sel_active = false
+    h.sel_id_len = 0
+    if !h.open_flag || h.mode != Mode.Main { return }
+    let rows = sm.rows(&h.model)
+    let entries = sm.entries(&h.model)
+    var row = h.state.focus
+    if row < 0 && h.state.query_len > 0 && rows.count > 0 { row = 0 }
+    if row < 0 || row >= rows.count { return }
+    let r = &rows.slots[row]
+    if r.missing || r.entry < 0 || r.entry >= entries.len { return }
+    let id = entries[r.entry].id
+    if id == null { return }
+    let n = str_len(id)
+    if n <= 0 || n > 4095 { return }
+    mem_copy_bytes(&h.sel_id[0], id, n)
+    h.sel_id[n] = 0
+    h.sel_id_len = n
+    h.sel_active = true
+}
+
+fn restore_selection() {
+    if !h.sel_active || h.sel_id_len <= 0 { return }
+    let rows = sm.rows(&h.model)
+    let entries = sm.entries(&h.model)
+    for i in 0..rows.count {
+        let r = &rows.slots[i]
+        if r.missing || r.entry < 0 || r.entry >= entries.len { continue }
+        let id = entries[r.entry].id
+        if id != null && str_equal(id, &h.sel_id[0]) {
+            h.state.focus = i
+            ensure_visible_now()
+            h.sel_active = false
+            return
+        }
+    }
+    // The selected entry disappeared. Fall back to a valid search/first row.
+    h.sel_active = false
+    if h.state.query_len > 0 { if h.state.focus >= rows.count { h.state.focus = -1 } }
+}
+
+fn sync_options() {
+    var status_len = h.status_len
+    let info = opts.Info {
+        layout: h.layout,
+        category: sm.category_of(&h.model),
+        recent_on: h.want.recent_enabled == 1,
+        clear_visible: h.want.recent_enabled == 1 && sm.recent_enabled(&h.model),
+        pin_count: sm.pin_count(&h.model),
+        status: &h.status[0],
+        status_len: status_len,
+    }
+    let w = h.panel_w; let ph = h.panel_h
+    opts.configure(&h.opts_state, &info, w, ph, h.gen)
+    h.opts_structure = h.opts_state.structure
+}
+
+fn sync_opts_structure() {
+    if h.mode == Mode.Options && h.opts_state.structure != h.opts_structure {
+        h.opts_structure = h.opts_state.structure
+        h.gen += 1
+    }
+}
+
+fn open_options() {
+    h.mode = Mode.Options
+    opts.open(&h.opts_state)
+    h.gen += 1
+    sync_options()
+}
+
+fn close_options() {
+    h.mode = Mode.Main
+    h.gen += 1
+    sv.cancel_presses(&h.state)
+    sync_options()
+}
+
+fn build_tasks() -> bool {
+    var n = tasks.count
+    if n < 0 { n = 0 }
+    if n > 4096 { n = 4096 }
+    for i in 0..n {
+        let c = &tasks.clients[i]
+        var glyph = art.Glyph.Window
+        if c.app >= 0 && c.app < catalog.installed { glyph = catalog.apps[c.app].glyph }
+        if str_equal(&c.title[0], "Lopix Settings") { glyph = art.Glyph.Settings }
+        if tasks.matches(&c.title[0], "terminal"[..]) { glyph = art.Glyph.Terminal }
+        task_scratch[i] = sm.TaskInput { id: c.id, title: &c.title[0], app: c.app,
+            glyph: glyph, iconic: c.iconic }
+    }
+    return sm.set_tasks(&h.model, task_scratch[..n])
+}
+
+fn enable_recent_source() -> bool {
+    if !h.recent_source_ok { return false }
+    if !sm.valid_recent_source(&h.recent_source[0]) { return false }
+    var cutoff: u32 = h.want.clear_cutoff
+    if h.known.clear_cutoff > cutoff { cutoff = h.known.clear_cutoff }
+    if !sm.enable_recent(&h.model, &h.recent_source[0], cutoff as i64) { return false }
+    h.recent_dirty = true
+    return true
+}
+
+fn disable_recent_model() {
+    if sm.recent_enabled(&h.model) {
+        sm.disable_recent(&h.model)
+        h.recent_dirty = false
+    }
+}
+
+fn pump_pref() {
+    if h.inflight || !h.save_want { return }
+    if h.binding_ok {
+        h.want.version = sp.DOCUMENT_VERSION
+        h.want.revision = h.known.revision
+        h.save_want = false
+        let desired = h.want
+        pref_submit(2, &desired)
+    } else {
+        let fallback = sp.defaults()
+        h.fetch_user = true
+        pref_submit(1, &fallback)
+    }
+}
+
+fn request_save(tag: i64) {
+    h.save_tag = tag
+    h.save_want = true
+    pump_pref()
+}
+
+fn fetch_failure_status(status: i64) -> *const u8 {
+    if status == sp.Status.Stale { return "Start preferences changed elsewhere" }
+    if status == sp.Status.Unavailable { return "Session unavailable - Start preferences not saved" }
+    return "Could not save Start preferences"
+}
+
+fn adopt_fetch_ok(res: *const sp.StartPreferences) {
+    let pending = h.save_want
+    h.binding_ok = true
+    h.known = *res
+    h.fetch_user = false
+    if pending {
+        // Preserve the local unsaved fields; only the observed revision moves.
+        h.want.revision = res.revision
+        h.want.version = sp.DOCUMENT_VERSION
+        if h.want.layout as i64 != h.layout { h.want.layout = h.layout as u32 }
+        h.want.clear_cutoff = max_u32(h.want.clear_cutoff, res.clear_cutoff)
+        h.inflight = false
+        pump_pref()
+        return
+    }
+    if !h.layout_unsaved {
+        h.layout = res.layout as i64
+        h.want.layout = res.layout
+        if h.state.layout != h.layout {
+            let c = counts()
+            sv.set_layout(&h.state, h.layout, &h.geo, &c)
+            if h.open_flag { project_now(true) }
+        }
+    } else {
+        h.want.layout = h.layout as u32
+    }
+    if h.recent_opt_out {
+        h.want.recent_enabled = 0
+        disable_recent_model()
+    } else if res.recent_enabled == 1 {
+        if !sm.recent_enabled(&h.model) {
+            if enable_recent_source() {
+                h.want.recent_enabled = 1
+            } else {
+                h.want.recent_enabled = 0
+                set_status("Recent files unavailable - Source path rejected")
+            }
+        } else {
+            h.want.recent_enabled = 1
+        }
+    } else {
+        if sm.recent_enabled(&h.model) {
+            sm.disable_recent(&h.model)
+            h.recent_dirty = false
+            if h.open_flag { project_now(true) }
+        }
+        h.want.recent_enabled = 0
+        h.recent_dirty = false
+    }
+    h.want.clear_cutoff = max_u32(h.want.clear_cutoff, res.clear_cutoff)
+    h.want.revision = res.revision
+    h.inflight = false
+    if h.open_flag && h.mode == Mode.Options { sync_options() }
+}
+
+fn adopt_save_ok(res: *const sp.StartPreferences, tag: i64) {
+    h.binding_ok = true
+    h.known = *res
+    h.want.revision = res.revision
+    h.want.version = sp.DOCUMENT_VERSION
+    h.want.clear_cutoff = max_u32(h.want.clear_cutoff, res.clear_cutoff)
+    if !h.save_want {
+        h.layout = res.layout as i64
+        h.want.layout = res.layout
+        h.layout_unsaved = false
+        h.recent_opt_out = false
+        if res.recent_enabled == 1 {
+            if !sm.recent_enabled(&h.model) {
+                if enable_recent_source() {
+                    h.want.recent_enabled = 1
+                } else {
+                    h.want.recent_enabled = 0
+                    h.layout_unsaved = false
+                    set_status("Recent files unavailable - Source path rejected")
+                    return
+                }
+            } else {
+                h.want.recent_enabled = 1
+            }
+        } else {
+            if sm.recent_enabled(&h.model) {
+                sm.disable_recent(&h.model)
+                h.recent_dirty = false
+                if h.open_flag { project_now(true) }
+            }
+            h.want.recent_enabled = 0
+            h.recent_dirty = false
+        }
+    } else {
+        h.layout_unsaved = h.want.layout as i64 != h.layout
+        h.recent_opt_out = h.want.recent_enabled == 0 && res.recent_enabled == 1
+    }
+    h.inflight = false
+    match tag {
+        SaveTag.Layout => { set_status("Layout saved") }
+        SaveTag.RecentOn => { set_status("Recent files on") }
+        SaveTag.RecentOff => { set_status("Recent files off") }
+        SaveTag.RecentCleared => { set_status("Recent files cleared") }
+        _ => {}
+    }
+    if h.save_want { pump_pref(); return }
+    if h.open_flag && h.mode == Mode.Options { sync_options() }
+}
+
+fn adopt_save_fail(status: i64) {
+    h.binding_ok = false
+    h.inflight = false
+    h.save_want = false
+    h.fetch_user = false
+    let was_recent = sm.recent_enabled(&h.model)
+    if was_recent {
+        sm.disable_recent(&h.model)
+        h.recent_dirty = false
+    }
+    h.want.recent_enabled = 0
+    h.recent_opt_out = false
+    h.layout_unsaved = h.want.layout != h.known.layout
+    if !was_recent && h.want.layout == h.known.layout { h.layout_unsaved = false }
+    if h.open_flag { project_now(true) }
+    set_status(fetch_failure_status(status))
+    if h.open_flag && h.mode == Mode.Options { sync_options() }
+}
+
+fn adopt_fetch_fail(status: i64) {
+    h.binding_ok = false
+    h.inflight = false
+    let requested = h.fetch_user
+    h.fetch_user = false
+    h.save_want = false
+    let was_recent = sm.recent_enabled(&h.model)
+    if was_recent {
+        sm.disable_recent(&h.model)
+        h.recent_dirty = false
+        h.want.recent_enabled = 0
+        h.recent_opt_out = false
+    }
+    if h.open_flag && was_recent { project_now(true) }
+    if requested { set_status(fetch_failure_status(status)) }
+    if h.open_flag && h.mode == Mode.Options { sync_options() }
+}
+
+fn init() {
+    h.mode = Mode.Main
+    h.layout = 0
+    h.open_flag = false
+    h.ready = false
+    h.gen = 1
+    h.panel_w = 0; h.panel_h = 0
+    h.known = sp.defaults()
+    h.want = h.known
+    h.binding_ok = false
+    h.inflight = false
+    h.inflight_kind = 0
+    h.fetch_user = false
+    h.save_want = false
+    h.save_tag = SaveTag.None
+    h.layout_unsaved = false
+    h.recent_opt_out = false
+    h.recent_dirty = false
+    h.status_len = 0; h.status[0] = 0
+    h.sel_active = false
+    h.miss_active = false
+    h.recent_source_ok = recent_source_path()
+    sm.init(&h.model)
+    h.state = sv.new_state(0)
+    opts.open(&h.opts_state)
+    h.opts_structure = h.opts_state.structure
+    h.ready = true
+    pref_stop = 0
+    pref_cmd_seq = 0
+    pref_res_seq = 0
+    pref_adopted_seq = 0
+    pref_next_seq = 0
+    pref_ctx_token = 0
+    pref_worker = thread_spawn(pref_thread, &pref_ctx_token)
+    if thread_valid(pref_worker) {
+        let fallback = sp.defaults()
+        h.fetch_user = false
+        pref_submit(1, &fallback)
+    }
+}
+
+fn shutdown() {
+    if !h.ready { return }
+    mutex_lock(&pref_mutex)
+    pref_stop = 1
+    mutex_unlock(&pref_mutex)
+    if thread_valid(pref_worker) { thread_join(&pref_worker) }
+    sm.unload(&h.model)
+    h.ready = false
+    h.open_flag = false
+}
+
+fn poll(busy: bool) -> bool {
+    if !h.ready { return false }
+    var changed = false
+    // Adopt a completed worker operation, if any.
+    var has = false
+    var seq: i64 = 0
+    var kind: i64 = 0
+    var status: i64 = 0
+    var res: sp.StartPreferences
+    mutex_lock(&pref_mutex)
+    if pref_res_seq > pref_adopted_seq {
+        seq = pref_res_seq; kind = pref_res_kind; status = pref_res_status; res = pref_res_prefs
+        pref_adopted_seq = seq
+        has = true
+    }
+    mutex_unlock(&pref_mutex)
+    if has && h.inflight && seq == pref_next_seq {
+        if kind == 1 {
+            if status == sp.Status.Ok { adopt_fetch_ok(&res) }
+            else { adopt_fetch_fail(status) }
+        } else {
+            if status == sp.Status.Ok { adopt_save_ok(&res, h.save_tag) }
+            else { adopt_save_fail(status) }
+        }
+        changed = true
+    }
+    // Refresh the recent source only while no activation/input lease is live.
+    if !busy && h.recent_dirty && sm.recent_enabled(&h.model) {
+        capture_selection()
+        let rs = sm.refresh_recent(&h.model)
+        h.recent_dirty = false
+        if rs != 0 && rs != 1 && rs != 3 {
+            // Only surface genuine read failures; Missing means no history.
+            set_status("Recent files could not be read")
+        } else if h.status_len > 0 && str_equal(&h.status[0], "Recent files could not be read") {
+            clear_status()
+        }
+        if h.open_flag {
+            project_now(true)
+            restore_selection()
+            if h.mode == Mode.Options { sync_options() }
+        }
+        changed = true
+    }
+    if h.mode == Mode.Options { sync_opts_structure() }
+    return changed
+}
+
+fn resize(panel_w: i64, panel_h: i64, t: *const Theme, m: *const NativeMetrics) {
+    h.panel_w = panel_w; h.panel_h = panel_h
+    h.geo = sv.geometry(panel_w, panel_h, h.layout, t, m)
+    if h.mode == Mode.Options {
+        sync_options()
+        h.gen += 1
+    }
+}
+
+fn open_start() {
+    if !h.ready { return }
+    h.open_flag = true
+    h.mode = Mode.Main
+    let cat = sm.category_of(&h.model)
+    h.state = sv.new_state(h.layout)
+    if cat != 0 { h.state.show_all = true }
+    h.state.focus = -1
+    h.state.scroll = 0
+    h.gen += 1
+    capture_selection()
+    // Refresh real visible tasks and pins for this opening.
+    build_tasks()
+    catalog.match_pins()
+    sm.pins_changed(&h.model)
+    project_now(true)
+    if count_rows() > 0 { h.state.focus = 0 }
+    else { h.state.focus = -1 }
+    ensure_visible_now()
+    h.sel_active = false
+    h.miss_active = false
+    opts.reset_interaction(&h.opts_state)
+}
+
+fn close_start() {
+    h.open_flag = false
+    h.miss_active = false
+    h.sel_active = false
+    if h.mode == Mode.Options { h.mode = Mode.Main }
+}
+
+fn is_open() -> bool { return h.open_flag }
+fn mode() -> i64 { return h.mode }
+fn generation() -> i64 { return h.gen }
+fn query_empty() -> bool { return h.state.query_len == 0 }
+
+fn paint_entry_icon(c: *const Canvas, t: *const Theme, b: Box, entry: i64) -> bool {
+    let app = sm.entry_app(&h.model, entry)
+    if app >= 0 {
+        if catalog.app_icon(c, t.ink, app, b.x, b.y, b.w) { return true }
+    }
+    let r = sm.result_at(&h.model, entry)
+    if r != null {
+        art.pictogram(c, t, b.x, b.y, b.w, r.glyph)
+        return true
+    }
+    return false
+}
+
+fn draw(c: *const Canvas, t: *const Theme, m: *const NativeMetrics) {
+    if !h.open_flag { return }
+    if h.mode == Mode.Options {
+        opts.draw(c, t, &h.opts_state)
+        return
+    }
+    sv.paint_view(c, t, m, &h.geo, &h.state, sm.entries(&h.model), sm.rows(&h.model),
+        sm.places(&h.model), paint_entry_icon)
+}
+
+fn after_project() {
+    if h.mode == Mode.Options { sync_options() }
+    h.gen += 1
+}
+
+fn set_browse(toggle_clear: bool) {
+    // Ctrl+A legacy browse shortcut: toggle All apps and clear the query.
+    kb_clear_placeholder()
+    h.state.query_len = 0
+    h.state.query[0] = 0
+    h.state.show_all = !h.state.show_all
+    h.state.focus = -1
+    h.state.scroll = 0
+    h.state.revision += 1
+    sv.cancel_presses(&h.state)
+    project_now(true)
+    if count_rows() > 0 { h.state.focus = 0 }
+    ensure_visible_now()
+    h.gen += 1
+}
+
+fn kb_clear_placeholder() {}
+
+fn append_text(ptr: *const u8, len: i64) {
+    if ptr == null || len <= 0 { return }
+    // The legacy protected input limit is 64 bytes including the terminator.
+    // Reject an entire commit that would split the cap rather than accepting
+    // half of a multi-byte character.
+    if h.state.query_len + len >= 64 { return }
+    var q: [256]u8
+    let n = h.state.query_len
+    for i in 0..n { q[i] = h.state.query[i] }
+    for i in 0..len {
+        let b = ptr[i]
+        if b < 32 || b == 127 { return }
+        q[n + i] = b
+    }
+    let m = n + len
+    q[m] = 0
+    sv.set_query(&h.state, &q[0], sm.entries(&h.model), sm.rows(&h.model))
+    project_now(true)
+    h.gen += 1
+}
+
+fn backspace_query() {
+    if h.state.query_len <= 0 { return }
+    var q: [256]u8
+    var n = h.state.query_len - 1
+    while n > 0 && (h.state.query[n] & 0xc0) == 0x80 { n -= 1 }
+    for i in 0..n { q[i] = h.state.query[i] }
+    q[n] = 0
+    sv.set_query(&h.state, &q[0], sm.entries(&h.model), sm.rows(&h.model))
+    project_now(true)
+    h.gen += 1
+}
+
+fn commit_pin_plan(next: *const contract.Pins) -> bool {
+    if !pins.commit_pins(next) {
+        let msg = pins.pin_status
+        if msg != null { set_status(msg) } else { set_status("Pins not saved") }
+        catalog.match_pins()
+        sm.pins_changed(&h.model)
+        if h.open_flag { project_now(true); restore_selection() }
+        return false
+    }
+    if pins.pin_status != null { set_status(pins.pin_status) }
+    catalog.match_pins()
+    sm.pins_changed(&h.model)
+    if h.open_flag {
+        project_now(true)
+        restore_selection()
+    }
+    h.gen += 1
+    if h.mode == Mode.Options { sync_options() }
+    return true
+}
+
+fn toggle_pin_target(t: *const sm.Target) -> bool {
+    capture_selection()
+    var next = pins.order
+    if t.pinned || t.pin >= 0 {
+        var removed: contract.Pins
+        sm.pins_changed(&h.model)
+        if !sm.pins_without(&h.model, t.pin, t.id, sm.generation(&h.model), &removed) {
+            set_status("Pin changed - Try again")
+            return false
+        }
+        next = removed
+    } else {
+        if t.id == null { return false }
+        let id = t.id
+        let len = str_len(id)
+        if len <= 0 || len > 255 { set_status("Pin limit or unsupported desktop ID"); return false }
+        if !contract.append_id(&next, id[0..len]) {
+            set_status("Pin limit or unsupported desktop ID")
+            return false
+        }
+        let added = next.ids[pins.order.size]
+        var j = pins.order.size
+        while j > 0 { next.ids[j] = pins.order.ids[j-1]; j -= 1 }
+        next.ids[0] = added
+    }
+    return commit_pin_plan(&next)
+}
+
+fn move_pin_target(t: *const sm.Target) -> bool {
+    let i = t.pin
+    let dest = i + t.direction
+    if i < 0 || i >= pins.order.size || dest < 0 || dest >= pins.order.size { return false }
+    capture_selection()
+    var next = pins.order
+    next.ids[i] = pins.order.ids[dest]
+    next.ids[dest] = pins.order.ids[i]
+    return commit_pin_plan(&next)
+}
+
+fn remove_pin_slot(slot: i64) -> bool {
+    if slot < 0 || slot >= sm.pin_count(&h.model) { return false }
+    let id = sm.pin_id(&h.model, slot)
+    if id == null { return false }
+    capture_selection()
+    sm.pins_changed(&h.model)
+    var removed: contract.Pins
+    if !sm.pins_without(&h.model, slot, id, sm.generation(&h.model), &removed) {
+        set_status("Pin changed - Try again")
+        return false
+    }
+    return commit_pin_plan(&removed)
+}
+
+fn toggle_app_pin(app: i64) -> bool {
+    if app < 0 || app >= catalog.installed { return false }
+    let id = catalog.apps[app].id
+    if id == null { return false }
+    capture_selection()
+    if catalog.apps[app].pinned {
+        sm.pins_changed(&h.model)
+        let slot = contract.position(&pins.order, id)
+        if slot < 0 { return false }
+        var removed: contract.Pins
+        if !sm.pins_without(&h.model, slot, id, sm.generation(&h.model), &removed) {
+            set_status("Pin changed - Try again")
+            return false
+        }
+        return commit_pin_plan(&removed)
+    }
+    var next = pins.order
+    let len = str_len(id)
+    if len <= 0 || len > 255 { set_status("Pin limit or unsupported desktop ID"); return false }
+    if !contract.append_id(&next, id[0..len]) {
+        set_status("Pin limit or unsupported desktop ID")
+        return false
+    }
+    let added = next.ids[pins.order.size]
+    var j = pins.order.size
+    while j > 0 { next.ids[j] = pins.order.ids[j-1]; j -= 1 }
+    next.ids[0] = added
+    return commit_pin_plan(&next)
+}
+
+fn toggle_recent() {
+    if h.want.recent_enabled == 1 {
+        // Opt out immediately and retire every row, name and action.
+        h.want.recent_enabled = 0
+        h.recent_opt_out = true
+        disable_recent_model()
+        if h.open_flag { project_now(true) }
+        request_save(SaveTag.RecentOff)
+        if h.mode == Mode.Options { sync_options() }
+        return
+    }
+    if !h.recent_source_ok {
+        set_status("Recent files unavailable - No per-user data directory")
+        if h.mode == Mode.Options { sync_options() }
+        return
+    }
+    clear_status()
+    h.want.recent_enabled = 1
+    h.recent_opt_out = false
+    request_save(SaveTag.RecentOn)
+    if h.mode == Mode.Options { sync_options() }
+}
+
+fn clear_recent_action() {
+    if !sm.recent_enabled(&h.model) {
+        set_status("Turn on recent files before clearing")
+        if h.mode == Mode.Options { sync_options() }
+        return
+    }
+    capture_selection()
+    let cutoff = sm.clear_recent(&h.model)
+    if cutoff > 0 { h.want.clear_cutoff = max_u32(h.want.clear_cutoff, cutoff as u32) }
+    h.recent_dirty = false
+    if h.open_flag { project_now(true); restore_selection() }
+    request_save(SaveTag.RecentCleared)
+    if h.mode == Mode.Options { sync_options() }
+}
+
+fn apply_option(p: *const opts.Proposal) -> bool {
+    if !opts.accept(p, &h.opts_state) { return false }
+    match p.action {
+        opts.Action.Tab => {
+            opts.set_tab(&h.opts_state, p.index)
+            sync_opts_structure()
+        }
+        opts.Action.Layout => {
+            if p.index < 0 || p.index > 2 { return false }
+            if p.index != h.layout {
+                capture_selection()
+                h.layout = p.index
+                h.want.layout = p.index as u32
+                h.layout_unsaved = true
+                let c = counts()
+                sv.set_layout(&h.state, h.layout, &h.geo, &c)
+                if h.open_flag { project_now(true); restore_selection() }
+                request_save(SaveTag.Layout)
+            }
+            sync_options()
+        }
+        opts.Action.Category => {
+            capture_selection()
+            let changed = sm.set_category(&h.model, p.index)
+            h.state.show_all = true
+            h.state.focus = -1
+            h.state.scroll = 0
+            h.state.revision += 1
+            sv.cancel_presses(&h.state)
+            h.mode = Mode.Main
+            h.gen += 1
+            if changed { project_now(true) }
+            else { project_now(false); project_now(true) }
+            if count_rows() > 0 { h.state.focus = 0 }
+            ensure_visible_now()
+            h.sel_active = false
+        }
+        opts.Action.PinUp => { move_pin_slot_action(p.index, -1) }
+        opts.Action.PinDown => { move_pin_slot_action(p.index, 1) }
+        opts.Action.PinRemove => { remove_pin_slot(p.index) }
+        opts.Action.AppPin => { toggle_app_pin(p.index) }
+        opts.Action.RecentToggle => { toggle_recent() }
+        opts.Action.RecentClear => { clear_recent_action() }
+        opts.Action.Done, opts.Action.Close => {
+            close_options()
+            h.gen += 1
+        }
+        _ => { return false }
+    }
+    return true
+}
+
+fn move_pin_slot_action(i: i64, delta: i64) -> bool {
+    let dest = i + delta
+    if i < 0 || i >= pins.order.size || dest < 0 || dest >= pins.order.size { return false }
+    capture_selection()
+    var next = pins.order
+    next.ids[i] = pins.order.ids[dest]
+    next.ids[dest] = pins.order.ids[i]
+    return commit_pin_plan(&next)
+}
+
+fn handle_target(t: *const sm.Target, stamp: u32, flags: i64) -> bool {
+    if t.action == sm.TargetAction.TogglePin { return toggle_pin_target(t) }
+    if t.action == sm.TargetAction.MovePin { return move_pin_target(t) }
+    if t.action == sm.TargetAction.Command && t.command == sm.Command.EditPins {
+        open_options()
+        return true
+    }
+    h.pending = true
+    h.pending_target = *t
+    h.pending_flags = flags
+    h.pending_stamp = stamp
+    return true
+}
+
+fn take_target(out: *PendingTarget, flags: *i64, stamp: *u32) -> bool {
+    if !h.pending { return false }
+    let t = &h.pending_target
+    *out = PendingTarget { action: t.action, command: t.command, app: t.app, link: t.link,
+        task: t.task, place: t.place, row: t.row, pin: t.pin, direction: t.direction,
+        pinned: t.pinned, id: t.id, name: t.name }
+    *flags = h.pending_flags
+    *stamp = h.pending_stamp
+    h.pending = false
+    return true
+}
+const TA_APP = sm.TargetAction.App
+const TA_DESTINATION = sm.TargetAction.Destination
+const TA_TASK = sm.TargetAction.Task
+const TA_COMMAND = sm.TargetAction.Command
+const TA_RECENT = sm.TargetAction.Recent
+const TA_PLACE = sm.TargetAction.Place
+const TA_TOGGLE_PIN = sm.TargetAction.TogglePin
+const TA_MOVE_PIN = sm.TargetAction.MovePin
+const CMD_NOTIFICATIONS = sm.Command.Notifications
+const CMD_EDIT_WIDGETS = sm.Command.EditWidgets
+const CMD_EDIT_PANEL = sm.Command.EditPanel
+const CMD_SETTINGS = sm.Command.Settings
+const CMD_EDIT_PINS = sm.Command.EditPins
+
+fn handle_view_proposal(p: *const sv.Proposal, stamp: u32, flags: i64) -> bool {
+    if p.action == sv.Action.ToggleView {
+        project_now(true)
+        ensure_visible_now()
+        h.gen += 1
+        return true
+    }
+    if p.action == sv.Action.ClearSearch {
+        project_now(true)
+        h.gen += 1
+        return true
+    }
+    if p.action == sv.Action.FocusSearch {
+        h.state.focus = -1
+        h.state.revision += 1
+        h.gen += 1
+        return true
+    }
+    if p.action == sv.Action.EditPins {
+        open_options()
+        return true
+    }
+    if p.action == sv.Action.PinToggle || p.action == sv.Action.PinMove {
+        var target: sm.Target
+        if sm.resolve_proposal(&h.model, &h.state, p, &target) {
+            handle_target(&target, stamp, 0)
+            h.gen += 1
+        }
+        return true
+    }
+    if p.action == sv.Action.Activate || p.action == sv.Action.OpenPlace || p.action == sv.Action.Settings {
+        // A focused missing pin cannot be activated by the view; reject.
+        if p.action == sv.Action.Activate && (p.entry < 0 || p.entry >= sm.entry_count(&h.model)) {
+            return false
+        }
+        var target: sm.Target
+        if !sm.resolve_proposal(&h.model, &h.state, p, &target) { return false }
+        let f = flags
+        return handle_target(&target, stamp, f)
+    }
+    return false
+}
+
+fn key(sym: u32, down: bool, mods: i64, text_ptr: *const u8, text_len: i64, text_ok: bool, stamp: u32) -> i64 {
+    if !h.open_flag { return 0 }
+    if h.mode == Mode.Options {
+        let p = opts.key(&h.opts_state, sym, down, mods)
+        sync_opts_structure()
+        if p.action != opts.Action.None {
+            apply_option(&p)
+        }
+        return 0
+    }
+    let ctrl = (mods & 2) != 0
+    let shift = (mods & 1) != 0
+    if down {
+        if sym == 0xff1b {
+            h.gen += 1
+            return 1
+        }
+        if ctrl && (sym == 0x61 || sym == 0x41) {
+            set_browse(true)
+            return 0
+        }
+        if ctrl && sym == 0x70 {
+            // Ctrl+P toggles the focused (or implicit first) application row.
+            let rows = sm.rows(&h.model)
+            var row = h.state.focus
+            if row < 0 && h.state.query_len > 0 && rows.count > 0 { row = 0 }
+            if row >= 0 && row < rows.count {
+                let r = &rows.slots[row]
+                if r.missing {
+                    remove_pin_slot(row)
+                } else if r.entry >= 0 {
+                    p_pin_toggle = make_pin_proposal(row, true)
+                    var target: sm.Target
+                    if sm.resolve_proposal(&h.model, &h.state, &p_pin_toggle, &target) {
+                        handle_target(&target, stamp, 0)
+                    }
+                }
+            }
+            h.gen += 1
+            return 0
+        }
+        if ctrl && (sym == 0xff52 || sym == 0xff54) {
+            let rows = sm.rows(&h.model)
+            var row = h.state.focus
+            if row < 0 && h.state.query_len > 0 && rows.count > 0 { row = 0 }
+            if row >= 0 && row < rows.count {
+                p_pin_move = make_pin_proposal(row, false)
+                if sym == 0xff52 { p_pin_move.direction = -1 } else { p_pin_move.direction = 1 }
+                var target: sm.Target
+                if sm.resolve_proposal(&h.model, &h.state, &p_pin_move, &target) {
+                    handle_target(&target, stamp, 0)
+                }
+            }
+            h.gen += 1
+            return 0
+        }
+        if sym == 0xff08 {
+            backspace_query()
+            return 0
+        }
+        if text_ok && text_len > 0 && !ctrl {
+            if h.state.focus == -1 || sym >= 0x21 {
+                append_text(text_ptr, text_len)
+                return 0
+            }
+        }
+        if (sym == 0xff0d || sym == 0xff8d || sym == 0x20) && h.state.focus == -1 &&
+           h.state.query_len > 0 && count_rows() > 0 {
+            h.state.focus = 0
+            ensure_visible_now()
+        }
+    } else {
+        if sym == 0xff08 || (text_ok && text_len > 0 && !ctrl) { return 0 }
+        if ctrl && (sym == 0x61 || sym == 0x41 || sym == 0x70 || sym == 0xff52 || sym == 0xff54) { return 0 }
+    }
+    let cc2 = counts()
+    let old_scroll = h.state.scroll
+    let old_show = h.state.show_all
+    let p = sv.key(&h.state, sym, down, mods, &h.geo, &cc2,
+        sm.entries(&h.model), sm.rows(&h.model))
+    if p.action == sv.Action.Cancel {
+        h.gen += 1
+        return 1
+    }
+    if p.action != sv.Action.None {
+        handle_view_proposal(&p, stamp, 0)
+        return 0
+    }
+    // Focus movement alone keeps the same accessible nodes. Scrolling or a
+    // browse change moves controls, so invalidate route generations.
+    if h.state.scroll != old_scroll || h.state.show_all != old_show { h.gen += 1 }
+    return 0
+}
+
+var p_pin_toggle: sv.Proposal
+var p_pin_move: sv.Proposal
+
+fn make_pin_proposal(row: i64, toggle: bool) -> sv.Proposal {
+    var p = sv.Proposal { entry: -1, pin: -1, place: -1,
+        generation: h.state.generation, revision: h.state.revision }
+    let rows = sm.rows(&h.model)
+    if row < 0 || row >= rows.count { return p }
+    let r = &rows.slots[row]
+    if r.missing || r.entry < 0 { return p }
+    p.entry = r.entry
+    p.pin = r.pin
+    p.pinned = r.pin >= 0
+    if toggle { p.action = sv.Action.PinToggle } else { p.action = sv.Action.PinMove }
+    return p
+}
+
+fn hit_missing_row(x: i64, y: i64) -> i64 {
+    let counts_now = counts()
+    let hit = sv.hit(&h.state, &h.geo, x, y, &counts_now)
+    if hit.kind != sv.HitKind.Row { return -1 }
+    let rows = sm.rows(&h.model)
+    if hit.index < 0 || hit.index >= rows.count { return -1 }
+    if !rows.slots[hit.index].missing { return -1 }
+    return hit.index
+}
+
+fn pointer(action: i64, x: i64, y: i64, button: i64, stamp: u32) -> bool {
+    if !h.open_flag { return false }
+    if h.mode == Mode.Options {
+        let p = opts.pointer(&h.opts_state, action, x, y, button)
+        sync_opts_structure()
+        if p.action != opts.Action.None { apply_option(&p) }
+        return true
+    }
+    if action == Pointer.Down && (button == 4 || button == 5) {
+var wd: i64 = 1
+        if button == 4 { wd = -1 }
+        let wc = counts()
+        sv.wheel(&h.state, &h.geo, &wc, wd)
+        h.gen += 1
+        return true
+    }
+    if action == Pointer.Down && button == 3 {
+        let missing = hit_missing_row(x, y)
+        if missing >= 0 { remove_pin_slot(missing); return true }
+        let counts_now = counts()
+        let hit = sv.hit(&h.state, &h.geo, x, y, &counts_now)
+        if hit.kind == sv.HitKind.Row {
+            let rows = sm.rows(&h.model)
+            if hit.index >= 0 && hit.index < rows.count {
+                let r = &rows.slots[hit.index]
+                if !r.missing && r.entry >= 0 {
+                    p_pin_toggle = make_pin_proposal(hit.index, true)
+                    var target: sm.Target
+                    if sm.resolve_proposal(&h.model, &h.state, &p_pin_toggle, &target) {
+                        handle_target(&target, stamp, 0)
+                    }
+                    h.gen += 1
+                }
+            }
+        }
+        return true
+    }
+    if action == Pointer.Down && button == 1 {
+        let missing = hit_missing_row(x, y)
+        if missing >= 0 {
+            h.miss_active = true
+            h.miss_row = missing
+            h.miss_gen = h.state.generation
+            h.miss_rev = h.state.revision
+            return true
+        }
+    }
+    if action == Pointer.Up && button == 1 && h.miss_active {
+        h.miss_active = false
+        if h.miss_gen == h.state.generation && h.miss_rev == h.state.revision {
+            let missing = hit_missing_row(x, y)
+            if missing == h.miss_row { remove_pin_slot(missing); return true }
+        }
+        return true
+    }
+    let pc = counts()
+    let p = sv.pointer(&h.state, action, x, y, &h.geo, &pc, sm.rows(&h.model))
+    if p.action != sv.Action.None {
+        if action == Pointer.Up { handle_view_proposal(&p, stamp, 0) }
+        return true
+    }
+    return action != Pointer.Move && action != Pointer.Leave
+}
+
+fn wheel(delta: i64) -> bool {
+    if !h.open_flag { return false }
+    if h.mode == Mode.Options {
+        if delta > 0 { opts.pointer(&h.opts_state, Pointer.Down, -1, -1, 5) }
+        else { opts.pointer(&h.opts_state, Pointer.Down, -1, -1, 4) }
+        sync_opts_structure()
+        return true
+    }
+    let wcc = counts()
+    sv.wheel(&h.state, &h.geo, &wcc, delta)
+    h.gen += 1
+    return true
+}
+
+fn ctrl_activate(stamp: u32) -> bool {
+    if !h.open_flag || h.mode != Mode.Main { return false }
+    let c = counts()
+    let rows = sm.rows(&h.model)
+    var p = sv.Proposal { entry: -1, pin: -1, place: -1,
+        generation: h.state.generation, revision: h.state.revision }
+    var flags: i64 = 1
+    if h.state.focus >= 0 && h.state.focus < rows.count {
+        let r = &rows.slots[h.state.focus]
+        if r.missing { return false }
+        p.action = sv.Action.Activate
+        p.entry = r.entry
+        p.pin = r.pin
+        p.pinned = r.pin >= 0
+    } else if h.state.focus >= c.rows && h.state.focus < c.rows + sv.visible_place_count(&h.geo, c.places) {
+        p.action = sv.Action.OpenPlace
+        p.place = h.state.focus - c.rows
+    } else if h.state.focus == -1 && h.state.query_len > 0 && rows.count > 0 {
+        let r = &rows.slots[0]
+        if r.missing { return false }
+        p.action = sv.Action.Activate
+        p.entry = r.entry
+        p.pin = r.pin
+        p.pinned = r.pin >= 0
+    } else {
+        return false
+    }
+    var target: sm.Target
+    if !sm.resolve_proposal(&h.model, &h.state, &p, &target) { return false }
+    var f: i64 = 0
+    if target.action == sm.TargetAction.Task || target.action == sm.TargetAction.Place { f = flags }
+    return handle_target(&target, stamp, f)
+}
+
+fn catalog_reload() {
+    capture_selection()
+    catalog.match_pins()
+    sm.catalog_changed(&h.model)
+    if h.open_flag {
+        project_now(true)
+        restore_selection()
+        h.gen += 1
+        if h.mode == Mode.Options { sync_options() }
+    }
+}
+
+fn tasks_changed() -> bool {
+    capture_selection()
+    let changed = build_tasks()
+    if changed {
+        if h.open_flag { project_now(true); restore_selection() }
+        h.gen += 1
+        if h.mode == Mode.Options { sync_options() }
+    }
+    return changed
+}
+
+fn set_availability(settings_ok: bool, notifications_ok: bool, widgets_ok: bool, edit_panel_ok: bool) -> bool {
+    let a = sm.Availability { settings: settings_ok, notifications: notifications_ok,
+        widgets: widgets_ok, edit_panel: edit_panel_ok }
+    capture_selection()
+    let changed = sm.set_availability(&h.model, &a)
+    if changed {
+        if h.open_flag { project_now(true); restore_selection() }
+        h.gen += 1
+        if h.mode == Mode.Options { sync_options() }
+    }
+    return changed
+}
+
+fn control_count() -> i64 {
+    if !h.open_flag { return 0 }
+    if h.mode == Mode.Options { return opts.desc_count(&h.opts_state) }
+    return sv.desc_count(&h.state, sm.rows(&h.model), sm.places(&h.model), &h.geo)
+}
+
+fn control_at(slot: i64, out: *Access) -> bool {
+    if !h.open_flag || slot < 0 { return false }
+    *out = Access { name: "", bounds: Box {}, role: 0, checked: false, focused: false,
+        enabled: false, actionable: false, kind: -1, index: slot }
+    if h.mode == Mode.Options {
+        var d: opts.Desc
+        if !opts.desc_at(&h.opts_state, slot, &d) { return false }
+        out.name = d.name
+        out.bounds = d.bounds
+        var rl: i64 = 0
+        if d.role == opts.RoleValue.Toggle { rl = 2 }
+        out.role = rl
+        out.checked = d.checked
+        out.focused = d.focused
+        out.enabled = d.enabled
+        out.actionable = d.actionable
+        out.kind = d.kind
+        out.index = d.index
+        return true
+    }
+    var d: sv.Desc
+    if !sv.describe(&h.state, sm.entries(&h.model), sm.rows(&h.model), sm.places(&h.model),
+        &h.geo, slot, &d) { return false }
+    out.name = d.name
+    out.bounds = d.bounds
+    var rl2: i64 = 0
+    if d.kind == sv.DescKind.Switch { rl2 = 2 }
+    out.role = rl2
+    out.checked = d.selected
+    out.focused = d.focused
+    // While typing, the first result is the implicit selection used by
+    // Enter/Ctrl+P. Expose that selection as the focused accessible control.
+    let typing = h.state.query_len > 0 && sm.rows(&h.model).count > 0
+    if typing && h.state.focus == -1 {
+        if d.kind == sv.DescKind.Search { out.focused = false }
+        if d.kind == sv.DescKind.Row && h.state.scroll == 0 && slot == 2 { out.focused = true }
+    }
+    out.enabled = d.enabled
+    out.actionable = d.actionable
+    if d.kind == sv.DescKind.Settings && !h.model.avail.settings {
+        out.enabled = false
+        out.actionable = false
+    }
+    out.kind = d.kind
+    out.index = slot
+    return true
+}
+
+fn access_focus(slot: i64) -> bool {
+    if !h.open_flag { return false }
+    if h.mode == Mode.Options {
+        if !opts.focus_slot(&h.opts_state, slot) { return false }
+        sync_opts_structure()
+        return true
+    }
+    var d: sv.Desc
+    if !sv.describe(&h.state, sm.entries(&h.model), sm.rows(&h.model), sm.places(&h.model),
+        &h.geo, slot, &d) { return false }
+    let c = counts()
+    let vis = sv.visible_rows(&h.geo, &c)
+    var target: i64 = -1
+    if d.kind == sv.DescKind.Search { target = -1 }
+    else if d.kind == sv.DescKind.Switch { target = -2 }
+    else if d.kind == sv.DescKind.Row {
+        let row = h.state.scroll + (slot - 2)
+        if row >= 0 && row < sm.rows(&h.model).count { target = row }
+    } else if d.kind == sv.DescKind.Place {
+        let ps = slot - 2 - vis
+        if ps >= 0 && ps < c.places { target = c.rows + ps }
+    } else if d.kind == sv.DescKind.Settings {
+        target = sv.settings_focus(&c, &h.geo)
+    } else if d.kind == sv.DescKind.EditPins {
+        target = sv.edit_focus(&c, &h.geo)
+    }
+    if target == -1 && d.kind != sv.DescKind.Search { return false }
+    h.state.focus = target
+    h.state.revision += 1
+    sv.cancel_presses(&h.state)
+    sv.ensure_visible(&h.state, &h.geo, &c)
+    return true
+}
+
+fn access_activate(slot: i64, stamp: u32) -> bool {
+    if !h.open_flag { return false }
+    if h.mode == Mode.Options {
+        let p = opts.activate_slot(&h.opts_state, slot)
+        if p.action == opts.Action.None { return false }
+        return apply_option(&p)
+    }
+    var a: Access
+    if !control_at(slot, &a) || !a.actionable { return false }
+    let c = counts()
+    let rows = sm.rows(&h.model)
+    var p = sv.Proposal { entry: -1, pin: -1, place: -1,
+        generation: h.state.generation, revision: h.state.revision }
+    if a.kind == sv.DescKind.Search {
+        h.state.focus = -1
+        h.state.revision += 1
+        h.gen += 1
+        return true
+    }
+    if a.kind == sv.DescKind.Switch {
+        h.state.show_all = !h.state.show_all
+        h.state.focus = -2
+        h.state.scroll = 0
+        h.state.revision += 1
+        sv.cancel_presses(&h.state)
+        project_now(true)
+        ensure_visible_now()
+        h.gen += 1
+        return true
+    }
+    if a.kind == sv.DescKind.Row {
+        let row = h.state.scroll + (slot - 2)
+        if row < 0 || row >= rows.count { return false }
+        let r = &rows.slots[row]
+        if r.missing { return remove_pin_slot(row) }
+        p.action = sv.Action.Activate
+        p.entry = r.entry
+        p.pin = r.pin
+        p.pinned = r.pin >= 0
+        h.state.focus = row
+    } else if a.kind == sv.DescKind.Place {
+        let vis = sv.visible_rows(&h.geo, &c)
+        let ps = slot - 2 - vis
+        if ps < 0 || ps >= c.places { return false }
+        p.action = sv.Action.OpenPlace
+        p.place = ps
+    } else if a.kind == sv.DescKind.Settings {
+        if !h.model.avail.settings { return false }
+        p.action = sv.Action.Settings
+    } else if a.kind == sv.DescKind.EditPins {
+        open_options()
+        return true
+    }
+    return handle_view_proposal(&p, stamp, 0)
+}
+
+fn launch_file(path: *const u8) -> bool {
+    if path == null || path[0] == 0 { return false }
+    let uri = g_filename_to_uri(path, null, null)
+    if uri == null { return false }
+    defer g_free(uri as *void)
+    return g_app_info_launch_default_for_uri(uri, null, null) != 0
+}

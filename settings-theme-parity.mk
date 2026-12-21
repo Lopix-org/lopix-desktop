@@ -1,6 +1,6 @@
 include settings-candidate.mk
 
-THEME_EDITOR ?= build/lopix-settings-candidate
+THEME_EDITOR ?= $(NATIVE_SETTINGS)
 FIT_CASES := parity-loss-100 parity-graphite-100 parity-silver-100 parity-graphite-150 parity-silver-150 parity-graphite-75 parity-silver-400
 PARITY_CASES := parity-style parity-expiry parity-live $(FIT_CASES)
 .PHONY: settings-theme-parity $(PARITY_CASES)

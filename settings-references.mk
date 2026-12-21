@@ -1,6 +1,10 @@
 include settings-theme-parity.mk
 SCENES := candidate-graphite-48-100-opaque candidate-silver-36-125-cm parity-graphite-100
 $(SCENES): PRIVATE_EXTRA += --dir /measure
+# The frozen observer launches the experimental filename. Bind the selected
+# native artifact there without changing the observer or the approved images.
+$(filter candidate-%,$(SCENES)): $(NATIVE_SETTINGS)
+$(filter candidate-%,$(SCENES)): PRIVATE_EXTRA += $(if $(filter-out build/lopix-settings-candidate,$(NATIVE_SETTINGS)),--ro-bind "$(abspath $(NATIVE_SETTINGS))" /build/lopix-settings-candidate)
 build/candidate-observer build/parity-style-test: tests/settings_references/measure.fsc
 
 .PHONY: settings-references settings-references-check

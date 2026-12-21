@@ -5,8 +5,8 @@ build/held-probe: tests/settings_reopen_pin/held.fsc tests/settings_reopen/tree.
 	$(COMPILE) -I tests -I tests/shortcuts $< -o $@
 
 .PHONY: reopen-held
-reopen-held: PRIVATE_EXTRA = --bind "$(CURDIR)/build/$@" /gallery --ro-bind "$(CURDIR)/build/lopix-settings-candidate" /build/lopix-settings
-reopen-held: all build/held-probe build/lopix-settings-candidate
+reopen-held: PRIVATE_EXTRA = --bind "$(CURDIR)/build/$@" /gallery $(NATIVE_BIND)
+reopen-held: all build/held-probe $(NATIVE_SETTINGS)
 	mkdir -p build/$@
 	rm -f build/$@/bus.log
 	$(PRIVATE) timeout 30 dbus-run-session -- /build/held-probe

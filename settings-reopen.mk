@@ -13,14 +13,14 @@ build/button build/control build/publisher build/boundary: build/%: tests/settin
 
 REOPEN_CONTROLS := reopen-gtk reopen-shift reopen-stress reopen-index reopen-pair reopen-early
 .PHONY: $(REOPEN_CONTROLS)
-reopen-stress reopen-index: build/lopix-settings-candidate
+reopen-stress reopen-index: $(NATIVE_SETTINGS)
 $(REOPEN_CONTROLS): PRIVATE_EXTRA = --bind "$(CURDIR)/build/$@" /gallery --ro-bind "$(ORCA_ROOT)" /reader \
 	--setenv PATH /reader/usr/bin:/usr/bin --setenv LD_LIBRARY_PATH /reader/usr/lib \
 	--setenv PYTHONPATH /reader/usr/lib/python3.14/site-packages --setenv GI_TYPELIB_PATH /reader/usr/lib/girepository-1.0 \
 	--setenv XDG_DATA_DIRS /reader/usr/share:/usr/share --setenv GSETTINGS_BACKEND memory \
 	--perms 0700 --dir /tmp/runtime --setenv XDG_RUNTIME_DIR /tmp/runtime
-reopen-stress: PRIVATE_EXTRA += --setenv REOPEN_STRESS 1 --ro-bind "$(CURDIR)/build/lopix-settings-candidate" /build/lopix-settings
-reopen-index: PRIVATE_EXTRA += --setenv REOPEN_INDEX 1 --ro-bind "$(CURDIR)/build/lopix-settings-candidate" /build/lopix-settings
+reopen-stress: PRIVATE_EXTRA += --setenv REOPEN_STRESS 1 $(NATIVE_BIND)
+reopen-index: PRIVATE_EXTRA += --setenv REOPEN_INDEX 1 $(NATIVE_BIND)
 reopen-pair reopen-early: build/publisher
 reopen-pair reopen-early: PRIVATE_EXTRA += --setenv REOPEN_PAIR 1
 reopen-early: PRIVATE_EXTRA += --setenv REOPEN_EARLY 1
@@ -32,7 +32,7 @@ $(REOPEN_CONTROLS): all build/control
 	$(PRIVATE) timeout 90 dbus-run-session -- /build/control
 
 .PHONY: reopen-boundary
-reopen-boundary: PRIVATE_EXTRA = --bind "$(CURDIR)/build/$@" /gallery --ro-bind "$(CURDIR)/build/lopix-settings-candidate" /build/lopix-settings
-reopen-boundary: all build/boundary build/lopix-settings-candidate
+reopen-boundary: PRIVATE_EXTRA = --bind "$(CURDIR)/build/$@" /gallery $(NATIVE_BIND)
+reopen-boundary: all build/boundary $(NATIVE_SETTINGS)
 	mkdir -p build/$@
 	$(PRIVATE) timeout 30 dbus-run-session -- /build/boundary

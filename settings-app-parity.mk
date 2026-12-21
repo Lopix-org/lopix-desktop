@@ -1,5 +1,5 @@
 include settings-candidate.mk
-APP_EDITOR ?= build/lopix-settings-candidate
+APP_EDITOR ?= $(NATIVE_SETTINGS)
 APP_CASES := settings-app-parity-plain settings-app-parity-composite
 .PHONY: settings-app-parity $(APP_CASES)
 settings-app-parity: $(APP_CASES)

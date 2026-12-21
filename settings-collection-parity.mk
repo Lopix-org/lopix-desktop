@@ -1,6 +1,6 @@
 include settings-candidate.mk
 
-COLLECTION_EDITOR ?= build/lopix-settings-candidate
+COLLECTION_EDITOR ?= $(NATIVE_SETTINGS)
 COLLECTION_CASES := collection-workspaces collection-compact collection-shortcuts
 .PHONY: settings-collection-parity $(COLLECTION_CASES)
 settings-collection-parity: $(COLLECTION_CASES)

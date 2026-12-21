@@ -1,6 +1,6 @@
 include settings-candidate.mk
 
-DISPLAY_EDITOR ?= build/lopix-settings-candidate
+DISPLAY_EDITOR ?= $(NATIVE_SETTINGS)
 PARITY := tests/settings_display_parity
 NATIVE_SINGLE := native-editor native-saved
 NATIVE_DUAL := native-position native-scale native-rate

@@ -9,10 +9,10 @@ build/reader-start: tests/settings_reader_start/run.fsc $(wildcard tests/setting
 
 START_ROWS := start-desktop start-gtk pair-desktop pair-gtk
 .PHONY: $(START_ROWS) reader-start-build
-reader-start-build: build/lopix-settings build/lopix-wm build/lopix-session build/lopix-shell build/lopix-settings-candidate build/reader-button build/reader-start
+reader-start-build: build/lopix-settings build/lopix-wm build/lopix-session build/lopix-shell $(NATIVE_SETTINGS) build/reader-button build/reader-start
 
 $(START_ROWS): PRIVATE_EXTRA = --bind "$(CURDIR)/build/$@" /gallery \
-	--ro-bind "$(CURDIR)/build/lopix-settings-candidate" /build/lopix-settings \
+	$(NATIVE_BIND) \
 	--ro-bind "$(ORCA_ROOT)" /reader --setenv PATH /reader/usr/bin:/usr/bin --setenv LD_LIBRARY_PATH /reader/usr/lib \
 	--setenv PYTHONPATH /reader/usr/lib/python3.14/site-packages --setenv GI_TYPELIB_PATH /reader/usr/lib/girepository-1.0 \
 	--setenv XDG_DATA_DIRS /reader/usr/share:/usr/share --setenv GSETTINGS_BACKEND memory \

@@ -1,5 +1,4 @@
 include settings-flows.mk
-NATIVE_SETTINGS := build/lopix-settings-candidate
 
 LIST_SCENES := listkeys-graphite-plain listkeys-silver-cm listkeys-graphite-cm listkeys-silver-plain
 LIST_RELAUNCH := $(addsuffix -relaunch,$(LIST_SCENES))
@@ -11,7 +10,7 @@ build/listkeys: tests/settings_listkeys/run.fsc $(FLOW_INPUTS) tests/settings_ac
 	$(COMPILE) -I tests -I tests/shortcuts --check $<
 	$(COMPILE) -I tests -I tests/shortcuts $< -o $@
 
-$(LIST_SCENES) $(LIST_RELAUNCH): PRIVATE_EXTRA = --ro-bind "$(abspath $(COMPOSITE))" /composite --ro-bind "$(abspath $(NATIVE_SETTINGS))" /build/lopix-settings \
+$(LIST_SCENES) $(LIST_RELAUNCH): PRIVATE_EXTRA = --ro-bind "$(abspath $(COMPOSITE))" /composite $(NATIVE_BIND) \
 	--bind "$(CURDIR)/build/$@" /gallery --ro-bind "$(ORCA_ROOT)" /reader \
 	--setenv PATH /reader/usr/bin:/usr/bin --setenv LD_LIBRARY_PATH /reader/usr/lib \
 	--setenv PYTHONPATH /reader/usr/lib/python3.14/site-packages --setenv GI_TYPELIB_PATH /reader/usr/lib/girepository-1.0 \

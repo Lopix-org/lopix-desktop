@@ -1,5 +1,5 @@
 include settings-candidate.mk
-PERSONAL_EDITOR ?= build/lopix-settings-candidate
+PERSONAL_EDITOR ?= $(NATIVE_SETTINGS)
 PERSONAL_CASES := $(foreach size,1024 1920,$(foreach theme,graphite silver,$(foreach mode,normal large scale,$(foreach layout,classic compact dual,native-qa-$(size)-$(theme)-$(mode)-$(layout)))))
 PERSONAL_GESTURES := $(addprefix native-gesture-,restore switch edit replace held rapid)
 PERSONAL_ALL := $(PERSONAL_CASES) $(PERSONAL_GESTURES)

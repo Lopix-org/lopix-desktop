@@ -1,9 +1,9 @@
 include settings-candidate.mk
-PLACEMENT_EDITOR ?= build/lopix-settings-candidate
+PLACEMENT_EDITOR ?= $(NATIVE_SETTINGS)
 PLACEMENT_CASES := placement-native-desktops placement-native-normal placement-native-high
 .PHONY: settings-placement-parity $(PLACEMENT_CASES)
 settings-placement-parity: $(PLACEMENT_CASES)
-$(PLACEMENT_CASES): PRIVATE_EXTRA = --ro-bind "$(abspath $(PLACEMENT_EDITOR))" /build/lopix-settings \
+$(PLACEMENT_CASES): PRIVATE_EXTRA = $(if $(filter-out build/lopix-settings,$(PLACEMENT_EDITOR)),--ro-bind "$(abspath $(PLACEMENT_EDITOR))" /build/lopix-settings) \
     $(if $(filter placement-native-desktops,$@),--ro-bind "$(abspath $(COMPOSITE))" /composite) \
     --bind "$(CURDIR)/build/$@" /gallery
 $(PLACEMENT_CASES): build/lopix-settings $(PLACEMENT_EDITOR) build/placement-native-test build/lopix-session build/lopix-wm build/lopix-shell

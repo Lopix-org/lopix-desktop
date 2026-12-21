@@ -12,11 +12,11 @@ FLOW_PROBES := flow-routes flow-access flow-loss flow-late flow-compete flow-scr
 .PHONY: flow-scrollwait flow-slowpng flow-stalled settings-flows settings-flows-stock $(FLOW_SCENES) $(FLOW_PROBES)
 settings-flows: $(FLOW_SCENES) $(FLOW_PROBES)
 settings-flows-stock:
-	$(MAKE) -f arch-routes.mk arch-routes
-	$(MAKE) -f settings-phrases.mk settings-phrases
+	$(MAKE) SETTINGS_HOST=legacy -f arch-routes.mk arch-routes
+	$(MAKE) SETTINGS_HOST=legacy -f settings-phrases.mk settings-phrases
 
 flow-scrollwait flow-slowpng flow-stalled $(FLOW_SCENES) $(FLOW_PROBES): PRIVATE_EXTRA = --ro-bind "$(abspath $(COMPOSITE))" /composite \
-	--ro-bind "$(CURDIR)/build/lopix-settings-candidate" /build/lopix-settings --bind "$(CURDIR)/build/$@" /gallery
-flow-scrollwait flow-slowpng flow-stalled $(FLOW_SCENES) $(FLOW_PROBES): all build/lopix-settings-candidate build/flow-test
+	$(NATIVE_BIND) --bind "$(CURDIR)/build/$@" /gallery
+flow-scrollwait flow-slowpng flow-stalled $(FLOW_SCENES) $(FLOW_PROBES): all $(NATIVE_SETTINGS) build/flow-test
 	mkdir -p build/$@
 	$(PRIVATE) timeout 240 dbus-run-session -- /build/flow-test $(subst -, ,$(patsubst flow-%,%,$@))

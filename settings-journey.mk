@@ -19,19 +19,19 @@ build/journey: tests/settings_journey/run.fsc $(wildcard tests/arch_routes/* tes
 	$(COMPILE) -I tests -I tests/shortcuts $< -o $@
 
 $(JOURNEYS) $(KEY_JOURNEYS): PRIVATE_EXTRA = --bind "$(CURDIR)/build/$@" /gallery \
-	--ro-bind "$(CURDIR)/build/lopix-settings-candidate" /build/lopix-settings \
+	$(NATIVE_BIND) \
 	--ro-bind "$(abspath $(COMPOSITE))" /composite --ro-bind "$(abspath $(XCOMPMGR))" /manager \
 	--ro-bind "$(ORCA_ROOT)" /reader --setenv PATH /reader/usr/bin:/usr/bin --setenv LD_LIBRARY_PATH /reader/usr/lib \
 	--setenv PYTHONPATH /reader/usr/lib/python3.14/site-packages --setenv GI_TYPELIB_PATH /reader/usr/lib/girepository-1.0 \
 	--setenv XDG_DATA_DIRS /reader/usr/share:/usr/share --setenv GSETTINGS_BACKEND memory \
 	--perms 0700 --dir /tmp/runtime --setenv XDG_RUNTIME_DIR /tmp/runtime \
 	--setenv GDK_BACKEND x11 --setenv GSK_RENDERER cairo --setenv LIBGL_ALWAYS_SOFTWARE 1 --setenv TZ UTC
-$(JOURNEYS) $(KEY_JOURNEYS): all build/journey-manager build/journey-document build/lopix-shell build/lopix-settings-candidate build/journey
+$(JOURNEYS) $(KEY_JOURNEYS): all build/journey-manager build/journey-document build/lopix-shell $(NATIVE_SETTINGS) build/journey
 	test -x "$(XCOMPMGR)" -a -x "$(COMPOSITE)" -a -x "$(ORCA_ROOT)/usr/bin/orca"
 	mkdir -p build/$@
 	@echo '$@ $(FLAGS) libs=$(LOPIX_LIBS_REV)' >build/$@/trace
 	$(FICSHC) --version >>build/$@/trace 2>&1
-	sha256sum "$(SERVER)" "$(COMPOSITE)" "$(XCOMPMGR)" build/lopix-settings-candidate >>build/$@/trace
+	sha256sum "$(SERVER)" "$(COMPOSITE)" "$(XCOMPMGR)" $(NATIVE_SETTINGS) >>build/$@/trace
 	@scene=0; manager=0; \
 	$(PRIVATE) timeout -k 3 120 dbus-run-session -- /build/journey $(subst -, ,$(patsubst journey-%,%,$@)) >>build/$@/trace 2>build/$@/stderr || scene=$$?; \
 	echo "scene exit $$scene" >>build/$@/trace; \

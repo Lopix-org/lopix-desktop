@@ -10,7 +10,19 @@
 // compositor. Drawing and the legacy menus stay with their existing owners
 // until  adopts the complete task source for filtering and policy.
 import shell.tasks as tasks
+import shell.task_source as source
+import shell.task_source_x11 as sx
 import shell.task_filter as tf
+import shared.task_preferences as tpref
+import shared.widgets as widgets
+import shell.spaces as spaces
+import shell.docks as docks
+import shell.platform as platform
+import shell.catalog as catalog
+import shell.task_strip_prefs as tprefs
+import shared.layout as layout
+import shell.widget_live as wlive
+import lopix.x11.properties as prop
 import shell.task_picker as pick
 import shell.task_picker_x11 as pvx
 import shell.task_picker_access as tpa
@@ -29,9 +41,12 @@ import lopix.draw.canvas
 import lopix.ui.state
 import lopix.ui.popup
 import std.os as os
+import std.mem
 
-const MAX_STRIPS = 16
+const MAX_STRIPS = 34
 const MAX_MEMBERS = 32
+const SOURCE_LIMIT = 4096
+const TITLE_TABLE = 8192
 
 struct Strip {
     used: bool,
@@ -46,6 +61,15 @@ struct Strip {
     oview: tf.View,
     previews: bool,
     target: i64,
+    source_mode: bool,
+    display_only: bool,
+    pm: source.PanelModel,
+    policy: tpref.Policy,
+    pref_target: tpref.Target,
+    policy_rev: i64,
+    policy_known: bool,
+    output: wa.Bounds,
+    filter_panel: i64,
 }
 
 var strips: [MAX_STRIPS]Strip
@@ -88,7 +112,167 @@ var none_mem: [1]ws.Member
 var none_frames: [1]tf.Frame
 var title_tmp: pxapi.Title
 
+// Complete task source and per-strip policy projections .
+var src: source.Source
+var src_ok: bool
+var layout_rev: i64
+var pref_doc: tpref.Document
+var pref_doc_rev: i64
+var pref_doc_ok: bool
+var pref_requested_rev: i64
+var src_outer_clients: [SOURCE_LIMIT]groups.Client
+var src_outer_frames: [SOURCE_LIMIT]u32
+var src_outer_ids: [SOURCE_LIMIT]u32
+var src_outer_count: i64
+var src_client_frames: [SOURCE_LIMIT]u32
+var src_outer_models: [2]groups.Model
+var src_outer_members: [SOURCE_LIMIT]ws.Member
+var src_outer_tf_frames: [SOURCE_LIMIT]tf.Frame
+var src_outer_valid: bool
+var src_outer_epoch: u64
+var src_outer_support: u32
+var src_outer_wm: u32
+
+struct CachedTitle {
+    id: u32,
+    present: bool,
+    valid: bool,
+    len: i64,
+    bytes: [256]u8,
+    app: i64,
+}
+var title_cache: [SOURCE_LIMIT]CachedTitle
+var title_table: [TITLE_TABLE]i64
+var title_used: i64
+var fallback_window: [8]u8
+var empty_desktop: [1]u8
+
 fn now_ms() -> i64 { return os.os_clock_ns()/1000000 }
+
+fn title_hash(id: u32) -> i64 {
+    return ((id * 2654435761u32) >> 19) as i64
+}
+
+fn title_reset() {
+    title_used = 0
+    for i in 0..TITLE_TABLE { title_table[i] = 0 }
+    for i in 0..SOURCE_LIMIT { title_cache[i] = CachedTitle {} }
+}
+
+fn title_find(id: u32) -> i64 {
+    if id == 0 { return -1 }
+    if title_table[title_hash(id)] == 0 && title_used == 0 { return -1 }
+    var p = title_hash(id)
+    for step in 0..TITLE_TABLE {
+        let slot = title_table[p]
+        if slot == 0 { return -1 }
+        let idx = slot - 1
+        if title_cache[idx].id == id && title_cache[idx].present { return idx }
+        p = (p + 1) & (TITLE_TABLE - 1)
+    }
+    return -1
+}
+
+fn title_slot(id: u32) -> i64 {
+    var p = title_hash(id)
+    for step in 0..TITLE_TABLE {
+        let slot = title_table[p]
+        if slot == 0 {
+            if title_used >= SOURCE_LIMIT { return -1 }
+            let idx = title_used
+            title_used += 1
+            title_cache[idx] = CachedTitle { id: id, present: true, app: -1 }
+            title_table[p] = idx + 1
+            return idx
+        }
+        let idx = slot - 1
+        if title_cache[idx].id == id {
+            title_cache[idx].present = true
+            return idx
+        }
+        p = (p + 1) & (TITLE_TABLE - 1)
+    }
+    return -1
+}
+
+fn app_for_desktop(desktop: []const u8) -> i64 {
+    if desktop.len == 0 { return -1 }
+    for i in 0..catalog.installed {
+        let id = catalog.apps[i].id
+        if id != null && str_len(id) == desktop.len &&
+           mem_cmp_bytes(id, desktop.ptr, desktop.len) == 0 { return i as i64 }
+    }
+    return -1
+}
+
+fn app_for_id(id: u32) -> i64 {
+    for j in 0..tasks.count {
+        if tasks.clients[j].id == id { return tasks.clients[j].app }
+    }
+    return -1
+}
+
+fn title_refresh(d: *const Display, id: u32, desktop: []const u8, force: bool) -> bool {
+    if id == 0 { return false }
+    var idx = title_find(id)
+    if idx < 0 {
+        idx = title_slot(id)
+        if idx < 0 { return false }
+        force = true
+    }
+    let e = &title_cache[idx]
+    if !force && e.valid && e.present { return true }
+    e.present = true
+    var title: pxapi.Title
+    let ok = pxapi.read_title(d, id, &title)
+    var n = title.length
+    if n < 0 { n = 0 }
+    if n > 255 { n = 255 }
+    for i in 0..256 { e.bytes[i] = 0 }
+    if n > 0 { mem_copy_bytes(&e.bytes[0], &title.bytes[0], n) }
+    e.len = n
+    e.valid = ok
+    if app_for_id(id) >= 0 { e.app = app_for_id(id) }
+    else if desktop.len > 0 { e.app = app_for_desktop(desktop) }
+    return true
+}
+
+fn title_for(id: u32) -> *const u8 {
+    if fallback_window[0] == 0 {
+        let w = "Window"[..]
+        mem_copy_bytes(&fallback_window[0], w.ptr, w.len)
+        fallback_window[w.len] = 0
+    }
+    let idx = title_find(id)
+    if idx >= 0 && title_cache[idx].len > 0 { return &title_cache[idx].bytes[0] }
+    return &fallback_window[0]
+}
+
+fn app_for(id: u32) -> i64 {
+    let idx = title_find(id)
+    if idx >= 0 { return title_cache[idx].app }
+    return -1
+}
+
+fn client_destroyed(window: u32) {
+    let idx = title_find(window)
+    if idx >= 0 { title_cache[idx].present = false }
+}
+
+fn prime_source_titles(d: *const Display) {
+    if !src.valid || src.client_count < 0 || src.client_count > SOURCE_LIMIT { return }
+    for i in 0..src.client_count {
+        let c = &src.clients[i]
+        let desk = c.desktop[..c.desktop_length]
+        let idx = title_find(c.id)
+        if idx < 0 || !title_cache[idx].present || !title_cache[idx].valid {
+            title_refresh(d, c.id, desk, true)
+        } else if title_cache[idx].app < 0 {
+            title_cache[idx].app = app_for_id(c.id)
+            if title_cache[idx].app < 0 { title_cache[idx].app = app_for_desktop(desk) }
+        }
+    }
+}
 
 fn strip_index(key: i64) -> i64 {
     if key <= 0 { return -1 }
@@ -123,6 +307,17 @@ fn client_for_frame(frame: u32) -> u32 {
         if outer_frames[i] == frame { return outer_ids[i] }
     }
     return 0
+}
+
+fn client_for_frame_mode(source_mode: bool, frame: u32) -> u32 {
+    if frame == 0 { return 0 }
+    if source_mode {
+        for i in 0..src_outer_count {
+            if src_outer_frames[i] == frame { return src_outer_ids[i] }
+        }
+        return 0
+    }
+    return client_for_frame(frame)
 }
 
 fn build_outer(d: *const Display) -> bool {
@@ -193,30 +388,248 @@ fn project_view(view: *tf.View, model: *groups.Model, panel_key: i64,
     return true
 }
 
+fn build_source_outer(d: *const Display) -> bool {
+    if !src.valid || src.client_count < 0 || src.client_count > SOURCE_LIMIT ||
+       src.member_count != src.client_count || src.frame_count != src.client_count {
+        src_outer_count = 0
+        return false
+    }
+    let reset = !src_outer_valid || src.epoch != src_outer_epoch ||
+        src.wm != src_outer_wm || src.support != src_outer_support
+    if reset {
+        for g in 0..2 {
+            src_outer_models[g].size = 0
+            src_outer_models[g].count = 0
+            src_outer_models[g].active = 0
+        }
+    }
+    src_outer_epoch = src.epoch
+    src_outer_wm = src.wm
+    src_outer_support = src.support
+    var compact = 0
+    for i in 0..src.client_count {
+        let c = &src.clients[i]
+        let frame = frame_for(d,c.id)
+        if frame == 0 {
+            src_outer_count = 0
+            src_outer_valid = false
+            return false
+        }
+        src_client_frames[i] = frame
+        if c.task {
+            src_outer_clients[compact] = groups.Client {
+                id: frame,
+                iconic: c.iconic,
+                desktop: c.desktop[..c.desktop_length],
+                wm_class: c.wm_class[..c.class_length],
+                ambiguous: c.ambiguous,
+            }
+            src_outer_frames[compact] = frame
+            src_outer_ids[compact] = c.id
+            compact += 1
+        }
+    }
+    var active_frame: u32 = 0
+    if src.active != 0 {
+        for i in 0..compact {
+            if src_outer_ids[i] == src.active { active_frame = src_outer_frames[i]; break }
+        }
+    }
+    for g in 0..2 {
+        var o = groups.Options { grouped: g == 1 }
+        if !groups.rebuild(&src_outer_models[g],src_outer_clients[..compact],active_frame,o) {
+            src_outer_count = 0
+            src_outer_valid = false
+            return false
+        }
+    }
+    src_outer_count = compact
+    for i in 0..src.member_count {
+        let m = &src.members[i]
+        let frame = src_client_frames[i]
+        src_outer_members[i] = ws.Member {
+            id: frame,
+            family: frame,
+            home: m.home,
+            sticky: m.sticky,
+            minimized: m.minimized,
+            eligible: m.eligible,
+            redirect: m.redirect,
+        }
+        let bounds = src.frames[i].bounds
+        src_outer_tf_frames[i] = tf.Frame { id: frame, bounds: bounds }
+    }
+    src_outer_valid = true
+    return true
+}
+
+fn min64(a: i64, b: i64) -> i64 { if a < b { return a }; return b }
+fn max64(a: i64, b: i64) -> i64 { if a > b { return a }; return b }
+
+fn box_area(a: wa.Bounds, b: wa.Bounds) -> i64 {
+    let l = max64(a.x as i64, b.x as i64)
+    let t = max64(a.y as i64, b.y as i64)
+    let r = min64(a.x as i64 + a.w as i64, b.x as i64 + b.w as i64)
+    let bo = min64(a.y as i64 + a.h as i64, b.y as i64 + b.h as i64)
+    if r <= l || bo <= t { return 0 }
+    return (r-l)*(bo-t)
+}
+
+fn output_for_panel(panel: i64) -> wa.Bounds {
+    if src.output_count <= 0 { return wa.Bounds {} }
+    if panel > 0 {
+        let v = docks.lookup(panel)
+        if v != null && v.bounds.w > 0 && v.bounds.h > 0 {
+            let pb = wa.Bounds { x: v.bounds.x as i32, y: v.bounds.y as i32,
+                w: v.bounds.w as i32, h: v.bounds.h as i32 }
+            var best: i64 = -1
+            var best_i: i64 = -1
+            for i in 0..src.output_count {
+                let r = &src.outputs[i]
+                if !wa.valid(r.screen) { continue }
+                let area = box_area(pb,r.screen)
+                if area > best { best = area; best_i = i }
+            }
+            if best_i >= 0 { return src.outputs[best_i].screen }
+        }
+    }
+    for i in 0..src.output_count {
+        let r = &src.outputs[i]
+        if wa.valid(r.screen) { return r.screen }
+    }
+    return wa.Bounds {}
+}
+
+fn valid_pref_target(t: tpref.Target) -> bool {
+    if t.kind == tpref.TargetKind.Instance { return t.id >= 1 && t.id <= 9223372036854775807 }
+    if t.kind == tpref.TargetKind.Panel { return t.id >= 1 && t.id <= 4294967295 }
+    return false
+}
+
+fn ensure_policy(s: *Strip, rev: i64) {
+    if s.policy_rev == rev { return }
+    s.policy = tpref.default_policy()
+    s.policy_known = false
+    if !valid_pref_target(s.pref_target) { s.policy_rev = rev; return }
+    if pref_requested_rev != rev {
+        if !tprefs.request(&s.pref_target,rev) { return }
+        pref_requested_rev = rev
+    }
+    s.policy_rev = rev
+    if pref_doc_rev != rev || !pref_doc_ok { return }
+    var fallback = tpref.Target {}
+    if s.instance && s.panel >= 1 && s.panel <= 4294967295 &&
+       s.key == s.panel*4 + layout.WidgetId.Tasks {
+        fallback = tpref.panel_target(s.panel)
+    }
+    if tpref.resolve(&pref_doc,&s.pref_target,&fallback,&s.policy) {
+        s.policy_known = true
+    } else {
+        s.policy = tpref.default_policy()
+    }
+}
+
+fn poll(d: *const Display) -> bool {
+    var doc: tpref.Document
+    var ok = false
+    var rev: i64 = 0
+    if !tprefs.poll_result(&doc,&ok,&rev) { return false }
+    if rev != layout_rev { return false }
+    pref_doc = doc
+    pref_doc_ok = ok
+    pref_doc_rev = rev
+    for i in 0..MAX_STRIPS {
+        let s = &strips[i]
+        if s.used && s.source_mode { s.policy_rev = 0 }
+    }
+    return true
+}
+
+fn project_source_strip(d: *const Display, s: *Strip) -> bool {
+    if !src_ok || !src.valid || !src_outer_valid { return false }
+    if s.filter_panel < 1 || s.filter_panel > 4294967295 { return false }
+    if !source.panel_bind(&src,&s.pm,s.options) { return false }
+    let policy = tf.Policy { monitors: s.policy.monitors, workspaces: s.policy.workspaces }
+    if !source.panel_project(&s.view,&src,&s.pm,s.filter_panel,policy,s.output) { return false }
+    s.model = &s.pm.model
+    if s.options.grouped { s.omodel = &src_outer_models[1] } else { s.omodel = &src_outer_models[0] }
+    let outer_inp = tf.Input {
+        panel: s.filter_panel,
+        policy: policy,
+        output: s.output,
+        outputs: src.outputs[..src.output_count],
+        spaces: &src.spaces,
+        members: src_outer_members[..src.member_count],
+        frames: src_outer_tf_frames[..src.frame_count],
+    }
+    if !tf.project(&s.oview,s.omodel,&outer_inp) { return false }
+    s.display_only = false
+    if active_key == s.key && picker_ready && pvx.task_picker_view_live(&picker) {
+        if active_row < 0 || active_row >= s.oview.rows ||
+           s.oview.rows_data[active_row].count < 2 {
+            finish_quiet(d)
+        } else {
+            let sel = pvx.task_picker_view_selected(&picker)
+            var desc: pick.RowDesc
+            if sel >= 0 && pvx.task_picker_view_describe(&picker,sel,&desc) {
+                if tf.locate_target(&s.oview,desc.target) < 0 { finish_quiet(d) }
+            }
+        }
+    }
+    return true
+}
+
 fn sync_strip(d: *const Display, key: i64, panel: i64, instance: bool,
               options: groups.Options, model: *groups.Model, previews: bool) -> bool {
-    if key <= 0 || model == null || panel < 0 || outer_map_count <= 0 { return false }
+    if key <= 0 || panel < 0 { return false }
     var i = strip_index(key)
+    var fresh = false
     if i < 0 {
         i = find_slot()
         if i < 0 { return false }
         strips[i] = Strip { used: true, key: key }
+        fresh = true
     }
     let s = &strips[i]
+    let moved = !fresh && (s.panel != panel || s.instance != instance)
     s.used = true
     s.seen = true
     s.key = key
     s.panel = panel
     s.instance = instance
     s.options = options
-    s.model = model
-    if options.grouped { s.omodel = &outer_models[1] } else { s.omodel = &outer_models[0] }
-    s.previews = previews
+    s.source_mode = true
+    if moved {
+        s.policy_rev = 0
+        s.policy_known = false
+        s.pref_target = tpref.Target {}
+        s.pm = source.PanelModel {}
+    }
     s.target = panel
-    if s.target < 1 || s.target > 4294967295 { s.target = 1 }
-    if !project_view(&s.view,model,s.target,false) { return false }
-    if !project_view(&s.oview,s.omodel,s.target,true) { return false }
-    return true
+    if s.target < 1 || s.target > 4294967295 {
+        if key >= 1 && key <= 4294967295 { s.target = key } else { s.target = 1 }
+    }
+    s.filter_panel = s.target
+    if instance {
+        if panel >= 1 && panel <= 4294967295 {
+            s.pref_target = tpref.instance_target(key)
+        } else { s.pref_target = tpref.Target {} }
+        if !valid_pref_target(s.pref_target) && key >= 1 && key <= 9223372036854775807 {
+            s.pref_target = tpref.instance_target(key)
+        }
+    } else {
+        if panel >= 1 && panel <= 4294967295 {
+            s.pref_target = tpref.panel_target(panel)
+        } else { s.pref_target = tpref.Target {} }
+    }
+    s.output = output_for_panel(panel)
+    ensure_policy(s,layout_rev)
+    s.previews = s.policy.previews == tpref.PreviewPolicy.Enabled
+    if !src_ok || !src.valid || !src_outer_valid {
+        s.display_only = true
+        return s.view.valid
+    }
+    return project_source_strip(d,s)
 }
 
 fn sync_panel(d: *const Display, panel: i64, options: groups.Options,
@@ -230,8 +643,19 @@ fn sync_instance(d: *const Display, instance: i64, panel: i64,
     return sync_strip(d,instance,panel,true,options,model,previews)
 }
 
-fn begin_sync(d: *const Display) {
+fn begin_sync(d: *const Display, revision: i64) {
+    if layout_rev != revision { pref_requested_rev = 0 }
+    layout_rev = revision
     build_outer(d)
+    src_ok = sx.collect(d,&src,groups.Options {})
+    if src_ok {
+        if !build_source_outer(d) { src_ok = false }
+        if src_ok { prime_source_titles(d) } else { src_outer_valid = false }
+    }
+    if !src_ok {
+        cancel_waiting(d)
+        if picker_ready && pvx.task_picker_view_live(&picker) { finish_quiet(d) }
+    }
     for i in 0..MAX_STRIPS { if strips[i].used { strips[i].seen = false } }
 }
 
@@ -246,11 +670,35 @@ fn end_sync(d: *const Display) {
             s.key = 0
             s.model = null
             s.omodel = null
+            s.pm = source.PanelModel {}
+            s.display_only = false
+            s.source_mode = false
+            s.policy_rev = 0
+            s.policy_known = false
         }
     }
 }
 
 fn start(d: *const Display) -> bool {
+    pref_doc = tpref.defaults()
+    pref_doc_rev = 0
+    pref_doc_ok = false
+    pref_requested_rev = 0
+    tprefs.start()
+    if layout_rev > 0 {
+        for i in 0..MAX_STRIPS {
+            let s = &strips[i]
+            if s.used && s.source_mode && valid_pref_target(s.pref_target) {
+                if tprefs.request(&s.pref_target,layout_rev) {
+                    pref_requested_rev = layout_rev
+                    for j in 0..MAX_STRIPS {
+                        if strips[j].used && strips[j].source_mode { strips[j].policy_rev = 0 }
+                    }
+                    break
+                }
+            }
+        }
+    }
     if d == null || d.conn == null { return false }
     if picker_ready { return true }
     picker_ready = pvx.task_picker_view_init(&picker,d)
@@ -278,6 +726,13 @@ fn shutdown(d: *const Display) {
     anchor_box = Box {}
     work_box = Box {}
     access_changed = false
+    tprefs.shutdown()
+    pref_doc = tpref.defaults()
+    pref_doc_rev = 0
+    pref_doc_ok = false
+    pref_requested_rev = 0
+    src_ok = false
+    src_outer_valid = false
     for i in 0..MAX_STRIPS {
         tf.clear(&strips[i].view)
         tf.clear(&strips[i].oview)
@@ -371,18 +826,22 @@ fn access_key(context: *void, key: ControlKey, req: at.Request) -> bool {
 
 fn service_env() -> tp.Env {
     var service = false
-    if picker_ready && picker.display != null {
+    let needed = active_needed()
+    if needed && picker_ready && picker.display != null {
         service = pxapi.service(picker.display,&picker.capture)
     }
     return tp.Env { allowed: true, service: service, privacy: false,
-        needed: active_needed() }
+        needed: needed }
 }
 
 fn apply_titles(d: *const Display) {
     if !picker_ready || !live() { return }
+    let si = active_index()
+    var source_mode = false
+    if si >= 0 { source_mode = strips[si].source_mode }
     for k in 0..picker.picker.count {
         let frame = picker.picker.targets[k].id
-        let client = client_for_frame(frame)
+        let client = client_for_frame_mode(source_mode,frame)
         if client == 0 { continue }
         if !pxapi.read_title(d,client,&title_tmp) { continue }
         var n = title_tmp.length
@@ -403,7 +862,7 @@ fn prime_titles(d: *const Display, s: *Strip, row: i64) {
         let idx = r.first + k
         if idx < 0 || idx >= s.oview.entries { continue }
         let frame = s.oview.entries_data[idx].target.id
-        let client = client_for_frame(frame)
+        let client = client_for_frame_mode(s.source_mode,frame)
         if client == 0 { continue }
         if !pxapi.read_title(d,client,&title_tmp) { continue }
         var n = title_tmp.length
@@ -413,37 +872,212 @@ fn prime_titles(d: *const Display, s: *Strip, row: i64) {
     }
 }
 
+fn find_source_member(id: u32, out_home: *u32, out_sticky: *bool) -> bool {
+    if !src.valid || src.member_count < 0 || src.member_count > SOURCE_LIMIT { return false }
+    for i in 0..src.member_count {
+        let m = &src.members[i]
+        if m.id == id {
+            out_home[0] = m.home
+            out_sticky[0] = m.sticky
+            return true
+        }
+    }
+    return false
+}
+
+fn activate_client(d: *const Display, key: i64, client: u32, time: u32, toggle: bool) -> bool {
+    let i = strip_index(key)
+    if i < 0 { return false }
+    let s = &strips[i]
+    if s.source_mode {
+        if !src_ok || !src.valid { return false }
+        var home: u32 = 0
+        var sticky = false
+        if find_source_member(client,&home,&sticky) && spaces.multiple() && !sticky &&
+           spaces.live.spaces.current != home {
+            if !spaces.fresh(d) { return false }
+            if ws.index(&spaces.live.spaces,home) < 0 { return false }
+            spaces.send(d,0,home,time,false)
+            platform.request(d,client,tasks.atoms.active,2,time,tasks.active)
+            return true
+        }
+    }
+    select_task(d,client,time,toggle)
+    return true
+}
+
+fn source_ready(s: *const Strip) -> bool {
+    if !s.source_mode { return true }
+    return src_ok && src.valid && !s.display_only && s.view.valid && s.oview.valid
+}
+
+fn strip_click(d: *const Display, key: i64, row: i64, time: u32) -> bool {
+    let i = strip_index(key)
+    if i < 0 { return false }
+    let s = &strips[i]
+    if s.source_mode && !source_ready(s) { return false }
+    if !s.view.valid || row < 0 || row >= s.view.rows { return false }
+    let r = &s.view.rows_data[row]
+    if r.count <= 0 || r.chosen < r.first || r.chosen >= r.first+r.count ||
+       r.chosen >= s.view.entries { return false }
+    if r.count > 1 && s.policy.groups == tpref.GroupAction.Cycle {
+        let rel = r.chosen - r.first
+        let next_rel = (rel + 1) % r.count
+        let entry = &s.view.entries_data[r.first+next_rel]
+        return activate_client(d,key,entry.target.id,time,false)
+    }
+    let chosen = &s.view.entries_data[r.chosen]
+    let toggle = s.policy.active_single != tpref.ActiveSingle.ActivateOnly
+    return activate_client(d,key,chosen.target.id,time,toggle)
+}
+
+fn strip_rows(key: i64) -> i64 {
+    let i = strip_index(key)
+    if i < 0 || !strips[i].view.valid { return 0 }
+    return strips[i].view.rows
+}
+
+fn strip_row_count(key: i64, row: i64) -> i64 {
+    let i = strip_index(key)
+    if i < 0 || !strips[i].view.valid || row < 0 || row >= strips[i].view.rows { return 0 }
+    return strips[i].view.rows_data[row].count
+}
+
+fn strip_row_total(key: i64, row: i64) -> i64 {
+    let i = strip_index(key)
+    if i < 0 || !strips[i].view.valid || row < 0 || row >= strips[i].view.rows { return 0 }
+    return strips[i].view.rows_data[row].total
+}
+
+fn strip_row_target(key: i64, row: i64, out: *groups.Target) -> bool {
+    if out == null { return false }
+    let i = strip_index(key)
+    if i < 0 || !strips[i].view.valid || row < 0 || row >= strips[i].view.rows { return false }
+    let r = &strips[i].view.rows_data[row]
+    if r.chosen < r.first || r.chosen >= r.first+r.count || r.chosen >= strips[i].view.entries { return false }
+    out[0] = strips[i].view.entries_data[r.chosen].target
+    return true
+}
+
+fn strip_row_iconic(key: i64, row: i64) -> bool {
+    let i = strip_index(key)
+    if i < 0 || !strips[i].view.valid || row < 0 || row >= strips[i].view.rows { return false }
+    let r = &strips[i].view.rows_data[row]
+    if r.chosen < r.first || r.chosen >= r.first+r.count || r.chosen >= strips[i].view.entries { return false }
+    return strips[i].view.entries_data[r.chosen].iconic
+}
+
+fn strip_row_active(key: i64, row: i64) -> bool {
+    var target: groups.Target
+    if !strip_row_target(key,row,&target) { return false }
+    if src_ok && src.valid && src.active != 0 { return target.id == src.active }
+    return target.id == tasks.active
+}
+
+fn strip_source(key: i64) -> bool {
+    let i = strip_index(key)
+    return i >= 0 && strips[i].source_mode
+}
+
+fn strip_clickable(key: i64) -> bool {
+    let i = strip_index(key)
+    if i < 0 { return false }
+    return source_ready(&strips[i])
+}
+
+fn strip_groups(key: i64) -> i64 {
+    let i = strip_index(key)
+    if i < 0 { return 0 }
+    return strips[i].policy.groups
+}
+
+fn strip_monitors(key: i64) -> i64 {
+    let i = strip_index(key)
+    if i < 0 { return 0 }
+    return strips[i].policy.monitors
+}
+
+fn strip_workspaces(key: i64) -> i64 {
+    let i = strip_index(key)
+    if i < 0 { return 0 }
+    return strips[i].policy.workspaces
+}
+
+fn strip_active_single(key: i64) -> i64 {
+    let i = strip_index(key)
+    if i < 0 { return 0 }
+    return strips[i].policy.active_single
+}
+
+fn strip_previews(key: i64) -> bool {
+    let i = strip_index(key)
+    return i >= 0 && strips[i].previews
+}
+
+fn strip_policy_known(key: i64) -> bool {
+    let i = strip_index(key)
+    return i >= 0 && strips[i].policy_known
+}
+
+fn source_active_id() -> u32 {
+    if src_ok && src.valid { return src.active }
+    return tasks.active
+}
+
 fn deliver_activation(d: *const Display, key: i64, prop: *const pick.Proposal) -> bool {
     if d == null || !pick.proposal_activatable(prop) { return false }
     let i = strip_index(key)
     if i < 0 { return false }
     let s = &strips[i]
+    if !source_ready(s) { return false }
     if !pick.validate_proposal(&s.oview,s.omodel,prop) { return false }
     let frame = prop.target.id
-    let client = client_for_frame(frame)
+    let client = client_for_frame_mode(s.source_mode,frame)
     if client == 0 || frame_for(d,client) != frame { return false }
-    if prop.source < 0 || prop.source >= outer_map_count { return false }
-    if outer_frames[prop.source] != frame || outer_ids[prop.source] != client { return false }
+    var count = outer_map_count
+    if s.source_mode { count = src_outer_count }
+    if prop.source < 0 || prop.source >= count { return false }
+    var expected_frame: u32
+    var expected_id: u32
+    if s.source_mode {
+        expected_frame = src_outer_frames[prop.source]
+        expected_id = src_outer_ids[prop.source]
+    } else {
+        expected_frame = outer_frames[prop.source]
+        expected_id = outer_ids[prop.source]
+    }
+    if expected_frame != frame || expected_id != client { return false }
     let mi = groups.locate(s.model,client)
     if mi < 0 { return false }
     let target = s.model.members[mi].target
     let source = s.model.members[mi].source
     if groups.resolve(s.model,target) != source { return false }
     if tf.resolve_visible(&s.view,s.model,target) != source { return false }
-    select_task(d,client,prop.time,false)
-    return true
+    return activate_client(d,key,client,prop.time,false)
 }
 
 fn map_context(d: *const Display, key: i64, prop: *const pick.Proposal, box: Box) -> bool {
     let i = strip_index(key)
     if i < 0 { return false }
     let s = &strips[i]
+    if !source_ready(s) { return false }
     if !pick.validate_context_proposal(&s.oview,s.omodel,prop) { return false }
     let frame = prop.target.id
-    let client = client_for_frame(frame)
+    let client = client_for_frame_mode(s.source_mode,frame)
     if client == 0 || frame_for(d,client) != frame { return false }
-    if prop.source < 0 || prop.source >= outer_map_count { return false }
-    if outer_frames[prop.source] != frame || outer_ids[prop.source] != client { return false }
+    var count = outer_map_count
+    if s.source_mode { count = src_outer_count }
+    if prop.source < 0 || prop.source >= count { return false }
+    var expected_frame: u32
+    var expected_id: u32
+    if s.source_mode {
+        expected_frame = src_outer_frames[prop.source]
+        expected_id = src_outer_ids[prop.source]
+    } else {
+        expected_frame = outer_frames[prop.source]
+        expected_id = outer_ids[prop.source]
+    }
+    if expected_frame != frame || expected_id != client { return false }
     let mi = groups.locate(s.model,client)
     if mi < 0 { return false }
     let target = s.model.members[mi].target
@@ -566,6 +1200,8 @@ fn hover(d: *const Display, key: i64, row: i64, owner: u32,
     let i = strip_index(key)
     if i < 0 { return false }
     let s = &strips[i]
+    if s.source_mode && !source_ready(s) { return false }
+    if !s.previews { return false }
     if !s.oview.valid || row < 0 || row >= s.oview.rows ||
        s.oview.rows_data[row].count < 2 || s.oview.rows_data[row].count > MAX_MEMBERS {
         return false
@@ -603,6 +1239,7 @@ fn open_keyboard(d: *const Display, key: i64, row: i64, owner: u32,
     let i = strip_index(key)
     if i < 0 { return false }
     let s = &strips[i]
+    if s.source_mode && !source_ready(s) { return false }
     if !s.oview.valid || row < 0 || row >= s.oview.rows ||
        s.oview.rows_data[row].count < 2 || s.oview.rows_data[row].count > MAX_MEMBERS {
         return false
@@ -713,6 +1350,8 @@ fn next_timeout(time_ms: i64) -> i32 {
 }
 
 fn refresh_titles(d: *const Display, window: u32) {
-    if !live() || window == 0 { return }
+    if window == 0 { return }
+    title_refresh(d,window,empty_desktop[..0],true)
+    if !live() { return }
     apply_titles(d)
 }

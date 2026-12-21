@@ -1,0 +1,234 @@
+// Asynchronous task strip preference reader.
+// One background worker owns the Session connection and a D-Bus owner watch.
+// The Shell event thread only enqueues requests and adopts fixed-size results.
+import shared.bus as bus
+import shared.task_preferences as tpref
+import std.os as os
+import std.sync
+import std.mem
+
+extern "libglib-2.0.so.0" fn g_idle_add(cb: fn(*void) -> i32, data: *void) -> u32
+extern "libc.so.6" fn eventfd(initial: u32, flags: i32) -> i32
+extern "libc.so.6" fn close(fd: i32) -> i32
+extern "libc.so.6" fn poll(fds: *PollFd, n: i64, timeout: i32) -> i32
+extern "libdbus-1.so.3" fn dbus_bus_add_match(c: *void, rule: *const u8, err: *void)
+extern "libdbus-1.so.3" fn dbus_connection_flush(c: *void)
+extern "libdbus-1.so.3" fn dbus_connection_read_write(c: *void, timeout: i32) -> i32
+extern "libdbus-1.so.3" fn dbus_connection_pop_message(c: *void) -> *void
+extern "libdbus-1.so.3" fn dbus_message_unref(m: *void)
+extern "libdbus-1.so.3" fn dbus_message_is_signal(m: *void, iface: *const u8, name: *const u8) -> i32
+extern "libdbus-1.so.3" fn dbus_connection_get_unix_fd(c: *void, fd: *i32) -> i32
+
+struct PollFd { fd: i32, events: i16, ready: i16 }
+const OWNER_CHANGE = "org.freedesktop.DBus"
+const MATCH_SESSION = "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.lopix.Session1'"
+
+var pm: Mutex
+var pc: CondVar
+var p_stop: i64
+var p_wake: i32 = -1
+var p_worker: Thread
+var p_ctx: i64
+var p_started: bool
+
+var req_seq: i64
+var req_target: tpref.Target
+var req_rev: i64
+var req_has: bool
+
+var res_pub: i64
+var res_seq: i64
+var res_rev: i64
+var res_status: i64
+var res_doc: tpref.Document
+var res_has: bool
+var adopted_pub: i64
+
+fn wake_cb(data: *void) -> i32 { return 0 }
+
+fn signal_wake() {
+    let one = 1i64
+    if p_wake >= 0 { os.os_write(p_wake as i64,&one as *const u8,8) }
+}
+
+fn drain_event() {
+    var value: i64 = 0
+    if p_wake >= 0 { os.os_read(p_wake as i64,&value as *u8,8) }
+}
+
+fn publish(seq: i64, rev: i64, status: i64, doc: *const tpref.Document) {
+    mutex_lock(&pm)
+    res_pub += 1
+    res_seq = seq
+    res_rev = rev
+    res_status = status
+    res_doc = *doc
+    res_has = true
+    mutex_unlock(&pm)
+    g_idle_add(wake_cb,null)
+}
+
+fn run_fetch(c: *tpref.Client, seq: i64, target: tpref.Target, rev: i64) {
+    var doc = tpref.defaults()
+    var status: i64 = tpref.Status.Unavailable
+    if c.bus == null { tpref.open_client(c) }
+    if c.bus != null {
+        status = tpref.fetch(c,&target,rev,&doc)
+    }
+    if status != tpref.Status.Ok {
+        doc = tpref.defaults()
+    }
+    publish(seq,rev,status,&doc)
+}
+
+fn drain_watch(w: *void) -> bool {
+    var changed = false
+    if w == null { return false }
+    if dbus_connection_read_write(w,0) == 0 { return false }
+    for k in 0..64 {
+        let m = dbus_connection_pop_message(w)
+        if m == null { break }
+        if dbus_message_is_signal(m,OWNER_CHANGE,"NameOwnerChanged") != 0 {
+            changed = true
+        }
+        dbus_message_unref(m)
+    }
+    return changed
+}
+
+fn worker(ctx: *i64) {
+    var c: tpref.Client
+    var watch = bus.open_bus()
+    var watch_fd: i32 = -1
+    if watch != null {
+        dbus_bus_add_match(watch,MATCH_SESSION,null)
+        dbus_connection_flush(watch)
+        if dbus_connection_get_unix_fd(watch,&watch_fd) == 0 { watch_fd = -1 }
+    }
+    var processed: i64 = 0
+    var running = true
+    while running {
+        var have = false
+        var seq: i64 = 0
+        var target: tpref.Target
+        var rev: i64 = 0
+        mutex_lock(&pm)
+        if req_has && req_seq > processed {
+            seq = req_seq
+            target = req_target
+            rev = req_rev
+            processed = seq
+            have = true
+        }
+        if p_stop != 0 { running = false }
+        mutex_unlock(&pm)
+        if !running { break }
+        if have {
+            run_fetch(&c,seq,target,rev)
+            continue
+        }
+        var fds: [2]PollFd
+        var n: i64 = 1
+        fds[0] = PollFd { fd:p_wake, events:1 }
+        if watch_fd >= 0 {
+            fds[1] = PollFd { fd:watch_fd, events:1 }
+            n = 2
+        }
+        let rc = poll(&fds[0],n,-1)
+        if rc < 0 { continue }
+        if (fds[0].ready & 1) != 0 { drain_event() }
+        var owner_changed = false
+        if n == 2 && (fds[1].ready & 1) != 0 {
+            owner_changed = drain_watch(watch)
+        }
+        if owner_changed {
+            var has = false
+            var oseq: i64 = 0
+            var otarget: tpref.Target
+            var orev: i64 = 0
+            mutex_lock(&pm)
+            if req_has {
+                oseq = req_seq
+                otarget = req_target
+                orev = req_rev
+                has = true
+                processed = oseq
+            }
+            mutex_unlock(&pm)
+            if has { run_fetch(&c,oseq,otarget,orev) }
+            else {
+                var doc = tpref.defaults()
+                publish(0,0,tpref.Status.Unavailable,&doc)
+            }
+        }
+    }
+    tpref.close_client(&c)
+    if watch != null { bus.close_bus(watch) }
+}
+
+fn start() -> bool {
+    if p_started { return true }
+    p_wake = eventfd(0,0x80800)
+    if p_wake < 0 { p_wake = -1; return false }
+    p_stop = 0
+    req_seq = 0
+    req_has = false
+    res_pub = 0
+    res_seq = 0
+    res_has = false
+    adopted_pub = 0
+    p_ctx = 0
+    p_worker = thread_spawn(worker,&p_ctx)
+    if !thread_valid(p_worker) { return false }
+    p_started = true
+    return true
+}
+
+fn shutdown() {
+    if !p_started { return }
+    mutex_lock(&pm)
+    p_stop = 1
+    mutex_unlock(&pm)
+    cond_notify_all(&pc)
+    signal_wake()
+    if thread_valid(p_worker) { thread_join(&p_worker) }
+    if p_wake >= 0 { close(p_wake); p_wake = -1 }
+    p_started = false
+    req_has = false
+    res_has = false
+}
+
+fn request(target: *const tpref.Target, revision: i64) -> bool {
+    if !p_started || target == null { return false }
+    mutex_lock(&pm)
+    req_seq += 1
+    req_target = *target
+    req_rev = revision
+    req_has = true
+    mutex_unlock(&pm)
+    signal_wake()
+    return true
+}
+
+fn poll_result(out_doc: *tpref.Document, out_ok: *bool, out_rev: *i64) -> bool {
+    if !p_started { return false }
+    var got = false
+    mutex_lock(&pm)
+    if res_has && res_pub > adopted_pub {
+        adopted_pub = res_pub
+        out_doc[0] = res_doc
+        out_ok[0] = res_status == tpref.Status.Ok
+        out_rev[0] = res_rev
+        got = true
+    }
+    mutex_unlock(&pm)
+    return got
+}
+
+fn reset() {
+    res_has = false
+    req_has = false
+    req_seq = 0
+    res_pub = 0
+    adopted_pub = 0
+}

@@ -1,7 +1,7 @@
 include settings-reads.mk
 
 HEALTH := background-launch-delay background-focus-omit
-ARRIVAL := background-apps background-keys background-search background-filter background-close
+ARRIVAL := background-apps background-appfocus background-keys background-search background-filter background-close
 .PHONY: settings-background $(HEALTH) $(ARRIVAL) background-owner
 settings-background: $(HEALTH) $(ARRIVAL) background-owner
 

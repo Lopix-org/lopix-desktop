@@ -1,0 +1,904 @@
+import shared.bus as bus
+import shared.appearance as appearance
+import shared.preferences as prefs
+import shared.patch as patch
+import shared.quick_preferences as qp
+import shared.catalog as catalog
+import shell.quick_view as qv
+import std.os as os
+import std.sync
+import std.mem
+
+extern "libc.so.6" fn eventfd(initial: u32, flags: i32) -> i32
+@link_name("close")
+extern "libc.so.6" fn fd_close(fd: i32) -> i32
+extern "libc.so.6" fn poll(fds: *PollFd, n: i64, timeout: i32) -> i32
+extern "libdbus-1.so.3" fn dbus_bus_add_match(c: *void, rule: *const u8, err: *void)
+extern "libdbus-1.so.3" fn dbus_connection_flush(c: *void)
+extern "libdbus-1.so.3" fn dbus_connection_read_write(c: *void, timeout: i32) -> i32
+extern "libdbus-1.so.3" fn dbus_connection_pop_message(c: *void) -> *void
+extern "libdbus-1.so.3" fn dbus_message_unref(m: *void)
+extern "libdbus-1.so.3" fn dbus_message_is_signal(m: *void, iface: *const u8, name: *const u8) -> i32
+extern "libdbus-1.so.3" fn dbus_message_get_sender(m: *void) -> *const u8
+extern "libdbus-1.so.3" fn dbus_message_get_error_name(m: *void) -> *const u8
+extern "libdbus-1.so.3" fn dbus_connection_get_unix_fd(c: *void, fd: *i32) -> i32
+extern "libdbus-1.so.3" fn dbus_bus_name_has_owner(c: *void, name: *const u8, err: *void) -> i32
+
+struct PollFd { fd: i32, events: i16, ready: i16 }
+
+const SESSION_NAME = "org.lopix.Session1"
+const OWNER_CHANGE = "org.freedesktop.DBus"
+const MATCH_OWNER = "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.lopix.Session1'"
+const MATCH_CHANGED = "type='signal',sender='org.lopix.Session1',interface='org.lopix.Session1',member='Changed'"
+const MAX_WATCH_MESSAGES = 64
+const MAX_READ_ATTEMPTS = 4
+
+const EDIT_ID = "accessibility_high_contrast"
+const EDIT_KIND = 3u32
+
+const CMD_NONE = 0
+const CMD_REFRESH = 1
+const CMD_APPLY = 2
+
+const GET_OK = 0
+const GET_UNAVAILABLE = 1
+const GET_REJECTED = 2
+const GET_INVALID = 3
+
+const APPLY_OK = 0
+const APPLY_UNAVAILABLE = 1
+const APPLY_REJECTED = 2
+const APPLY_INVALID = 3
+
+enum Status {
+    Idle = 0,
+    Reading = 1,
+    Ready = 2,
+    Applying = 3,
+    Conflict = 4,
+    Failed = 5,
+    Unavailable = 6,
+}
+
+struct Snapshot {
+    generation: u64,
+    revision: u32,
+    token: u64,
+    high_contrast: bool,
+    has_observed: bool,
+    owner: u64,
+    status: i64,
+    pending: bool,
+    reading: bool,
+    recoverable: bool,
+}
+
+struct Controller {
+    mutex: Mutex,
+    wake: i32,
+    notify: i32,
+    worker: Thread,
+    started: bool,
+    stopping: bool,
+    cmd_active: bool,
+    cmd_kind: i64,
+    cmd_token: u64,
+    cmd_generation: u64,
+    cmd_value: u32,
+    pub: Snapshot,
+    publish_count: u64,
+}
+
+struct Worker {
+    bus: *void,
+    editor: *void,
+    watch: *void,
+    watch_fd: i32,
+    watch_epoch: u64,
+    read_epoch: u64,
+    owner_known: bool,
+    owner_name: [256]u8,
+    owner_hash: u64,
+    generation: u64,
+    edit_token: u64,
+    observed: appearance.Snapshot,
+    has_observed: bool,
+    need_read: bool,
+    owner_events: u64,
+    change_events: u64,
+}
+
+fn qa_fnv(data: *const u8, len: i64) -> u64 {
+    var h: u64 = 1469598103934665603u64
+    for i in 0..len {
+        h ^= data[i] as u64
+        h *= 1099511628211u64
+    }
+    if h == 0 { return 1 }
+    return h
+}
+
+var qa_token_counter: AtomicU64 = AtomicU64 { val: 0 }
+
+fn qa_next_token() -> u64 {
+    if au64_load(&qa_token_counter) == 0 {
+        var seed = ((os.os_clock_ns() as u64) ^ (@rdtsc())) * 1099511628211u64
+        seed = seed ^ 0x9E3779B97F4A7C15u64
+        if seed == 0 { seed = 1 }
+        var expected: u64 = 0
+        au64_cas(&qa_token_counter,&expected,seed)
+    }
+    var value = au64_fetch_add(&qa_token_counter,1u64) + 1
+    if value == 0 { value = au64_fetch_add(&qa_token_counter,1u64) + 1 }
+    return value
+}
+
+fn qa_next_revision(revision: u32) -> u32 {
+    if revision == 4294967295u32 { return 1u32 }
+    return revision + 1u32
+}
+
+fn qa_signal_wake(c: *Controller) {
+    let one = 1i64
+    if c.wake >= 0 { os.os_write(c.wake as i64,&one as *const u8,8) }
+}
+
+fn qa_notify_host(c: *Controller) {
+    let one = 1i64
+    if c.notify >= 0 { os.os_write(c.notify as i64,&one as *const u8,8) }
+}
+
+fn qa_drain_fd(fd: i32) {
+    var value: i64 = 0
+    if fd >= 0 { os.os_read(fd as i64,&value as *u8,8) }
+}
+
+fn qa_owner_signal(m: *void) -> bool {
+    if dbus_message_is_signal(m,OWNER_CHANGE,"NameOwnerChanged") == 0 { return false }
+    return true
+}
+
+fn qa_drain_watch(w: *Worker) -> i64 {
+    if w.watch == null { return 0 }
+    if dbus_connection_read_write(w.watch,0) == 0 {
+        bus.close_bus(w.watch)
+        w.watch = null
+        w.watch_fd = -1
+        w.watch_epoch += 1
+        return -1
+    }
+    var changed: i64 = 0
+    for k in 0..MAX_WATCH_MESSAGES {
+        let m = dbus_connection_pop_message(w.watch)
+        if m == null { break }
+        if qa_owner_signal(m) {
+            w.owner_events += 1
+            changed += 1
+        } else if dbus_message_is_signal(m,SESSION_NAME,"Changed") != 0 {
+            w.change_events += 1
+            changed += 1
+        }
+        dbus_message_unref(m)
+    }
+    return changed
+}
+
+fn qa_watch_install(w: *Worker) -> bool {
+    if w.watch != null { return true }
+    let s = bus.open_bus()
+    if s == null { return false }
+    dbus_bus_add_match(s,MATCH_OWNER,null)
+    dbus_bus_add_match(s,MATCH_CHANGED,null)
+    dbus_connection_flush(s)
+    var fd: i32 = -1
+    if dbus_connection_get_unix_fd(s,&fd) == 0 || fd < 0 {
+        bus.close_bus(s)
+        return false
+    }
+    w.watch = s
+    w.watch_fd = fd
+    return true
+}
+
+fn qa_close_editor(w: *Worker) {
+    if w.editor != null {
+        bus.close_bus(w.editor)
+        w.editor = null
+    }
+}
+
+fn qa_owner_exists(w: *Worker) -> bool {
+    var c: *void = null
+    if w.watch != null { c = w.watch }
+    else if w.bus != null { c = w.bus }
+    if c == null { return false }
+    return dbus_bus_name_has_owner(c,SESSION_NAME,null) != 0
+}
+
+fn qa_fill_snapshot(s: *Snapshot, w: *Worker, status: i64, token: u64,
+                    pending: bool, reading: bool, recoverable: bool) {
+    s.generation = w.generation
+    s.revision = 0
+    s.high_contrast = false
+    if w.has_observed {
+        s.revision = w.observed.words[prefs.Word.Revision]
+        s.high_contrast = w.observed.words[prefs.Word.Contrast] == 1
+    }
+    s.token = token
+    s.has_observed = w.has_observed
+    s.owner = 0
+    if w.owner_known { s.owner = w.owner_hash }
+    s.status = status
+    s.pending = pending
+    s.reading = reading
+    s.recoverable = recoverable
+}
+
+fn qa_publish(c: *Controller, w: *Worker, status: i64, token: u64,
+              pending: bool, reading: bool, recoverable: bool) {
+    mutex_lock(&c.mutex)
+    qa_fill_snapshot(&c.pub,w,status,token,pending,reading,recoverable)
+    c.publish_count += 1
+    mutex_unlock(&c.mutex)
+    qa_notify_host(c)
+}
+
+fn qa_clear_command(c: *Controller) {
+    c.cmd_active = false
+    c.cmd_kind = CMD_NONE
+    c.cmd_token = 0
+    c.cmd_generation = 0
+    c.cmd_value = 0
+}
+
+fn qa_queue_read_locked(c: *Controller, w: *Worker) {
+    c.cmd_active = true
+    c.cmd_kind = CMD_REFRESH
+    c.cmd_token = 0
+    c.cmd_generation = 0
+    c.cmd_value = 0
+    qa_fill_snapshot(&c.pub,w,Status.Reading,qa_next_token(),false,true,false)
+    c.publish_count += 1
+}
+
+fn qa_stopping(c: *Controller) -> bool {
+    mutex_lock(&c.mutex)
+    let stopping = c.stopping
+    mutex_unlock(&c.mutex)
+    return stopping
+}
+
+fn qa_get(w: *Worker, out: *appearance.Snapshot, owner: *u8) -> i64 {
+    if w.bus == null { return GET_UNAVAILABLE }
+    let m = bus.session_call(w.bus,"Get")
+    if m == null { return GET_UNAVAILABLE }
+    defer dbus_message_unref(m)
+    let reply = bus.session_reply(w.bus,m)
+    if reply == null { return GET_UNAVAILABLE }
+    defer dbus_message_unref(reply)
+    if dbus_message_get_error_name(reply) != null { return GET_REJECTED }
+    var snap: appearance.Snapshot
+    if !bus.unpack(reply,&snap) { return GET_INVALID }
+    let sender = dbus_message_get_sender(reply)
+    if sender == null || sender[0] != ':' { return GET_INVALID }
+    let n = str_len(sender)
+    if n < 2 || n > 255 { return GET_INVALID }
+    mem_copy_bytes(owner,sender,n)
+    owner[n] = 0
+    *out = snap
+    return GET_OK
+}
+
+fn qa_apply_patch(w: *Worker, revision: u32, desired: u32,
+                  saved: *appearance.Snapshot) -> i64 {
+    if w.editor == null || !w.owner_known { return APPLY_UNAVAILABLE }
+    let edits = [patch.Edit { id: EDIT_ID, kind: EDIT_KIND, value: desired }]
+    var out: appearance.Snapshot
+    if !patch.patch_request(w.editor,"ApplyPatch",revision,edits[..],&out) {
+        if qa_owner_exists(w) { return APPLY_REJECTED }
+        return APPLY_UNAVAILABLE
+    }
+    *saved = out
+    return APPLY_OK
+}
+
+fn qa_exact(before: *const appearance.Snapshot, saved: *const appearance.Snapshot,
+            desired: u32, revision: u32) -> bool {
+    if !appearance.valid(saved) { return false }
+    if saved.words[prefs.Word.Revision] != qa_next_revision(revision) { return false }
+    if saved.words[prefs.Word.Contrast] != desired { return false }
+    for i in 0..9 {
+        if i == prefs.Word.Revision || i == prefs.Word.Contrast { continue }
+        if saved.words[i] != before.words[i] { return false }
+    }
+    return true
+}
+
+fn qa_do_read(c: *Controller, w: *Worker) {
+    if qa_stopping(c) { return }
+    if !qa_watch_install(w) {
+        if w.bus != null { bus.close_bus(w.bus); w.bus = null }
+        w.edit_token = 0
+        w.owner_known = false
+        mutex_lock(&c.mutex)
+        qa_clear_command(c)
+        w.need_read = false
+        qa_fill_snapshot(&c.pub,w,Status.Unavailable,qa_next_token(),false,false,true)
+        c.publish_count += 1
+        mutex_unlock(&c.mutex)
+        qa_notify_host(c)
+        return
+    }
+    if w.bus == null {
+        if qa_stopping(c) { return }
+        w.bus = bus.open_bus()
+        if w.bus == null {
+            w.edit_token = 0
+            w.owner_known = false
+            mutex_lock(&c.mutex)
+            qa_clear_command(c)
+            w.need_read = false
+            qa_fill_snapshot(&c.pub,w,Status.Unavailable,qa_next_token(),false,false,true)
+            c.publish_count += 1
+            mutex_unlock(&c.mutex)
+            qa_notify_host(c)
+            return
+        }
+    }
+    var attempts: i64 = 0
+    while attempts < MAX_READ_ATTEMPTS {
+        if qa_stopping(c) { return }
+        attempts += 1
+        let oe0 = w.owner_events
+        let pre = qa_drain_watch(w)
+        let owner_seen = w.owner_events != oe0
+        if pre < 0 || owner_seen || w.watch == null {
+            w.owner_known = false
+            w.edit_token = 0
+            qa_close_editor(w)
+            if w.watch == null {
+                if qa_stopping(c) { return }
+                if !qa_watch_install(w) {
+                    if w.bus != null { bus.close_bus(w.bus); w.bus = null }
+                    mutex_lock(&c.mutex)
+                    qa_clear_command(c)
+                    w.need_read = false
+                    qa_fill_snapshot(&c.pub,w,Status.Unavailable,qa_next_token(),false,false,true)
+                    c.publish_count += 1
+                    mutex_unlock(&c.mutex)
+                    qa_notify_host(c)
+                    return
+                }
+            }
+        }
+        let epoch_before = w.watch_epoch
+        let oe1 = w.owner_events
+        let ce1 = w.change_events
+        var snap: appearance.Snapshot
+        var owner_buf: [256]u8
+        let status = qa_get(w,&snap,&owner_buf[0])
+        let during = qa_drain_watch(w)
+        if qa_stopping(c) { return }
+        let lost = during < 0 || w.watch == null || w.watch_epoch != epoch_before
+        let owner_during = w.owner_events != oe1
+        let change_during = w.change_events != ce1
+        if lost || owner_during {
+            w.owner_known = false
+            w.edit_token = 0
+            qa_close_editor(w)
+            if lost && w.watch == null {
+                if qa_stopping(c) { return }
+                if !qa_watch_install(w) {
+                    if w.bus != null { bus.close_bus(w.bus); w.bus = null }
+                    mutex_lock(&c.mutex)
+                    qa_clear_command(c)
+                    w.need_read = false
+                    qa_fill_snapshot(&c.pub,w,Status.Unavailable,qa_next_token(),false,false,true)
+                    c.publish_count += 1
+                    mutex_unlock(&c.mutex)
+                    qa_notify_host(c)
+                    return
+                }
+            }
+            continue
+        }
+        if change_during { continue }
+        if status != GET_OK {
+            w.owner_known = false
+            w.edit_token = 0
+            qa_close_editor(w)
+            if status == GET_UNAVAILABLE && w.bus != null {
+                bus.close_bus(w.bus)
+                w.bus = null
+            }
+            var mapped = Status.Failed
+            if status == GET_REJECTED || status == GET_INVALID { mapped = Status.Conflict }
+            if status == GET_UNAVAILABLE { mapped = Status.Unavailable }
+            if w.watch != null && !qa_owner_exists(w) { mapped = Status.Unavailable }
+            mutex_lock(&c.mutex)
+            qa_clear_command(c)
+            w.need_read = false
+            qa_fill_snapshot(&c.pub,w,mapped,qa_next_token(),false,false,true)
+            c.publish_count += 1
+            mutex_unlock(&c.mutex)
+            qa_notify_host(c)
+            return
+        }
+        let owner_same = w.owner_known && str_equal(&w.owner_name[0],&owner_buf[0])
+        if !owner_same || w.editor == null {
+            if !owner_same {
+                w.owner_known = false
+                qa_close_editor(w)
+            }
+            let ed = bus.open_target(&owner_buf[0])
+            if ed == null {
+                w.edit_token = 0
+                w.owner_known = false
+                mutex_lock(&c.mutex)
+                qa_clear_command(c)
+                w.need_read = false
+                qa_fill_snapshot(&c.pub,w,Status.Failed,qa_next_token(),false,false,true)
+                c.publish_count += 1
+                mutex_unlock(&c.mutex)
+                qa_notify_host(c)
+                return
+            }
+            w.editor = ed
+            if !owner_same {
+                let n = str_len(&owner_buf[0])
+                mem_copy_bytes(&w.owner_name[0],&owner_buf[0],n+1)
+                w.owner_hash = qa_fnv(&w.owner_name[0],n)
+                w.generation += 1
+                w.owner_known = true
+            }
+        }
+        let token = qa_next_token()
+        w.observed = snap
+        w.has_observed = true
+        w.edit_token = token
+        w.read_epoch = w.watch_epoch
+        w.owner_known = true
+        mutex_lock(&c.mutex)
+        qa_clear_command(c)
+        w.need_read = false
+        qa_fill_snapshot(&c.pub,w,Status.Ready,token,false,false,false)
+        c.publish_count += 1
+        mutex_unlock(&c.mutex)
+        qa_notify_host(c)
+        return
+    }
+    if qa_stopping(c) { return }
+    w.edit_token = 0
+    w.owner_known = false
+    qa_close_editor(w)
+    mutex_lock(&c.mutex)
+    qa_clear_command(c)
+    w.need_read = false
+    qa_fill_snapshot(&c.pub,w,Status.Failed,qa_next_token(),false,false,true)
+    c.publish_count += 1
+    mutex_unlock(&c.mutex)
+    qa_notify_host(c)
+}
+
+fn qa_do_apply(c: *Controller, w: *Worker, token: u64, generation: u64, desired: u32) {
+    if qa_stopping(c) { return }
+    let oe0 = w.owner_events
+    let ce0 = w.change_events
+    let pre = qa_drain_watch(w)
+    let owner_hit = pre < 0 || w.watch == null || w.owner_events != oe0
+    let watch_ok = w.watch != null && w.watch_epoch == w.read_epoch
+    var valid = token != 0 && token == w.edit_token && generation == w.generation &&
+        w.has_observed && w.owner_known && w.editor != null && watch_ok && pre == 0
+    if valid {
+        var want: u32 = 1
+        if w.observed.words[prefs.Word.Contrast] == 1 { want = 0 }
+        if desired != want { valid = false }
+    }
+    if !valid {
+        w.edit_token = 0
+        if owner_hit {
+            w.owner_known = false
+            qa_close_editor(w)
+        }
+        mutex_lock(&c.mutex)
+        qa_clear_command(c)
+        qa_fill_snapshot(&c.pub,w,Status.Conflict,qa_next_token(),false,false,true)
+        c.publish_count += 1
+        w.need_read = true
+        mutex_unlock(&c.mutex)
+        qa_notify_host(c)
+        return
+    }
+    let revision = w.observed.words[prefs.Word.Revision]
+    let oe1 = w.owner_events
+    let ce1 = w.change_events
+    let epoch_before = w.watch_epoch
+    if qa_stopping(c) { return }
+    var saved: appearance.Snapshot
+    let status = qa_apply_patch(w,revision,desired,&saved)
+    let during = qa_drain_watch(w)
+    if qa_stopping(c) { return }
+    let lost = during < 0 || w.watch == null || w.watch_epoch != epoch_before
+    let owner_during = w.owner_events != oe1
+    let change_during = w.change_events != ce1
+    if lost || owner_during {
+        w.edit_token = 0
+        w.owner_known = false
+        qa_close_editor(w)
+        mutex_lock(&c.mutex)
+        qa_clear_command(c)
+        qa_fill_snapshot(&c.pub,w,Status.Failed,qa_next_token(),false,false,true)
+        c.publish_count += 1
+        w.need_read = true
+        mutex_unlock(&c.mutex)
+        qa_notify_host(c)
+        return
+    }
+    if status == APPLY_OK && qa_exact(&w.observed,&saved,desired,revision) {
+        w.observed = saved
+        w.has_observed = true
+        w.read_epoch = w.watch_epoch
+        w.owner_known = true
+        if change_during {
+            w.edit_token = 0
+            mutex_lock(&c.mutex)
+            qa_clear_command(c)
+            qa_queue_read_locked(c,w)
+            mutex_unlock(&c.mutex)
+            qa_notify_host(c)
+            return
+        }
+        let newtoken = qa_next_token()
+        w.edit_token = newtoken
+        mutex_lock(&c.mutex)
+        qa_clear_command(c)
+        qa_fill_snapshot(&c.pub,w,Status.Ready,newtoken,false,false,false)
+        c.publish_count += 1
+        mutex_unlock(&c.mutex)
+        qa_notify_host(c)
+        return
+    }
+    w.edit_token = 0
+    let owner_live = qa_owner_exists(w)
+    var mapped = Status.Failed
+    if status == APPLY_REJECTED || status == APPLY_INVALID {
+        mapped = Status.Conflict
+    }
+    if status == APPLY_OK { mapped = Status.Failed }
+    if !owner_live || status == APPLY_UNAVAILABLE { mapped = Status.Unavailable }
+    if !owner_live { w.owner_known = false }
+    qa_close_editor(w)
+    if status == APPLY_UNAVAILABLE && w.bus != null {
+        bus.close_bus(w.bus)
+        w.bus = null
+    }
+    mutex_lock(&c.mutex)
+    qa_clear_command(c)
+    qa_fill_snapshot(&c.pub,w,mapped,qa_next_token(),false,false,true)
+    c.publish_count += 1
+    mutex_unlock(&c.mutex)
+    qa_notify_host(c)
+}
+
+fn qa_worker(ctx: *Controller) {
+    let c = ctx
+    var w: Worker
+    w.watch_fd = -1
+    qa_watch_install(&w)
+    var running = true
+    while running {
+        mutex_lock(&c.mutex)
+        let stop = c.stopping
+        mutex_unlock(&c.mutex)
+        if stop { break }
+        let oe0 = w.owner_events
+        let changed = qa_drain_watch(&w)
+        var wake_host = false
+        if changed != 0 {
+            let owner_hit = changed < 0 || w.watch == null || w.owner_events != oe0
+            if owner_hit {
+                w.owner_known = false
+                w.edit_token = 0
+                qa_close_editor(&w)
+            }
+            mutex_lock(&c.mutex)
+            if c.cmd_active && c.cmd_kind == CMD_APPLY {
+                w.edit_token = 0
+                qa_clear_command(c)
+                qa_fill_snapshot(&c.pub,&w,Status.Conflict,qa_next_token(),false,false,true)
+                c.publish_count += 1
+                w.need_read = true
+                wake_host = true
+            } else if !c.cmd_active {
+                qa_queue_read_locked(c,&w)
+                wake_host = true
+            }
+            mutex_unlock(&c.mutex)
+        }
+        if w.need_read {
+            w.need_read = false
+            mutex_lock(&c.mutex)
+            if !c.stopping && !c.cmd_active {
+                qa_queue_read_locked(c,&w)
+                wake_host = true
+            }
+            mutex_unlock(&c.mutex)
+        }
+        if wake_host { qa_notify_host(c) }
+        var have = false
+        var kind: i64 = CMD_NONE
+        var token: u64 = 0
+        var generation: u64 = 0
+        var value: u32 = 0
+        mutex_lock(&c.mutex)
+        if c.cmd_active {
+            have = true
+            kind = c.cmd_kind
+            token = c.cmd_token
+            generation = c.cmd_generation
+            value = c.cmd_value
+        }
+        mutex_unlock(&c.mutex)
+        if have {
+            if kind == CMD_REFRESH {
+                qa_do_read(c,&w)
+            } else if kind == CMD_APPLY {
+                qa_do_apply(c,&w,token,generation,value)
+            } else {
+                mutex_lock(&c.mutex)
+                qa_clear_command(c)
+                mutex_unlock(&c.mutex)
+            }
+            continue
+        }
+        var fds: [2]PollFd
+        var n: i64 = 1
+        fds[0] = PollFd { fd:c.wake, events:1 }
+        if w.watch_fd >= 0 {
+            fds[1] = PollFd { fd:w.watch_fd, events:1 }
+            n = 2
+        }
+        let rc = poll(&fds[0],n,-1)
+        if rc < 0 { continue }
+        if (fds[0].ready & 1) != 0 { qa_drain_fd(c.wake) }
+    }
+    qa_close_editor(&w)
+    if w.bus != null { bus.close_bus(w.bus) }
+    if w.watch != null { bus.close_bus(w.watch) }
+}
+
+fn open(c: *Controller) -> bool {
+    if c == null { return false }
+    if c.started { return true }
+    *c = Controller {}
+    c.wake = -1
+    c.notify = -1
+    c.wake = eventfd(0,0x80800)
+    if c.wake < 0 {
+        c.wake = -1
+        *c = Controller {}
+        return false
+    }
+    c.notify = eventfd(0,0x80800)
+    if c.notify < 0 {
+        fd_close(c.wake)
+        *c = Controller {}
+        return false
+    }
+    c.cmd_active = true
+    c.cmd_kind = CMD_REFRESH
+    c.pub = Snapshot { status: Status.Reading, reading: true, token: qa_next_token() }
+    c.worker = thread_spawn(qa_worker,c)
+    if !thread_valid(c.worker) {
+        fd_close(c.wake)
+        fd_close(c.notify)
+        *c = Controller {}
+        return false
+    }
+    c.started = true
+    return true
+}
+
+fn close(c: *Controller) {
+    if c == null || !c.started { return }
+    mutex_lock(&c.mutex)
+    c.stopping = true
+    qa_clear_command(c)
+    mutex_unlock(&c.mutex)
+    qa_signal_wake(c)
+    if thread_valid(c.worker) { thread_join(&c.worker) }
+    if c.wake >= 0 { fd_close(c.wake) }
+    if c.notify >= 0 { fd_close(c.notify) }
+    *c = Controller {}
+}
+
+fn refresh(c: *Controller) -> bool {
+    if c == null || !c.started { return false }
+    mutex_lock(&c.mutex)
+    if c.stopping || c.cmd_active || c.pub.pending || c.pub.reading {
+        mutex_unlock(&c.mutex)
+        return false
+    }
+    c.cmd_active = true
+    c.cmd_kind = CMD_REFRESH
+    c.cmd_token = 0
+    c.cmd_generation = 0
+    c.cmd_value = 0
+    c.pub.status = Status.Reading
+    c.pub.reading = true
+    c.pub.pending = false
+    c.pub.recoverable = false
+    c.pub.token = qa_next_token()
+    c.publish_count += 1
+    mutex_unlock(&c.mutex)
+    qa_signal_wake(c)
+    qa_notify_host(c)
+    return true
+}
+
+fn snapshot(c: *Controller, out: *Snapshot) -> bool {
+    if c == null || out == null || !c.started { return false }
+    mutex_lock(&c.mutex)
+    *out = c.pub
+    mutex_unlock(&c.mutex)
+    return true
+}
+
+fn event_fd(c: *Controller) -> i32 {
+    if c == null || !c.started { return -1 }
+    return c.notify
+}
+
+fn take_event(c: *Controller) {
+    if c == null || !c.started { return }
+    qa_drain_fd(c.notify)
+}
+
+fn qa_set_text(dst: *u8, cap: i64, s: *const u8) {
+    if dst == null || cap <= 0 { return }
+    if s == null { dst[0] = 0; return }
+    var n = str_len(s)
+    if n > cap - 1 { n = cap - 1 }
+    if n > 0 { mem_copy_bytes(dst,s,n) }
+    dst[n] = 0
+}
+
+fn qa_settings_destination(dst: *u8, cap: i64) -> bool {
+    let entries = catalog.destinations()
+    let index = catalog.lookup(entries[..],"accessibility_high_contrast")
+    if index < 0 || index >= catalog.DESTINATIONS { return false }
+    let id = entries[index].id
+    if id == null { return false }
+    let n = str_len(id)
+    if n <= 0 || n >= cap { return false }
+    mem_copy_bytes(dst,id,n+1)
+    return true
+}
+
+fn observe(c: *Controller, out: *qv.QuickObservation) -> bool {
+    if c == null || out == null || !c.started { return false }
+    var s: Snapshot
+    mutex_lock(&c.mutex)
+    if c.stopping {
+        mutex_unlock(&c.mutex)
+        return false
+    }
+    s = c.pub
+    mutex_unlock(&c.mutex)
+    *out = qv.QuickObservation {}
+    out.control = qp.ACCESSIBILITY
+    out.owner_generation = s.generation
+    out.owner_revision = s.token
+    qa_settings_destination(&out.destination[0],qv.QV_DEST_MAX)
+    if s.status == Status.Ready && s.has_observed {
+        out.availability = qv.QuickAvailability.Available
+        out.enabled_actions = qv.QA_TOGGLE | qv.QA_SETTINGS
+        if s.high_contrast {
+            qa_set_text(&out.state[0],qv.QV_TEXT_MAX,"High contrast On")
+            qa_set_text(&out.action_label[0],qv.QV_LABEL_MAX,"Turn off high contrast")
+        } else {
+            qa_set_text(&out.state[0],qv.QV_TEXT_MAX,"High contrast Off")
+            qa_set_text(&out.action_label[0],qv.QV_LABEL_MAX,"Turn on high contrast")
+        }
+        return true
+    }
+    if s.status == Status.Reading || s.status == Status.Idle || s.status == Status.Applying {
+        out.availability = qv.QuickAvailability.Unavailable
+        out.enabled_actions = qv.QA_SETTINGS
+        if s.status == Status.Applying {
+            qa_set_text(&out.state[0],qv.QV_TEXT_MAX,"Updating high contrast")
+        } else {
+            qa_set_text(&out.state[0],qv.QV_TEXT_MAX,"Checking high contrast")
+        }
+        if s.has_observed {
+            if s.high_contrast {
+                qa_set_text(&out.action_label[0],qv.QV_LABEL_MAX,"High contrast On")
+            } else {
+                qa_set_text(&out.action_label[0],qv.QV_LABEL_MAX,"High contrast Off")
+            }
+        }
+        return true
+    }
+    out.availability = qv.QuickAvailability.Error
+    out.enabled_actions = qv.QA_SETTINGS
+    if s.recoverable { out.enabled_actions = qv.QA_SETTINGS | qv.QA_RECOVER }
+    if s.has_observed {
+        if s.high_contrast {
+            qa_set_text(&out.state[0],qv.QV_TEXT_MAX,"High contrast On")
+            qa_set_text(&out.action_label[0],qv.QV_LABEL_MAX,"Turn off high contrast")
+        } else {
+            qa_set_text(&out.state[0],qv.QV_TEXT_MAX,"High contrast Off")
+            qa_set_text(&out.action_label[0],qv.QV_LABEL_MAX,"Turn on high contrast")
+        }
+    } else {
+        qa_set_text(&out.state[0],qv.QV_TEXT_MAX,"High contrast")
+        qa_set_text(&out.action_label[0],qv.QV_LABEL_MAX,"High contrast")
+    }
+    if s.status == Status.Conflict {
+        qa_set_text(&out.error[0],qv.QV_TEXT_MAX,"High contrast was not changed. Retry.")
+    } else if s.status == Status.Unavailable {
+        qa_set_text(&out.error[0],qv.QV_TEXT_MAX,"Session unavailable. Retry.")
+    } else {
+        qa_set_text(&out.error[0],qv.QV_TEXT_MAX,"High contrast update failed. Retry.")
+    }
+    return true
+}
+
+fn apply_proposal(c: *Controller, p: *const qv.QuickProposal) -> bool {
+    if c == null || p == null || !c.started { return false }
+    if p.control != qp.ACCESSIBILITY || p.token == 0 { return false }
+    mutex_lock(&c.mutex)
+    if c.stopping || c.cmd_active || c.pub.pending || c.pub.reading ||
+       c.pub.token == 0 || p.owner_generation != c.pub.generation ||
+       p.owner_revision != c.pub.token {
+        mutex_unlock(&c.mutex)
+        return false
+    }
+    if p.action == qv.QuickViewAction.Primary {
+        if c.pub.status != Status.Ready || !c.pub.has_observed {
+            mutex_unlock(&c.mutex)
+            return false
+        }
+        var desired: u32 = 1
+        if c.pub.high_contrast { desired = 0 }
+        c.cmd_active = true
+        c.cmd_kind = CMD_APPLY
+        c.cmd_token = c.pub.token
+        c.cmd_generation = c.pub.generation
+        c.cmd_value = desired
+        c.pub.status = Status.Applying
+        c.pub.pending = true
+        c.pub.reading = false
+        c.pub.recoverable = false
+        c.pub.token = qa_next_token()
+        c.publish_count += 1
+        mutex_unlock(&c.mutex)
+        qa_signal_wake(c)
+        qa_notify_host(c)
+        return true
+    }
+    if p.action == qv.QuickViewAction.Recover {
+        if c.pub.status == Status.Ready || c.pub.status == Status.Reading ||
+           c.pub.status == Status.Applying || !c.pub.recoverable {
+            mutex_unlock(&c.mutex)
+            return false
+        }
+        c.cmd_active = true
+        c.cmd_kind = CMD_REFRESH
+        c.cmd_token = 0
+        c.cmd_generation = 0
+        c.cmd_value = 0
+        c.pub.status = Status.Reading
+        c.pub.reading = true
+        c.pub.pending = false
+        c.pub.recoverable = false
+        c.pub.token = qa_next_token()
+        c.publish_count += 1
+        mutex_unlock(&c.mutex)
+        qa_signal_wake(c)
+        qa_notify_host(c)
+        return true
+    }
+    mutex_unlock(&c.mutex)
+    return false
+}

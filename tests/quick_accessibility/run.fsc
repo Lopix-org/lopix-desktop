@@ -1,0 +1,801 @@
+import shell.quick_accessibility as qa
+import shell.quick_view as qv
+import shared.quick_preferences as qp
+import shared.appearance as appearance
+import shared.patch as patch
+import shared.bus as bus
+import lopix.theme.metrics
+import lopix.config.file
+import lopix.draw.canvas
+import lopix.ui.control
+import lopix.x11.core
+import std.io
+import std.os
+import std.fs
+import std.mem
+import std.process
+import std.env
+
+extern "libc.so.6" fn kill(pid: i32, sig: i32) -> i32
+extern "libc.so.6" fn poll(fds: *PollFd, n: i64, timeout: i32) -> i32
+extern "libdbus-1.so.3" fn dbus_bus_name_has_owner(c: *void, name: *const u8, err: *void) -> i32
+
+struct PollFd { fd: i32, events: i16, ready: i16 }
+
+const DIR = "/tmp/home/.config/lopix"
+const FILE = "/tmp/home/.config/lopix/desktop.conf"
+const LOG = "/tmp/qa-fixture-log"
+const OTHER = "/tmp/home/.config/lopix/qa-unrelated.bin"
+const OTHER_TEXT = "unrelated quick-accessibility bytes stay\n"
+
+const CUSTOM1 = "version=1\nrevision=1\nlight=1\ncompact=1\naccent=3\nscale_percent=125\nreduced_motion=1\nhigh_contrast=0\nlarge_text=1\n"
+
+var d: Display
+var bus_probe: *void
+var heartbeat: i64
+var view: qv.QuickView
+var obs: qv.QuickObservations
+var order: qp.QuickPreferences
+var cfg: qv.QuickConfig
+var nm: metrics.NativeMetrics
+var obs_gen: u64
+var obs_rev: u64
+var num_get: [32]u8
+var num_apply: [32]u8
+var num_reply: [32]u8
+
+fn now_ms() -> i64 { return os.os_clock_ns() / 1000000 }
+
+fn put_num(buf: *u8, value: i64) -> *const u8 {
+    if value == 0 {
+        buf[0] = 48
+        buf[1] = 0
+        return buf
+    }
+    var digits: [24]u8
+    var n: i64 = 0
+    var x = value
+    while x > 0 {
+        digits[n] = (48 + (x % 10)) as u8
+        n += 1
+        x = x / 10
+    }
+    var i = n
+    var p: i64 = 0
+    while i > 0 {
+        i -= 1
+        buf[p] = digits[i]
+        p += 1
+    }
+    buf[p] = 0
+    return buf
+}
+
+fn write_text(path: *const u8, text: *const u8) -> bool {
+    return atomic_write(path, text[0..str_len(text)])
+}
+
+fn file_exact_buf(path: *const u8, expected: []const u8) -> bool {
+    var data: [1024]u8
+    let n = read_file(path, data[..])
+    return n == expected.len && mem_cmp_bytes(&data[0], expected.ptr, n) == 0
+}
+
+fn file_text(path: *const u8, expected: *const u8) -> bool {
+    return file_exact_buf(path, expected[0..str_len(expected)])
+}
+
+fn put_dec(dst: []u8, pos: *i64, value: i64) {
+    if value >= 10 { put_dec(dst, pos, value / 10) }
+    dst[*pos] = ((value % 10) + 48) as u8
+    *pos += 1
+}
+
+fn put_text(dst: []u8, pos: *i64, text: *const u8) {
+    let n = str_len(text)
+    mem_copy_bytes(dst.ptr + *pos, text, n)
+    *pos += n
+}
+
+fn fill_desktop(dst: []u8, revision: i64, custom: bool, hc: i64) -> i64 {
+    var pos: i64
+    put_text(dst, &pos, "version=1\nrevision=")
+    put_dec(dst, &pos, revision)
+    if custom {
+        put_text(dst, &pos, "\nlight=1\ncompact=1\naccent=3\nscale_percent=125\nreduced_motion=1\nhigh_contrast=")
+    } else {
+        put_text(dst, &pos, "\nlight=0\ncompact=0\naccent=0\nscale_percent=100\nreduced_motion=0\nhigh_contrast=")
+    }
+    put_dec(dst, &pos, hc)
+    if custom { put_text(dst, &pos, "\nlarge_text=1\n") }
+    else { put_text(dst, &pos, "\nlarge_text=0\n") }
+    return pos
+}
+
+fn expect_desktop(revision: i64, custom: bool, hc: i64) -> bool {
+    var buf: [512]u8
+    let n = fill_desktop(buf[..], revision, custom, hc)
+    return file_exact_buf(FILE, buf[0..n])
+}
+
+fn count_char(path: *const u8, mark: u8) -> i64 {
+    if !fs_exists(path) { return 0 }
+    let fd = os_open(path, 0, 0)
+    if fd < 0 { return -1 }
+    defer os_close(fd)
+    var count: i64 = 0
+    var buf: [256]u8
+    loop {
+        let n = os_read(fd, &buf[0], 256)
+        if n == -4 { continue }
+        if n <= 0 { break }
+        for i in 0..n {
+            if buf[i] == mark { count += 1 }
+        }
+    }
+    return count
+}
+
+fn cstr_eq(a: *const u8, b: *const u8) -> bool {
+    return str_equal(a,b)
+}
+
+fn owner_present() -> bool {
+    return dbus_bus_name_has_owner(bus_probe, "org.lopix.Session1", null) != 0
+}
+
+fn wait_owner(present: bool, ms: i64) -> bool {
+    let end = now_ms() + ms
+    loop {
+        if owner_present() == present { return true }
+        if now_ms() >= end { return false }
+        os_sleep_ms(10)
+    }
+}
+
+fn poll_notify(c: *qa.Controller, timeout_ms: i64) -> bool {
+    let fd = qa.event_fd(c)
+    if fd < 0 { return false }
+    var fds = [PollFd { fd: fd, events: 1 }]
+    let rc = poll(&fds[0], 1, timeout_ms as i32)
+    if rc > 0 && (fds[0].ready & 1) != 0 {
+        qa.take_event(c)
+        return true
+    }
+    if rc == 0 { heartbeat += 1 }
+    return false
+}
+
+fn next_event_or_pause(c: *qa.Controller) {
+    if !poll_notify(c, 20) { os_sleep_ms(1) }
+}
+
+fn wait_status(c: *qa.Controller, want: i64, ms: i64, out: *qa.Snapshot) -> bool {
+    let end = now_ms() + ms
+    loop {
+        if qa.snapshot(c, out) && out.status == want { return true }
+        if now_ms() >= end { return false }
+        next_event_or_pause(c)
+    }
+}
+
+fn wait_not_ready(c: *qa.Controller, ms: i64, out: *qa.Snapshot) -> bool {
+    let end = now_ms() + ms
+    loop {
+        if qa.snapshot(c, out) && out.status != qa.Status.Ready && !out.reading && !out.pending {
+            return true
+        }
+        if now_ms() >= end { return false }
+        next_event_or_pause(c)
+    }
+}
+
+fn wait_ready(c: *qa.Controller, min_gen: u64, ms: i64) -> bool {
+    let end = now_ms() + ms
+    loop {
+        var s: qa.Snapshot
+        if qa.snapshot(c, &s) && s.status == qa.Status.Ready && s.token != 0 &&
+           s.has_observed && s.generation >= min_gen { return true }
+        if now_ms() >= end { return false }
+        next_event_or_pause(c)
+    }
+}
+
+fn wait_ready_rev(c: *qa.Controller, revision: u32, ms: i64) -> bool {
+    let end = now_ms() + ms
+    loop {
+        var s: qa.Snapshot
+        if qa.snapshot(c, &s) && s.status == qa.Status.Ready && s.token != 0 &&
+           s.has_observed && s.revision == revision {
+            os_sleep_ms(30)
+            if qa.snapshot(c, &s) && s.status == qa.Status.Ready && s.token != 0 &&
+               s.has_observed && s.revision == revision { return true }
+        }
+        if now_ms() >= end { return false }
+        next_event_or_pause(c)
+    }
+}
+
+fn sync_view(c: *qa.Controller) -> bool {
+    obs = qv.QuickObservations {}
+    obs_gen += 1
+    obs_rev += 1
+    obs.generation = obs_gen
+    obs.revision = obs_rev
+    for i in 0..4 {
+        let o = &obs.items[i]
+        o.control = (i + 1) as u32
+        o.availability = qv.QuickAvailability.Absent
+        o.enabled_actions = 0
+    }
+    let ax = &obs.items[3]
+    if !qa.observe(c, ax) { return false }
+    return qv.quick_view_sync(&view, &obs, &order, &cfg, &nm)
+}
+
+fn find_part(c: *qa.Controller, part: i64, out: *qv.QuickDesc) -> bool {
+    if !sync_view(c) { return false }
+    let n = qv.quick_view_desc_count(&view, &obs, &order, &cfg, &nm)
+    for i in 0..n {
+        var desc: qv.QuickDesc
+        if qv.quick_view_describe(&view, &obs, &order, &cfg, &nm, i, &desc) &&
+           desc.control == qp.ACCESSIBILITY && desc.part == part &&
+           desc.enabled && desc.actionable {
+            *out = desc
+            return true
+        }
+    }
+    return false
+}
+
+fn arm_click_part(c: *qa.Controller, part: i64, out: *qv.QuickProposal) -> bool {
+    var desc: qv.QuickDesc
+    if !find_part(c, part, &desc) { return false }
+    let x = desc.bounds.x + desc.bounds.w / 2
+    let y = desc.bounds.y + desc.bounds.h / 2
+    let _ = qv.quick_view_pointer(&view, &obs, &order, &cfg, &nm, Pointer.Down, 1, x, y)
+    let up = qv.quick_view_pointer(&view, &obs, &order, &cfg, &nm, Pointer.Up, 1, x, y)
+    if up.action == qv.QuickViewAction.None { return false }
+    *out = up
+    return true
+}
+
+fn click_commit_part(c: *qa.Controller, part: i64, out: *qv.QuickProposal) -> bool {
+    if !arm_click_part(c, part, out) { return false }
+    return qv.quick_view_commit(&view, &obs, &order, &cfg, &nm, out)
+}
+
+fn spawn_fixture(get_delay: i64, apply_delay: i64, reply_delay: i64,
+                 fail_get: bool, fail_apply: bool) -> *Process {
+    var get_fail: *const u8 = "0"
+    var apply_fail: *const u8 = "0"
+    if fail_get { get_fail = "1" }
+    if fail_apply { apply_fail = "1" }
+    var pairs: [6]ProcEnvPair
+    pairs[0] = ProcEnvPair { key: "QA_FIXTURE_LOG", val: LOG }
+    pairs[1] = ProcEnvPair { key: "QA_GET_DELAY_MS", val: put_num(&num_get[0], get_delay) }
+    pairs[2] = ProcEnvPair { key: "QA_APPLY_DELAY_MS", val: put_num(&num_apply[0], apply_delay) }
+    pairs[3] = ProcEnvPair { key: "QA_REPLY_DELAY_MS", val: put_num(&num_reply[0], reply_delay) }
+    pairs[4] = ProcEnvPair { key: "QA_GET_FAIL", val: get_fail }
+    pairs[5] = ProcEnvPair { key: "QA_APPLY_FAIL", val: apply_fail }
+    let opts = ProcOpts { env_overrides: pairs[..] }
+    let args = ["/build/quick-accessibility-fixture"]
+    return proc_spawn(args[..], &opts)
+}
+
+fn spawn_session() -> *Process {
+    let args = ["/build/lopix-session", "--preferences-only"]
+    return proc_spawn(args[..], null)
+}
+
+fn stop_any(p: *Process) -> bool {
+    if p == null { return true }
+    let pid = proc_pid(p) as i32
+    if pid > 0 {
+        kill(pid, 15)
+        for i in 0..300 {
+            var st: ProcStatus
+            if proc_try_wait(p, &st) != 0 {
+                proc_close(p)
+                return true
+            }
+            os_sleep_ms(10)
+        }
+        proc_kill(p)
+        proc_wait(p, null)
+    }
+    proc_close(p)
+    return true
+}
+
+fn stop_owner(p: *Process) -> bool {
+    return stop_any(p) && wait_owner(false, 2000)
+}
+
+fn wait_log_count(mark: u8, want: i64, ms: i64) -> bool {
+    let end = now_ms() + ms
+    loop {
+        if count_char(LOG, mark) >= want { return true }
+        if now_ms() >= end { return false }
+        os_sleep_ms(10)
+    }
+}
+
+fn reset_fixture() {
+    fs_unlink(FILE)
+    fs_unlink(LOG)
+}
+
+fn check_no_preview_cancel() -> bool {
+    return count_char(LOG, 'P') == 0 && count_char(LOG, 'C') == 0 && count_char(LOG, 'U') == 0
+}
+
+fn delayed_read_case() -> i64 {
+    reset_fixture()
+    let fixture = spawn_fixture(450, 0, 0, false, false)
+    if fixture == null || !wait_owner(true, 3000) { return 10 }
+    var c: qa.Controller
+    if !qa.open(&c) { return 11 }
+    var s: qa.Snapshot
+    if !qa.snapshot(&c, &s) || !s.reading || s.status != qa.Status.Reading || s.token == 0 {
+        return 12
+    }
+    var ob: qv.QuickObservation
+    if !qa.observe(&c, &ob) || ob.availability != qv.QuickAvailability.Unavailable ||
+       !cstr_eq(&ob.state[0], "Checking high contrast") ||
+       ob.enabled_actions != qv.QA_SETTINGS || !cstr_eq(&ob.destination[0], "accessibility_high_contrast") {
+        return 13
+    }
+    if qa.refresh(&c) { return 14 }
+    let hb0 = heartbeat
+    let start = now_ms()
+    while now_ms() - start < 220 {
+        if !qa.snapshot(&c, &s) || !s.reading { return 15 }
+        poll_notify(&c, 20)
+    }
+    if heartbeat - hb0 < 5 { return 16 }
+    if !wait_ready(&c, 1, 3000) { return 17 }
+    if !qa.snapshot(&c, &s) { return 18 }
+    if s.revision != 1 || s.high_contrast || !s.has_observed || s.pending ||
+       s.reading || s.generation != 1 || s.token == 0 || s.owner == 0 { return 19 }
+    if !qa.refresh(&c) { return 20 }
+    if !wait_ready(&c, 1, 3000) { return 21 }
+    if fs_exists(FILE) || count_char(LOG, 'A') != 0 || count_char(LOG, 'G') != 2 { return 22 }
+    qa.close(&c)
+    qa.close(&c)
+    if !check_no_preview_cancel() { return 23 }
+    if !stop_owner(fixture) { return 24 }
+    return 0
+}
+
+fn delayed_apply_case() -> i64 {
+    reset_fixture()
+    let fixture = spawn_fixture(0, 450, 0, false, false)
+    if fixture == null || !wait_owner(true, 3000) { return 30 }
+    var c: qa.Controller
+    if !qa.open(&c) { return 31 }
+    if !wait_ready(&c, 1, 3000) { return 32 }
+    var s: qa.Snapshot
+    if !qa.snapshot(&c, &s) { return 33 }
+    let token = s.token
+    var p: qv.QuickProposal
+    if !click_commit_part(&c, 2, &p) || p.action != qv.QuickViewAction.Primary ||
+       p.control != qp.ACCESSIBILITY || p.owner_revision != token { return 34 }
+    let t0 = now_ms()
+    if !qa.apply_proposal(&c, &p) { return 35 }
+    let elapsed = now_ms() - t0
+    if elapsed > 100 { return 36 }
+    if qa.apply_proposal(&c, &p) { return 37 }
+    if !qa.snapshot(&c, &s) || !s.pending || s.status != qa.Status.Applying { return 38 }
+    var ob: qv.QuickObservation
+    if !qa.observe(&c, &ob) || ob.availability != qv.QuickAvailability.Unavailable ||
+       !cstr_eq(&ob.state[0], "Updating high contrast") { return 39 }
+    let hb0 = heartbeat
+    let start = now_ms()
+    while now_ms() - start < 200 {
+        if !qa.snapshot(&c, &s) || !s.pending || s.status != qa.Status.Applying { return 40 }
+        poll_notify(&c, 20)
+    }
+    if heartbeat - hb0 < 5 { return 41 }
+    if !wait_ready_rev(&c, 2, 3000) { return 42 }
+    if !qa.snapshot(&c, &s) { return 43 }
+    if s.high_contrast != true || s.pending || s.reading || s.token == token ||
+       s.revision != 2 { return 44 }
+    if !expect_desktop(2, false, 1) || count_char(LOG, 'A') != 1 { return 45 }
+    if qa.apply_proposal(&c, &p) { return 46 }
+    if !expect_desktop(2, false, 1) || !check_no_preview_cancel() { return 47 }
+    qa.close(&c)
+    if !stop_owner(fixture) { return 48 }
+    return 0
+}
+
+fn failed_apply_owner_replacement_case() -> i64 {
+    reset_fixture()
+    let fixture_a = spawn_fixture(0, 0, 0, false, true)
+    if fixture_a == null || !wait_owner(true, 3000) { return 50 }
+    var c: qa.Controller
+    if !qa.open(&c) { return 51 }
+    if !wait_ready(&c, 1, 3000) { return 52 }
+    var s: qa.Snapshot
+    if !qa.snapshot(&c, &s) { return 53 }
+    let old_token = s.token
+    var stale: qv.QuickProposal
+    if !arm_click_part(&c, 2, &stale) { return 54 }
+    if !qv.quick_view_commit(&view, &obs, &order, &cfg, &nm, &stale) { return 55 }
+    if !qa.apply_proposal(&c, &stale) { return 56 }
+    if !wait_status(&c, qa.Status.Conflict, 3000, &s) { return 57 }
+    if s.pending || s.reading || s.token == 0 || s.token == old_token ||
+       s.recoverable != true || s.status != qa.Status.Conflict { return 58 }
+    if fs_exists(FILE) || count_char(LOG, 'A') != 1 { return 59 }
+    var ob: qv.QuickObservation
+    if !qa.observe(&c, &ob) || ob.availability != qv.QuickAvailability.Error ||
+       (ob.enabled_actions & qv.QA_RECOVER) == 0 || (ob.enabled_actions & qv.QA_SETTINGS) == 0 ||
+       ob.error[0] == 0 { return 60 }
+    var rec: qv.QuickProposal
+    if !click_commit_part(&c, 4, &rec) || rec.action != qv.QuickViewAction.Recover {
+        return 61
+    }
+    if qa.apply_proposal(&c, &stale) { return 62 }
+    if !qa.apply_proposal(&c, &rec) { return 63 }
+    if !wait_ready(&c, 1, 3000) { return 64 }
+    if !qa.snapshot(&c, &s) || s.token == old_token || s.token == 0 || s.high_contrast ||
+       s.status != qa.Status.Ready || s.recoverable { return 65 }
+    if fs_exists(FILE) || count_char(LOG, 'A') != 1 { return 66 }
+    let token2 = s.token
+    if !stop_owner(fixture_a) { return 67 }
+    if count_char(LOG, 'A') != 1 { return 68 }
+    if !wait_not_ready(&c, 3000, &s) { return 69 }
+    if qa.apply_proposal(&c, &stale) { return 70 }
+    let fixture_b = spawn_fixture(0, 0, 0, false, false)
+    if fixture_b == null || !wait_owner(true, 3000) { return 71 }
+    if !wait_ready(&c, 2, 4000) { return 72 }
+    if !qa.snapshot(&c, &s) { return 73 }
+    if s.generation < 2 || s.owner == 0 || s.token == 0 || s.token == old_token ||
+       s.token == token2 || s.revision != 1 || s.high_contrast || fs_exists(FILE) {
+        return 74
+    }
+    if qa.apply_proposal(&c, &stale) { return 75 }
+    var p: qv.QuickProposal
+    if !click_commit_part(&c, 2, &p) || !qa.apply_proposal(&c, &p) { return 76 }
+    if !wait_ready_rev(&c, 2, 3000) { return 77 }
+    if !expect_desktop(2, false, 1) || count_char(LOG, 'A') != 2 { return 78 }
+    qa.close(&c)
+    if !stop_owner(fixture_b) { return 79 }
+    return 0
+}
+
+fn owner_loss_before_commit_case() -> i64 {
+    reset_fixture()
+    let fixture_a = spawn_fixture(0, 600, 0, false, false)
+    if fixture_a == null || !wait_owner(true, 3000) { return 80 }
+    var c: qa.Controller
+    if !qa.open(&c) { return 81 }
+    if !wait_ready(&c, 1, 3000) { return 82 }
+    var s: qa.Snapshot
+    if !qa.snapshot(&c, &s) { return 83 }
+    let old_token = s.token
+    var p: qv.QuickProposal
+    if !click_commit_part(&c, 2, &p) { return 84 }
+    if !qa.apply_proposal(&c, &p) { return 85 }
+    if !wait_log_count('A', 1, 2000) { return 86 }
+    if fs_exists(FILE) { return 87 }
+    if !stop_owner(fixture_a) { return 88 }
+    if fs_exists(FILE) || count_char(LOG, 'A') != 1 { return 89 }
+    let fixture_b = spawn_fixture(0, 0, 0, false, false)
+    if fixture_b == null || !wait_owner(true, 3000) { return 90 }
+    if !wait_ready(&c, 2, 4000) { return 91 }
+    if !qa.snapshot(&c, &s) { return 92 }
+    if s.generation < 2 || s.token == old_token || s.revision != 1 ||
+       s.high_contrast || fs_exists(FILE) { return 93 }
+    if qa.apply_proposal(&c, &p) { return 94 }
+    if count_char(LOG, 'A') != 1 { return 95 }
+    qa.close(&c)
+    if !stop_owner(fixture_b) { return 96 }
+    return 0
+}
+
+fn reply_lost_after_commit_case() -> i64 {
+    reset_fixture()
+    let fixture_a = spawn_fixture(0, 0, 650, false, false)
+    if fixture_a == null || !wait_owner(true, 3000) { return 100 }
+    var c: qa.Controller
+    if !qa.open(&c) { return 101 }
+    if !wait_ready(&c, 1, 3000) { return 102 }
+    var s: qa.Snapshot
+    if !qa.snapshot(&c, &s) { return 103 }
+    let old_token = s.token
+    var p: qv.QuickProposal
+    if !click_commit_part(&c, 2, &p) { return 104 }
+    if !qa.apply_proposal(&c, &p) { return 105 }
+    let end = now_ms() + 2000
+    while !expect_desktop(2, false, 1) && now_ms() < end { os_sleep_ms(5) }
+    if !expect_desktop(2, false, 1) { return 106 }
+    if !stop_owner(fixture_a) { return 107 }
+    fs_unlink(LOG)
+    let fixture_b = spawn_fixture(0, 0, 0, false, false)
+    if fixture_b == null || !wait_owner(true, 3000) { return 108 }
+    if !wait_ready(&c, 2, 4000) { return 109 }
+    if !qa.snapshot(&c, &s) { return 110 }
+    if s.generation < 2 || s.token == old_token || s.revision != 2 ||
+       s.high_contrast != true || !expect_desktop(2, false, 1) ||
+       count_char(LOG, 'A') != 0 { return 111 }
+    if qa.apply_proposal(&c, &p) { return 112 }
+    if !expect_desktop(2, false, 1) || count_char(LOG, 'A') != 0 { return 113 }
+    qa.close(&c)
+    if !stop_owner(fixture_b) { return 114 }
+    return 0
+}
+
+fn lifecycle_identity_case() -> i64 {
+    reset_fixture()
+    let fixture = spawn_fixture(0, 0, 0, false, false)
+    if fixture == null || !wait_owner(true, 3000) { return 120 }
+    var c: qa.Controller
+    if !qa.open(&c) { return 121 }
+    if !wait_ready(&c, 1, 3000) { return 122 }
+    var s: qa.Snapshot
+    if !qa.snapshot(&c, &s) { return 123 }
+    var old: qv.QuickProposal
+    if !arm_click_part(&c, 2, &old) { return 124 }
+    if !qv.quick_view_commit(&view, &obs, &order, &cfg, &nm, &old) { return 125 }
+    let old_token = s.token
+    qa.close(&c)
+    if !qa.open(&c) { return 126 }
+    if !wait_ready(&c, 1, 3000) { return 127 }
+    if !qa.snapshot(&c, &s) || s.token == old_token || s.revision != 1 || fs_exists(FILE) {
+        return 128
+    }
+    if qa.apply_proposal(&c, &old) { return 129 }
+    var fresh: qv.QuickProposal
+    if !click_commit_part(&c, 2, &fresh) || !qa.apply_proposal(&c, &fresh) { return 130 }
+    if !wait_ready_rev(&c, 2, 3000) { return 131 }
+    if !expect_desktop(2, false, 1) || count_char(LOG, 'A') != 1 { return 132 }
+    qa.close(&c)
+    if !stop_owner(fixture) { return 133 }
+    return 0
+}
+
+fn fixture_read_only_case() -> i64 {
+    reset_fixture()
+    let fixture = spawn_fixture(0, 0, 0, false, false)
+    if fixture == null || !wait_owner(true, 3000) { return 140 }
+    var c: qa.Controller
+    if !qa.open(&c) { return 141 }
+    if !wait_ready(&c, 1, 3000) { return 142 }
+    var ob: qv.QuickObservation
+    if !qa.observe(&c, &ob) || ob.availability != qv.QuickAvailability.Available ||
+       !cstr_eq(&ob.state[0], "High contrast Off") ||
+       !cstr_eq(&ob.action_label[0], "Turn on high contrast") ||
+       ob.enabled_actions != (qv.QA_TOGGLE | qv.QA_SETTINGS) ||
+       !cstr_eq(&ob.destination[0], "accessibility_high_contrast") { return 143 }
+    var sp: qv.QuickProposal
+    if !click_commit_part(&c, 3, &sp) || sp.action != qv.QuickViewAction.OpenSettings ||
+       !cstr_eq(&sp.destination[0], "accessibility_high_contrast") { return 144 }
+    if qa.apply_proposal(&c, &sp) { return 145 }
+    if !qa.refresh(&c) { return 146 }
+    if !wait_ready(&c, 1, 3000) { return 147 }
+    if fs_exists(FILE) || count_char(LOG, 'A') != 0 || count_char(LOG, 'G') != 2 {
+        return 148
+    }
+    if !check_no_preview_cancel() { return 149 }
+    qa.close(&c)
+    if !stop_owner(fixture) { return 150 }
+    return 0
+}
+
+fn real_session_case() -> i64 {
+    fs_unlink(FILE)
+    fs_unlink(LOG)
+    if !write_text(OTHER, OTHER_TEXT) { return 200 }
+    if !write_text(FILE, CUSTOM1) || !file_text(FILE, CUSTOM1) { return 201 }
+    let session_a = spawn_session()
+    if session_a == null || !wait_owner(true, 3000) { return 202 }
+    var c: qa.Controller
+    if !qa.open(&c) { return 203 }
+    if !wait_ready_rev(&c, 1, 4000) { return 204 }
+    var s: qa.Snapshot
+    if !qa.snapshot(&c, &s) { return 205 }
+    if s.revision != 1 || s.high_contrast || !s.has_observed || s.pending ||
+       s.reading || s.generation != 1 || s.owner == 0 || s.token == 0 ||
+       !file_text(FILE, CUSTOM1) || !file_text(OTHER, OTHER_TEXT) { return 206 }
+    var ob: qv.QuickObservation
+    if !qa.observe(&c, &ob) || !cstr_eq(&ob.state[0], "High contrast Off") ||
+       !cstr_eq(&ob.action_label[0], "Turn on high contrast") ||
+       !cstr_eq(&ob.destination[0], "accessibility_high_contrast") { return 207 }
+    if !qa.refresh(&c) { return 208 }
+    if !wait_ready_rev(&c, 1, 3000) { return 209 }
+    if !qa.snapshot(&c, &s) || s.high_contrast || !file_text(FILE, CUSTOM1) { return 210 }
+    let token1 = s.token
+    var stale: qv.QuickProposal
+    if !arm_click_part(&c, 2, &stale) || stale.action != qv.QuickViewAction.Primary {
+        return 211
+    }
+    if !qa.refresh(&c) { return 212 }
+    if !wait_ready_rev(&c, 1, 3000) { return 213 }
+    if !qa.snapshot(&c, &s) { return 213 }
+    if !sync_view(&c) { return 214 }
+    if qv.quick_view_commit(&view, &obs, &order, &cfg, &nm, &stale) { return 215 }
+    if qa.apply_proposal(&c, &stale) { return 216 }
+    if !file_text(FILE, CUSTOM1) { return 217 }
+    var sp: qv.QuickProposal
+    if !click_commit_part(&c, 3, &sp) || sp.action != qv.QuickViewAction.OpenSettings ||
+       !cstr_eq(&sp.destination[0], "accessibility_high_contrast") { return 218 }
+    if qa.apply_proposal(&c, &sp) || !file_text(FILE, CUSTOM1) { return 219 }
+    var p: qv.QuickProposal
+    if !click_commit_part(&c, 2, &p) || p.action != qv.QuickViewAction.Primary ||
+       p.control != qp.ACCESSIBILITY || p.owner_generation != s.generation ||
+       p.owner_revision != s.token || s.token == token1 { return 220 }
+    let t0 = now_ms()
+    if !qa.apply_proposal(&c, &p) { return 221 }
+    if now_ms() - t0 > 200 { return 222 }
+    if qa.apply_proposal(&c, &p) { return 223 }
+    if !wait_ready_rev(&c, 2, 4000) { return 224 }
+    if !qa.snapshot(&c, &s) { return 225 }
+    if s.revision != 2 || s.high_contrast != true || s.token == p.owner_revision ||
+       s.status != qa.Status.Ready || s.pending || s.reading { return 226 }
+    if !expect_desktop(2, true, 1) || !file_text(OTHER, OTHER_TEXT) { return 227 }
+    if !qa.observe(&c, &ob) || !cstr_eq(&ob.state[0], "High contrast On") ||
+       !cstr_eq(&ob.action_label[0], "Turn off high contrast") { return 228 }
+    if qa.apply_proposal(&c, &p) || !expect_desktop(2, true, 1) { return 229 }
+    let old_token = s.token
+    let old_gen = s.generation
+    if !stop_owner(session_a) { return 230 }
+    if !wait_not_ready(&c, 3000, &s) { return 231 }
+    let session_b = spawn_session()
+    if session_b == null || !wait_owner(true, 3000) { return 232 }
+    if !wait_ready(&c, old_gen + 1, 4000) { return 233 }
+    if !qa.snapshot(&c, &s) { return 234 }
+    if s.generation < old_gen + 1 || s.token == old_token || s.token == 0 ||
+       s.revision != 3 || s.high_contrast != true ||
+       !expect_desktop(2, true, 1) || !file_text(OTHER, OTHER_TEXT) { return 235 }
+    if qa.apply_proposal(&c, &p) || !expect_desktop(2, true, 1) { return 236 }
+    qa.close(&c)
+    if !stop_owner(session_b) { return 237 }
+    fs_unlink(FILE)
+    if !write_text(FILE, CUSTOM1) { return 239 }
+    let session_c = spawn_session()
+    if session_c == null || !wait_owner(true, 3000) { return 238 }
+    if !qa.open(&c) { return 240 }
+    if !wait_ready(&c, 1, 4000) { return 241 }
+    if !qa.snapshot(&c, &s) { return 242 }
+    let base_rev = s.revision
+    if s.high_contrast || !file_text(FILE, CUSTOM1) { return 243 }
+    let peer_bus = bus.open_bus()
+    if peer_bus == null { return 244 }
+    var peer_snap: appearance.Snapshot
+    if !bus.request(peer_bus, "Get", null, &peer_snap) || !appearance.valid(&peer_snap) ||
+       peer_snap.words[1] != base_rev || peer_snap.words[7] != 0 { return 245 }
+    let edits = [patch.Edit { id: "accessibility_high_contrast", kind: 3, value: 1 }]
+    var preview: appearance.Snapshot
+    if !patch.patch_request(peer_bus, "PreviewPatch", base_rev, edits[..], &preview) ||
+       !appearance.valid(&preview) || preview.words[1] != base_rev + 1 || preview.words[7] != 1 {
+        return 246
+    }
+    if !file_text(FILE, CUSTOM1) { return 247 }
+    if !wait_ready_rev(&c, preview.words[1], 3000) { return 248 }
+    if !qa.snapshot(&c, &s) || s.high_contrast != true || s.revision != preview.words[1] {
+        return 249
+    }
+    var p_toggle: qv.QuickProposal
+    if !click_commit_part(&c, 2, &p_toggle) || p_toggle.action != qv.QuickViewAction.Primary {
+        return 250
+    }
+    if !qa.apply_proposal(&c, &p_toggle) { return 251 }
+    if !wait_status(&c, qa.Status.Conflict, 3000, &s) { return 252 }
+    if s.recoverable != true || s.pending || s.reading || s.token == 0 ||
+       s.status != qa.Status.Conflict { return 253 }
+    if !file_text(FILE, CUSTOM1) || !file_text(OTHER, OTHER_TEXT) { return 254 }
+    var effective: appearance.Snapshot
+    if !bus.request(peer_bus, "Get", null, &effective) ||
+       effective.words[1] != preview.words[1] || effective.words[7] != 1 { return 255 }
+    ob = qv.QuickObservation {}
+    if !qa.observe(&c, &ob) || ob.availability != qv.QuickAvailability.Error ||
+       (ob.enabled_actions & qv.QA_RECOVER) == 0 || (ob.enabled_actions & qv.QA_SETTINGS) == 0 ||
+       ob.error[0] == 0 { return 256 }
+    var p_retry: qv.QuickProposal
+    if !click_commit_part(&c, 4, &p_retry) || p_retry.action != qv.QuickViewAction.Recover {
+        return 257
+    }
+    if !qa.apply_proposal(&c, &p_retry) { return 258 }
+    if !wait_ready_rev(&c, preview.words[1], 3000) { return 259 }
+    if !qa.snapshot(&c, &s) || s.high_contrast != true || !file_text(FILE, CUSTOM1) {
+        return 260
+    }
+    if !bus.request(peer_bus, "Get", null, &effective) ||
+       effective.words[1] != preview.words[1] || effective.words[7] != 1 { return 261 }
+    var canceled: appearance.Snapshot
+    if !bus.request(peer_bus, "Cancel", &effective, &canceled) ||
+       !appearance.valid(&canceled) || canceled.words[1] != preview.words[1] + 1 ||
+       canceled.words[7] != 0 { return 262 }
+    if !wait_ready_rev(&c, canceled.words[1], 3000) { return 263 }
+    if !qa.snapshot(&c, &s) || s.high_contrast || s.revision != canceled.words[1] ||
+       !file_text(FILE, CUSTOM1) { return 264 }
+    bus.close_bus(peer_bus)
+    var p_ok: qv.QuickProposal
+    if !click_commit_part(&c, 2, &p_ok) || !qa.apply_proposal(&c, &p_ok) { return 265 }
+    let final_rev = canceled.words[1] + 1
+    if !wait_ready_rev(&c, final_rev, 3000) {
+        var dbg: qa.Snapshot
+        if qa.snapshot(&c, &dbg) {
+            io_print("dbg status "); io_print_i64(dbg.status)
+            io_print(" rev "); io_print_i64(dbg.revision as i64)
+            io_print(" final "); io_print_i64(final_rev as i64)
+            var hc: i64 = 0
+            if dbg.high_contrast { hc = 1 }
+            var pend: i64 = 0
+            if dbg.pending { pend = 1 }
+            io_print(" hc "); io_print_i64(hc)
+            io_print(" gen "); io_print_i64(dbg.generation as i64)
+            io_print(" pend "); io_print_i64(pend)
+            io_println("")
+        }
+        return 266
+    }
+    if !qa.snapshot(&c, &s) || s.high_contrast != true ||
+       !expect_desktop(final_rev as i64, true, 1) || !file_text(OTHER, OTHER_TEXT) {
+        return 267
+    }
+    qa.close(&c)
+    if !stop_owner(session_c) { return 268 }
+    fs_unlink(FILE)
+    let session_d = spawn_session()
+    if session_d == null || !wait_owner(true, 3000) { return 269 }
+    if !qa.open(&c) { return 270 }
+    if !wait_ready(&c, 1, 4000) { return 271 }
+    if !qa.snapshot(&c, &s) || s.high_contrast || fs_exists(FILE) { return 272 }
+    if !qa.refresh(&c) { return 273 }
+    if !wait_ready(&c, 1, 3000) { return 274 }
+    if fs_exists(FILE) { return 275 }
+    qa.close(&c)
+    if !stop_owner(session_d) { return 276 }
+    fs_unlink(OTHER)
+    fs_unlink(LOG)
+    return 0
+}
+
+fn suite() -> i64 {
+    if fs_mkdir_p(DIR, 448) != 0 { return 1 }
+    qv.quick_view_init(&view)
+    order = qp.defaults()
+    cfg = qv.QuickConfig { popover: Box { x: 20, y: 20, w: 420, h: 320 }, scale: 100 }
+    nm = metrics.NativeMetrics { field_height: 30, list_pitch: 28, form_pitch: 36,
+        small_inset: 10, inline_gap: 8, min_target: 28, focus: 2, border: 1 }
+    var r = real_session_case()
+    if r != 0 { return 1000 + r }
+    r = delayed_read_case()
+    if r != 0 { return 2000 + r }
+    r = delayed_apply_case()
+    if r != 0 { return 3000 + r }
+    r = failed_apply_owner_replacement_case()
+    if r != 0 { return 4000 + r }
+    r = owner_loss_before_commit_case()
+    if r != 0 { return 5000 + r }
+    r = reply_lost_after_commit_case()
+    if r != 0 { return 6000 + r }
+    r = lifecycle_identity_case()
+    if r != 0 { return 7000 + r }
+    r = fixture_read_only_case()
+    if r != 0 { return 8000 + r }
+    return 0
+}
+
+fn main() -> i64 {
+    let server_args = ["/server", ":91", "--headless", "--width", "1366", "--height", "768", "--auth-out", "/tmp/auth"]
+    let server = proc_spawn(server_args[..], null)
+    if server == null { return 2 }
+    defer { proc_kill(server); proc_wait(server, null) }
+    for i in 0..200 {
+        if fs_exists("/tmp/auth") && connect(null, &d) { break }
+        os_sleep_ms(10)
+    }
+    if d.conn == null { return 3 }
+    defer disconnect(&d)
+    bus_probe = bus.open_bus()
+    if bus_probe == null { return 4 }
+    defer bus.close_bus(bus_probe)
+    let result = suite()
+    io_print("quick accessibility result ")
+    io_print_i64(result)
+    io_println("")
+    return result
+}

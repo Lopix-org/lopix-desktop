@@ -17,3 +17,8 @@ $(SCENES): build/lopix-settings build/handlers-host-observer build/lopix-session
 build/handlers-host-%: tests/settings_handlers_host/%.fsc $(wildcard tests/settings_handlers_host/*.fsc tests/settings_frame_access/*.fsc tests/integration/*.fsc tests/response/*.fsc tests/settings_collection_parity/ui.fsc tests/shortcuts/product.fsc src/settings/*.fsc src/settings/modules/*.fsc) $(SHARED_INPUTS) settings-handlers-host.mk | build
 	$(COMPILE) -I tests -I tests/shortcuts --check $<
 	$(COMPILE) -I tests -I tests/shortcuts $< -o $@
+
+.PHONY: handlers-host-recovery
+settings-handlers-host: handlers-host-recovery
+handlers-host-recovery: build/handlers-host-recovery
+	$(PRIVATE) timeout 15 dbus-run-session -- /build/handlers-host-recovery

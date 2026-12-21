@@ -1,0 +1,657 @@
+import shared.bus
+import std.mem
+import std.os
+
+//  StatusNotifierItem item consumer. One private connection observes one
+// registration supplied by the future watcher adapter. All calls go to the
+// resolved unique owner and all payloads are bounded fixed storage.
+
+const SNI = "org.kde.StatusNotifierItem"
+const PROPS = "org.freedesktop.DBus.Properties"
+const BUS_DAEMON = "org.freedesktop.DBus"
+const BUS_PATH = "/org/freedesktop/DBus"
+const MATCH_ITEM = "type='signal',interface='org.kde.StatusNotifierItem'"
+const MATCH_OWNER = "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged'"
+const TIMEOUT_MS = 1200
+const TURN_MESSAGES = 32
+const PROPERTY_LIMIT = 64
+
+const MAX_SERVICE = 256
+const MAX_OWNER = 256
+const MAX_PATH = 257
+const MAX_ID = 257
+const MAX_CATEGORY = 65
+const MAX_TITLE = 513
+const MAX_DESC = 2049
+const MAX_ICON_NAME = 257
+const MAX_PIXMAPS = 8
+const MAX_ICON_DIM = 128
+const MAX_ICON_BYTES = 65536
+
+enum TrayStatus { Unknown = 0, Passive = 1, Active = 2, NeedsAttention = 3 }
+enum TrayOrientation { Vertical = 0, Horizontal = 1 }
+enum TrayActionKind { Activate = 0, SecondaryActivate = 1, ContextMenu = 2, Scroll = 3 }
+enum TrayPhase { Dormant = 0, Idle = 1, WatchItem = 2, WatchOwner = 3, Fetch = 4, Action = 5 }
+
+struct TrayPixmap { w: i32, h: i32, offset: i64, len: i64 }
+struct TrayPixmaps {
+    pixmaps: [MAX_PIXMAPS]TrayPixmap,
+    count: i64,
+    used: i64,
+    data: [MAX_ICON_BYTES]u8,
+}
+struct TrayTooltip {
+    icon_name: [MAX_ICON_NAME]u8,
+    pixmaps: TrayPixmaps,
+    title: [MAX_TITLE]u8,
+    description: [MAX_DESC]u8,
+}
+struct TraySnapshot {
+    service: [MAX_SERVICE]u8,
+    owner: [MAX_OWNER]u8,
+    path: [MAX_PATH]u8,
+    generation: u64,
+    revision: u64,
+    status: i64,
+    id: [MAX_ID]u8,
+    category: [MAX_CATEGORY]u8,
+    title: [MAX_TITLE]u8,
+    icon_name: [MAX_ICON_NAME]u8,
+    icon: TrayPixmaps,
+    attention_icon_name: [MAX_ICON_NAME]u8,
+    attention_icon: TrayPixmaps,
+    attention_movie: [MAX_ICON_NAME]u8,
+    overlay_icon_name: [MAX_ICON_NAME]u8,
+    overlay_icon: TrayPixmaps,
+    tooltip: TrayTooltip,
+    menu: [MAX_PATH]u8,
+    has_menu: bool,
+    item_is_menu: bool,
+}
+struct TrayAction {
+    kind: i64,
+    x: i32,
+    y: i32,
+    delta: i32,
+    orientation: i64,
+}
+struct TrayItem {
+    connection: *void,
+    fd: i32,
+    phase: i64,
+    serial: u32,
+    deadline: i64,
+    revision: u64,
+    bound: bool,
+    subscribed: bool,
+    available: bool,
+    owner_gone: bool,
+    dirty: bool,
+    more: bool,
+    service: [MAX_SERVICE]u8,
+    owner: [MAX_OWNER]u8,
+    path: [MAX_PATH]u8,
+    generation: u64,
+    snapshot: TraySnapshot,
+}
+
+extern "libdbus-1.so.3" fn dbus_message_get_reply_serial(m: *void) -> u32
+extern "libdbus-1.so.3" fn dbus_connection_get_is_connected(c: *void) -> i32
+extern "libdbus-1.so.3" fn dbus_connection_get_unix_fd(c: *void, fd: *i32) -> i32
+extern "libdbus-1.so.3" fn dbus_connection_has_messages_to_send(c: *void) -> i32
+extern "libdbus-1.so.3" fn dbus_message_iter_recurse(it: *Iter, sub: *Iter)
+extern "libdbus-1.so.3" fn dbus_message_iter_get_arg_type(it: *Iter) -> i32
+extern "libdbus-1.so.3" fn dbus_message_iter_get_element_type(it: *Iter) -> i32
+extern "libdbus-1.so.3" fn dbus_message_iter_get_fixed_array(it: *Iter, value: *void, n: *i32)
+extern "libdbus-1.so.3" fn dbus_validate_utf8(s: *const u8, err: *void) -> i32
+extern "libdbus-1.so.3" fn dbus_validate_path(path: *const u8, err: *void) -> i32
+
+fn tray_now() -> i64 { return os_clock_ns()/1000000 }
+
+fn t_bounded(out: []u8, s: *const u8) -> bool {
+    for i in 0..out.len {
+        if s[i] == 0 { mem_copy_bytes(out.ptr,s,i+1); return true }
+    }
+    return false
+}
+
+fn t_text(it: *Iter, out: []u8) -> bool {
+    var s: *const u8
+    dbus_message_iter_get_basic(it,&s as *void)
+    dbus_message_iter_next(it)
+    return t_bounded(out,s) && dbus_validate_utf8(out.ptr,null) != 0
+}
+
+fn t_take[T](it: *Iter, x: *T) {
+    dbus_message_iter_get_basic(it,x as *void)
+    dbus_message_iter_next(it)
+}
+
+fn t_add[T](it: *Iter, kind: i32, x: T) -> bool {
+    return dbus_message_iter_append_basic(it,kind,&x as *const void) != 0
+}
+
+fn t_status_value(it: *Iter, out: *i64) -> bool {
+    var text: [33]u8
+    if !t_text(it,text[..]) { return false }
+    var value = TrayStatus.Unknown
+    if str_equal(&text[0],"Passive") { value = TrayStatus.Passive }
+    else if str_equal(&text[0],"Active") { value = TrayStatus.Active }
+    else if str_equal(&text[0],"NeedsAttention") { value = TrayStatus.NeedsAttention }
+    else { return false }
+    *out = value
+    return true
+}
+
+// One icon set is a(iiay). Every pixmap must be ARGB32 (w*h*4 bytes), at most
+// MAX_ICON_DIM per side, with at most MAX_PIXMAPS entries and MAX_ICON_BYTES
+// copied into the fixed pool. Any overrun rejects the whole property update.
+fn t_pixmap_set(it: *Iter, set: *TrayPixmaps) -> bool {
+    if dbus_message_iter_get_arg_type(it) != 'a' ||
+       dbus_message_iter_get_element_type(it) != 'r' { return false }
+    var list: Iter
+    dbus_message_iter_recurse(it,&list)
+    var count = 0
+    while dbus_message_iter_get_arg_type(&list) != 0 {
+        count += 1
+        if count > MAX_PIXMAPS || dbus_message_iter_get_arg_type(&list) != 'r' { return false }
+        var p: Iter
+        dbus_message_iter_recurse(&list,&p)
+        if dbus_message_iter_get_arg_type(&p) != 'i' { return false }
+        var w: i32
+        t_take(&p,&w)
+        if dbus_message_iter_get_arg_type(&p) != 'i' { return false }
+        var h: i32
+        t_take(&p,&h)
+        if w <= 0 || h <= 0 || w > MAX_ICON_DIM || h > MAX_ICON_DIM ||
+           dbus_message_iter_get_arg_type(&p) != 'a' ||
+           dbus_message_iter_get_element_type(&p) != 'y' { return false }
+        let bytes = (w as i64)*(h as i64)*4
+        if bytes <= 0 || bytes > MAX_ICON_BYTES { return false }
+        var arr: Iter
+        dbus_message_iter_recurse(&p,&arr)
+        var ptr: *const u8
+        var n: i32
+        dbus_message_iter_get_fixed_array(&arr,&ptr as *void,&n)
+        dbus_message_iter_next(&p)
+        if n < 0 || n as i64 != bytes ||
+           (dbus_message_iter_get_arg_type(&p) != 0) ||
+           set.count >= MAX_PIXMAPS || set.used+bytes > MAX_ICON_BYTES { return false }
+        if n > 0 && ptr == null { return false }
+        if n > 0 { mem_copy_bytes(&set.data[set.used],ptr,n as i64) }
+        let slot = set.count
+        set.pixmaps[slot] = TrayPixmap { w: w, h: h, offset: set.used, len: bytes }
+        set.used += bytes
+        set.count = slot+1
+        dbus_message_iter_next(&list)
+    }
+    dbus_message_iter_next(it)
+    return true
+}
+
+fn t_tooltip(it: *Iter, tip: *TrayTooltip) -> bool {
+    if dbus_message_iter_get_arg_type(it) != 'r' { return false }
+    var sub: Iter
+    dbus_message_iter_recurse(it,&sub)
+    if dbus_message_iter_get_arg_type(&sub) != 's' || !t_text(&sub,tip.icon_name[..]) ||
+       dbus_message_iter_get_arg_type(&sub) != 'a' || !t_pixmap_set(&sub,&tip.pixmaps) ||
+       dbus_message_iter_get_arg_type(&sub) != 's' || !t_text(&sub,tip.title[..]) ||
+       dbus_message_iter_get_arg_type(&sub) != 's' || !t_text(&sub,tip.description[..]) ||
+       dbus_message_iter_get_arg_type(&sub) != 0 { return false }
+    dbus_message_iter_next(it)
+    return true
+}
+
+// Validate the complete a{sv} payload before accepting it. Known properties
+// must have their exact public type and valid UTF-8. Absent properties keep
+// their zero defaults. Duplicate or unknown-typed known properties fail.
+fn tray_decode_props(m: *void, out: *TraySnapshot) -> bool {
+    var it: Iter
+    if dbus_message_has_signature(m,"a{sv}") == 0 || dbus_message_iter_init(m,&it) == 0 { return false }
+    if dbus_message_iter_get_arg_type(&it) != 'a' ||
+       dbus_message_iter_get_element_type(&it) != 'e' { return false }
+    var list: Iter
+    dbus_message_iter_recurse(&it,&list)
+    var seen: u64 = 0
+    var entries = 0
+    while dbus_message_iter_get_arg_type(&list) != 0 {
+        entries += 1
+        if entries > PROPERTY_LIMIT || dbus_message_iter_get_arg_type(&list) != 'e' { return false }
+        var entry: Iter
+        dbus_message_iter_recurse(&list,&entry)
+        if dbus_message_iter_get_arg_type(&entry) != 's' { return false }
+        var key: *const u8
+        t_take(&entry,&key)
+        if dbus_message_iter_get_arg_type(&entry) != 'v' { return false }
+        var val: Iter
+        dbus_message_iter_recurse(&entry,&val)
+        let kind = dbus_message_iter_get_arg_type(&val)
+        var bit: u64 = 0
+        if str_equal(key,"Status") {
+            bit = 1
+            if kind != 's' || !t_status_value(&val,&out.status) { return false }
+        } else if str_equal(key,"Title") {
+            bit = 2
+            if kind != 's' || !t_text(&val,out.title[..]) { return false }
+        } else if str_equal(key,"Id") {
+            bit = 4
+            if kind != 's' || !t_text(&val,out.id[..]) { return false }
+        } else if str_equal(key,"Category") {
+            bit = 8
+            if kind != 's' || !t_text(&val,out.category[..]) { return false }
+        } else if str_equal(key,"IconName") {
+            bit = 16
+            if kind != 's' || !t_text(&val,out.icon_name[..]) { return false }
+        } else if str_equal(key,"IconPixmap") {
+            bit = 32
+            if kind != 'a' || !t_pixmap_set(&val,&out.icon) { return false }
+        } else if str_equal(key,"AttentionIconName") {
+            bit = 64
+            if kind != 's' || !t_text(&val,out.attention_icon_name[..]) { return false }
+        } else if str_equal(key,"AttentionIconPixmap") {
+            bit = 128
+            if kind != 'a' || !t_pixmap_set(&val,&out.attention_icon) { return false }
+        } else if str_equal(key,"AttentionMovieName") {
+            bit = 256
+            if kind != 's' || !t_text(&val,out.attention_movie[..]) { return false }
+        } else if str_equal(key,"OverlayIconName") {
+            bit = 512
+            if kind != 's' || !t_text(&val,out.overlay_icon_name[..]) { return false }
+        } else if str_equal(key,"OverlayIconPixmap") {
+            bit = 1024
+            if kind != 'a' || !t_pixmap_set(&val,&out.overlay_icon) { return false }
+        } else if str_equal(key,"ToolTip") {
+            bit = 2048
+            if kind != 'r' || !t_tooltip(&val,&out.tooltip) { return false }
+        } else if str_equal(key,"Menu") {
+            bit = 4096
+            if kind != 'o' || !t_text(&val,out.menu[..]) ||
+               dbus_validate_path(&out.menu[0],null) == 0 { return false }
+            out.has_menu = out.menu[0] != '/' || out.menu[1] != 0
+        } else if str_equal(key,"ItemIsMenu") {
+            bit = 8192
+            if kind != 'b' { return false }
+            var flag: u32
+            t_take(&val,&flag)
+            if flag > 1 { return false }
+            out.item_is_menu = flag != 0
+        }
+        if (seen & bit) != 0 { return false }
+        seen |= bit
+        dbus_message_iter_next(&list)
+    }
+    return true
+}
+
+fn clear_snapshot(b: *TrayItem) {
+    b.snapshot = TraySnapshot {}
+    b.available = false
+    b.dirty = false
+}
+
+fn invalidate(b: *TrayItem) {
+    clear_snapshot(b)
+    b.revision += 1
+}
+
+fn clear_binding(b: *TrayItem) {
+    b.bound = false
+    b.subscribed = false
+    b.owner_gone = false
+    b.service[0] = 0
+    b.owner[0] = 0
+    b.path[0] = 0
+    b.generation = 0
+}
+
+// Borrow a dedicated private connection. The owner still closes it after
+// tray_detach. Never share match rules or the message queue.
+fn tray_attach(b: *TrayItem, c: *void) -> bool {
+    tray_detach(b)
+    if c == null || dbus_connection_get_is_connected(c) == 0 { return false }
+    var fd: i32
+    if dbus_connection_get_unix_fd(c,&fd) == 0 { return false }
+    b.connection = c
+    b.fd = fd
+    b.phase = TrayPhase.Idle
+    return true
+}
+
+fn tray_detach(b: *TrayItem) {
+    invalidate(b)
+    b.connection = null
+    b.fd = -1
+    b.phase = TrayPhase.Dormant
+    b.serial = 0
+    b.deadline = 0
+    b.more = false
+    clear_binding(b)
+}
+
+fn tray_events(b: *TrayItem) -> i16 {
+    if b.connection == null { return 0 }
+    if dbus_connection_has_messages_to_send(b.connection) != 0 { return 5 }
+    return 1
+}
+
+fn tray_timeout(b: *TrayItem) -> i32 {
+    if b.connection == null { return -1 }
+    if b.more || (b.phase == TrayPhase.Idle && b.bound && b.dirty) { return 0 }
+    if b.serial == 0 { return -1 }
+    let left = b.deadline-tray_now()
+    if left <= 0 { return 0 }
+    return left as i32
+}
+
+fn tray_queue(b: *TrayItem, m: *void) -> bool {
+    b.serial = 0
+    if dbus_connection_send(b.connection,m,&b.serial) == 0 { b.serial = 0; return false }
+    b.deadline = tray_now()+TIMEOUT_MS
+    return true
+}
+
+fn tray_subscribe_item(b: *TrayItem) -> bool {
+    let m = dbus_message_new_method_call(BUS_DAEMON,BUS_PATH,BUS_DAEMON,"AddMatch")
+    if m == null { return false }
+    defer dbus_message_unref(m)
+    var it: Iter
+    dbus_message_iter_init_append(m,&it)
+    if !t_add(&it,'s',MATCH_ITEM) || !tray_queue(b,m) { return false }
+    b.phase = TrayPhase.WatchItem
+    return true
+}
+
+fn tray_subscribe_owner(b: *TrayItem) -> bool {
+    let m = dbus_message_new_method_call(BUS_DAEMON,BUS_PATH,BUS_DAEMON,"AddMatch")
+    if m == null { return false }
+    defer dbus_message_unref(m)
+    var it: Iter
+    dbus_message_iter_init_append(m,&it)
+    if !t_add(&it,'s',MATCH_OWNER) || !tray_queue(b,m) { return false }
+    b.phase = TrayPhase.WatchOwner
+    return true
+}
+
+// Fetch all item properties from the resolved unique owner and object path.
+fn tray_fetch(b: *TrayItem) -> bool {
+    if !b.bound || b.connection == null || b.owner_gone { return false }
+    let m = dbus_message_new_method_call(&b.owner[0],&b.path[0],PROPS,"GetAll")
+    if m == null { return false }
+    defer dbus_message_unref(m)
+    var it: Iter
+    dbus_message_iter_init_append(m,&it)
+    if !t_add(&it,'s',SNI) || !tray_queue(b,m) { return false }
+    b.phase = TrayPhase.Fetch
+    b.dirty = false
+    return true
+}
+
+fn tray_start(b: *TrayItem) -> bool {
+    if b.connection == null || !b.bound || b.owner_gone { return false }
+    if !b.subscribed { return tray_subscribe_item(b) }
+    return tray_fetch(b)
+}
+
+// Bind the four fields from the watcher adapter. Validates all bounds first
+// so a malformed registration never displaces a current valid one.
+fn tray_bind(b: *TrayItem, service: *const u8, owner: *const u8, path: *const u8, generation: u64) -> bool {
+    if b.connection == null || service == null || owner == null || path == null || generation == 0 { return false }
+    var svc: [MAX_SERVICE]u8
+    var own: [MAX_OWNER]u8
+    var pth: [MAX_PATH]u8
+    if !t_bounded(svc[..],service) || !t_bounded(own[..],owner) || !t_bounded(pth[..],path) { return false }
+    if dbus_validate_bus_name(&svc[0],null) == 0 || dbus_validate_bus_name(&own[0],null) == 0 ||
+       own[0] != ':' || dbus_validate_path(&pth[0],null) == 0 { return false }
+    // Retire the previous observation and any pending reply before rebinding.
+    invalidate(b)
+    b.serial = 0
+    b.deadline = 0
+    b.phase = TrayPhase.Idle
+    b.more = false
+    b.service = svc
+    b.owner = own
+    b.path = pth
+    b.generation = generation
+    b.bound = true
+    b.owner_gone = false
+    b.dirty = false
+    tray_start(b)
+    return true
+}
+
+// Retire an exact registration generation. Stale generations are ignored.
+fn tray_retire(b: *TrayItem, generation: u64) -> bool {
+    if !b.bound || b.generation != generation || generation == 0 { return false }
+    invalidate(b)
+    b.bound = false
+    b.owner_gone = false
+    b.serial = 0
+    b.deadline = 0
+    b.phase = TrayPhase.Idle
+    b.dirty = false
+    b.generation = 0
+    b.owner[0] = 0
+    b.service[0] = 0
+    b.path[0] = 0
+    return true
+}
+
+fn tray_unbind(b: *TrayItem) {
+    if b.bound { tray_retire(b,b.generation) }
+}
+
+// Request one bounded refresh of the currently bound item. If a call is
+// already pending, coalesce into at most one follow-up fetch.
+fn tray_refresh(b: *TrayItem) -> bool {
+    if b.connection == null || !b.bound || b.owner_gone { return false }
+    b.dirty = true
+    return true
+}
+
+fn tray_expected(b: *TrayItem) -> *const u8 {
+    if b.phase == TrayPhase.WatchItem || b.phase == TrayPhase.WatchOwner { return BUS_DAEMON }
+    return &b.owner[0]
+}
+
+fn tray_receive_signal(b: *TrayItem, m: *void, sender: *const u8) {
+    if !b.bound || !str_equal(sender,&b.owner[0]) || dbus_message_has_path(m,&b.path[0]) == 0 { return }
+    if dbus_message_has_signature(m,"") != 0 {
+        if dbus_message_is_signal(m,SNI,"NewTitle") != 0 ||
+           dbus_message_is_signal(m,SNI,"NewIcon") != 0 ||
+           dbus_message_is_signal(m,SNI,"NewAttentionIcon") != 0 ||
+           dbus_message_is_signal(m,SNI,"NewOverlayIcon") != 0 ||
+           dbus_message_is_signal(m,SNI,"NewToolTip") != 0 ||
+           dbus_message_is_signal(m,SNI,"NewMenu") != 0 {
+            b.dirty = true
+        }
+        return
+    }
+    if dbus_message_has_signature(m,"s") != 0 && dbus_message_is_signal(m,SNI,"NewStatus") != 0 {
+        var it: Iter
+        var status: i64
+        if dbus_message_iter_init(m,&it) != 0 && t_status_value(&it,&status) { b.dirty = true }
+    }
+}
+
+fn tray_receive_owner(b: *TrayItem, m: *void) {
+    if dbus_message_is_signal(m,BUS_DAEMON,"NameOwnerChanged") == 0 ||
+       dbus_message_has_signature(m,"sss") == 0 { return }
+    var it: Iter
+    if dbus_message_iter_init(m,&it) == 0 { return }
+    var name: *const u8
+    var old: *const u8
+    var new: *const u8
+    t_take(&it,&name)
+    t_take(&it,&old)
+    t_take(&it,&new)
+    if b.bound && str_equal(name,&b.owner[0]) && str_equal(old,&b.owner[0]) && new[0] == 0 {
+        // The resolved owner disappeared. Discard data and pending replies;
+        // wait for the watcher to bind a fresh unique owner and generation.
+        invalidate(b)
+        b.owner_gone = true
+        b.serial = 0
+        b.deadline = 0
+        b.phase = TrayPhase.Idle
+        b.more = false
+    }
+}
+
+fn tray_receive_reply(b: *TrayItem, m: *void, sender: *const u8) {
+    let kind = dbus_message_get_type(m)
+    if kind != 2 && kind != 3 { return }
+    if b.serial == 0 || dbus_message_get_reply_serial(m) != b.serial { return }
+    if !str_equal(sender,tray_expected(b)) { return }
+    let ok = kind == 2
+    var success = false
+    match b.phase {
+        TrayPhase.WatchItem => {
+            if ok && dbus_message_has_signature(m,"") != 0 && tray_subscribe_owner(b) { return }
+            b.subscribed = false
+            invalidate(b)
+            b.phase = TrayPhase.Idle
+        }
+        TrayPhase.WatchOwner => {
+            if ok && dbus_message_has_signature(m,"") != 0 {
+                b.subscribed = true
+                b.serial = 0
+                b.deadline = 0
+                b.phase = TrayPhase.Idle
+                tray_fetch(b)
+                return
+            }
+            b.subscribed = false
+            invalidate(b)
+            b.phase = TrayPhase.Idle
+        }
+        TrayPhase.Fetch => {
+            success = ok && dbus_message_has_signature(m,"a{sv}") != 0
+            if success {
+                b.snapshot = TraySnapshot {}
+                success = tray_decode_props(m,&b.snapshot)
+            }
+            if success {
+                mem_copy_bytes(&b.snapshot.service[0],&b.service[0],MAX_SERVICE)
+                mem_copy_bytes(&b.snapshot.owner[0],&b.owner[0],MAX_OWNER)
+                mem_copy_bytes(&b.snapshot.path[0],&b.path[0],MAX_PATH)
+                b.snapshot.generation = b.generation
+                b.revision += 1
+                b.snapshot.revision = b.revision
+                b.available = true
+                b.owner_gone = false
+            } else {
+                let pending = b.dirty
+                invalidate(b)
+                b.dirty = pending
+            }
+            b.phase = TrayPhase.Idle
+        }
+        TrayPhase.Action => {
+            b.phase = TrayPhase.Idle
+        }
+        _ => { return }
+    }
+    b.serial = 0
+    b.deadline = 0
+}
+
+fn tray_receive(b: *TrayItem, m: *void) {
+    let sender = dbus_message_get_sender(m)
+    if sender == null { return }
+    let kind = dbus_message_get_type(m)
+    if kind == 4 {
+        if str_equal(sender,BUS_DAEMON) { tray_receive_owner(b,m); return }
+        tray_receive_signal(b,m,sender)
+        return
+    }
+    tray_receive_reply(b,m,sender)
+}
+
+// Bounded pump: at most one timeout transition and TURN_MESSAGES popped
+// messages per call. No call blocks; late replies cannot match a new serial.
+fn tray_pump(b: *TrayItem) {
+    if b.connection == null { return }
+    if b.serial != 0 && tray_now() >= b.deadline {
+        let failed = b.phase
+        b.serial = 0
+        b.deadline = 0
+        if failed == TrayPhase.WatchItem || failed == TrayPhase.WatchOwner {
+            b.subscribed = false
+            invalidate(b)
+            b.phase = TrayPhase.Idle
+        } else if failed == TrayPhase.Fetch {
+            invalidate(b)
+            b.phase = TrayPhase.Idle
+        } else if failed == TrayPhase.Action {
+            b.phase = TrayPhase.Idle
+        }
+    }
+    if dbus_connection_read_write(b.connection,0) == 0 ||
+       dbus_connection_get_is_connected(b.connection) == 0 {
+        tray_detach(b)
+        return
+    }
+    b.more = true
+    for i in 0..TURN_MESSAGES {
+        let m = dbus_connection_pop_message(b.connection)
+        if m == null { b.more = false; break }
+        tray_receive(b,m)
+        dbus_message_unref(m)
+        if b.connection == null { return }
+    }
+    if b.phase == TrayPhase.Idle && b.bound && b.dirty && !b.owner_gone { tray_start(b) }
+}
+
+// Typed action delivery to the exact observed item and revision. Refuses
+// retired, unavailable, busy or stale-revision targets; never retries.
+fn tray_action(b: *TrayItem, revision: u64, action: *const TrayAction) -> bool {
+    if b.connection == null || !b.bound || b.owner_gone || !b.available ||
+       b.phase != TrayPhase.Idle || b.dirty || b.more || revision != b.revision ||
+       b.snapshot.revision != revision || b.snapshot.generation != b.generation { return false }
+    var member: *const u8
+    var sig: *const u8
+    match action.kind {
+        TrayActionKind.Activate => { member = "Activate"; sig = "ii" }
+        TrayActionKind.SecondaryActivate => { member = "SecondaryActivate"; sig = "ii" }
+        TrayActionKind.ContextMenu => { member = "ContextMenu"; sig = "ii" }
+        TrayActionKind.Scroll => {
+            member = "Scroll"; sig = "is"
+            if action.orientation != TrayOrientation.Vertical &&
+               action.orientation != TrayOrientation.Horizontal { return false }
+        }
+        _ => { return false }
+    }
+    let m = dbus_message_new_method_call(&b.owner[0],&b.path[0],SNI,member)
+    if m == null { return false }
+    defer dbus_message_unref(m)
+    var it: Iter
+    dbus_message_iter_init_append(m,&it)
+    if action.kind == TrayActionKind.Scroll {
+        var orient: *const u8 = "vertical"
+        if action.orientation == TrayOrientation.Horizontal { orient = "horizontal" }
+        if !t_add(&it,'i',action.delta) || !t_add(&it,'s',orient) || !tray_queue(b,m) { return false }
+    } else {
+        if !t_add(&it,'i',action.x) || !t_add(&it,'i',action.y) || !tray_queue(b,m) { return false }
+    }
+    b.phase = TrayPhase.Action
+    return true
+}
+
+fn tray_activate(b: *TrayItem, revision: u64, x: i32, y: i32) -> bool {
+    var a = TrayAction { kind: TrayActionKind.Activate, x: x, y: y }
+    return tray_action(b,revision,&a)
+}
+
+fn tray_secondary(b: *TrayItem, revision: u64, x: i32, y: i32) -> bool {
+    var a = TrayAction { kind: TrayActionKind.SecondaryActivate, x: x, y: y }
+    return tray_action(b,revision,&a)
+}
+
+fn tray_context(b: *TrayItem, revision: u64, x: i32, y: i32) -> bool {
+    var a = TrayAction { kind: TrayActionKind.ContextMenu, x: x, y: y }
+    return tray_action(b,revision,&a)
+}
+
+fn tray_scroll(b: *TrayItem, revision: u64, delta: i32, orientation: i64) -> bool {
+    var a = TrayAction { kind: TrayActionKind.Scroll, delta: delta, orientation: orientation }
+    return tray_action(b,revision,&a)
+}

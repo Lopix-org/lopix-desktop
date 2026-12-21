@@ -1,0 +1,850 @@
+//  Shell integration for the live status notifier slice: owns the
+// private watcher, the public status strip, overflow popup, live actions,
+// DBusMenu popup presentation and keyed accessibility adapter.
+import shell.access as ax
+import shell.art as art
+import shell.platform as platform
+import shell.tray_live as tl
+import shell.tray_item as ti
+import shell.tray_menu as tm
+import shell.tray_view as tv
+import shell.tray_popup as tp
+import shell.tray_dock as td
+import shell.tray_space as ts
+import shell.tray_access as ta
+import shell.tray_status_layout as tsl
+import shared.layout
+import lopix.access.bridge as at
+import lopix.draw.canvas
+import lopix.draw.xcb as render
+import lopix.draw.text
+import lopix.theme.index
+import lopix.theme.metrics as thm
+import lopix.ui.control
+import lopix.ui.state as st
+import lopix.ui.popup as popup_ui
+import lopix.x11.core
+import lopix.x11.events as ev
+import lopix.x11.windows as win
+import std.os
+
+
+const POPUP_W = 240
+const POPUP_H = 300
+const OV_EVENTS = ev.EXPOSURE | ev.POINTER
+
+struct TrayService { dirty: bool, layout: bool }
+
+struct PendingMenu {
+    active: bool,
+    generation: u64,
+    revision: u64,
+    token: i64,
+    keyboard: bool,
+    anchor: Box,
+}
+
+var live: tl.TrayLive
+var view: tv.TrayView
+var popup: tp.TrayPopup
+var acc: ta.TrayAccess
+var acc_ready: bool
+var access_failed: bool
+var metrics: thm.NativeMetrics
+var popup_theme: Theme
+var compact_ui: bool
+var display_ptr: *const Display
+
+var started: bool
+var need_refill: bool
+var host_panel: i64
+var host_xid: u32
+var host_dock: Box
+var host_work: Box
+var host_scale: i64
+var host_vertical: bool
+var host_edge: i64
+var cfg: tv.TrayConfig
+var cfg_valid: bool
+var seen_cat_gen: u64
+var seen_cat_rev: u64
+var last_sni: i64
+var pending: PendingMenu
+var next_token: i64
+var needs_redraw: bool
+var reveal_ready: bool
+var reveal_timer: u32
+
+var ov_win: u32
+var ov_visible: bool
+var ov_x: i64
+var ov_y: i64
+var ov_w: i64
+var ov_h: i64
+
+fn now_ms() -> i64 { return os_clock_ns() / 1000000 }
+
+fn reveal_due(data: *void) -> i32 {
+    reveal_timer = 0
+    reveal_ready = true
+    needs_redraw = true
+    return 0
+}
+
+fn popup_edge() -> i64 {
+    if host_edge == PanelEdge.Bottom { return popup_ui.PopupEdge.Above }
+    if host_edge == PanelEdge.Top { return popup_ui.PopupEdge.Below }
+    if host_edge == PanelEdge.Left { return popup_ui.PopupEdge.Trailing }
+    return popup_ui.PopupEdge.Leading
+}
+
+fn root_work() -> Box {
+    if host_work.w > 0 && host_work.h > 0 { return host_work }
+    return Box { x: 0, y: 0, w: 1920, h: 1080 }
+}
+
+fn to_root(b: Box, scale: i64) -> Box {
+    if scale < 75 || scale > 400 { scale = 100 }
+    let x = host_dock.x + (b.x * scale) / 100
+    let y = host_dock.y + (b.y * scale) / 100
+    var w = (b.w * scale + 99) / 100
+    var h = (b.h * scale + 99) / 100
+    if w < 1 { w = 1 }
+    if h < 1 { h = 1 }
+    return Box { x: x, y: y, w: w, h: h }
+}
+
+fn set_cfg_zero() {
+    cfg = tv.TrayConfig {}
+    cfg_valid = false
+}
+
+fn close_overflow_window() {
+    if ov_win != 0 && ov_visible && display_ptr != null {
+        win.unmap(display_ptr, ov_win)
+    }
+    ov_visible = false
+}
+
+fn hide_popup() {
+    if popup.live || popup.stack.count > 0 || popup.stack.draining {
+        tp.tray_popup_dispose(&popup)
+    }
+    pending.active = false
+}
+
+fn tray_status_start(d: *const Display) {
+    display_ptr = d
+    tv.tray_view_init(&view)
+    ta.tray_access_init(&acc)
+    metrics = thm.NativeMetrics { task_icon: 24 }
+    next_token = 100000
+    started = true
+    if tl.tray_live_setup(&live) {
+        need_refill = true
+    }
+}
+
+fn attach_live() -> bool {
+    if tl.tray_live_setup(&live) {
+        need_refill = true
+        return true
+    }
+    return false
+}
+
+fn tray_status_shutdown() {
+    if acc_ready && ax.online {
+        if !ta.tray_access_release(&acc, &ax.bridge) {
+            ax.stop()
+            ta.tray_access_release(&acc, null)
+        }
+    }
+    acc_ready = false
+    hide_popup()
+    close_overflow_window()
+    if ov_win != 0 && display_ptr != null {
+        destroy(display_ptr, ov_win)
+        ov_win = 0
+    }
+    tl.tray_live_cleanup(&live)
+    started = false
+}
+
+fn tray_status_access_start() {
+    if !started { tray_status_start(null) }
+    ta.tray_access_init(&acc)
+    acc_ready = true
+    access_failed = false
+    if ax.online {
+        if !ax.set_key_dispatch(access_key, null) { access_failed = true }
+    }
+}
+
+fn make_view_ctx(out: *ta.TrayAccessView) {
+    var scale = host_scale
+    if scale < 75 || scale > 400 { scale = 100 }
+    *out = ta.TrayAccessView {
+        bridge: &ax.bridge,
+        surface: 1,
+        origin_x: host_dock.x,
+        origin_y: host_dock.y,
+        scale: scale,
+        view: &view,
+        cat: tl.tray_live_catalog(&live),
+        cfg: &cfg,
+        metrics: &metrics,
+    }
+}
+
+fn poison_access() {
+    ax.stop()
+    ta.tray_access_release(&acc, null)
+    acc_ready = false
+    access_failed = true
+}
+
+fn tray_status_access_sync() {
+    if !ax.online || access_failed || !acc_ready { return }
+    var ctx: ta.TrayAccessView
+    make_view_ctx(&ctx)
+    if !ta.tray_access_sync(&acc, &ctx, &popup) { poison_access() }
+}
+
+fn tray_status_popup_active() -> bool {
+    return popup.live || tp.tray_popup_live(&popup) || ov_visible
+}
+
+fn tray_status_set_host(panel_id: i64) {
+    if host_panel == panel_id { return }
+    hide_popup()
+    close_overflow_window()
+    host_panel = panel_id
+    host_xid = 0
+    host_dock = Box {}
+    host_work = Box {}
+    set_cfg_zero()
+}
+
+fn tray_status_host() -> i64 { return host_panel }
+
+fn sni_count() -> i64 {
+    let cat = tl.tray_live_catalog(&live)
+    if cat == null { return 0 }
+    return cat.count
+}
+
+// Reserved SNI capacity includes bound items still fetching their snapshot so
+// existing cells do not shift when a newly registered item becomes available.
+fn sni_reserved() -> i64 {
+    var n = sni_count()
+    let hst = tl.tray_live_host(&live)
+    if hst != null && hst.slot_count > n { n = hst.slot_count }
+    return n
+}
+
+fn tray_status_demand(panel_id: i64) -> i64 {
+    if panel_id == 0 || panel_id != host_panel { return 0 }
+    var xc: i64 = 0
+    var active = false
+    if td.tray_dock_active() && td.tray_dock_host_panel() == panel_id {
+        active = true
+        xc = td.tray_dock_count()
+    }
+    let sn = sni_reserved()
+    return tsl.demand_items(xc, sn, active)
+}
+
+fn xembed_icon(depth: i64) -> i64 {
+    return td.tray_dock_icon_size(depth, host_scale)
+}
+
+fn place_xembed(strip: Box, split: *const tsl.Slots) {
+    if !td.tray_dock_active() { return }
+    if host_xid == 0 || td.tray_dock_host_panel() != host_panel ||
+       td.tray_dock_surface_xid() != host_xid { return }
+    var depth = strip.h
+    if host_vertical { depth = strip.w }
+    let icon = xembed_icon(depth)
+    if icon <= 0 {
+        if td.tray_dock_count() > 0 { td.tray_dock_stop() }
+        return
+    }
+    var start: i64 = 0
+    var slots: i64 = split.xembed
+    if slots <= 0 {
+        if td.tray_dock_count() > 0 { return }
+        // Idle manager: park on the trailing cell without claiming SNI space.
+        if split.actual <= 0 { return }
+        start = split.actual - 1
+        slots = 1
+    } else {
+        start = split.sni
+    }
+    let box = tsl.xembed_device(strip, host_vertical, split.thickness, start, slots,
+        host_scale, host_dock.w, host_dock.h, icon)
+    if box.w <= 0 || box.h <= 0 {
+        if td.tray_dock_count() > 0 { td.tray_dock_stop() }
+        return
+    }
+    td.tray_dock_place(host_xid, box, icon, host_vertical)
+}
+
+fn overflow_sync() {
+    if display_ptr == null || host_panel == 0 || host_xid == 0 || !cfg_valid {
+        close_overflow_window()
+        return
+    }
+    if !tv.tray_view_overflow_open(&view) {
+        close_overflow_window()
+        return
+    }
+    var ob: Box
+    if !tv.tray_view_overflow_box(&view, &ob) || ob.w <= 0 || ob.h <= 0 || cfg.popup.w <= 0 {
+        close_overflow_window()
+        return
+    }
+    var scale = host_scale
+    if scale < 75 || scale > 400 { scale = 100 }
+    let anchor = to_root(ob, scale)
+    let pw = (cfg.popup.w * scale + 99) / 100
+    let ph = (cfg.popup.h * scale + 99) / 100
+    if pw <= 0 || ph <= 0 { close_overflow_window(); return }
+    var work = root_work()
+    if work.w <= 0 || work.h <= 0 { work = Box { x: 0, y: 0, w: 1024, h: 768 } }
+    let placement = popup_ui.place_popup(popup_ui.PopupMeasure {
+        monitor: 1, topology: 1, work: work, anchor: anchor,
+        width: pw, height: ph, edge: popup_edge(), rtl: false,
+    })
+    if !placement.ok || placement.bounds.w <= 0 || placement.bounds.h <= 0 {
+        close_overflow_window(); return
+    }
+    let b = placement.bounds
+    if ov_win == 0 {
+        ov_win = window(display_ptr, display_ptr.screen.root,
+            b.x as i16, b.y as i16, b.w as u16, b.h as u16, 0, OV_EVENTS, true)
+        if ov_win == 0 { close_overflow_window(); return }
+    }
+    if ov_x != b.x || ov_y != b.y || ov_w != b.w || ov_h != b.h {
+        if configure(display_ptr, ov_win, 15, Changes {
+            x: b.x as i16, y: b.y as i16, width: b.w as u16, height: b.h as u16 }) != 0 {
+            close_overflow_window(); return
+        }
+        ov_x = b.x; ov_y = b.y; ov_w = b.w; ov_h = b.h
+    }
+    if !ov_visible {
+        if !map_window(display_ptr, ov_win) { return }
+        ov_visible = true
+        ov_x = b.x; ov_y = b.y; ov_w = b.w; ov_h = b.h
+    }
+}
+
+fn draw_overflow() {
+    if !ov_visible || ov_win == 0 || display_ptr == null || !cfg_valid { return }
+    var c: Canvas
+    var scale = host_scale
+    if scale < 75 || scale > 400 { return }
+    if !render.target(display_ptr, ov_win, ov_w as i32, ov_h as i32, scale as f64 / 100.0, &c) {
+        return
+    }
+    defer finish(&c)
+    art.cairo_translate(c.cr, -(cfg.popup.x as f64), -(cfg.popup.y as f64))
+    let cat = tl.tray_live_catalog(&live)
+    if cat != null {
+        tv.tray_view_paint(&c, &popup_theme, &view, cat, &cfg, &metrics)
+    }
+    render.present(display_ptr, &c)
+}
+
+fn tray_status_place(panel_id: i64, xid: u32, dock: Box, strip: Box, scale: i64,
+                     vertical: bool, edge: i64, frame_w: i64, frame_h: i64,
+                     work: Box, t: *const Theme, compact: bool) -> bool {
+    if panel_id != host_panel || xid == 0 || dock.w <= 0 || dock.h <= 0 { return false }
+    host_xid = xid
+    host_dock = dock
+    host_work = work
+    host_scale = scale
+    host_vertical = vertical
+    host_edge = edge
+    if t != null { popup_theme = *t }
+    compact_ui = compact
+    if strip.w <= 0 || strip.h <= 0 {
+        set_cfg_zero()
+        tv.tray_view_sync(&view, tl.tray_live_catalog(&live), &cfg, &metrics)
+        close_overflow_window()
+        return true
+    }
+    var xc: i64 = 0
+    var active = false
+    if td.tray_dock_active() && td.tray_dock_host_panel() == panel_id {
+        active = true
+        xc = td.tray_dock_count()
+    }
+    let sn = sni_reserved()
+    let split = tsl.slot_split(strip, vertical, xc, sn, active)
+    if !split.valid {
+        set_cfg_zero()
+        tv.tray_view_sync(&view, tl.tray_live_catalog(&live), &cfg, &metrics)
+        close_overflow_window()
+        return true
+    }
+    let sn_strip = tsl.sni_strip(strip, vertical, split.sni, split.thickness)
+    var popup_w = POPUP_W
+    var popup_h = POPUP_H
+    if scale >= 75 && scale <= 400 && frame_w > 0 && frame_h > 0 {
+        let logical_w = frame_w * 100 / scale
+        let logical_h = frame_h * 100 / scale
+        if popup_w > logical_w - 12 { popup_w = logical_w - 12 }
+        if popup_w < 96 { popup_w = 96 }
+        if popup_h > logical_h - 12 { popup_h = logical_h - 12 }
+        if popup_h < 96 { popup_h = 96 }
+    }
+    if split.sni > 0 && sn_strip.w > 0 && sn_strip.h > 0 {
+        var pbox = tsl.popup_box(strip, vertical, popup_w, popup_h)
+        var orient = ti.TrayOrientation.Horizontal
+        if vertical { orient = ti.TrayOrientation.Vertical }
+        var depth = sn_strip.h
+        if vertical { depth = sn_strip.w }
+        var popup_valid = false
+        if pbox.w > 0 && pbox.h > 0 { popup_valid = true }
+        if !popup_valid { pbox = Box {} }
+        var thickness = ts.nominal_thickness(depth)
+        if thickness <= 0 { thickness = 48 }
+        cfg = tv.TrayConfig {
+            orientation: orient,
+            thickness: thickness,
+            strip: sn_strip,
+            popup: pbox,
+            scale: scale,
+        }
+        cfg_valid = true
+        let cat = tl.tray_live_catalog(&live)
+        tv.tray_view_sync(&view, cat, &cfg, &metrics)
+    } else {
+        set_cfg_zero()
+        let cat = tl.tray_live_catalog(&live)
+        tv.tray_view_sync(&view, cat, &cfg, &metrics)
+    }
+    place_xembed(strip, &split)
+    overflow_sync()
+    return true
+}
+
+fn tray_status_paint(c: *const Canvas, panel_id: i64, t: *const Theme) {
+    if panel_id != host_panel || !cfg_valid || c == null || t == null { return }
+    let cat = tl.tray_live_catalog(&live)
+    if cat == null { return }
+    tv.tray_view_paint(c, t, &view, cat, &cfg, &metrics)
+}
+
+fn tray_status_draw_overflow() {
+    draw_overflow()
+}
+
+// Actions and popup requests.
+fn request_menu(item: *const ti.TrayItem, anchor: Box, keyboard: bool) {
+    if item == null || !item.snapshot.has_menu { return }
+    next_token += 8
+    if next_token > 2000000000 { next_token = 100008 }
+    pending = PendingMenu {
+        active: true,
+        generation: item.snapshot.generation,
+        revision: item.revision,
+        token: next_token,
+        keyboard: keyboard,
+        anchor: anchor,
+    }
+    needs_redraw = true
+}
+
+fn proposal_anchor_root(p: *const tv.TrayProposal) -> Box {
+    var scale = host_scale
+    if scale < 75 || scale > 400 { scale = 100 }
+    if p.from_overflow && ov_visible {
+        let lx = p.box.x + p.box.w / 2 - cfg.popup.x
+        let ly = p.box.y + p.box.h / 2 - cfg.popup.y
+        let x = ov_x + (lx * scale) / 100
+        let y = ov_y + (ly * scale) / 100
+        return Box { x: x, y: y, w: 1, h: 1 }
+    }
+    var b = p.box
+    if b.w <= 0 || b.h <= 0 { b.w = 40; b.h = 40 }
+    return to_root(b, scale)
+}
+
+fn dispatch_proposal(p: *const tv.TrayProposal, keyboard: bool) {
+    if p == null || !p.has_item || p.item_generation == 0 { return }
+    let item = tl.tray_live_item(&live, p.item_generation)
+    if item == null || !item.available || item.owner_gone || item.revision != p.item_revision { return }
+    let rb = proposal_anchor_root(p)
+    let cx = (rb.x + rb.w / 2) as i32
+    let cy = (rb.y + rb.h / 2) as i32
+    if p.action == tv.TrayViewAction.Activate {
+        tl.tray_live_activate(&live, p.item_generation, p.item_revision, cx, cy)
+    } else if p.action == tv.TrayViewAction.Secondary {
+        tl.tray_live_secondary(&live, p.item_generation, p.item_revision, cx, cy)
+    } else if p.action == tv.TrayViewAction.Menu {
+        if item.snapshot.has_menu {
+            request_menu(item, rb, keyboard)
+        } else {
+            tl.tray_live_context(&live, p.item_generation, p.item_revision, cx, cy)
+        }
+    }
+    needs_redraw = true
+}
+
+fn submit_proposal(p: *tv.TrayProposal, keyboard: bool) -> bool {
+    if p.action == tv.TrayViewAction.None { return false }
+    let cat = tl.tray_live_catalog(&live)
+    if !tv.tray_view_commit(&view, cat, &cfg, &metrics, p) { return false }
+    dispatch_proposal(p, keyboard)
+    return true
+}
+
+fn hit_desc(x: i64, y: i64, out: *tv.TrayDesc) -> bool {
+    if out == null || !cfg_valid { return false }
+    let cat = tl.tray_live_catalog(&live)
+    let n = tv.tray_view_desc_count(&view, cat, &cfg, &metrics)
+    for i in 0..n {
+        var d: tv.TrayDesc
+        if !tv.tray_view_describe(&view, cat, &cfg, &metrics, i, &d) { continue }
+        if contains(d.bounds, x, y) { *out = d; return true }
+    }
+    return false
+}
+
+fn overflow_pointer(action: i64, button: i64, lx: i64, ly: i64, keyboard: bool) -> bool {
+    if !cfg_valid { return false }
+    let cat = tl.tray_live_catalog(&live)
+    var p = tv.tray_view_pointer(&view, cat, &cfg, &metrics, action, button, lx, ly)
+    if action == Pointer.Up && p.action != tv.TrayViewAction.None {
+        submit_proposal(&p, keyboard)
+    }
+    overflow_sync()
+    needs_redraw = true
+    return true
+}
+
+fn overflow_local(e: *const ev.Event) -> Box {
+    var scale = host_scale
+    if scale < 75 || scale > 400 { scale = 100 }
+    return Box { x: cfg.popup.x + (e.x as i64 * 100) / scale,
+        y: cfg.popup.y + (e.y as i64 * 100) / scale, w: 0, h: 0 }
+}
+
+fn overflow_event(e: *const ev.Event) -> bool {
+    if ov_win == 0 || e.window != ov_win { return false }
+    if e.kind == 12 { needs_redraw = true; return true }
+    if e.kind == 8 {
+        if cfg_valid {
+            let cat = tl.tray_live_catalog(&live)
+            tv.tray_view_pointer(&view, cat, &cfg, &metrics, Pointer.Leave, 0, 0, 0)
+        }
+        needs_redraw = true
+        return true
+    }
+    if e.kind != 4 && e.kind != 5 && e.kind != 6 { return true }
+    if !cfg_valid { return true }
+    let pt = overflow_local(e)
+    var action = Pointer.Move
+    if e.kind == 4 { action = Pointer.Down }
+    if e.kind == 5 { action = Pointer.Up }
+    if e.kind == 6 { action = Pointer.Move }
+    if action == Pointer.Move {
+        overflow_pointer(action, 0, pt.x, pt.y, false)
+        return true
+    }
+    let button = e.detail as i64
+    if button == 4 || button == 5 {
+        if action == Pointer.Down { overflow_pointer(Pointer.Down, button, pt.x, pt.y, false) }
+        return true
+    }
+    if button < 1 || button > 3 { return true }
+    overflow_pointer(action, button, pt.x, pt.y, false)
+    return true
+}
+
+fn tray_status_event(e: *const ev.Event) -> bool {
+    if e == null { return false }
+    if popup.live {
+        if tp.tray_popup_handle(&popup, e, now_ms()) {
+            needs_redraw = true
+            return true
+        }
+    }
+    if overflow_event(e) { return true }
+    return false
+}
+
+fn tray_status_mouse(panel_id: i64, xid: u32, action: i64, button: i64,
+                     x: i64, y: i64, time: u32) -> bool {
+    if panel_id != host_panel || xid == 0 || xid != host_xid { return false }
+    if !cfg_valid {
+        if tv.tray_view_overflow_open(&view) { close_overflow_window() }
+        return false
+    }
+    let inside = contains(cfg.strip, x, y)
+    if !inside {
+        if tv.tray_view_overflow_open(&view) {
+            let cat = tl.tray_live_catalog(&live)
+            tv.tray_view_pointer(&view, cat, &cfg, &metrics, Pointer.Leave, 0, 0, 0)
+            // A fresh press outside the strip dismisses the overflow menu.
+            if action == Pointer.Down {
+                tv.tray_view_key(&view, cat, &cfg, &metrics, 0xff1b, true, false)
+                overflow_sync()
+                needs_redraw = true
+                return true
+            }
+        }
+        return false
+    }
+    if action == Pointer.Move || action == Pointer.Leave {
+        let cat = tl.tray_live_catalog(&live)
+        tv.tray_view_pointer(&view, cat, &cfg, &metrics, action, 0, x, y)
+        needs_redraw = true
+        return true
+    }
+    if button == 4 || button == 5 {
+        if action != Pointer.Down { return true }
+        var d: tv.TrayDesc
+        if hit_desc(x, y, &d) && d.kind == tv.TrayViewFocus.Item && d.item_generation != 0 {
+            let item = tl.tray_live_item(&live, d.item_generation)
+            if item != null && item.revision == d.item_revision && item.available {
+                var delta: i32 = 120
+                if button == 5 { delta = -120 }
+                tl.tray_live_scroll(&live, d.item_generation, d.item_revision, delta,
+                    ti.TrayOrientation.Vertical)
+            }
+        }
+        return true
+    }
+    if button < 1 || button > 3 {
+        let cat = tl.tray_live_catalog(&live)
+        tv.tray_view_pointer(&view, cat, &cfg, &metrics, action, button, x, y)
+        return true
+    }
+    if action == Pointer.Down && tv.tray_view_overflow_open(&view) {
+        // Presses on the strip below an open overflow popup close it only
+        // when they do not hit the overflow trigger itself.
+        var d: tv.TrayDesc
+        let on_button = hit_desc(x, y, &d) && d.kind == tv.TrayViewFocus.OverflowButton
+        if !on_button {
+            let cat = tl.tray_live_catalog(&live)
+            tv.tray_view_key(&view, cat, &cfg, &metrics, 0xff1b, true, false)
+            overflow_sync()
+            needs_redraw = true
+            return true
+        }
+    }
+    let cat = tl.tray_live_catalog(&live)
+    var p = tv.tray_view_pointer(&view, cat, &cfg, &metrics, action, button, x, y)
+    let was_open = tv.tray_view_overflow_open(&view)
+    if action == Pointer.Up && p.action != tv.TrayViewAction.None {
+        submit_proposal(&p, false)
+    }
+    if action == Pointer.Up || was_open != tv.tray_view_overflow_open(&view) {
+        overflow_sync()
+    }
+    needs_redraw = true
+    return true
+}
+
+fn tray_status_key(sym: u32, down: bool, shift: bool, time: u32) -> bool {
+    if !tv.tray_view_overflow_open(&view) { return false }
+    if !cfg_valid { return false }
+    let cat = tl.tray_live_catalog(&live)
+    var p = tv.tray_view_key(&view, cat, &cfg, &metrics, sym, down, shift)
+    if p.action != tv.TrayViewAction.None {
+        submit_proposal(&p, true)
+    }
+    overflow_sync()
+    needs_redraw = true
+    return true
+}
+
+fn popup_click(action: *const ta.TrayAccessAction) -> bool {
+    let now = now_ms()
+    let cx = action.box.x + action.box.w / 2
+    let cy = action.box.y + action.box.h / 2
+    var e1 = ev.Event { kind: 4, detail: 1, window: action.window,
+        root_x: cx as i16, root_y: cy as i16, time: now as u32 }
+    if !tp.tray_popup_handle(&popup, &e1, now) { return false }
+    var e2 = ev.Event { kind: 5, detail: 1, window: action.window,
+        root_x: cx as i16, root_y: cy as i16, time: (now + 1) as u32 }
+    return tp.tray_popup_handle(&popup, &e2, now + 1)
+}
+
+fn access_key(context: *void, key: ControlKey, req: at.Request) -> bool {
+    if access_failed || !ax.online || !acc_ready { return false }
+    var ctx: ta.TrayAccessView
+    make_view_ctx(&ctx)
+    if !ta.tray_access_sync(&acc, &ctx, &popup) { poison_access(); return false }
+    var ref = ta.TrayAccessRef {}
+    if !ta.tray_access_lookup(&acc, key, &ref) { return false }
+    if req == at.Request.Focus {
+        let ok = ta.tray_access_focus(&acc, &ctx, &popup, &ref)
+        if ok { needs_redraw = true }
+        return ok
+    }
+    if req != at.Request.Activate && req != at.Request.Select { return false }
+    var action = ta.TrayAccessAction {}
+    let made = ta.tray_access_activate(&acc, &ctx, &popup, &ref, &action)
+    var ok = false
+    if made {
+        if action.kind == ta.TrayAccessActionKind.TrayProposal {
+            let cat = tl.tray_live_catalog(&live)
+            if tv.tray_view_commit(&view, cat, &cfg, &metrics, &action.proposal) {
+                dispatch_proposal(&action.proposal, false)
+                ok = true
+            }
+        } else if action.kind == ta.TrayAccessActionKind.ToggleOverflow {
+            let cat = tl.tray_live_catalog(&live)
+            let cx = action.logical.x + action.logical.w / 2
+            let cy = action.logical.y + action.logical.h / 2
+            var p = tv.tray_view_pointer(&view, cat, &cfg, &metrics, Pointer.Down, 1, cx, cy)
+            p = tv.tray_view_pointer(&view, cat, &cfg, &metrics, Pointer.Up, 1, cx, cy)
+            if p.action != tv.TrayViewAction.None {
+                if tv.tray_view_commit(&view, cat, &cfg, &metrics, &p) { dispatch_proposal(&p, false) }
+            }
+            overflow_sync()
+            ok = true
+        } else if action.kind == ta.TrayAccessActionKind.PopupRow {
+            ok = popup_click(&action)
+            if !popup.live && popup.stack.count == 0 && !popup.stack.draining {
+                // The committed menu write still needs a service turn to flush.
+                needs_redraw = true
+            }
+        }
+    }
+    needs_redraw = true
+    return ok
+}
+
+fn service_pending_menu(out: *TrayService) {
+    if !pending.active { return }
+    let it = tl.tray_live_item(&live, pending.generation)
+    if it == null || !it.available || it.owner_gone ||
+       it.revision != pending.revision || !it.snapshot.has_menu {
+        pending.active = false
+        return
+    }
+    var menu = tl.tray_live_menu(&live, pending.generation)
+    if menu == null {
+        // Explicit on-demand menu connection open, outside input dispatch.
+        menu = tl.tray_live_menu_open(&live, pending.generation)
+    }
+    if menu == null { return }
+    if !tm.menu_item_matches(menu, it) { pending.active = false; return }
+    if !menu.available {
+        // Fetch still in flight; keep the request until the menu arrives.
+        return
+    }
+    if menu.layout.count <= 1 { pending.active = false; return }
+    var scale = host_scale
+    if scale < 75 || scale > 400 { return }
+    var edge = popup_edge()
+    let surface: i64 = 1
+    let gen = it.snapshot.generation
+    if gen == 0 || gen > 9007199254740991u64 { pending.active = false; return }
+    let anchor_key = ControlKey { surface: surface, page: 1, object: gen as i64,
+        generation: gen as i64, name: 1, part: 0 }
+    var measure = popup_ui.PopupMeasure {
+        monitor: 1, topology: 1, work: root_work(), anchor: pending.anchor,
+        width: 0, height: 0, edge: edge, rtl: false,
+    }
+    let pcfg = tp.TrayPopupConfig {
+        display: display_ptr,
+        owner_window: host_xid,
+        surface: surface,
+        generation: gen as i64,
+        anchor: anchor_key,
+        token: pending.token,
+        theme: popup_theme,
+        percent: scale,
+        compact: compact_ui,
+        measure: measure,
+    }
+    if tp.tray_popup_open(&popup, menu, it, &pcfg, pending.keyboard) {
+        pending.active = false
+        out.dirty = true
+    } else {
+        // If the family is still draining another close, retry next turn.
+        if !popup.live && popup.stack.count == 0 && !popup.stack.draining { pending.active = false }
+    }
+}
+
+fn tray_status_service() -> TrayService {
+    var out = TrayService {}
+    if !started { return out }
+    if needs_redraw { needs_redraw = false; out.dirty = true }
+    if tl.tray_live_active(&live) && tl.tray_live_failed(&live) {
+        tl.tray_live_cleanup(&live)
+        hide_popup()
+        need_refill = false
+        attach_live()
+        out.dirty = true
+    }
+    if !tl.tray_live_active(&live) && !need_refill {
+        // D-Bus absence is a quiet empty state, not a busy retry loop.
+        if !attach_live() { return finish_service(out) }
+    }
+    var changed = false
+    if tl.tray_live_active(&live) && tl.tray_live_ready(&live) {
+        if tl.tray_live_pump(&live) { changed = true }
+    }
+    if tl.tray_live_changed(&live) { changed = true }
+    if tl.tray_live_active(&live) && (need_refill || changed || pending.active) {
+        need_refill = false
+        if tl.tray_live_refill(&live, 4) > 0 { changed = true; out.dirty = true }
+        if tl.tray_live_changed(&live) { changed = true }
+    }
+    if changed { out.dirty = true }
+    let cat = tl.tray_live_catalog(&live)
+    if cat != null && cat.generation != 0 {
+        if cat.generation != seen_cat_gen || cat.revision != seen_cat_rev {
+            seen_cat_gen = cat.generation
+            seen_cat_rev = cat.revision
+            out.dirty = true
+        }
+    }
+    let reserved = sni_reserved()
+    if reserved != 1 && reserved != 0 { reveal_ready = true }
+    if reserved == 0 { reveal_ready = false }
+    if reserved == 1 && !reveal_ready {
+        if reveal_timer == 0 { reveal_timer = platform.g_timeout_add(150, reveal_due, null) }
+        return finish_service(TrayService { dirty: false, layout: false })
+    }
+    if reserved != last_sni {
+        last_sni = reserved
+        out.layout = true
+    }
+    if tl.tray_live_active(&live) {
+        service_pending_menu(&out)
+    }
+    if popup.live {
+        let before = popup.live
+        if !tp.tray_popup_sync(&popup) {
+            tp.tray_popup_dispose(&popup)
+        }
+        if before != popup.live { out.dirty = true }
+        if popup.live {
+            let ts_left = tp.tray_popup_timeout(&popup, now_ms())
+            if ts_left == 0 {
+                if tp.tray_popup_due(&popup, now_ms()) { out.dirty = true }
+            } else if ts_left < 0 {
+                // No pending hover deadline.
+            }
+        }
+    }
+    if display_ptr != null && host_panel != 0 {
+        let was = ov_visible
+        overflow_sync()
+        if was != ov_visible { out.dirty = true }
+    }
+    return finish_service(out)
+}
+
+fn finish_service(out: TrayService) -> TrayService {
+    if out.dirty || out.layout { needs_redraw = false }
+    return out
+}

@@ -1,0 +1,1105 @@
+import shell.tray_item
+import shared.bus
+import std.mem
+import std.os
+
+//  private DBusMenu consumer for confirmed StatusNotifierItem menu paths.
+// One private connection observes the com.canonical.dbusmenu object advertised
+// by a live TrayItem snapshot. All layouts are bounded fixed storage decoded
+// iteratively without heap allocation or unbounded recursion.
+
+const TM_MENU_IFACE = "com.canonical.dbusmenu"
+const TM_BUS_DAEMON = "org.freedesktop.DBus"
+const TM_BUS_PATH = "/org/freedesktop/DBus"
+const TM_MATCH_OWNER = "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged'"
+const TM_MATCH_MENU = "type='signal',interface='com.canonical.dbusmenu'"
+const TM_CLICKED = "clicked"
+const TM_TIMEOUT_MS = 1200
+const TM_RETRY_DELAY_MS = 100
+const TM_MAX_FETCH_ATTEMPTS = 2
+const TM_TURN_MESSAGES = 32
+
+const TM_MAX_SERVICE = 256
+const TM_MAX_OWNER = 256
+const TM_MAX_PATH = 257
+const TM_MAX_ENTRIES = 64
+const TM_MAX_DEPTH = 8
+const TM_MAX_PROPS = 32
+const TM_MAX_LABEL = 256
+const TM_MAX_TEXT = 512
+const TM_MAX_ICON = 128
+
+enum TrayMenuPhase { Dormant = 0, Idle = 1, SubOwner = 2, SubLayout = 3, Fetch = 4, About = 5, Action = 6 }
+enum TrayMenuKind { Standard = 0, Separator = 1 }
+enum TrayMenuToggle { None = 0, Check = 1, Radio = 2 }
+
+struct TrayMenuEntry {
+    id: i32,
+    parent: i64,
+    depth: i64,
+    child_count: i64,
+    first_child: i64,
+    next_sibling: i64,
+    kind: i64,
+    enabled: bool,
+    visible: bool,
+    submenu: bool,
+    toggle: i64,
+    toggle_state: i32,
+    mnemonic: i64,
+    label: [TM_MAX_LABEL]u8,
+    accessible: [TM_MAX_TEXT]u8,
+    icon_name: [TM_MAX_ICON]u8,
+}
+
+struct TrayMenuLayout {
+    revision: u32,
+    count: i64,
+    entries: [TM_MAX_ENTRIES]TrayMenuEntry,
+}
+
+struct TrayMenuProposal {
+    revision: u64,
+    generation: u64,
+    item_revision: u64,
+    entry_index: i64,
+    entry_id: i32,
+    consumed: bool,
+    owner: [TM_MAX_OWNER]u8,
+}
+
+struct TrayMenu {
+    connection: *void,
+    fd: i32,
+    phase: i64,
+    serial: u32,
+    deadline: i64,
+    retry_at: i64,
+    fetch_attempts: i64,
+    bound: bool,
+    subscribed: bool,
+    sub_blocked: bool,
+    available: bool,
+    owner_gone: bool,
+    dirty: bool,
+    more: bool,
+    service: [TM_MAX_SERVICE]u8,
+    owner: [TM_MAX_OWNER]u8,
+    path: [TM_MAX_PATH]u8,
+    generation: u64,
+    item_revision: u64,
+    revision: u64,
+    layout: TrayMenuLayout,
+}
+
+struct TmFrame {
+    iter: Iter,
+    parent: i64,
+    depth: i64,
+}
+
+extern "libdbus-1.so.3" fn dbus_message_has_interface(m: *void, iface: *const u8) -> i32
+extern "libdbus-1.so.3" fn dbus_message_iter_open_container(it: *Iter, kind: i32, sig: *const u8, sub: *Iter) -> i32
+extern "libdbus-1.so.3" fn dbus_message_iter_close_container(it: *Iter, sub: *Iter) -> i32
+
+fn tm_now() -> i64 { return os_clock_ns()/1000000 }
+
+fn tm_take[T](it: *Iter, x: *T) {
+    dbus_message_iter_get_basic(it,x as *void)
+    dbus_message_iter_next(it)
+}
+
+fn tm_add[T](it: *Iter, kind: i32, x: T) -> bool {
+    return dbus_message_iter_append_basic(it,kind,&x as *const void) != 0
+}
+
+fn tm_bounded(out: []u8, s: *const u8) -> bool {
+    if s == null { return false }
+    for i in 0..out.len {
+        if s[i] == 0 {
+            mem_copy_bytes(out.ptr,s,i+1)
+            return true
+        }
+    }
+    return false
+}
+
+fn tm_text(it: *Iter, out: []u8) -> bool {
+    var s: *const u8
+    dbus_message_iter_get_basic(it,&s as *void)
+    dbus_message_iter_next(it)
+    if !tm_bounded(out,s) { return false }
+    return dbus_validate_utf8(out.ptr,null) != 0
+}
+
+fn tm_signature(it: *Iter, expected: *const u8) -> bool {
+    let sig = dbus_message_iter_get_signature(it)
+    if sig == null { return false }
+    let ok = str_equal(sig as *const u8,expected)
+    dbus_free(sig as *void)
+    return ok
+}
+
+fn tm_cp_len(b: u8) -> i64 {
+    if (b & 0x80) == 0 { return 1 }
+    if (b & 0xE0) == 0xC0 { return 2 }
+    if (b & 0xF0) == 0xE0 { return 3 }
+    if (b & 0xF8) == 0xF0 { return 4 }
+    return 1
+}
+
+// DBusMenu labels use a single underscore before the mnemonic character and
+// a doubled underscore for a literal underscore. The display label omits all
+// markers and mnemonic records the byte offset of the first marked code point.
+fn tm_parse_label(raw: *const u8, e: *TrayMenuEntry) -> bool {
+    let n = str_len(raw)
+    if n >= TM_MAX_LABEL { return false }
+    var i: i64 = 0
+    var o: i64 = 0
+    var mnemonic: i64 = -1
+    while i < n {
+        if raw[i] == '_' {
+            if i+1 < n && raw[i+1] == '_' {
+                if o >= TM_MAX_LABEL-1 { return false }
+                e.label[o] = '_'
+                o += 1
+                i += 2
+            } else if i+1 < n {
+                let len = tm_cp_len(raw[i+1])
+                if i+1+len > n || o+len > TM_MAX_LABEL-1 { return false }
+                if mnemonic < 0 { mnemonic = o }
+                for k in 0..len {
+                    e.label[o+k] = raw[i+1+k]
+                }
+                o += len
+                i += 1+len
+            } else {
+                if o >= TM_MAX_LABEL-1 { return false }
+                e.label[o] = '_'
+                o += 1
+                i += 1
+            }
+        } else {
+            let len = tm_cp_len(raw[i])
+            if i+len > n || o+len > TM_MAX_LABEL-1 { return false }
+            for k in 0..len {
+                e.label[o+k] = raw[i+k]
+            }
+            o += len
+            i += len
+        }
+    }
+    e.label[o] = 0
+    e.mnemonic = mnemonic
+    return true
+}
+
+// Validate and decode the known item properties in one a{sv}. Unknown keys
+// and values are ignored; duplicate known keys, wrong exact types and bounds
+// reject the containing layout or update signal.
+fn tm_decode_props(dict: *Iter, e: *TrayMenuEntry) -> bool {
+    if dbus_message_iter_get_arg_type(dict) != 'a' ||
+       dbus_message_iter_get_element_type(dict) != 'e' ||
+       !tm_signature(dict,"a{sv}") { return false }
+    var list: Iter
+    dbus_message_iter_recurse(dict,&list)
+    var seen: u64 = 0
+    var count: i64 = 0
+    while dbus_message_iter_get_arg_type(&list) != 0 {
+        count += 1
+        if count > TM_MAX_PROPS || dbus_message_iter_get_arg_type(&list) != 'e' { return false }
+        var entry: Iter
+        dbus_message_iter_recurse(&list,&entry)
+        if dbus_message_iter_get_arg_type(&entry) != 's' { return false }
+        var key: *const u8
+        tm_take(&entry,&key)
+        if dbus_message_iter_get_arg_type(&entry) != 'v' { return false }
+        var val: Iter
+        dbus_message_iter_recurse(&entry,&val)
+        let kind = dbus_message_iter_get_arg_type(&val)
+        var bit: u64 = 0
+        if str_equal(key,"type") {
+            bit = 1
+            if kind != 's' || !tm_signature(&val,"s") { return false }
+            var tmp: [16]u8
+            if !tm_text(&val,tmp[..]) { return false }
+            if str_equal(&tmp[0],"standard") { e.kind = TrayMenuKind.Standard }
+            else if str_equal(&tmp[0],"separator") { e.kind = TrayMenuKind.Separator }
+            else { return false }
+        } else if str_equal(key,"label") {
+            bit = 2
+            if kind != 's' || !tm_signature(&val,"s") { return false }
+            var raw: [TM_MAX_LABEL]u8
+            if !tm_text(&val,raw[..]) { return false }
+            if !tm_parse_label(&raw[0],e) { return false }
+        } else if str_equal(key,"enabled") {
+            bit = 4
+            if kind != 'b' || !tm_signature(&val,"b") { return false }
+            var flag: u32
+            tm_take(&val,&flag)
+            if flag > 1 { return false }
+            e.enabled = flag != 0
+        } else if str_equal(key,"visible") {
+            bit = 8
+            if kind != 'b' || !tm_signature(&val,"b") { return false }
+            var flag: u32
+            tm_take(&val,&flag)
+            if flag > 1 { return false }
+            e.visible = flag != 0
+        } else if str_equal(key,"toggle-type") {
+            bit = 16
+            if kind != 's' || !tm_signature(&val,"s") { return false }
+            var tmp: [16]u8
+            if !tm_text(&val,tmp[..]) { return false }
+            if tmp[0] == 0 { e.toggle = TrayMenuToggle.None }
+            else if str_equal(&tmp[0],"checkmark") { e.toggle = TrayMenuToggle.Check }
+            else if str_equal(&tmp[0],"radio") { e.toggle = TrayMenuToggle.Radio }
+            else { return false }
+        } else if str_equal(key,"toggle-state") {
+            bit = 32
+            if kind != 'i' || !tm_signature(&val,"i") { return false }
+            var state: i32
+            tm_take(&val,&state)
+            if state < -1 || state > 1 { return false }
+            e.toggle_state = state
+        } else if str_equal(key,"children-display") {
+            bit = 64
+            if kind != 's' || !tm_signature(&val,"s") { return false }
+            var tmp: [16]u8
+            if !tm_text(&val,tmp[..]) { return false }
+            if tmp[0] == 0 { e.submenu = false }
+            else if str_equal(&tmp[0],"submenu") { e.submenu = true }
+            else { return false }
+        } else if str_equal(key,"icon-name") {
+            bit = 128
+            if kind != 's' || !tm_signature(&val,"s") { return false }
+            if !tm_text(&val,e.icon_name[..]) { return false }
+        } else if str_equal(key,"accessible-desc") {
+            bit = 256
+            if kind != 's' || !tm_signature(&val,"s") { return false }
+            if !tm_text(&val,e.accessible[..]) { return false }
+        }
+        if (seen & bit) != 0 { return false }
+        seen |= bit
+        dbus_message_iter_next(&entry)
+        if dbus_message_iter_get_arg_type(&entry) != 0 { return false }
+        dbus_message_iter_next(&list)
+    }
+    return true
+}
+
+fn tm_decode_node(node: *Iter, parent: i64, depth: i64, b: *TrayMenu, out_idx: *i64, children: *Iter, has_children: *bool) -> bool {
+    if depth < 0 || depth > TM_MAX_DEPTH || b.layout.count >= TM_MAX_ENTRIES { return false }
+    if dbus_message_iter_get_arg_type(node) != 'r' || !tm_signature(node,"(ia{sv}av)") { return false }
+    var item: Iter
+    dbus_message_iter_recurse(node,&item)
+    if dbus_message_iter_get_arg_type(&item) != 'i' { return false }
+    var id: i32
+    tm_take(&item,&id)
+    if id < 0 { return false }
+    var e = TrayMenuEntry {
+        id: id,
+        parent: parent,
+        depth: depth,
+        first_child: -1,
+        next_sibling: -1,
+        kind: TrayMenuKind.Standard,
+        enabled: true,
+        visible: true,
+        toggle: TrayMenuToggle.None,
+        toggle_state: -1,
+        mnemonic: -1,
+    }
+    if dbus_message_iter_get_arg_type(&item) != 'a' ||
+       !tm_decode_props(&item,&e) { return false }
+    dbus_message_iter_next(&item)
+    if dbus_message_iter_get_arg_type(&item) != 'a' ||
+       dbus_message_iter_get_element_type(&item) != 'v' ||
+       !tm_signature(&item,"av") { return false }
+    var kids: Iter
+    dbus_message_iter_recurse(&item,&kids)
+    let has_kids = dbus_message_iter_get_arg_type(&kids) != 0
+    dbus_message_iter_next(&item)
+    if dbus_message_iter_get_arg_type(&item) != 0 { return false }
+    if parent < 0 {
+        if id != 0 || b.layout.count != 0 { return false }
+    } else {
+        if parent >= b.layout.count || id == 0 { return false }
+    }
+    for i in 0..b.layout.count {
+        if b.layout.entries[i].id == id { return false }
+    }
+    let idx = b.layout.count
+    b.layout.entries[idx] = e
+    b.layout.count = idx+1
+    *out_idx = idx
+    *children = kids
+    *has_children = has_kids
+    return true
+}
+
+fn tm_link_layout(b: *TrayMenu) -> bool {
+    let n = b.layout.count
+    if n <= 0 || b.layout.entries[0].id != 0 || b.layout.entries[0].parent != -1 { return false }
+    for i in 1..n {
+        let p = b.layout.entries[i].parent
+        if p < 0 || p >= i { return false }
+        b.layout.entries[p].child_count += 1
+        if b.layout.entries[p].first_child < 0 {
+            b.layout.entries[p].first_child = i
+        } else {
+            var s = b.layout.entries[p].first_child
+            var guard: i64 = 0
+            while b.layout.entries[s].next_sibling >= 0 {
+                s = b.layout.entries[s].next_sibling
+                guard += 1
+                if s <= 0 || s >= i || guard > TM_MAX_ENTRIES { return false }
+            }
+            b.layout.entries[s].next_sibling = i
+        }
+    }
+    for i in 0..n {
+        if b.layout.entries[i].child_count > 0 { b.layout.entries[i].submenu = true }
+    }
+    return true
+}
+
+// Iterative DFS over the untrusted layout tree. The fixed frame stack bounds
+// nesting independently of the server's reply shape.
+fn tm_decode_layout(m: *void, b: *TrayMenu) -> bool {
+    if dbus_message_has_signature(m,"u(ia{sv}av)") == 0 { return false }
+    var it: Iter
+    if dbus_message_iter_init(m,&it) == 0 { return false }
+    if dbus_message_iter_get_arg_type(&it) != 'u' { return false }
+    var rev: u32
+    tm_take(&it,&rev)
+    if dbus_message_iter_get_arg_type(&it) != 'r' || !tm_signature(&it,"(ia{sv}av)") { return false }
+    var root: Iter = it
+    dbus_message_iter_next(&it)
+    if dbus_message_iter_get_arg_type(&it) != 0 { return false }
+    b.layout = TrayMenuLayout {}
+    var stack: [TM_MAX_DEPTH+1]TmFrame
+    var sc: i64 = 0
+    var node = root
+    var parent: i64 = -1
+    var depth: i64 = 0
+    loop {
+        var kids: Iter
+        var has_kids = false
+        var idx: i64 = 0
+        if !tm_decode_node(&node,parent,depth,b,&idx,&kids,&has_kids) { return false }
+        if has_kids {
+            if depth >= TM_MAX_DEPTH || sc >= TM_MAX_DEPTH+1 { return false }
+            stack[sc] = TmFrame { iter: kids, parent: idx, depth: depth+1 }
+            sc += 1
+        }
+        var found = false
+        while sc > 0 {
+            let top = sc-1
+            if dbus_message_iter_get_arg_type(&stack[top].iter) == 0 {
+                sc -= 1
+                continue
+            }
+            if dbus_message_iter_get_arg_type(&stack[top].iter) != 'v' { return false }
+            var wrapped: Iter
+            dbus_message_iter_recurse(&stack[top].iter,&wrapped)
+            if dbus_message_iter_get_arg_type(&wrapped) != 'r' ||
+               !tm_signature(&wrapped,"(ia{sv}av)") { return false }
+            var next_it: Iter = stack[top].iter
+            dbus_message_iter_next(&next_it)
+            stack[top].iter = next_it
+            node = wrapped
+            parent = stack[top].parent
+            depth = stack[top].depth
+            found = true
+            break
+        }
+        if !found { break }
+    }
+    b.layout.revision = rev
+    return tm_link_layout(b)
+}
+
+fn tm_clear_layout(b: *TrayMenu) {
+    b.layout = TrayMenuLayout {}
+    b.available = false
+    b.dirty = false
+}
+
+fn tm_invalidate(b: *TrayMenu) {
+    tm_clear_layout(b)
+    b.revision += 1
+}
+
+fn tm_clear_binding(b: *TrayMenu) {
+    b.bound = false
+    b.owner_gone = false
+    b.generation = 0
+    b.item_revision = 0
+    b.service[0] = 0
+    b.owner[0] = 0
+    b.path[0] = 0
+}
+
+// Borrow a dedicated private connection. The owner still closes it after
+// menu_detach. Never share match rules or the message queue.
+fn menu_attach(b: *TrayMenu, c: *void) -> bool {
+    menu_detach(b)
+    if c == null || dbus_connection_get_is_connected(c) == 0 { return false }
+    var fd: i32
+    if dbus_connection_get_unix_fd(c,&fd) == 0 { return false }
+    b.connection = c
+    b.fd = fd
+    b.phase = TrayMenuPhase.Idle
+    return true
+}
+
+fn menu_detach(b: *TrayMenu) {
+    tm_invalidate(b)
+    b.connection = null
+    b.fd = -1
+    b.phase = TrayMenuPhase.Dormant
+    b.serial = 0
+    b.deadline = 0
+    b.retry_at = 0
+    b.fetch_attempts = 0
+    b.more = false
+    b.subscribed = false
+    b.sub_blocked = false
+    tm_clear_binding(b)
+}
+
+fn menu_events(b: *const TrayMenu) -> i16 {
+    if b.connection == null { return 0 }
+    if dbus_connection_has_messages_to_send(b.connection) != 0 { return 5 }
+    return 1
+}
+
+fn menu_timeout(b: *const TrayMenu) -> i32 {
+    if b.connection == null { return -1 }
+    if b.more { return 0 }
+    if b.sub_blocked { return -1 }
+    if b.phase == TrayMenuPhase.Idle && b.bound && !b.owner_gone && b.dirty { return 0 }
+    if b.retry_at != 0 {
+        let left = b.retry_at-tm_now()
+        if left <= 0 { return 0 }
+        return left as i32
+    }
+    if b.serial == 0 { return -1 }
+    let left = b.deadline-tm_now()
+    if left <= 0 { return 0 }
+    return left as i32
+}
+
+fn tm_queue(b: *TrayMenu, m: *void) -> bool {
+    b.serial = 0
+    if b.connection == null || dbus_connection_get_is_connected(b.connection) == 0 { return false }
+    if dbus_connection_send(b.connection,m,&b.serial) == 0 {
+        b.serial = 0
+        return false
+    }
+    b.deadline = tm_now()+TM_TIMEOUT_MS
+    return true
+}
+
+fn tm_add_match(b: *TrayMenu, rule: *const u8, phase: i64) -> bool {
+    let m = dbus_message_new_method_call(TM_BUS_DAEMON,TM_BUS_PATH,TM_BUS_DAEMON,"AddMatch")
+    if m == null { return false }
+    defer dbus_message_unref(m)
+    var it: Iter
+    dbus_message_iter_init_append(m,&it)
+    if !tm_add(&it,'s',rule) || !tm_queue(b,m) { return false }
+    b.phase = phase
+    return true
+}
+
+fn tm_sub_pending(b: *const TrayMenu) -> bool {
+    return b.serial != 0 &&
+        (b.phase == TrayMenuPhase.SubOwner || b.phase == TrayMenuPhase.SubLayout)
+}
+
+// An AddMatch timeout or failure leaves the connection rule set uncertain.
+// Never queue either fixed rule again on this connection; recovery requires a
+// fresh private connection.
+fn tm_sub_failed(b: *TrayMenu) {
+    let was_bound = b.bound
+    b.sub_blocked = true
+    b.subscribed = false
+    b.serial = 0
+    b.deadline = 0
+    b.phase = TrayMenuPhase.Idle
+    b.dirty = false
+    b.retry_at = 0
+    b.fetch_attempts = 0
+    if was_bound { tm_invalidate(b) } else { tm_clear_layout(b) }
+}
+
+fn tm_start_fetch(b: *TrayMenu, retry: bool) -> bool {
+    if b.connection == null || !b.bound || b.owner_gone || b.sub_blocked || !b.subscribed { return false }
+    var next_attempt: i64 = 1
+    if retry { next_attempt = b.fetch_attempts+1 }
+    if next_attempt > TM_MAX_FETCH_ATTEMPTS { return false }
+    let m = dbus_message_new_method_call(&b.owner[0],&b.path[0],TM_MENU_IFACE,"GetLayout")
+    if m == null { return false }
+    defer dbus_message_unref(m)
+    var it: Iter
+    var props: Iter
+    dbus_message_iter_init_append(m,&it)
+    if !tm_add(&it,'i',0i32) || !tm_add(&it,'i',-1i32) ||
+       dbus_message_iter_open_container(&it,'a',"s",&props) == 0 ||
+       dbus_message_iter_close_container(&it,&props) == 0 { return false }
+    if !tm_queue(b,m) { return false }
+    b.phase = TrayMenuPhase.Fetch
+    b.fetch_attempts = next_attempt
+    b.dirty = false
+    b.retry_at = 0
+    return true
+}
+
+fn tm_start(b: *TrayMenu) -> bool {
+    if b.connection == null || !b.bound || b.owner_gone || b.sub_blocked { return false }
+    if !b.subscribed { return tm_add_match(b,TM_MATCH_OWNER,TrayMenuPhase.SubOwner) }
+    return tm_start_fetch(b,false)
+}
+
+fn tm_item_live(it: *const TrayItem) -> bool {
+    if it == null { return false }
+    if it.connection == null || !it.bound || !it.available || it.owner_gone || it.sub_blocked { return false }
+    if it.phase != TrayPhase.Idle || it.serial != 0 || it.dirty || it.more { return false }
+    if it.revision == 0 || it.generation == 0 ||
+       it.snapshot.revision != it.revision || it.snapshot.generation != it.generation { return false }
+    if !it.snapshot.has_menu { return false }
+    if it.snapshot.menu[0] != '/' || it.snapshot.menu[1] == 0 { return false }
+    return true
+}
+
+// Bind to the owner, menu path, registration generation and item revision of
+// one live StatusNotifierItem snapshot. Invalid or stale items leave the
+// current observation unchanged.
+fn menu_bind(b: *TrayMenu, it: *const TrayItem) -> bool {
+    if b.connection == null || b.sub_blocked || !tm_item_live(it) { return false }
+    if it.snapshot.owner[0] != ':' || it.snapshot.service[0] == 0 { return false }
+    var svc: [TM_MAX_SERVICE]u8
+    var own: [TM_MAX_OWNER]u8
+    var pth: [TM_MAX_PATH]u8
+    if !tm_bounded(svc[..],&it.snapshot.service[0]) ||
+       !tm_bounded(own[..],&it.snapshot.owner[0]) ||
+       !tm_bounded(pth[..],&it.snapshot.menu[0]) { return false }
+    if own[0] != ':' || svc[0] == 0 || pth[0] != '/' || pth[1] == 0 { return false }
+    if dbus_validate_bus_name(&svc[0],null) == 0 ||
+       dbus_validate_bus_name(&own[0],null) == 0 ||
+       dbus_validate_path(&pth[0],null) == 0 { return false }
+    let gen = it.snapshot.generation
+    let irev = it.revision
+    if gen == 0 || irev == 0 { return false }
+    if b.bound && !b.owner_gone && b.generation == gen && b.item_revision == irev &&
+       str_equal(&b.service[0],&svc[0]) && str_equal(&b.owner[0],&own[0]) &&
+       str_equal(&b.path[0],&pth[0]) { return true }
+    let pending_sub = tm_sub_pending(b)
+    tm_invalidate(b)
+    b.dirty = false
+    b.retry_at = 0
+    b.fetch_attempts = 0
+    if !pending_sub {
+        b.serial = 0
+        b.deadline = 0
+        b.phase = TrayMenuPhase.Idle
+        b.more = false
+    }
+    b.service = svc
+    b.owner = own
+    b.path = pth
+    b.generation = gen
+    b.item_revision = irev
+    b.bound = true
+    b.owner_gone = false
+    if pending_sub { return true }
+    if !tm_start(b) {
+        tm_clear_binding(b)
+        b.serial = 0
+        b.deadline = 0
+        b.phase = TrayMenuPhase.Idle
+        b.dirty = false
+        b.retry_at = 0
+        b.fetch_attempts = 0
+        return false
+    }
+    return true
+}
+
+// Retire an exact registration generation. Stale generations are ignored.
+// A pending connection-level AddMatch subscription is preserved and finishes
+// unbound without fetching.
+fn menu_retire(b: *TrayMenu, generation: u64) -> bool {
+    if !b.bound || generation == 0 || b.generation != generation { return false }
+    tm_invalidate(b)
+    tm_clear_binding(b)
+    b.dirty = false
+    b.retry_at = 0
+    b.fetch_attempts = 0
+    if !tm_sub_pending(b) {
+        b.serial = 0
+        b.deadline = 0
+        b.phase = TrayMenuPhase.Idle
+        b.more = false
+    }
+    return true
+}
+
+fn menu_unbind(b: *TrayMenu) {
+    if b.bound { menu_retire(b,b.generation) }
+}
+
+// True while this menu still describes the exact live item revision used to
+// bind it. Presenters discard pending menu input when this becomes false.
+fn menu_item_matches(b: *const TrayMenu, it: *const TrayItem) -> bool {
+    if !tm_item_live(it) { return false }
+    if !b.bound || b.owner_gone { return false }
+    return b.generation == it.snapshot.generation &&
+        b.item_revision == it.revision &&
+        str_equal(&b.service[0],&it.snapshot.service[0]) &&
+        str_equal(&b.owner[0],&it.snapshot.owner[0]) &&
+        str_equal(&b.path[0],&it.snapshot.menu[0])
+}
+
+// Request one coalesced refresh. While a call is pending this requests at most
+// one follow-up layout read.
+fn menu_refresh(b: *TrayMenu) -> bool {
+    if b.connection == null || !b.bound || b.owner_gone || b.sub_blocked { return false }
+    b.dirty = true
+    return true
+}
+
+fn menu_find_id(b: *const TrayMenu, id: i32) -> i64 {
+    for i in 0..b.layout.count {
+        if b.layout.entries[i].id == id { return i }
+    }
+    return -1
+}
+
+fn menu_entry(b: *const TrayMenu, index: i64) -> *const TrayMenuEntry {
+    if index < 0 || index >= b.layout.count { return null }
+    return &b.layout.entries[index]
+}
+
+fn tm_ancestors_visible_enabled(b: *const TrayMenu, index: i64) -> bool {
+    var p = b.layout.entries[index].parent
+    var guard: i64 = 0
+    while p >= 0 {
+        if p >= b.layout.count || guard > TM_MAX_ENTRIES { return false }
+        let e = &b.layout.entries[p]
+        if !e.visible || !e.enabled { return false }
+        p = e.parent
+        guard += 1
+    }
+    return true
+}
+
+fn menu_visible_in_tree(b: *const TrayMenu, index: i64) -> bool {
+    if index < 0 || index >= b.layout.count { return false }
+    if !b.layout.entries[index].visible { return false }
+    return tm_ancestors_visible_enabled(b,index)
+}
+
+fn menu_enabled_in_tree(b: *const TrayMenu, index: i64) -> bool {
+    if index < 0 || index >= b.layout.count { return false }
+    if !b.layout.entries[index].enabled { return false }
+    var p = b.layout.entries[index].parent
+    var guard: i64 = 0
+    while p >= 0 {
+        if p >= b.layout.count || guard > TM_MAX_ENTRIES { return false }
+        let e = &b.layout.entries[p]
+        if !e.enabled { return false }
+        p = e.parent
+        guard += 1
+    }
+    return true
+}
+
+fn tm_clickable(b: *const TrayMenu, idx: i64, id: i32) -> bool {
+    if idx <= 0 || idx >= b.layout.count { return false }
+    let e = &b.layout.entries[idx]
+    if e.id != id || e.id == 0 { return false }
+    if e.kind != TrayMenuKind.Standard || !e.enabled || !e.visible || e.submenu { return false }
+    if !tm_ancestors_visible_enabled(b,idx) { return false }
+    return true
+}
+
+fn tm_idle_for_action(b: *const TrayMenu) -> bool {
+    return b.connection != null && b.bound && !b.owner_gone && !b.sub_blocked &&
+        b.available && b.phase == TrayMenuPhase.Idle && b.serial == 0 &&
+        !b.dirty && !b.more && b.retry_at == 0 && b.layout.count > 0
+}
+
+// Checked action proposal. A caller may propose and then commit later; commit
+// revalidates the exact layout revision, owner, generation, item revision and
+// entry before queueing one Event(clicked) call.
+fn menu_propose_click(b: *TrayMenu, revision: u64, id: i32, out: *TrayMenuProposal) -> bool {
+    if out == null || !tm_idle_for_action(b) || revision != b.revision { return false }
+    let idx = menu_find_id(b,id)
+    if idx < 0 || !tm_clickable(b,idx,id) { return false }
+    var p = TrayMenuProposal {
+        revision: b.revision,
+        generation: b.generation,
+        item_revision: b.item_revision,
+        entry_index: idx,
+        entry_id: id,
+        consumed: false,
+    }
+    mem_copy_bytes(&p.owner[0],&b.owner[0],TM_MAX_OWNER)
+    *out = p
+    return true
+}
+
+fn menu_commit_click(b: *TrayMenu, proposal: *TrayMenuProposal, timestamp: u32) -> bool {
+    if proposal == null || proposal.consumed || !tm_idle_for_action(b) { return false }
+    if proposal.revision != b.revision || proposal.generation != b.generation ||
+       proposal.item_revision != b.item_revision { return false }
+    if !str_equal(&proposal.owner[0],&b.owner[0]) { return false }
+    let idx = proposal.entry_index
+    if idx < 0 || !tm_clickable(b,idx,proposal.entry_id) { return false }
+    let m = dbus_message_new_method_call(&b.owner[0],&b.path[0],TM_MENU_IFACE,"Event")
+    if m == null { return false }
+    defer dbus_message_unref(m)
+    var it: Iter
+    var data: Iter
+    dbus_message_iter_init_append(m,&it)
+    if !tm_add(&it,'i',proposal.entry_id) ||
+       !tm_add(&it,'s',TM_CLICKED) ||
+       dbus_message_iter_open_container(&it,'v',"i",&data) == 0 ||
+       !tm_add(&data,'i',0i32) ||
+       dbus_message_iter_close_container(&it,&data) == 0 ||
+       !tm_add(&it,'u',timestamp) { return false }
+    if !tm_queue(b,m) { return false }
+    b.phase = TrayMenuPhase.Action
+    proposal.consumed = true
+    return true
+}
+
+fn menu_click(b: *TrayMenu, revision: u64, id: i32, timestamp: u32) -> bool {
+    var p: TrayMenuProposal
+    if !menu_propose_click(b,revision,id,&p) { return false }
+    return menu_commit_click(b,&p,timestamp)
+}
+
+fn menu_about_to_show(b: *TrayMenu, revision: u64, id: i32) -> bool {
+    if !tm_idle_for_action(b) || revision != b.revision { return false }
+    let idx = menu_find_id(b,id)
+    if idx < 0 { return false }
+    if idx == 0 {
+        if b.layout.entries[0].id != 0 { return false }
+    } else {
+        let e = &b.layout.entries[idx]
+        if e.id != id || e.kind != TrayMenuKind.Standard ||
+           !e.enabled || !e.visible || !e.submenu { return false }
+        if !tm_ancestors_visible_enabled(b,idx) { return false }
+    }
+    let m = dbus_message_new_method_call(&b.owner[0],&b.path[0],TM_MENU_IFACE,"AboutToShow")
+    if m == null { return false }
+    defer dbus_message_unref(m)
+    var it: Iter
+    dbus_message_iter_init_append(m,&it)
+    if !tm_add(&it,'i',id) || !tm_queue(b,m) { return false }
+    b.phase = TrayMenuPhase.About
+    return true
+}
+
+fn tm_validate_updates(m: *void) -> bool {
+    if dbus_message_has_signature(m,"a(ia{sv})a(ias)") == 0 { return false }
+    var it: Iter
+    if dbus_message_iter_init(m,&it) == 0 { return false }
+    if dbus_message_iter_get_arg_type(&it) != 'a' ||
+       dbus_message_iter_get_element_type(&it) != 'r' ||
+       !tm_signature(&it,"a(ia{sv})") { return false }
+    var updated: Iter
+    dbus_message_iter_recurse(&it,&updated)
+    var n: i64 = 0
+    while dbus_message_iter_get_arg_type(&updated) != 0 {
+        n += 1
+        if n > TM_MAX_ENTRIES || dbus_message_iter_get_arg_type(&updated) != 'r' { return false }
+        var rec: Iter
+        dbus_message_iter_recurse(&updated,&rec)
+        if dbus_message_iter_get_arg_type(&rec) != 'i' { return false }
+        var id: i32
+        tm_take(&rec,&id)
+        if id < 0 { return false }
+        if dbus_message_iter_get_arg_type(&rec) != 'a' { return false }
+        var tmp = TrayMenuEntry {
+            enabled: true,
+            visible: true,
+            toggle_state: -1,
+            mnemonic: -1,
+            first_child: -1,
+            next_sibling: -1,
+        }
+        if !tm_decode_props(&rec,&tmp) { return false }
+        dbus_message_iter_next(&rec)
+        if dbus_message_iter_get_arg_type(&rec) != 0 { return false }
+        dbus_message_iter_next(&updated)
+    }
+    dbus_message_iter_next(&it)
+    if dbus_message_iter_get_arg_type(&it) != 'a' ||
+       dbus_message_iter_get_element_type(&it) != 'r' ||
+       !tm_signature(&it,"a(ias)") { return false }
+    var removed: Iter
+    dbus_message_iter_recurse(&it,&removed)
+    var rn: i64 = 0
+    while dbus_message_iter_get_arg_type(&removed) != 0 {
+        rn += 1
+        if rn > TM_MAX_ENTRIES || dbus_message_iter_get_arg_type(&removed) != 'r' { return false }
+        var rec: Iter
+        dbus_message_iter_recurse(&removed,&rec)
+        if dbus_message_iter_get_arg_type(&rec) != 'i' { return false }
+        var id: i32
+        tm_take(&rec,&id)
+        if id < 0 { return false }
+        if dbus_message_iter_get_arg_type(&rec) != 'a' ||
+           dbus_message_iter_get_element_type(&rec) != 's' ||
+           !tm_signature(&rec,"as") { return false }
+        var keys: Iter
+        dbus_message_iter_recurse(&rec,&keys)
+        var kn: i64 = 0
+        while dbus_message_iter_get_arg_type(&keys) != 0 {
+            kn += 1
+            if kn > TM_MAX_PROPS || dbus_message_iter_get_arg_type(&keys) != 's' { return false }
+            var tmp: [TM_MAX_LABEL]u8
+            if !tm_text(&keys,tmp[..]) { return false }
+        }
+        dbus_message_iter_next(&rec)
+        if dbus_message_iter_get_arg_type(&rec) != 0 { return false }
+        dbus_message_iter_next(&removed)
+    }
+    dbus_message_iter_next(&it)
+    return dbus_message_iter_get_arg_type(&it) == 0
+}
+
+fn tm_receive_signal(b: *TrayMenu, m: *void, sender: *const u8) {
+    if !b.bound || b.owner_gone || b.sub_blocked || !b.subscribed { return }
+    if !str_equal(sender,&b.owner[0]) { return }
+    if dbus_message_has_path(m,&b.path[0]) == 0 ||
+       dbus_message_has_interface(m,TM_MENU_IFACE) == 0 { return }
+    if dbus_message_is_signal(m,TM_MENU_IFACE,"LayoutUpdated") != 0 &&
+       dbus_message_has_signature(m,"ui") != 0 {
+        var it: Iter
+        if dbus_message_iter_init(m,&it) == 0 { return }
+        if dbus_message_iter_get_arg_type(&it) != 'u' { return }
+        var rev: u32
+        tm_take(&it,&rev)
+        if dbus_message_iter_get_arg_type(&it) != 'i' { return }
+        var parent: i32
+        tm_take(&it,&parent)
+        if dbus_message_iter_get_arg_type(&it) != 0 { return }
+        b.dirty = true
+        return
+    }
+    if dbus_message_is_signal(m,TM_MENU_IFACE,"ItemsPropertiesUpdated") != 0 {
+        if tm_validate_updates(m) { b.dirty = true }
+        return
+    }
+    if dbus_message_is_signal(m,TM_MENU_IFACE,"ItemActivationRequested") != 0 {
+        return
+    }
+}
+
+fn tm_owner_lost(b: *TrayMenu) {
+    if !b.bound || b.owner_gone { return }
+    tm_invalidate(b)
+    b.owner_gone = true
+    b.retry_at = 0
+    b.fetch_attempts = 0
+    if !tm_sub_pending(b) {
+        b.serial = 0
+        b.deadline = 0
+        b.phase = TrayMenuPhase.Idle
+        b.more = false
+    }
+}
+
+fn tm_receive_owner(b: *TrayMenu, m: *void) {
+    if dbus_message_is_signal(m,TM_BUS_DAEMON,"NameOwnerChanged") == 0 ||
+       dbus_message_has_signature(m,"sss") == 0 { return }
+    var it: Iter
+    if dbus_message_iter_init(m,&it) == 0 { return }
+    var name: *const u8
+    var old: *const u8
+    var new: *const u8
+    tm_take(&it,&name)
+    tm_take(&it,&old)
+    tm_take(&it,&new)
+    if !b.bound || b.owner_gone { return }
+    if str_equal(name,&b.owner[0]) && str_equal(old,&b.owner[0]) &&
+       !str_equal(new,&b.owner[0]) {
+        tm_owner_lost(b)
+        return
+    }
+    if str_equal(name,&b.service[0]) && str_equal(old,&b.owner[0]) &&
+       !str_equal(new,&b.owner[0]) {
+        tm_owner_lost(b)
+    }
+}
+
+fn tm_expected(b: *const TrayMenu) -> *const u8 {
+    if b.phase == TrayMenuPhase.SubOwner || b.phase == TrayMenuPhase.SubLayout { return TM_BUS_DAEMON }
+    return &b.owner[0]
+}
+
+fn tm_fetch_failed(b: *TrayMenu, retryable: bool) {
+    let pending = b.dirty
+    tm_invalidate(b)
+    b.serial = 0
+    b.deadline = 0
+    b.phase = TrayMenuPhase.Idle
+    b.dirty = pending
+    if pending {
+        b.retry_at = 0
+    } else if retryable && b.fetch_attempts < TM_MAX_FETCH_ATTEMPTS {
+        b.retry_at = tm_now()+TM_RETRY_DELAY_MS
+    } else {
+        b.retry_at = 0
+        b.fetch_attempts = 0
+    }
+}
+
+fn tm_receive_reply(b: *TrayMenu, m: *void, sender: *const u8) {
+    let kind = dbus_message_get_type(m)
+    if kind != 2 && kind != 3 { return }
+    if b.serial == 0 || dbus_message_get_reply_serial(m) != b.serial { return }
+    if !str_equal(sender,tm_expected(b)) { return }
+    let ok = kind == 2
+    match b.phase {
+        TrayMenuPhase.SubOwner => {
+            if ok && dbus_message_has_signature(m,"") != 0 {
+                if tm_add_match(b,TM_MATCH_MENU,TrayMenuPhase.SubLayout) { return }
+            }
+            tm_sub_failed(b)
+        }
+        TrayMenuPhase.SubLayout => {
+            if ok && dbus_message_has_signature(m,"") != 0 {
+                b.subscribed = true
+                b.serial = 0
+                b.deadline = 0
+                b.phase = TrayMenuPhase.Idle
+                if b.bound && !b.owner_gone && !b.sub_blocked {
+                    if !tm_start_fetch(b,false) { b.dirty = false }
+                } else {
+                    b.dirty = false
+                }
+                return
+            }
+            tm_sub_failed(b)
+        }
+        TrayMenuPhase.Fetch => {
+            var success = false
+            if ok && dbus_message_has_signature(m,"u(ia{sv}av)") != 0 {
+                success = tm_decode_layout(m,b)
+            }
+            if success {
+                b.available = true
+                b.revision += 1
+                b.fetch_attempts = 0
+                b.owner_gone = false
+                b.retry_at = 0
+                b.serial = 0
+                b.deadline = 0
+                b.phase = TrayMenuPhase.Idle
+            } else {
+                tm_fetch_failed(b,false)
+            }
+        }
+        TrayMenuPhase.About => {
+            b.serial = 0
+            b.deadline = 0
+            b.phase = TrayMenuPhase.Idle
+            if ok && dbus_message_has_signature(m,"b") != 0 {
+                var it: Iter
+                if dbus_message_iter_init(m,&it) != 0 &&
+                   dbus_message_iter_get_arg_type(&it) == 'b' {
+                    var flag: u32
+                    tm_take(&it,&flag)
+                    if flag <= 1 && flag != 0 { b.dirty = true }
+                }
+            }
+        }
+        TrayMenuPhase.Action => {
+            b.serial = 0
+            b.deadline = 0
+            b.phase = TrayMenuPhase.Idle
+        }
+        _ => { return }
+    }
+}
+
+fn tm_receive(b: *TrayMenu, m: *void) {
+    let sender = dbus_message_get_sender(m)
+    if sender == null { return }
+    let kind = dbus_message_get_type(m)
+    if kind == 4 {
+        if str_equal(sender,TM_BUS_DAEMON) { tm_receive_owner(b,m); return }
+        tm_receive_signal(b,m,sender)
+        return
+    }
+    tm_receive_reply(b,m,sender)
+}
+
+fn tm_timeout_pending(b: *TrayMenu) {
+    match b.phase {
+        TrayMenuPhase.SubOwner, TrayMenuPhase.SubLayout => { tm_sub_failed(b) }
+        TrayMenuPhase.Fetch => { tm_fetch_failed(b,true) }
+        TrayMenuPhase.About => {
+            b.serial = 0
+            b.deadline = 0
+            b.phase = TrayMenuPhase.Idle
+        }
+        TrayMenuPhase.Action => {
+            b.serial = 0
+            b.deadline = 0
+            b.phase = TrayMenuPhase.Idle
+        }
+        _ => {
+            b.serial = 0
+            b.deadline = 0
+        }
+    }
+}
+
+fn tm_kick(b: *TrayMenu) {
+    if b.connection == null || !b.bound || b.owner_gone || b.sub_blocked || !b.subscribed { return }
+    if b.phase != TrayMenuPhase.Idle || b.serial != 0 { return }
+    if b.dirty {
+        b.retry_at = 0
+        if !tm_start_fetch(b,false) {
+            b.dirty = false
+            b.fetch_attempts = 0
+        }
+        return
+    }
+    if b.retry_at != 0 && tm_now() >= b.retry_at {
+        b.retry_at = 0
+        if !tm_start_fetch(b,true) { b.fetch_attempts = 0 }
+    }
+}
+
+// Bounded pump: at most one timeout transition, zero-timeout read/write and
+// 32 popped messages per call. No call blocks and no flush is issued here.
+fn menu_pump(b: *TrayMenu) {
+    if b.connection == null { return }
+    if b.serial != 0 && tm_now() >= b.deadline { tm_timeout_pending(b) }
+    if dbus_connection_read_write(b.connection,0) == 0 ||
+       dbus_connection_get_is_connected(b.connection) == 0 {
+        menu_detach(b)
+        return
+    }
+    b.more = true
+    for i in 0..TM_TURN_MESSAGES {
+        let m = dbus_connection_pop_message(b.connection)
+        if m == null {
+            b.more = false
+            break
+        }
+        tm_receive(b,m)
+        dbus_message_unref(m)
+        if b.connection == null { return }
+    }
+    if b.connection == null { return }
+    tm_kick(b)
+}

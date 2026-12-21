@@ -1,0 +1,545 @@
+// Independent public host integration for grouped task cards.
+// Uses the public Shell, real Session, real WM, libatspi and deterministic
+// Xlib clients on private outputs. No Shell or presenter module is imported.
+import std.io
+import std.os
+import std.fs
+import std.mem
+import std.env
+import std.process
+import integration.xlib
+import integration.process as proc
+import shared.task_preferences as tp
+import lopix.config.file as config
+
+extern "libX11.so.6" fn XFetchName(d: *void, id: i64, name: **u8) -> i32
+extern "libatspi.so.0" fn atspi_init() -> i32
+extern "libatspi.so.0" fn atspi_exit() -> i32
+extern "libatspi.so.0" fn atspi_get_desktop(i: i32) -> *void
+extern "libatspi.so.0" fn atspi_accessible_get_child_count(o: *void, e: *void) -> i32
+extern "libatspi.so.0" fn atspi_accessible_get_child_at_index(o: *void, i: i32, e: *void) -> *void
+extern "libatspi.so.0" fn atspi_accessible_get_name(o: *void, e: *void) -> *u8
+extern "libatspi.so.0" fn atspi_accessible_get_role(o: *void, e: *void) -> i32
+extern "libatspi.so.0" fn atspi_accessible_get_state_set(o: *void) -> *void
+extern "libatspi.so.0" fn atspi_state_set_contains(o: *void, state: i32) -> i32
+extern "libatspi.so.0" fn atspi_accessible_get_action_iface(o: *void) -> *void
+extern "libatspi.so.0" fn atspi_action_get_n_actions(o: *void, e: *void) -> i32
+extern "libatspi.so.0" fn atspi_action_do_action(o: *void, index: i32, e: *void) -> i32
+extern "libatspi.so.0" fn atspi_accessible_get_component_iface(o: *void) -> *void
+extern "libatspi.so.0" fn atspi_component_get_extents(o: *void, coords: i32, e: *void) -> *RawBounds
+extern "libatspi.so.0" fn atspi_component_grab_focus(o: *void, e: *void) -> i32
+extern "libgobject-2.0.so.0" fn g_object_unref(o: *void)
+extern "libglib-2.0.so.0" fn g_free(p: *void)
+extern "libglib-2.0.so.0" fn g_main_context_iteration(c: *void, block: i32) -> i32
+extern "libsystemd.so.0" fn sd_bus_new(out: **void) -> i32
+extern "libsystemd.so.0" fn sd_bus_set_address(b: *void, address: *const u8) -> i32
+extern "libsystemd.so.0" fn sd_bus_set_bus_client(b: *void, yes: i32) -> i32
+extern "libsystemd.so.0" fn sd_bus_start(b: *void) -> i32
+extern "libsystemd.so.0" fn sd_bus_close_unref(b: *void) -> *void
+extern "libsystemd.so.0" fn sd_bus_get_name_creds(bus: *void, name: *const u8, mask: u64, out: **void) -> i32
+extern "libsystemd.so.0" fn sd_bus_creds_unref(c: *void) -> *void
+
+struct RawBounds { x: i32, y: i32, width: i32, height: i32 }
+struct Bounds { x: i64, y: i64, w: i64, h: i64 }
+
+const APP_ROLE = 75i32
+const FRAME_ROLE = 23i32
+const ITEM_ROLE = 32i32
+const TOGGLE_ROLE = 62i32
+const FOCUSED = 12i32
+const SHOWING = 25i32
+
+const CFGDIR = "/tmp/home/.config/lopix"
+const LAYOUTFILE = "/tmp/home/.config/lopix/layout.conf"
+const PINSFILE = "/tmp/home/.config/lopix/pins.conf"
+const STARTFILE = "/tmp/home/.config/lopix/start-preferences.conf"
+const LAYOUT_REV: i64 = 11
+const LAYOUT5 = "version=5\nrevision=11\nnext_id=17179869188\npanels=2\npanel=1\ndisplay=3a39312e30\nmonitor=6c656674\nlength_percent=100\nthickness=0\nedge=1\nalignment=1\ntask_options=00\npanel=2\ndisplay=3a39312e30\nmonitor=7269676874\nlength_percent=100\nthickness=0\nedge=1\nalignment=1\ntask_options=00\ninstances=3\nid=17179869185\nkind=2\nsurface=1\npanel=1\nx=0\ny=0\nsize=0\ntask_options=10\nid=17179869186\nkind=2\nsurface=1\npanel=1\nx=0\ny=0\nsize=0\ntask_options=10\nid=17179869187\nkind=2\nsurface=1\npanel=2\nx=0\ny=0\nsize=0\ntask_options=10\nend\n"
+const PINS_DOC = "version=1\nfiles.desktop\nend\n"
+const START_DOC = "version=1\nrevision=1\nlayout=0\nrecent_enabled=0\nclear_cutoff=0\nend\n"
+const PAIR_A = "journal\0Journal\0"
+const A1: i64 = 0
+const A2: i64 = 1
+var cdisp: [2]*void
+var cwin: [2]i64
+var server_pid: i32
+var wm_pid: i32
+var session_pid: i32
+var shell_pid: i32
+var a11y_bus: *void
+var registry_pid: i32
+var xtest: *void
+var api: tp.Client
+var plan_atom: i64
+var applied_atom: i64
+var current_atom: i64
+var home_atom: i64
+var frame: *void
+
+fn now_ms() -> i64 { return os_clock_ns() / 1000000 }
+fn tick() {
+    while g_main_context_iteration(null,0) != 0 {}
+    os_sleep_ms(4)
+}
+fn write_text(path: *const u8, text: *const u8) -> bool {
+    return config.atomic_write(path, text[0..str_len(text)])
+}
+fn capture(path: *const u8) {
+    let args = ["magick","import","-window","root",path]
+    proc.run(args[..],0)
+}
+fn registry_ready(address: *const u8) -> bool {
+    var b: *void
+    if sd_bus_new(&b) < 0 { return false }
+    defer sd_bus_close_unref(b)
+    if sd_bus_set_address(b,address) < 0 || sd_bus_set_bus_client(b,1) < 0 || sd_bus_start(b) < 0 { return false }
+    for i in 0..200 {
+        var owner: *void
+        if sd_bus_get_name_creds(b,"org.a11y.atspi.Registry",0,&owner) >= 0 {
+            sd_bus_creds_unref(owner)
+            return true
+        }
+        os_sleep_ms(5)
+    }
+    return false
+}
+fn named(o: *void, expected: *const u8) -> bool {
+    let name = atspi_accessible_get_name(o,null)
+    if name == null { return false }
+    defer g_free(name as *void)
+    return str_equal(name,expected)
+}
+fn has_state(o: *void, flag: i32) -> bool {
+    let set = atspi_accessible_get_state_set(o)
+    if set == null { return false }
+    defer g_object_unref(set)
+    return atspi_state_set_contains(set,flag) != 0
+}
+fn bounds_of(o: *void) -> Bounds {
+    let c = atspi_accessible_get_component_iface(o)
+    if c == null { return Bounds {} }
+    defer g_object_unref(c)
+    let b = atspi_component_get_extents(c,0,null)
+    if b == null { return Bounds {} }
+    defer g_free(b as *void)
+    return Bounds { x: b.x as i64, y: b.y as i64, w: b.width as i64, h: b.height as i64 }
+}
+fn grab(o: *void) -> bool {
+    let c = atspi_accessible_get_component_iface(o)
+    if c == null { return false }
+    defer g_object_unref(c)
+    return atspi_component_grab_focus(c,null) != 0
+}
+fn activate(o: *void) -> bool {
+    let a = atspi_accessible_get_action_iface(o)
+    if a == null { return false }
+    defer g_object_unref(a)
+    return atspi_action_get_n_actions(a,null) == 1 && atspi_action_do_action(a,0,null) != 0
+}
+fn find_app_frame() -> bool {
+    for attempt in 0..600 {
+        tick()
+        let desktop = atspi_get_desktop(0)
+        if desktop == null { continue }
+        let n = atspi_accessible_get_child_count(desktop,null)
+        for i in 0..(n as i64) {
+            let a = atspi_accessible_get_child_at_index(desktop,i as i32,null)
+            if a == null { continue }
+            defer g_object_unref(a)
+            if atspi_accessible_get_role(a,null) != APP_ROLE || !named(a,"Lopix Shell") { continue }
+            let cn = atspi_accessible_get_child_count(a,null)
+            for j in 0..(cn as i64) {
+                let f = atspi_accessible_get_child_at_index(a,j as i32,null)
+                if f == null { continue }
+                if atspi_accessible_get_role(f,null) == FRAME_ROLE && named(f,"Lopix Shell") &&
+                   has_state(f,SHOWING) {
+                    frame = f
+                    return true
+                }
+                g_object_unref(f)
+            }
+        }
+    }
+    return false
+}
+fn find_child(name: *const u8, role: i32) -> *void {
+    if frame == null { return null }
+    let n = atspi_accessible_get_child_count(frame,null)
+    for i in 0..(n as i64) {
+        let o = atspi_accessible_get_child_at_index(frame,i as i32,null)
+        if o == null { continue }
+        if atspi_accessible_get_role(o,null) == role && named(o,name) { return o }
+        g_object_unref(o)
+    }
+    return null
+}
+fn wait_child(name: *const u8, role: i32, ms: i64) -> *void {
+    let end = now_ms() + ms
+    loop {
+        tick()
+        let o = find_child(name,role)
+        if o != null { return o }
+        if now_ms() >= end { return null }
+    }
+}
+fn wait_gone(name: *const u8, role: i32, ms: i64) -> bool {
+    let end = now_ms() + ms
+    loop {
+        tick()
+        let o = find_child(name,role)
+        if o == null { return true }
+        g_object_unref(o)
+        if now_ms() >= end { return false }
+    }
+}
+fn find_group_toggle() -> *void {
+    if frame == null { return null }
+    let n = atspi_accessible_get_child_count(frame,null)
+    for i in 0..(n as i64) {
+        let o = atspi_accessible_get_child_at_index(frame,i as i32,null)
+        if o == null { continue }
+        if atspi_accessible_get_role(o,null) == TOGGLE_ROLE &&
+           (named(o,"Journal draft") || named(o,"Journal saved")) { return o }
+        g_object_unref(o)
+    }
+    return null
+}
+fn wait_group_toggle(ms: i64) -> *void {
+    let end = now_ms() + ms
+    loop {
+        tick()
+        let o = find_group_toggle()
+        if o != null { return o }
+        if now_ms() >= end { return null }
+    }
+}
+fn click_at(x: i64, y: i64, button: i32) {
+    XTestFakeMotionEvent(xtest,0,x as i32,y as i32,0)
+    XSync(xtest,0)
+    os_sleep_ms(35)
+    XTestFakeButtonEvent(xtest,button,1,0)
+    os_sleep_ms(20)
+    XTestFakeButtonEvent(xtest,button,0,0)
+    XSync(xtest,0)
+}
+fn park() {
+    XTestFakeMotionEvent(xtest,0,5,5,0)
+    XSync(xtest,0)
+}
+fn tap_key(sym: i64) {
+    let code = XKeysymToKeycode(xtest,sym)
+    if code == 0 { return }
+    XTestFakeKeyEvent(xtest,code as i32,1,0)
+    XTestFakeKeyEvent(xtest,code as i32,0,0)
+    XSync(xtest,0)
+}
+fn active_is(id: i64) -> bool {
+    var value: [1]i64
+    return read32(root,active,WINDOW,value[..]) == 1 && value[0] == id
+}
+fn wait_active(id: i64, ms: i64) -> bool {
+    let end = now_ms() + ms
+    loop {
+        if active_is(id) { return true }
+        if now_ms() >= end { return false }
+        os_sleep_ms(10)
+    }
+}
+fn start_window(idx: i64, name: *const u8) -> bool {
+    let w = XCreateSimpleWindow(display,root,40+(idx as i32)*190,200,160,120,0,0,0)
+    if w == 0 { return false }
+    cwin[idx] = w
+    let pair = PAIR_A[..]
+    XChangeProperty(display,w,67,31,8,0,pair.ptr as *const void,pair.len as i32)
+    XChangeProperty(display,w,39,31,8,0,name as *const void,str_len(name) as i32)
+    XMapWindow(display,w)
+    XSync(display,0)
+    return true
+}
+fn wait_windows() -> bool {
+    var ids: [16]i64
+    for i in 0..300 {
+        if read32(root,clients_key,WINDOW,ids[..]) == 2 { return true }
+        os_sleep_ms(10)
+    }
+    return false
+}
+fn publish_plan(rev: i64) -> bool {
+    let plan = [1,rev,2,2,1,3,79,110,101,2,3,84,119,111]
+    put(root,plan_atom,CARDINAL,plan[..])
+    XSync(display,0)
+    return true
+}
+fn wait_applied(rev: i64) -> bool {
+    var data: [16]i64
+    for i in 0..300 {
+        let n = read32(root,applied_atom,CARDINAL,data[..])
+        if n >= 15 && data[1] == rev && data[n-1] == 1 { return true }
+        os_sleep_ms(10)
+    }
+    return false
+}
+fn wait_current(ordinal: i64) -> bool {
+    var value: [1]i64
+    for i in 0..300 {
+        if read32(root,current_atom,CARDINAL,value[..]) == 1 && value[0] == ordinal { return true }
+        os_sleep_ms(10)
+    }
+    return false
+}
+fn panel_at(x: i64, y: i64, w: i64, h: i64) -> bool {
+    var top: i64; var parent: i64; var children: *i64; var n: i32
+    if XQueryTree(display,root,&top,&parent,&children,&n) == 0 || children == null { return false }
+    defer XFree(children)
+    for i in 0..(n as i64) {
+        let id = children[i]
+        var a: Attributes
+        if XGetWindowAttributes(display,id,&a) == 0 || a.mapped != 2 || a.override_redirect != 0 { continue }
+        var nm: *u8
+        if XFetchName(display,id,&nm) == 0 || nm == null { continue }
+        defer XFree(nm)
+        if !str_equal(nm,"Lopix Panel") { continue }
+        var rx: i32 = 0; var ry: i32 = 0; var child: i64
+        if XTranslateCoordinates(display,id,root,0,0,&rx,&ry,&child) == 0 { continue }
+        if rx as i64 == x && ry as i64 == y && a.rect.w as i64 == w && a.rect.h as i64 == h { return true }
+    }
+    return false
+}
+fn wait_docks(ms: i64) -> bool {
+    let end = now_ms() + ms
+    loop {
+        if panel_at(0,720,512,48) && panel_at(512,720,512,48) { return true }
+        if now_ms() >= end { return false }
+        os_sleep_ms(10)
+    }
+}
+fn wait_session_ready() -> bool {
+    let target = tp.instance_target(17179869185)
+    var doc: tp.Document
+    for i in 0..300 {
+        if tp.fetch(&api,&target,LAYOUT_REV,&doc) == tp.Status.Ok { return doc.revision == 1 && doc.count == 0 }
+        os_sleep_ms(10)
+    }
+    return false
+}
+fn editor_rect(out: *Attributes) -> bool {
+    var top: i64; var parent: i64; var children: *i64; var n: i32
+    if XQueryTree(display,root,&top,&parent,&children,&n) == 0 || children == null { return false }
+    defer XFree(children)
+    for i in 0..(n as i64) {
+        let id = children[i]
+        var a: Attributes
+        if XGetWindowAttributes(display,id,&a) == 0 || a.mapped != 2 || a.override_redirect == 0 { continue }
+        var nm: *u8
+        if XFetchName(display,id,&nm) == 0 || nm == null { continue }
+        defer XFree(nm)
+        if str_equal(nm,"Lopix Start") { *out = a; return true }
+    }
+    return false
+}
+fn wait_menu(ms: i64) -> bool {
+    let end = now_ms() + ms
+    loop {
+        var a: Attributes
+        if editor_rect(&a) && a.rect.h >= 230 && a.rect.h <= 400 { return true }
+        if now_ms() >= end { return false }
+        os_sleep_ms(10)
+    }
+}
+fn wait_menu_gone(ms: i64) -> bool {
+    let end = now_ms() + ms
+    loop {
+        var a: Attributes
+        if !editor_rect(&a) { return true }
+        if now_ms() >= end { return false }
+        os_sleep_ms(10)
+    }
+}
+fn boot() -> i64 {
+    if fs_mkdir_p(CFGDIR,448) != 0 { return 1 }
+    fs_unlink("/tmp/home/.config/lopix/task-preferences.conf")
+    if !write_text(LAYOUTFILE,LAYOUT5) || !write_text(PINSFILE,PINS_DOC) || !write_text(STARTFILE,START_DOC) { return 2 }
+    let srv = ["/server",":91","--headless","--width","1024","--height","768","--auth-out","/tmp/auth"]
+    server_pid = proc.start(srv[..])
+    if server_pid <= 0 { return 3 }
+    var connected = false
+    for i in 0..300 {
+        if fs_exists("/tmp/auth") && connect() { connected = true; break }
+        os_sleep_ms(10)
+    }
+    if !connected { return 4 }
+    init_atoms()
+    xtest = XOpenDisplay(null)
+    if xtest == null { return 5 }
+    plan_atom = atom("_LOPIX_WORKSPACE_PLAN_V1")
+    applied_atom = atom("_LOPIX_WORKSPACE_APPLIED_V1")
+    current_atom = atom("_NET_CURRENT_DESKTOP")
+    home_atom = atom("_LOPIX_WM_HOME_V1")
+    let wm = ["/build/lopix-wm"]
+    wm_pid = proc.start(wm[..])
+    if wm_pid <= 0 || !proc.owner_is(selection,true) { return 6 }
+    let west = ["xrandr","--setmonitor","left","512/135x768/203+0+0","Lopix-0"]
+    let east = ["xrandr","--setmonitor","right","512/135x768/203+512+0","none"]
+    if !proc.run(west[..],0) || !proc.run(east[..],0) { return 7 }
+    if !publish_plan(1) || !wait_applied(1) || !wait_current(0) { return 8 }
+    if !start_window(A1,"Journal draft") || !start_window(A2,"Journal saved") { return 9 }
+    if !wait_windows() { return 10 }
+    os_sleep_ms(150)
+    let sess = ["/build/lopix-session","--preferences-only"]
+    session_pid = proc.start(sess[..])
+    if session_pid <= 0 || !tp.open_client(&api) || !wait_session_ready() { return 11 }
+    var address: [128]u8
+    let address_text = "unix:path=/tmp/home/accessible"
+    for i in 0..str_len(address_text) { address[i] = address_text[i] }
+    address[str_len(address_text)] = 0
+    let dbus_args = ["/usr/bin/dbus-daemon","--session","--nofork",
+        "--address=unix:path=/tmp/home/accessible","--print-address=1"]
+    var pipe = ProcOpts { stdout_mode: PROC_STDIO_PIPE }
+    a11y_bus = proc_spawn(dbus_args[..],&pipe)
+    if a11y_bus == null { return 12 }
+    var mark: u8
+    if proc_read_stdout(a11y_bus,&mark,1) != 1 { return 13 }
+    if env_set("AT_SPI_BUS_ADDRESS",&address[0]) != 0 { return 14 }
+    let reg = ["/usr/lib/at-spi2-registryd"]
+    registry_pid = proc.start(reg[..])
+    if registry_pid <= 0 || !registry_ready(&address[0]) { return 15 }
+    let shell = ["/build/lopix-shell"]
+    shell_pid = proc.start(shell[..])
+    if shell_pid <= 0 || !wait_docks(2000) { return 16 }
+    os_sleep_ms(250)
+    return 0
+}
+fn cleanup() {
+    if api.bus != null { tp.close_client(&api) }
+    if shell_pid > 0 { proc.stop(shell_pid,15); shell_pid = 0 }
+    if registry_pid > 0 { proc.stop(registry_pid,15); registry_pid = 0 }
+    if session_pid > 0 { proc.stop(session_pid,15); session_pid = 0 }
+    if wm_pid > 0 { proc.stop(wm_pid,15); wm_pid = 0 }
+    if a11y_bus != null { proc_kill(a11y_bus); proc_close(a11y_bus); a11y_bus = null }
+    if server_pid > 0 { proc.stop(server_pid,15); server_pid = 0 }
+}
+fn need_item(name: *const u8, code: i64) -> i64 {
+    let o = wait_child(name,ITEM_ROLE,1800)
+    if o == null { return code }
+    g_object_unref(o)
+    return 0
+}
+fn scenario() -> i64 {
+    if atspi_init() != 0 { return 20 }
+    defer atspi_exit()
+    if !find_app_frame() { return 21 }
+    if xtest == null { return 22 }
+    // Primary click opens the keyboard card picker immediately with the active
+    // member focused, even without a compositor (title/icon fallback cards).
+    var task = wait_group_toggle(2000)
+    if task == null { return 23 }
+    let tb = bounds_of(task)
+    g_object_unref(task)
+    if tb.w <= 0 || tb.h <= 0 { return 24 }
+    click_at(tb.x + tb.w/2, tb.y + tb.h/2, 1)
+    var c = need_item("Journal draft",25)
+    if c != 0 { return c }
+    c = need_item("Journal saved",26)
+    if c != 0 { return c }
+    let saved = find_child("Journal saved",ITEM_ROLE)
+    let draft = find_child("Journal draft",ITEM_ROLE)
+    if saved == null || draft == null { return 27 }
+    if !has_state(saved,FOCUSED) || has_state(draft,FOCUSED) { return 28 }
+    capture("/gallery/live-v5-keyboard.png")
+    // Explicit-open survives pointer LeaveNotify: move away without clicking,
+    // then keyboard activation must still work.
+    park()
+    os_sleep_ms(140)
+    if find_child("Journal draft",ITEM_ROLE) == null || find_child("Journal saved",ITEM_ROLE) == null { return 29 }
+    g_object_unref(saved)
+    g_object_unref(draft)
+    tap_key(0xff51)
+    os_sleep_ms(40)
+    tap_key(0xff0d)
+    if !wait_active(cwin[A1],1200) { return 30 }
+    if !wait_gone("Journal draft",ITEM_ROLE,1500) || !wait_gone("Journal saved",ITEM_ROLE,1500) { return 31 }
+    // AT-SPI activation of the grouped task opens the same picker; keyed card
+    // focus and activation route through the Shell bridge without replacing
+    // tray bindings.
+    task = wait_group_toggle(1800)
+    if task == null { return 32 }
+    if !activate(task) { return 33 }
+    g_object_unref(task)
+    c = need_item("Journal draft",34)
+    if c != 0 { return c }
+    c = need_item("Journal saved",35)
+    if c != 0 { return c }
+    var item_b = find_child("Journal saved",ITEM_ROLE)
+    var item_a = find_child("Journal draft",ITEM_ROLE)
+    if item_b == null || item_a == null { return 36 }
+    if !has_state(item_a,FOCUSED) || has_state(item_b,FOCUSED) { return 37 }
+    // AT focus moves selection to the exact card; AT activate activates it.
+    if !grab(item_b) { return 38 }
+    var focus_ok = false
+    for i in 0..200 {
+        tick()
+        if has_state(item_b,FOCUSED) && !has_state(item_a,FOCUSED) { focus_ok = true; break }
+        os_sleep_ms(10)
+    }
+    if !focus_ok { return 39 }
+    if !activate(item_b) { return 40 }
+    g_object_unref(item_b)
+    g_object_unref(item_a)
+    if !wait_active(cwin[A2],1200) { return 41 }
+    if !wait_gone("Journal draft",ITEM_ROLE,1500) || !wait_gone("Journal saved",ITEM_ROLE,1500) { return 42 }
+    // Right-click on an individual card opens validated commands for that
+    // exact window: Minimize targets A2 while A1 stays visible.
+    task = wait_group_toggle(1800)
+    if task == null { return 43 }
+    let tb2 = bounds_of(task)
+    g_object_unref(task)
+    click_at(tb2.x + tb2.w/2, tb2.y + tb2.h/2, 1)
+    c = need_item("Journal draft",44)
+    if c != 0 { return c }
+    c = need_item("Journal saved",45)
+    if c != 0 { return c }
+    item_b = find_child("Journal saved",ITEM_ROLE)
+    if item_b == null { return 46 }
+    let ib = bounds_of(item_b)
+    g_object_unref(item_b)
+    if ib.w <= 0 { return 47 }
+    click_at(ib.x + ib.w/2, ib.y + ib.h/2, 3)
+    if !wait_menu(1500) { return 48 }
+    capture("/gallery/live-v5-context.png")
+    tap_key(0xff54)
+    os_sleep_ms(40)
+    tap_key(0xff0d)
+    if !wait_menu_gone(1200) { return 49 }
+    os_sleep_ms(150)
+    if !has(cwin[A2],state,atom("_NET_WM_STATE_HIDDEN")) { return 50 }
+    if has(cwin[A1],state,atom("_NET_WM_STATE_HIDDEN")) { return 51 }
+    // Menu key on a focused card opens the same target commands; Escape closes.
+    task = wait_group_toggle(1800)
+    if task == null { return 52 }
+    let tb3 = bounds_of(task)
+    g_object_unref(task)
+    click_at(tb3.x + tb3.w/2, tb3.y + tb3.h/2, 1)
+    c = need_item("Journal draft",53)
+    if c != 0 { return c }
+    c = need_item("Journal saved",54)
+    if c != 0 { return c }
+    tap_key(0xff67)
+    if !wait_menu(1500) { return 55 }
+    tap_key(0xff1b)
+    if !wait_menu_gone(1200) { return 56 }
+    if !wait_gone("Journal draft",ITEM_ROLE,1200) || !wait_gone("Journal saved",ITEM_ROLE,1200) { return 57 }
+    return 0
+}
+fn main() -> i64 {
+    if !fs_exists("/server") || !fs_exists("/build/lopix-shell") { return 1 }
+    let code = boot()
+    if code != 0 {
+        io_print("TASK LIVE BOOT FAIL "); io_print_i64(code); io_println("")
+        cleanup()
+        return 100 + code
+    }
+    let result = scenario()
+    io_print("Task live result "); io_print_i64(result); io_println("")
+    cleanup()
+    return result
+}

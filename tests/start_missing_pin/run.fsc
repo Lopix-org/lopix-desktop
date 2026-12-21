@@ -1,0 +1,565 @@
+// Focused host checks for missing Start pin removal identity and gesture
+// freshness against a real private Session pin service. No Shell is mounted;
+// only the private catalog, pin document, Session service and in-process host.
+import shell.start_host as host
+import shell.start_options as opts
+import shell.start_model as sm
+import shell.catalog as catalog
+import shell.pins as pins
+import shared.bus
+import shared.pins as contract
+import shared.start_preferences as sp
+import lopix.x11.core
+import lopix.theme.index
+import lopix.theme.metrics
+import lopix.draw.canvas
+import lopix.ui.control
+import std.env
+import std.fs
+import std.io
+import std.mem
+import std.os as os
+import std.process
+import std.sync
+import std.testing
+
+extern "libglib-2.0.so.0" fn g_file_set_contents(path: *const u8, data: *const u8, size: i64, error: **void) -> i32
+extern "libglib-2.0.so.0" fn g_mkdir_with_parents(path: *const u8, mode: i32) -> i32
+extern "libglib-2.0.so.0" fn g_file_get_contents(path: *const u8, contents: **u8, length: *i64, error: **void) -> i32
+extern "libglib-2.0.so.0" fn g_free(p: *void)
+extern "libc.so.6" fn chmod(path: *const u8, mode: u32) -> i32
+extern "libc.so.6" fn kill(pid: i32, sig: i32) -> i32
+extern "libdbus-1.so.3" fn dbus_message_has_signature(m: *void, sig: *const u8) -> i32
+extern "libdbus-1.so.3" fn dbus_message_unref(m: *void)
+
+const APPS = "/tmp/catalog/applications"
+const DIR = "/tmp/config/lopix"
+const PINS = "/tmp/config/lopix/pins.conf"
+const ALPHA = "[Desktop Entry]\nType=Application\nName=Alpha\nCategories=Graphics;\nExec=/usr/bin/true\n"
+const BETA = "[Desktop Entry]\nType=Application\nName=Beta\nCategories=Development;\nExec=/usr/bin/true\n"
+
+var theme: Theme
+var mtx: NativeMetrics
+var disp: Display
+var session: *Process = null
+
+fn put(path: *const u8, text: *const u8) -> bool {
+    return g_file_set_contents(path, text, -1, null) != 0
+}
+
+fn mkdirs(path: *const u8) -> bool { return g_mkdir_with_parents(path, 448) == 0 }
+
+fn read_file_to(path: *const u8, dst: []u8) -> i64 {
+    var p: *u8
+    var len: i64
+    if g_file_get_contents(path, &p, &len, null) == 0 || p == null { return -1 }
+    defer g_free(p as *void)
+    if len < 0 || len >= dst.len { return -2 }
+    for i in 0..len { dst[i] = p[i] }
+    dst[len] = 0
+    return len
+}
+
+fn file_eq(path: *const u8, want: *const u8) -> bool {
+    var buf: [4096]u8
+    let n = read_file_to(path, buf[..])
+    let wn = str_len(want)
+    if n != wn { return false }
+    for i in 0..wn { if buf[i] != want[i] { return false } }
+    return true
+}
+
+fn wait_file_eq(path: *const u8, want: *const u8) -> bool {
+    for i in 0..100 {
+        if file_eq(path, want) { return true }
+        os_sleep_ms(10)
+    }
+    return false
+}
+
+fn fixtures() -> bool {
+    if env_set("HOME", "/tmp/home") != 0 ||
+       env_set("XDG_CONFIG_HOME", "/tmp/config") != 0 ||
+       env_set("XDG_DATA_HOME", "/tmp/user-data") != 0 ||
+       env_set("XDG_DATA_DIRS", "/tmp/catalog:/tmp/native-data") != 0 { return false }
+    if !mkdirs(APPS) || !mkdirs(DIR) || !mkdirs("/tmp/home") ||
+       !mkdirs("/tmp/user-data") || !mkdirs("/tmp/native-data") { return false }
+    if !put("/tmp/catalog/applications/mimeapps.list", "[Default Applications]\n") { return false }
+    if !put("/tmp/config/mimeapps.list", "[Default Applications]\n") { return false }
+    if !put("/tmp/config/user-dirs.dirs", "XDG_DOCUMENTS_DIR=\"$HOME/Documents\"\nXDG_DOWNLOAD_DIR=\"$HOME/Downloads\"\nXDG_PICTURES_DIR=\"$HOME/Pictures\"\nXDG_MUSIC_DIR=\"$HOME/Music\"\n") { return false }
+    if !mkdirs("/tmp/home/Documents") || !mkdirs("/tmp/home/Downloads") ||
+       !mkdirs("/tmp/home/Pictures") || !mkdirs("/tmp/home/Music") { return false }
+    if !put("/tmp/catalog/applications/alpha.desktop", ALPHA) { return false }
+    if !put("/tmp/catalog/applications/beta.desktop", BETA) { return false }
+    if !put(PINS, "version=1\nghost.desktop\nend\n") { return false }
+    return true
+}
+
+fn init_theme() {
+    var appearance = Appearance { scale: 100 }
+    resolve(appearance, &theme)
+    mtx = native_metrics(&theme, 18, false)
+}
+
+fn raw_pins_ok() -> bool {
+    let c = open_bus()
+    if c == null { return false }
+    defer close_bus(c)
+    let m = session_call(c, "GetPins")
+    if m == null { return false }
+    defer dbus_message_unref(m)
+    let reply = session_reply(c, m)
+    if reply == null { return false }
+    defer dbus_message_unref(reply)
+    return dbus_message_has_signature(reply, "s") != 0
+}
+
+fn wait_session_ready() -> bool {
+    for i in 0..300 {
+        if raw_pins_ok() { return true }
+        os_sleep_ms(10)
+    }
+    return false
+}
+
+fn start_session() -> *Process {
+    let args: [2]*const u8 = ["/build/lopix-session", "--preferences-only"]
+    return proc_spawn(args[..], null)
+}
+
+fn stop_session(p: *Process) -> bool {
+    if p == null { return true }
+    var status: ProcStatus
+    if kill(proc_pid(p) as i32, 15) != 0 { return false }
+    var ok = false
+    for i in 0..500 {
+        if proc_try_wait(p, &status) != 0 {
+            ok = status.exited && status.exit_code == 0
+            break
+        }
+        os_sleep_ms(10)
+    }
+    if !ok { proc_kill(p) }
+    proc_wait(p, null)
+    return ok
+}
+
+fn stop_pref_worker() {
+    mutex_lock(&host.pref_mutex)
+    host.pref_stop = 1
+    mutex_unlock(&host.pref_mutex)
+    cond_notify_all(&host.pref_cond)
+}
+
+fn reset_pins_doc(doc: *const u8) -> bool {
+    if !put(PINS, doc) { return false }
+    pins.restore_pins()
+    catalog.match_pins()
+    sm.pins_changed(&host.h.model)
+    return pins.managed
+}
+
+fn reload_pins() -> bool {
+    pins.restore_pins()
+    catalog.match_pins()
+    sm.pins_changed(&host.h.model)
+    return pins.managed
+}
+
+fn reset_view() {
+    host.close_start()
+    sm.set_category(&host.h.model, 0)
+    host.h.layout = 0
+    host.h.binding_ok = true
+    host.h.gen += 1
+}
+
+fn open_fresh(doc: *const u8) {
+    reset_view()
+    if !reset_pins_doc(doc) { test_expect(false, "pin fixture reset through live Session") }
+    host.open_start()
+}
+
+fn pin_ids_are(a: *const u8, b: *const u8) -> bool {
+    if pins.order.size != 2 { return false }
+    if !str_equal(&pins.order.ids[0].text[0], a) { return false }
+    if !str_equal(&pins.order.ids[1].text[0], b) { return false }
+    return true
+}
+
+fn pin_only(a: *const u8) -> bool {
+    return pins.order.size == 1 && str_equal(&pins.order.ids[0].text[0], a)
+}
+
+fn find_control(name: *const u8) -> host.Access {
+    var none = host.Access { name: "", bounds: Box {}, role: 0, checked: false, focused: false,
+        enabled: false, actionable: false, kind: -1, index: -1, key: -1 }
+    for slot in 0..host.control_count() {
+        var a: host.Access
+        if host.control_at(slot, &a) && a.name != null && str_equal(a.name, name) { return a }
+    }
+    return none
+}
+
+fn selected_id_is(expected: *const u8) -> bool {
+    let rows = sm.rows(&host.h.model)
+    let entries = sm.entries(&host.h.model)
+    let r = host.h.state.focus
+    if r < 0 || r >= rows.count { return false }
+    let row = &rows.slots[r]
+    if row.missing || row.entry < 0 || row.entry >= entries.len { return false }
+    let id = entries[row.entry].id
+    return id != null && str_equal(id, expected)
+}
+
+fn focus_missing() -> bool {
+    let rows = sm.rows(&host.h.model)
+    for i in 0..rows.count {
+        if rows.slots[i].missing {
+            host.h.state.focus = i
+            host.ensure_visible_now()
+            return true
+        }
+    }
+    return false
+}
+
+fn press_enter(stamp: u32) { host.key(0xff0d, true, 0, "", 0, false, stamp) }
+fn release_enter(stamp: u32) { host.key(0xff0d, false, 0, "", 0, false, stamp) }
+
+fn test_enter_matching_release_and_disabled_atspi() {
+    open_fresh("version=1\nghost.desktop\nend\n")
+    test_expect(sm.rows(&host.h.model).count == 1 && sm.rows(&host.h.model).slots[0].missing,
+        "open focuses one missing pinned row")
+    let miss = find_control("Missing pin")
+    test_expect(miss.key >= 0 && !miss.enabled && !miss.actionable,
+        "missing row is exposed disabled and non-actionable through AT-SPI")
+    test_expect(!host.access_activate(miss.key, 0) && pins.order.size == 1,
+        "disabled AT-SPI activation of missing row removes nothing")
+    press_enter(10)
+    test_expect(host.h.miss_active && pins.order.size == 1 &&
+        file_eq(PINS, "version=1\nghost.desktop\nend\n"), "Enter press alone arms without removing")
+    host.key(0xff54, true, 0, "", 0, false, 11)
+    host.key(0xff54, false, 0, "", 0, false, 12)
+    release_enter(13)
+    test_expect(pins.order.size == 1 && file_eq(PINS, "version=1\nghost.desktop\nend\n"),
+        "another key press supersedes armed Enter before release")
+    reset_view()
+    open_fresh("version=1\nghost.desktop\nend\n")
+    press_enter(20)
+    release_enter(21)
+    test_expect(pins.order.size == 0 && wait_file_eq(PINS, "version=1\nend\n"),
+        "matching Enter release removes missing pin and persists deliberate empty list")
+    // Space and keypad Enter follow the same release semantics.
+    open_fresh("version=1\nghost.desktop\nend\n")
+    host.key(0x20, true, 0, "", 0, false, 30)
+    test_expect(host.h.miss_active && pins.order.size == 1, "Space press arms missing row")
+    host.key(0x20, false, 0, "", 0, false, 31)
+    test_expect(pins.order.size == 0 && wait_file_eq(PINS, "version=1\nend\n"),
+        "matching Space release removes missing pin")
+    open_fresh("version=1\nghost.desktop\nend\n")
+    host.key(0xff8d, true, 0, "", 0, false, 32)
+    host.key(0xff8d, false, 0, "", 0, false, 33)
+    test_expect(pins.order.size == 0, "matching keypad Enter release removes missing pin")
+}
+
+fn test_filtered_visible_index_uses_saved_slot_and_id() {
+    let doc = "version=1\nalpha.desktop\nghost.desktop\nend\n"
+    open_fresh(doc)
+    host.open_options()
+    let dev = find_control("Development")
+    test_expect(dev.key >= 0 && host.access_activate(dev.key, 0),
+        "Development category selected through host options")
+    host.h.state.show_all = false
+    host.project_now(true)
+    host.h.state.focus = 0
+    host.ensure_visible_now()
+    let rows = sm.rows(&host.h.model)
+    test_expect(rows.count == 1 && rows.slots[0].missing && rows.slots[0].pin == 1 &&
+        sm.pin_app_at(&host.h.model, 0) >= 0,
+        "category hides earlier installed pin so visible row 0 maps to saved slot 1")
+    press_enter(100)
+    release_enter(101)
+    test_expect(pin_only("alpha.desktop") && wait_file_eq(PINS,
+        "version=1\nalpha.desktop\nend\n"),
+        "Enter removes saved missing slot 1 and leaves hidden installed slot 0 intact")
+
+    // Pointer click on the same filtered row.
+    open_fresh(doc)
+    host.open_options()
+    let dev2 = find_control("Development")
+    test_expect(dev2.key >= 0 && host.access_activate(dev2.key, 0), "category selected for pointer")
+    host.h.state.show_all = false
+    host.project_now(true)
+    host.h.state.focus = 0
+    let miss = find_control("Missing pin")
+    test_expect(miss.key >= 0 && miss.bounds.w > 0 && miss.bounds.h > 0,
+        "filtered missing row has pointer bounds")
+    let cx = miss.bounds.x + miss.bounds.w / 2
+    let cy = miss.bounds.y + miss.bounds.h / 2
+    host.pointer(Pointer.Move, cx, cy, 1, 110)
+    host.pointer(Pointer.Down, cx, cy, 1, 111)
+    test_expect(host.h.miss_active && pins.order.size == 2, "pointer press arms without removing")
+    host.wheel(1)
+    host.pointer(Pointer.Up, cx, cy, 1, 112)
+    test_expect(pins.order.size == 2 && file_eq(PINS, doc),
+        "wheel supersedes held missing pointer press")
+    host.pointer(Pointer.Down, cx, cy, 1, 113)
+    host.pointer(Pointer.Up, cx, cy, 1, 114)
+    test_expect(pin_only("alpha.desktop") && wait_file_eq(PINS,
+        "version=1\nalpha.desktop\nend\n"),
+        "pointer release removes saved missing slot 1 not visible row 0")
+
+    // Ctrl+P on the same filtered missing row.
+    open_fresh(doc)
+    host.open_options()
+    let dev3 = find_control("Development")
+    test_expect(dev3.key >= 0 && host.access_activate(dev3.key, 0), "category selected for Ctrl+P")
+    host.h.state.show_all = false
+    host.project_now(true)
+    host.h.state.focus = 0
+    host.key(0x70, true, 2, "", 0, false, 120)
+    test_expect(pin_only("alpha.desktop") && wait_file_eq(PINS,
+        "version=1\nalpha.desktop\nend\n"),
+        "Ctrl+P removes saved missing slot 1 not filtered visible row 0")
+}
+
+fn stale_release_rejects(doc: *const u8, arm_stamp: u32, rel_stamp: u32) -> bool {
+    open_fresh(doc)
+    if !focus_missing() { return false }
+    press_enter(arm_stamp)
+    return host.h.miss_active
+}
+
+fn test_stale_capture_invalidation() {
+    let doc = "version=1\nghost.desktop\nend\n"
+    // View revision change.
+    if stale_release_rejects(doc, 200, 201) {
+        host.h.state.revision += 1
+        release_enter(201)
+        test_expect(pins.order.size == 1 && file_eq(PINS, doc), "revision change rejects stale release")
+    }
+    // Focus/selection change.
+    if stale_release_rejects(doc, 202, 203) {
+        host.h.state.focus = -1
+        release_enter(203)
+        test_expect(pins.order.size == 1 && file_eq(PINS, doc), "focus selection change rejects stale release")
+    }
+    // Geometry snapshot change (including category cue box).
+    if stale_release_rejects(doc, 204, 205) {
+        host.h.geo.clear.w += 1
+        release_enter(205)
+        test_expect(pins.order.size == 1 && file_eq(PINS, doc), "geometry snapshot change rejects stale release")
+    }
+    // Geometry resize clears capture.
+    if stale_release_rejects(doc, 206, 207) {
+        host.resize(460, 520, &theme, &mtx)
+        release_enter(207)
+        test_expect(pins.order.size == 1 && file_eq(PINS, doc), "resize invalidates held missing capture")
+    }
+    host.resize(420, 480, &theme, &mtx)
+    // Binding/owner authority boolean.
+    if stale_release_rejects(doc, 208, 209) {
+        host.h.binding_ok = !host.h.binding_ok
+        release_enter(209)
+        test_expect(pins.order.size == 1 && file_eq(PINS, doc), "authority binding change rejects stale release")
+    }
+    // Category change.
+    if stale_release_rejects(doc, 210, 211) {
+        let ok = sm.set_category(&host.h.model, 4)
+        release_enter(211)
+        test_expect(ok && pins.order.size == 1 && file_eq(PINS, doc), "category change rejects stale release")
+    }
+    // Pin document bytes change.
+    if stale_release_rejects(doc, 212, 213) {
+        pins.saved.data[0] = 'X' as u8
+        release_enter(213)
+        test_expect(pins.order.size == 1 && file_eq(PINS, doc), "changed pin document rejects stale release")
+    }
+    // Pin order change.
+    if stale_release_rejects(doc, 214, 215) {
+        pins.order.size = 0
+        release_enter(215)
+        test_expect(pins.order.size == 0, "changed pin order rejects stale release")
+    }
+    // Missing app returns to catalog.
+    if stale_release_rejects(doc, 216, 217) {
+        let ghost = "[Desktop Entry]\nType=Application\nName=Ghost\nCategories=Graphics;\nExec=/usr/bin/true\n"
+        test_expect(put("/tmp/catalog/applications/ghost.desktop", ghost), "install missing app fixture")
+        let prev = catalog.reload_catalog()
+        sm.catalog_changed(&host.h.model)
+        catalog.release_list(prev)
+        release_enter(217)
+        test_expect(pins.order.size == 1 && file_eq(PINS, doc),
+            "returning installed app rejects stale missing removal")
+        fs_unlink("/tmp/catalog/applications/ghost.desktop")
+        let prev2 = catalog.reload_catalog()
+        sm.catalog_changed(&host.h.model)
+        catalog.release_list(prev2)
+    }
+    // Pointer press superseded by a key press.
+    open_fresh(doc)
+    let miss = find_control("Missing pin")
+    let cx = miss.bounds.x + miss.bounds.w / 2
+    let cy = miss.bounds.y + miss.bounds.h / 2
+    host.pointer(Pointer.Move, cx, cy, 1, 220)
+    host.pointer(Pointer.Down, cx, cy, 1, 221)
+    test_expect(host.h.miss_active, "pointer press armed for supersession check")
+    host.key(0xff54, true, 0, "", 0, false, 222)
+    host.pointer(Pointer.Up, cx, cy, 1, 223)
+    test_expect(pins.order.size == 1 && file_eq(PINS, doc), "key press supersedes held missing pointer")
+    // Options overlay clears capture.
+    open_fresh(doc)
+    press_enter(230)
+    host.open_options()
+    host.close_options()
+    release_enter(231)
+    test_expect(pins.order.size == 1 && file_eq(PINS, doc), "options open/close clears missing capture")
+    // Close clears capture.
+    open_fresh(doc)
+    press_enter(232)
+    host.close_start()
+    host.open_start()
+    release_enter(233)
+    test_expect(pins.order.size == 1 && file_eq(PINS, doc), "close and reopen clears missing capture")
+    // Open options direct clear from patch path.
+    open_fresh(doc)
+    press_enter(234)
+    host.open_options()
+    release_enter(235)
+    test_expect(pins.order.size == 1 && file_eq(PINS, doc), "open options during held Enter rejects release")
+}
+
+fn test_survivor_focus_and_favorites_removal() {
+    open_fresh("version=1\nalpha.desktop\nghost.desktop\nbeta.desktop\nend\n")
+    let rows = sm.rows(&host.h.model)
+    test_expect(rows.count == 3 && rows.slots[1].missing, "three rows with middle missing pin")
+    host.h.state.focus = 1
+    host.ensure_visible_now()
+    press_enter(300)
+    release_enter(301)
+    test_expect(pin_ids_are("alpha.desktop", "beta.desktop") &&
+        wait_file_eq(PINS, "version=1\nalpha.desktop\nbeta.desktop\nend\n"),
+        "removing middle missing pin preserves surrounding installed pins")
+    test_expect(host.h.state.focus == 1 && selected_id_is("beta.desktop"),
+        "focus lands on exact survivor row after removal")
+    // Removing the last missing row clamps focus to the new last survivor.
+    open_fresh("version=1\nalpha.desktop\nbeta.desktop\nghost.desktop\nend\n")
+    host.h.state.focus = 2
+    host.ensure_visible_now()
+    press_enter(303)
+    release_enter(304)
+    test_expect(pin_ids_are("alpha.desktop", "beta.desktop") &&
+        host.h.state.focus == 1 && selected_id_is("beta.desktop"),
+        "last-row removal clamps focus to surviving last row")
+    // Explicit Favorites Remove pin path still works independently.
+    open_fresh("version=1\nalpha.desktop\nend\n")
+    test_expect(host.remove_pin_slot(0) && pins.order.size == 0 &&
+        wait_file_eq(PINS, "version=1\nend\n"), "explicit slot removal remains available")
+}
+
+fn test_failed_storage_and_retry() {
+    let doc = "version=1\nghost.desktop\nend\n"
+    open_fresh(doc)
+    test_expect(chmod(DIR, 320) == 0, "make pin directory non-writable")
+    press_enter(400)
+    release_enter(401)
+    test_expect(pins.order.size == 1 && file_eq(PINS, doc),
+        "failed atomic pin write retains missing pin and document")
+    test_expect(chmod(DIR, 448) == 0, "restore pin directory permissions")
+    test_expect(reload_pins(), "reload pins through live Session before retry")
+    host.open_start()
+    focus_missing()
+    press_enter(402)
+    release_enter(403)
+    test_expect(pins.order.size == 0 && wait_file_eq(PINS, "version=1\nend\n"),
+        "retry after storage recovery saves deliberate empty pin list")
+}
+
+fn test_owner_replacement_identical_document() {
+    let doc = "version=1\nghost.desktop\nend\n"
+    open_fresh(doc)
+    test_expect(pins.owner_name() != null, "pin client bound to live Session owner")
+    press_enter(500)
+    test_expect(host.h.miss_active && pins.order.size == 1, "Enter armed against first Session")
+    var old_owner: [256]u8
+    let on = pins.owner_name()
+    if on == null { test_expect(false, "captured owner"); return }
+    mem_copy_bytes(&old_owner[0], on, str_len(on) + 1)
+    test_expect(stop_session(session), "first private Session stopped between press and release")
+    session = start_session()
+    test_expect(session != null && wait_session_ready(),
+        "replacement private Session serving identical pins document")
+    // Do not call restore_pins: no new Start open or periodic probe occurred.
+    test_expect(file_eq(PINS, doc), "replacement Session sees identical document bytes")
+    release_enter(501)
+    let now_owner = pins.owner_name()
+    test_expect(pins.order.size == 1 && file_eq(PINS, doc),
+        "identical-document Session replacement rejects stale release without migration")
+    test_expect(now_owner != null && !str_equal(&old_owner[0], now_owner),
+        "pin client rebinds only after the failed targeted save")
+    // A fresh gesture after the failure may remove from the current Session.
+    focus_missing()
+    press_enter(502)
+    release_enter(503)
+    test_expect(pins.order.size == 0 && wait_file_eq(PINS, "version=1\nend\n"),
+        "fresh gesture after replacement removes in the current Session")
+
+    // Rebinding owner between press and release also invalidates capture.
+    test_expect(reset_pins_doc(doc), "restore pin document for rebind check")
+    host.close_start()
+    host.open_start()
+    press_enter(504)
+    test_expect(host.h.miss_active, "Enter armed before owner rebind")
+    test_expect(stop_session(session), "Session stopped for owner rebind check")
+    session = start_session()
+    test_expect(session != null && wait_session_ready(), "third Session ready")
+    test_expect(reload_pins(), "explicit pin reload rebinds owner")
+    release_enter(505)
+    test_expect(pins.order.size == 1 && file_eq(PINS, doc),
+        "changed bound owner rejects held release before any write")
+}
+
+fn main(argc: i64, argv: **u8) -> i64 {
+    if argc == 2 && str_equal(argv[1], "failing-control") {
+        test_expect(false, "disposable failing control (expected failure)")
+        return test_finish()
+    }
+    if !fixtures() {
+        test_expect(false, "private host fixtures")
+        return test_finish()
+    }
+    let server_args: [9]*const u8 = ["/server", ":91", "--headless", "--width", "420", "--height", "480", "--auth-out", "/tmp/auth"]
+    let server = proc_spawn(server_args[..], null)
+    if server == null { test_expect(false, "private display spawn"); return test_finish() }
+    defer { proc_kill(server); proc_wait(server, null) }
+    for i in 0..200 {
+        if fs_exists("/tmp/auth") && connect(null, &disp) { break }
+        os_sleep_ms(10)
+    }
+    if disp.conn == null { test_expect(false, "private display ready"); return test_finish() }
+    defer disconnect(&disp)
+    session = start_session()
+    if session == null || !wait_session_ready() {
+        test_expect(false, "private Session pin service ready")
+        return test_finish()
+    }
+    defer { if session != null { stop_session(session); session = null } }
+    catalog.load_catalog(true)
+    host.init()
+    stop_pref_worker()
+    init_theme()
+    host.set_availability(true, false, true, true)
+    host.resize(420, 480, &theme, &mtx)
+    host.h.binding_ok = true
+    test_enter_matching_release_and_disabled_atspi()
+    test_filtered_visible_index_uses_saved_slot_and_id()
+    test_stale_capture_invalidation()
+    test_survivor_focus_and_favorites_removal()
+    test_failed_storage_and_retry()
+    test_owner_replacement_identical_document()
+    host.shutdown()
+    catalog.release_icons_and_places()
+    if catalog.catalog != null { catalog.release_list(catalog.catalog); catalog.catalog = null }
+    return test_finish()
+}

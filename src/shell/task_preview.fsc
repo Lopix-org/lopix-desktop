@@ -1,0 +1,274 @@
+// Private task preview policy for . No X11, rendering, persistence or
+// public wiring. The host supplies verified task_filter observations and a
+// monotonic clock; this module owns delay, cancellation, bounded refresh and
+// invalidation so stale images are never reported as current.
+import shared.task_groups as groups
+import shell.task_filter as tf
+
+const DELAY_MS = 300
+const MAX_IMAGE_UPDATES = 8
+const MAX_IMAGE_W = 320
+const MAX_IMAGE_H = 180
+
+enum Phase { Idle = 0, Waiting = 1, Requested = 2, Image = 3, Fallback = 4 }
+enum Cause {
+    None = 0, ServiceMissing = 1, Ineligible = 2, NotAllowed = 3, Minimized = 4,
+    Unmapped = 5, Replaced = 6, Privacy = 7, TargetChanged = 8, Unreadable = 9,
+    Budget = 10, Unneeded = 11,
+}
+enum Action { None = 0, RequestImage = 1 }
+
+struct Env {
+    allowed: bool,
+    service: bool,
+    privacy: bool,
+    needed: bool,
+}
+
+struct Preview {
+    phase: i64,
+    target: groups.Target,
+    source: i64,
+    generation: u64,
+    due_ms: i64,
+    refresh: bool,
+    dirty: bool,
+    cause: i64,
+    updates: i64,
+    requested: i64,
+    width: i64,
+    height: i64,
+}
+
+struct Decision {
+    action: i64,
+    target: groups.Target,
+    source: i64,
+    generation: u64,
+    refresh: bool,
+}
+
+fn lost_cause(model: *const groups.Model, target: groups.Target) -> i64 {
+    let i = groups.locate(model, target.id)
+    if i < 0 { return Cause.Unmapped }
+    if model.members[i].target.serial != target.serial { return Cause.Replaced }
+    return Cause.Ineligible
+}
+
+fn visible(view: *const tf.View, model: *const groups.Model, target: groups.Target) -> bool {
+    if target.id == 0 { return false }
+    if tf.resolve_visible(view, model, target) < 0 { return false }
+    return tf.locate_target(view, target) >= 0
+}
+
+// Explicitly reject invalid, stale, filtered or minimized targets before any
+// preview surface is shown.
+fn verify(view: *const tf.View, model: *const groups.Model,
+          target: groups.Target) -> i64 {
+    if !visible(view, model, target) { return -1 }
+    let i = tf.locate_target(view, target)
+    if i < 0 || view.entries_data[i].iconic { return -1 }
+    return tf.resolve_visible(view, model, target)
+}
+
+fn minimized(view: *const tf.View, target: groups.Target) -> bool {
+    let i = tf.locate_target(view, target)
+    if i < 0 { return false }
+    return view.entries_data[i].iconic
+}
+
+// Order leaves privacy and target loss ahead of image policy. Unneeded is
+// handled by observe as a full close.
+fn cause_now(view: *const tf.View, model: *const groups.Model,
+             target: groups.Target, env: *const Env) -> i64 {
+    if env.privacy { return Cause.Privacy }
+    if !visible(view, model, target) { return lost_cause(model, target) }
+    if minimized(view, target) { return Cause.Minimized }
+    if !env.allowed { return Cause.NotAllowed }
+    if !env.service { return Cause.ServiceMissing }
+    return Cause.None
+}
+
+fn clear(p: *Preview) {
+    let requested = p.requested
+    p.phase = Phase.Idle
+    p.target = groups.Target {}
+    p.source = -1
+    p.generation += 1
+    p.due_ms = 0
+    p.refresh = false
+    p.dirty = false
+    p.cause = Cause.None
+    p.updates = 0
+    p.requested = requested
+    p.width = 0
+    p.height = 0
+}
+
+// Any invalidation discards the current image immediately: phase leaves Image
+// and dimensions reset so a renderer cannot keep showing stale pixels.
+fn fallback(p: *Preview, cause: i64) -> bool {
+    if p.phase == Phase.Idle { return false }
+    if p.phase == Phase.Fallback && p.cause == cause { return false }
+    p.phase = Phase.Fallback
+    p.cause = cause
+    p.generation += 1
+    p.width = 0
+    p.height = 0
+    p.due_ms = 0
+    p.refresh = false
+    p.dirty = false
+    return true
+}
+
+// Hover and keyboard requests share one cancellable delayed decision. Asking
+// again for the same live target is idempotent; any other target discards the
+// previous preview first.
+fn request(p: *Preview, view: *const tf.View, model: *const groups.Model,
+           target: groups.Target, env: *const Env, now_ms: i64) -> bool {
+    if (p.phase == Phase.Waiting || p.phase == Phase.Requested || p.phase == Phase.Image) &&
+       p.target.id == target.id && p.target.serial == target.serial { return true }
+    if p.phase != Phase.Idle { clear(p) }
+    if !env.needed || target.id == 0 { p.cause = Cause.Unneeded; return false }
+    if !visible(view, model, target) {
+        p.cause = lost_cause(model, target)
+        return false
+    }
+    p.target = target
+    p.source = tf.resolve_visible(view, model, target)
+    p.generation += 1
+    p.phase = Phase.Waiting
+    p.due_ms = now_ms + DELAY_MS
+    p.refresh = false
+    p.dirty = false
+    p.cause = Cause.None
+    p.updates = 0
+    p.width = 0
+    p.height = 0
+    return true
+}
+
+fn cancel(p: *Preview) {
+    clear(p)
+}
+
+fn active(p: *const Preview) -> bool {
+    return p.phase == Phase.Waiting || p.phase == Phase.Requested ||
+        p.phase == Phase.Image || p.phase == Phase.Fallback
+}
+
+fn has_image(p: *const Preview) -> bool {
+    return p.phase == Phase.Image && p.width > 0 && p.height > 0
+}
+
+fn shows_fallback(p: *const Preview) -> bool {
+    return p.phase == Phase.Fallback
+}
+
+// Revalidate every active observation without touching the display. Returns
+// true when the image was discarded or the fallback cause changed.
+fn observe(p: *Preview, view: *const tf.View, model: *const groups.Model,
+           target: groups.Target, env: *const Env) -> bool {
+    if p.phase == Phase.Idle { return false }
+    if !env.needed { clear(p); return true }
+    if target.id != p.target.id || target.serial != p.target.serial {
+        return fallback(p, Cause.TargetChanged)
+    }
+    let cause = cause_now(view, model, target, env)
+    if cause != Cause.None { return fallback(p, cause) }
+    return false
+}
+
+// Emits at most one image request when the delay expires and the target is
+// still verified eligible, allowed and needed. Missing services and denied
+// requests settle directly into the readable fallback.
+fn tick(p: *Preview, view: *const tf.View, model: *const groups.Model,
+        target: groups.Target, env: *const Env, now_ms: i64, out: *Decision) -> bool {
+    out[0] = Decision {}
+    if p.phase != Phase.Waiting || now_ms < p.due_ms { return false }
+    if !env.needed { clear(p); return false }
+    if target.id != p.target.id || target.serial != p.target.serial {
+        fallback(p, Cause.TargetChanged)
+        return false
+    }
+    let cause = cause_now(view, model, target, env)
+    if cause != Cause.None {
+        fallback(p, cause)
+        return false
+    }
+    p.phase = Phase.Requested
+    p.generation += 1
+    p.requested += 1
+    p.due_ms = 0
+    let refresh = p.refresh
+    p.refresh = false
+    out[0] = Decision { action: Action.RequestImage, target: p.target,
+                        source: p.source, generation: p.generation, refresh: refresh }
+    return true
+}
+
+// Only the token emitted by the latest tick can install an image. Unreadable
+// data or a late result from an invalidated request becomes the fallback.
+fn image_result(p: *Preview, generation: u64, readable: bool, width: i64,
+                height: i64, now_ms: i64) -> bool {
+    if p.phase != Phase.Requested || generation != p.generation { return false }
+    if !readable || width <= 0 || height <= 0 ||
+       width > MAX_IMAGE_W || height > MAX_IMAGE_H {
+        fallback(p, Cause.Unreadable)
+        return false
+    }
+    if p.dirty {
+        p.dirty = false
+        p.refresh = true
+        if p.updates >= MAX_IMAGE_UPDATES {
+            fallback(p, Cause.Budget)
+            return false
+        }
+        p.updates += 1
+        p.phase = Phase.Waiting
+        p.due_ms = now_ms
+        p.generation += 1
+        p.width = 0
+        p.height = 0
+        return false
+    }
+    p.phase = Phase.Image
+    p.cause = Cause.None
+    p.width = width
+    p.height = height
+    return true
+}
+
+// Damage invalidates the shown image immediately and schedules one refresh.
+// Repeated damage coalesces while Waiting and is bounded by updates.
+fn damage(p: *Preview, view: *const tf.View, model: *const groups.Model,
+          target: groups.Target, env: *const Env, now_ms: i64) -> bool {
+    if p.phase == Phase.Idle || p.phase == Phase.Fallback { return false }
+    if target.id != p.target.id || target.serial != p.target.serial {
+        return fallback(p, Cause.TargetChanged)
+    }
+    let cause = cause_now(view, model, target, env)
+    if cause != Cause.None { return fallback(p, cause) }
+    if p.phase == Phase.Requested {
+        p.dirty = true
+        return false
+    }
+    if p.phase == Phase.Waiting { return false }
+    if p.updates >= MAX_IMAGE_UPDATES {
+        return fallback(p, Cause.Budget)
+    }
+    p.updates += 1
+    p.phase = Phase.Waiting
+    p.refresh = true
+    p.due_ms = now_ms
+    p.generation += 1
+    p.width = 0
+    p.height = 0
+    return true
+}
+
+// Explicit host-side invalidation for display state that is not part of the
+// task model, such as an unmapped client. Never leaves a stale image active.
+fn invalidate(p: *Preview, cause: i64) -> bool {
+    return fallback(p, cause)
+}

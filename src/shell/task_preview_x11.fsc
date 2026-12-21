@@ -16,6 +16,10 @@ import std.mem
 const MAX_SAMPLE_W = 320
 const MAX_SAMPLE_H = 180
 const SAMPLE_BYTES = MAX_SAMPLE_W * MAX_SAMPLE_H * 4
+const MAX_SOURCE_W = 1024
+const MAX_SOURCE_H = 768
+const MAX_SOURCE_PIXELS = MAX_SOURCE_W * MAX_SOURCE_H
+const PUMP_LIMIT = 16
 const NO_PIXEL = 0xffffffffu32
 
 struct QueryReply {
@@ -30,6 +34,8 @@ struct Title {
 struct Capture {
     probe: bool, composite_ok: bool, damage_ok: bool,
     damage_event: u8, damage_opcode: u8,
+    xfixes_ok: bool, xfixes_event: u8,
+    selection_atom: u32, subscribed: bool, selection_changed: bool,
     available: bool, owner: u32,
     pixmap: u32, damage: u32,
     window: u32, target: groups.Target, source: i64,
@@ -58,6 +64,7 @@ extern "libxcb-damage.so.0" fn xcb_damage_query_version(c: *void, major: u32, mi
 extern "libxcb-damage.so.0" fn xcb_damage_query_version_reply(c: *void, seq: u32, err: **u8) -> *QueryReply
 extern "libxcb-damage.so.0" fn xcb_damage_create_checked(c: *void, damage: u32, drawable: u32, level: u8) -> u32
 extern "libxcb-damage.so.0" fn xcb_damage_destroy_checked(c: *void, damage: u32) -> u32
+extern "libxcb-xfixes.so.0" fn xcb_xfixes_select_selection_input_checked(c: *void, window: u32, selection: u32, mask: u32) -> u32
 
 fn call_error(d: *const Display, status: i32, cap: *Capture) -> bool {
     if status != 0 && cap.last_error == 0 { cap.last_error = status }
@@ -133,6 +140,14 @@ fn probe(d: *const Display, cap: *Capture) {
         }
         d.release(ext as *void)
     }
+    let xf = win.xcb_query_extension_reply(c, win.xcb_query_extension(c, 6, "XFIXES"), null)
+    if xf != null {
+        if xf.bytes[8] != 0 && xf.bytes[10] >= 64 {
+            cap.xfixes_ok = true
+            cap.xfixes_event = xf.bytes[10]
+        }
+        d.release(xf as *void)
+    }
     var err: *u8
     let v = xcb_composite_query_version_reply(c, xcb_composite_query_version(c, 0, 2), &err)
     if v != null {
@@ -147,7 +162,7 @@ fn probe(d: *const Display, cap: *Capture) {
     } else if err2 != null { d.release(err2 as *void) }
 }
 
-fn cm_selection(d: *const Display, out: *u32) -> bool {
+fn cm_selection(d: *const Display, out: *u32, atom_out: *u32) -> bool {
     var name: [24]u8
     let prefix = "_NET_WM_CM_S"[..]
     for i in 0..prefix.len { name[i] = prefix[i] }
@@ -169,6 +184,7 @@ fn cm_selection(d: *const Display, out: *u32) -> bool {
     for i in 0..count { name[n] = digits[count-1-i]; n += 1 }
     let atom = prop.atom(d, name[..n])
     if atom == 0 { return false }
+    atom_out[0] = atom
     return prop.owner(d, atom, out)
 }
 
@@ -183,7 +199,25 @@ fn service(d: *const Display, cap: *Capture) -> bool {
         return false
     }
     var owner: u32 = 0
-    if !cm_selection(d, &owner) || owner == 0 {
+    var selection: u32 = 0
+    if !cm_selection(d, &owner, &selection) {
+        cap.selection_changed = false
+        cap.available = false
+        cap.owner = 0
+        return false
+    }
+    if cap.xfixes_ok && selection != 0 && !cap.subscribed {
+        // Watch ownership changes even when a replacement compositor reuses
+        // the same owner XID. Delivery uses on_event/pump on this connection.
+        let status = check(d, xcb_xfixes_select_selection_input_checked(d.conn,
+            d.screen.root, selection, 7))
+        if status == 0 {
+            cap.subscribed = true
+            cap.selection_atom = selection
+        }
+        cap.selection_changed = false
+    }
+    if owner == 0 {
         discard(d, cap)
         cap.available = false
         cap.owner = 0
@@ -237,14 +271,40 @@ fn read_title(d: *const Display, window: u32, out: *Title) -> bool {
     return false
 }
 
+fn thumbnail_dims(w: i64, h: i64, out_w: *i64, out_h: *i64) {
+    var tw = w
+    var th = h
+    if tw > MAX_SAMPLE_W || th > MAX_SAMPLE_H {
+        // Fit the whole window inside 320x180 while preserving aspect ratio.
+        if w * MAX_SAMPLE_H > MAX_SAMPLE_W * h {
+            tw = MAX_SAMPLE_W
+            th = (h * MAX_SAMPLE_W + w / 2) / w
+        } else {
+            th = MAX_SAMPLE_H
+            tw = (w * MAX_SAMPLE_H + h / 2) / h
+        }
+    }
+    if tw < 1 { tw = 1 }
+    if th < 1 { th = 1 }
+    if tw > MAX_SAMPLE_W { tw = MAX_SAMPLE_W }
+    if th > MAX_SAMPLE_H { th = MAX_SAMPLE_H }
+    out_w[0] = tw
+    out_h[0] = th
+}
+
+// Read a bounded whole-window snapshot and retain a nearest-neighbour
+// thumbnail whose aspect ratio matches the source. Oversized sources beyond
+// MAX_SOURCE_W x MAX_SOURCE_H are rejected so callers use the fallback.
 fn read_pixels(d: *const Display, cap: *Capture, drawable: u32, w: i64, h: i64) -> bool {
     if cap.pixels == null || w <= 0 || h <= 0 { return false }
-    var sw = w
-    var sh = h
-    if sw > MAX_SAMPLE_W { sw = MAX_SAMPLE_W }
-    if sh > MAX_SAMPLE_H { sh = MAX_SAMPLE_H }
-    if sw * sh * 4 > cap.capacity { return false }
-    let seq = xcb_get_image(d.conn, 2, drawable, 0, 0, sw as u16, sh as u16, 0xffffffff)
+    if w > MAX_SOURCE_W || h > MAX_SOURCE_H || w * h > MAX_SOURCE_PIXELS {
+        return false
+    }
+    var tw = 1i64
+    var th = 1i64
+    thumbnail_dims(w, h, &tw, &th)
+    if tw <= 0 || th <= 0 || tw * th * 4 > cap.capacity { return false }
+    let seq = xcb_get_image(d.conn, 2, drawable, 0, 0, w as u16, h as u16, 0xffffffff)
     var err: *u8
     let raw = xcb_get_image_reply(d.conn, seq, &err)
     if raw == null {
@@ -256,14 +316,22 @@ fn read_pixels(d: *const Display, cap: *Capture, drawable: u32, w: i64, h: i64) 
     if reply.depth != 24 && reply.depth != 32 { return false }
     let data = xcb_get_image_data(raw as *const void)
     let length = xcb_get_image_data_length(raw as *const void) as i64
-    if data == null || length < sw * sh * 4 { return false }
-    let stride = sw * 4
+    if data == null || length < w * h * 4 { return false }
+    let stride = tw * 4
     if stride > cap.capacity { return false }
-    for row in 0..sh {
-        mem_copy_bytes(cap.pixels + row * stride, data + row * stride, stride)
+    for y in 0..th {
+        var sy = ((2 * y + 1) * h) / (2 * th)
+        if sy >= h { sy = h - 1 }
+        let dst = cap.pixels + y * stride
+        let srcrow = data + (sy * w) * 4
+        for x in 0..tw {
+            var sx = ((2 * x + 1) * w) / (2 * tw)
+            if sx >= w { sx = w - 1 }
+            mem_copy_bytes(dst + x * 4, srcrow + sx * 4, 4)
+        }
     }
-    cap.width = sw
-    cap.height = sh
+    cap.width = tw
+    cap.height = th
     cap.stride = stride
     cap.valid = true
     return true
@@ -346,24 +414,40 @@ fn invalidate(d: *const Display, cap: *Capture) -> bool {
     return ok
 }
 
-// Consume pending DAMAGE events for our own damage object only.
+// Process one event already read by a caller's shared event loop. Never
+// consumes other events, so Shell input can be forwarded harmlessly.
+fn on_event(cap: *Capture, e: *const ev.Event) -> bool {
+    if cap.subscribed && cap.xfixes_event != 0 &&
+       (e.kind as i64) == (cap.xfixes_event as i64) &&
+       e.raw.words[3] == cap.selection_atom {
+        cap.selection_changed = true
+        return false
+    }
+    if cap.damage != 0 && cap.damage_event != 0 &&
+       (e.kind as i64) == (cap.damage_event as i64) {
+        if e.raw.words[2] == cap.damage {
+            cap.damage_events += 1
+            return true
+        }
+    }
+    return false
+}
+
+// Convenience pump for a dedicated preview connection: consume at most
+// PUMP_LIMIT events in one call and stop after a matching damage notice.
+// For a shared Shell connection, read events in the host loop and forward
+// each event to on_event instead so unrelated input is never dropped.
 fn pump(d: *const Display, cap: *Capture) -> bool {
     var seen = false
     if d.conn == null { return false }
-    while true {
+    for i in 0..PUMP_LIMIT {
         var e: ev.Event
         let n = ev.next(d, false, &e)
         if n <= 0 {
             if n < 0 && cap.last_error == 0 { cap.last_error = -1 }
             break
         }
-        if cap.damage != 0 && cap.damage_event != 0 &&
-           (e.kind as i64) == (cap.damage_event as i64) {
-            if e.raw.words[2] == cap.damage {
-                cap.damage_events += 1
-                seen = true
-            }
-        }
+        if on_event(cap, &e) { seen = true; break }
     }
     return seen
 }
@@ -374,8 +458,20 @@ fn synchronize(d: *const Display, cap: *Capture, p: *tp.Preview,
                view: *const tf.View, model: *const groups.Model,
                target: groups.Target, env: *const tp.Env) -> bool {
     if p.phase == tp.Phase.Idle { return false }
+    let prior_owner = cap.owner
+    let notified = cap.selection_changed
     var adjusted = *env
     adjusted.service = service(d, cap)
+    if (prior_owner != 0 && cap.owner != 0 && cap.owner != prior_owner) ||
+       (notified && cap.owner != 0) {
+        // A replacement compositor invalidates named pixmaps even when its
+        // selection owner reuses the previous XID.
+        cap.selection_changed = false
+        tp.invalidate(p, tp.Cause.ServiceChanged)
+        discard(d, cap)
+        return true
+    }
+    if cap.owner == 0 { cap.selection_changed = false }
     if target.id != p.target.id || target.serial != p.target.serial {
         tp.invalidate(p, tp.Cause.TargetChanged)
         discard(d, cap)
@@ -390,6 +486,11 @@ fn synchronize(d: *const Display, cap: *Capture, p: *tp.Preview,
         discard(d, cap)
         return true
     }
+    if tp.has_image(p) && !cap.valid {
+        tp.invalidate(p, tp.Cause.Invalidated)
+        discard(d, cap)
+        return true
+    }
     return false
 }
 
@@ -398,12 +499,16 @@ fn begin(d: *const Display, cap: *Capture, p: *tp.Preview,
          view: *const tf.View, model: *const groups.Model,
          target: groups.Target, env: *const tp.Env, now_ms: i64) -> bool {
     let same = p.target.id == target.id && p.target.serial == target.serial
-    let active = tp.active(p)
+    let before = p.phase
+    let was_active = before == tp.Phase.Waiting || before == tp.Phase.Requested ||
+        before == tp.Phase.Image
     if !tp.request(p, view, model, target, env, now_ms) {
         discard(d, cap)
         return false
     }
-    if !(active && same) { discard(d, cap) }
+    let stays = p.phase == tp.Phase.Waiting || p.phase == tp.Phase.Requested ||
+        p.phase == tp.Phase.Image
+    if !(same && was_active && stays) { discard(d, cap) }
     return true
 }
 

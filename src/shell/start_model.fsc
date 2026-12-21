@@ -23,6 +23,8 @@ import shared.pins as contract
 import shell.art as art
 import std.mem
 
+extern "libglib-2.0.so.0" fn g_file_test(path: *const u8, flags: i32) -> i32
+
 const ROW_CAP = view.ROW_CAP
 const MAX_TASKS = 4096
 const MAX_PINS = 128
@@ -31,7 +33,7 @@ const MAX_RECENT = 64
 const MAX_CANDS = 8448
 
 enum Command { Notifications, EditWidgets, EditPanel, Settings, EditPins, Browse }
-enum Kind { App, Destination, Task, Command, Recent, MissingPin }
+enum Kind { App, Destination, Task, Command, Recent, MissingPin, Place }
 enum TargetAction { None, App, Destination, Task, Command, Recent, Place, TogglePin, MovePin }
 
 struct Availability {
@@ -83,6 +85,7 @@ struct Capacity {
     tasks_requested: i64, tasks_kept: i64, tasks_omitted: i64,
     commands_requested: i64, commands_kept: i64, commands_omitted: i64,
     destinations_requested: i64, destinations_kept: i64, destinations_omitted: i64,
+    places_requested: i64, places_kept: i64, places_omitted: i64,
     recent_requested: i64, recent_kept: i64, recent_omitted: i64,
     missing_requested: i64, missing_kept: i64, missing_omitted: i64,
     exact_omitted: i64,
@@ -107,6 +110,7 @@ struct Model {
     task_count: i64,
     tasks: [MAX_TASKS]TaskSlot,
 
+    cutoff_floor: i64,
     recent_model: recent.Model,
     recent_name_keys: [MAX_RECENT]*u8,
     recent_path_keys: [MAX_RECENT]*u8,
@@ -140,6 +144,9 @@ struct Model {
     rows: view.Rows,
     places_out: [MAX_PLACES]view.Place,
     place_out_count: i64,
+    place_name_keys: [MAX_PLACES]*u8,
+    place_path_keys: [MAX_PLACES]*u8,
+    place_key_count: i64,
     cap: Capacity,
 
     projected: bool,
@@ -378,11 +385,18 @@ fn missing_pin_id(m: *const Model, slot: i64) -> *const u8 {
 }
 
 // Produces a pure copy of the current pin document without slot. The caller
-// commits it (a host side effect) and then calls pins_changed(). An explicit
-// empty result stays empty; defaults are never regenerated here.
-fn pins_without(m: *Model, slot: i64, out: *contract.Pins) -> bool {
+// supplies the full desktop ID and model generation captured with the row so
+// a reordered or replaced pin is never removed by stale slot identity. The
+// caller commits the plan (a host side effect) and then calls pins_changed().
+// An explicit empty result stays empty; defaults are never regenerated here.
+fn pins_without(m: *Model, slot: i64, id: *const u8, expected_generation: i64,
+                out: *contract.Pins) -> bool {
+    if id == null || id[0] == 0 { return false }
     sync_pins(m)
+    if expected_generation != m.generation { return false }
     if slot < 0 || slot >= m.pin_count || slot >= pins.order.size { return false }
+    if !str_equal(&m.pin_ids[slot].text[0], id) { return false }
+    if !str_equal(&pins.order.ids[slot].text[0], id) { return false }
     *out = pins.order
     var j = slot
     while j + 1 < out.size {
@@ -422,12 +436,35 @@ fn rebuild_recent_keys(m: *Model) {
     m.recent_cached_generation = recent.generation(&m.recent_model)
 }
 
+fn scrub_activated(m: *Model) {
+    mem_set_bytes(&m.activated_path[0], 0, 4097)
+    mem_set_bytes(&m.activated_name[0], 0, 256)
+}
+
+// Validates the host-supplied source exactly as start_recent.enable does,
+// before any enrollment, cutoff or generation state can change.
+fn valid_recent_source(source: *const u8) -> bool {
+    if source == null || source[0] != '/' { return false }
+    var n: i64 = 0
+    while n <= 4096 {
+        if source[n] == 0 { break }
+        n += 1
+    }
+    return n > 0 && n <= 4096
+}
+
 // Explicit consent: the host supplies a user-approved source and optional
-// durable cutoff. No file is read until refresh_recent() is called.
+// durable cutoff. No file is read until refresh_recent() is called. The
+// clear cutoff only rises during one Model lifetime, so a stale or older
+// preference after a failed write cannot reveal cleared history again.
 fn enable_recent(m: *Model, source: *const u8, cutoff: i64) -> bool {
-    if source == null || str_len(source) <= 0 || cutoff < 0 { return false }
-    if !recent.restore_cutoff(&m.recent_model, cutoff) { return false }
+    if cutoff < 0 || !valid_recent_source(source) { return false }
+    var effective = cutoff
+    if m.cutoff_floor > effective { effective = m.cutoff_floor }
+    if !recent.restore_cutoff(&m.recent_model, effective) { return false }
     if !recent.enable(&m.recent_model, source) { return false }
+    if effective > m.cutoff_floor { m.cutoff_floor = effective }
+    scrub_activated(m)
     clear_recent_keys(m)
     m.recent_cached_generation = recent.generation(&m.recent_model)
     m.generation += 1
@@ -446,6 +483,7 @@ fn refresh_recent(m: *Model) -> recent.Status {
 
 fn disable_recent(m: *Model) {
     recent.disable(&m.recent_model)
+    scrub_activated(m)
     clear_recent_keys(m)
     m.recent_cached_generation = recent.generation(&m.recent_model)
     m.generation += 1
@@ -456,6 +494,8 @@ fn disable_recent(m: *Model) {
 // written by this module.
 fn clear_recent(m: *Model) -> i64 {
     let cutoff = recent.clear_history(&m.recent_model)
+    if cutoff > m.cutoff_floor { m.cutoff_floor = cutoff }
+    scrub_activated(m)
     rebuild_recent_keys(m)
     m.generation += 1
     m.projected = false
@@ -533,6 +573,28 @@ fn build_dest_ids(m: *Model) {
     }
 }
 
+fn clear_place_keys(m: *Model) {
+    for i in 0..m.place_key_count {
+        free_key(m.place_name_keys[i])
+        free_key(m.place_path_keys[i])
+        m.place_name_keys[i] = null
+        m.place_path_keys[i] = null
+    }
+    m.place_key_count = 0
+}
+
+fn rebuild_place_keys(m: *Model) {
+    clear_place_keys(m)
+    var n = catalog.locations
+    if n < 0 { n = 0 }
+    if n > MAX_PLACES { n = MAX_PLACES }
+    for i in 0..n {
+        m.place_name_keys[i] = search.key(catalog.places[i].name)
+        m.place_path_keys[i] = search.key(catalog.places[i].path)
+    }
+    m.place_key_count = n
+}
+
 fn refresh_places(m: *Model) {
     m.place_out_count = 0
     var n = catalog.locations
@@ -555,6 +617,7 @@ fn init(m: *Model) {
     build_static_keys(m)
     build_dest_ids(m)
     rebuild_app_cache(m)
+    rebuild_place_keys(m)
     refresh_places(m)
     copy_pin_ids(m)
     m.recent_cached_generation = recent.generation(&m.recent_model)
@@ -570,6 +633,7 @@ fn unload(m: *Model) {
             i += 1
         }
         clear_recent_keys(m)
+        clear_place_keys(m)
         release_static_keys(m)
         free_key(m.needle)
         m.needle = null
@@ -590,6 +654,7 @@ fn catalog_changed(m: *Model) {
     categories.load()
     categories.view_refresh(&m.cat_view)
     rebuild_app_cache(m)
+    rebuild_place_keys(m)
     refresh_places(m)
     copy_pin_ids(m)
     m.generation += 1
@@ -743,6 +808,24 @@ fn build_candidates(m: *Model, show_all: bool, query_len: i64, filter_query: boo
         }
     }
 
+    // Matching available Places for non-empty queries. Classic keeps the
+    // stable Places column, while Compact/Grid (and narrow Classic fallback)
+    // reach directory matches through these typed rows.
+    if use_len > 0 && needle != null {
+        var pn = m.place_key_count
+        if pn > catalog.locations { pn = catalog.locations }
+        if pn > m.place_out_count { pn = m.place_out_count }
+        for i in 0..pn {
+            let place = &catalog.places[i]
+            if place.path == null || place.name == null || g_file_test(place.path, 4) == 0 { continue }
+            let name_key = m.place_name_keys[i]
+            let path_key = m.place_path_keys[i]
+            if !search.includes_key(name_key, needle) && !search.includes_key(path_key, needle) { continue }
+            let exact = eq_key(name_key, needle) || eq_key(path_key, needle)
+            add_cand(m, Kind.Place, i, -1, exact)
+        }
+    }
+
     // Running windows, in the legacy condition (!all_apps || query non-empty).
     if !show_all || use_len > 0 {
         for i in 0..m.task_count {
@@ -796,12 +879,20 @@ fn capacity_select(m: *Model) {
     m.cap.tasks_requested = count_kind(m, Kind.Task)
     m.cap.commands_requested = count_kind(m, Kind.Command)
     m.cap.destinations_requested = count_kind(m, Kind.Destination)
+    m.cap.places_requested = count_kind(m, Kind.Place)
     m.cap.recent_requested = count_kind(m, Kind.Recent)
     m.cap.missing_requested = count_kind(m, Kind.MissingPin)
     for i in 0..MAX_CANDS { m.keep[i] = false }
     if total <= ROW_CAP {
         for i in 0..total { m.keep[i] = true }
         m.cap.kept = total
+        m.cap.apps_kept = m.cap.apps_requested
+        m.cap.tasks_kept = m.cap.tasks_requested
+        m.cap.commands_kept = m.cap.commands_requested
+        m.cap.destinations_kept = m.cap.destinations_requested
+        m.cap.places_kept = m.cap.places_requested
+        m.cap.recent_kept = m.cap.recent_requested
+        m.cap.missing_kept = m.cap.missing_requested
         return
     }
     m.cap.truncated = true
@@ -809,10 +900,23 @@ fn capacity_select(m: *Model) {
     // Keep every small bounded class first so a whole class cannot vanish.
     for i in 0..total {
         let kind = m.cands[i].kind
-        if kind == Kind.Command || kind == Kind.Destination || kind == Kind.Recent || kind == Kind.MissingPin {
+        if kind == Kind.Command || kind == Kind.Destination || kind == Kind.Place ||
+           kind == Kind.Recent || kind == Kind.MissingPin {
             if used < ROW_CAP {
                 m.keep[i] = true
                 used += 1
+            }
+        }
+    }
+    // Reserve one row from each non-empty large class before exact matches
+    // can consume all remaining capacity.
+    for kind in [Kind.App, Kind.Task] {
+        for i in 0..total {
+            if used >= ROW_CAP { break }
+            if !m.keep[i] && m.cands[i].kind == kind {
+                m.keep[i] = true
+                used += 1
+                break
             }
         }
     }
@@ -826,20 +930,6 @@ fn capacity_select(m: *Model) {
             used += 1
         }
     }
-    // Guarantee at least one row from each non-empty large class.
-    for kind in [Kind.App, Kind.Task] {
-        var present = false
-        for i in 0..total { if m.keep[i] && m.cands[i].kind == kind { present = true; break } }
-        if !present && used < ROW_CAP {
-            for i in 0..total {
-                if !m.keep[i] && m.cands[i].kind == kind {
-                    m.keep[i] = true
-                    used += 1
-                    break
-                }
-            }
-        }
-    }
     // Fill the remaining capacity in legacy order.
     for i in 0..total {
         if used >= ROW_CAP { break }
@@ -851,7 +941,8 @@ fn capacity_select(m: *Model) {
     m.cap.kept = used
     m.cap.omitted = total - used
     m.cap.apps_kept = 0; m.cap.tasks_kept = 0; m.cap.commands_kept = 0
-    m.cap.destinations_kept = 0; m.cap.recent_kept = 0; m.cap.missing_kept = 0
+    m.cap.destinations_kept = 0; m.cap.places_kept = 0
+    m.cap.recent_kept = 0; m.cap.missing_kept = 0
     for i in 0..total {
         if !m.keep[i] {
             if m.cands[i].exact { m.cap.exact_omitted += 1 }
@@ -862,6 +953,7 @@ fn capacity_select(m: *Model) {
             Kind.Task => { m.cap.tasks_kept += 1 }
             Kind.Command => { m.cap.commands_kept += 1 }
             Kind.Destination => { m.cap.destinations_kept += 1 }
+            Kind.Place => { m.cap.places_kept += 1 }
             Kind.Recent => { m.cap.recent_kept += 1 }
             Kind.MissingPin => { m.cap.missing_kept += 1 }
             _ => {}
@@ -871,6 +963,7 @@ fn capacity_select(m: *Model) {
     m.cap.tasks_omitted = m.cap.tasks_requested - m.cap.tasks_kept
     m.cap.commands_omitted = m.cap.commands_requested - m.cap.commands_kept
     m.cap.destinations_omitted = m.cap.destinations_requested - m.cap.destinations_kept
+    m.cap.places_omitted = m.cap.places_requested - m.cap.places_kept
     m.cap.recent_omitted = m.cap.recent_requested - m.cap.recent_kept
     m.cap.missing_omitted = m.cap.missing_requested - m.cap.missing_kept
 }
@@ -918,6 +1011,19 @@ fn emit_candidates(m: *Model) {
                 let d = &destinations.entries[link]
                 m.entries[e] = view.Entry { id: &m.dest_ids[link].text[0], name: d.name, glyph: art.Glyph.Settings }
                 m.results[e] = Result { kind: Kind.Destination, ref: link, pin: -1, glyph: art.Glyph.Settings, exact: c.exact }
+                m.rows.slots[row_index] = view.Row { entry: e, pin: -1, missing: false }
+                m.entry_count += 1
+                m.rows.count += 1
+            }
+            Kind.Place => {
+                if m.entry_count >= ROW_CAP || row_index >= ROW_CAP { continue }
+                let pi = c.ref
+                if pi < 0 || pi >= m.place_out_count || pi >= catalog.locations { continue }
+                let place = &catalog.places[pi]
+                if place.path == null || place.name == null { continue }
+                let e = m.entry_count
+                m.entries[e] = view.Entry { id: place.path, name: place.name, glyph: art.Glyph.Folder }
+                m.results[e] = Result { kind: Kind.Place, ref: pi, pin: -1, glyph: art.Glyph.Folder, exact: c.exact }
                 m.rows.slots[row_index] = view.Row { entry: e, pin: -1, missing: false }
                 m.entry_count += 1
                 m.rows.count += 1
@@ -1026,6 +1132,17 @@ fn valid_app_target(m: *const Model, app: i64, entry_id: *const u8) -> bool {
     return true
 }
 
+fn place_available(m: *const Model, place: i64, expected_path: *const u8) -> bool {
+    if place < 0 || place >= m.place_out_count || place >= catalog.locations { return false }
+    let p = &catalog.places[place]
+    if p.path == null || p.name == null { return false }
+    if expected_path != null && !str_equal(p.path, expected_path) { return false }
+    if !str_equal(p.path, m.places_out[place].path) { return false }
+    if !str_equal(p.name, m.places_out[place].name) { return false }
+    if g_file_test(p.path, 4) == 0 { return false }
+    return true
+}
+
 // Validates a held start_view.Proposal and fills the typed target for the
 // host. Returns false for stale generations, changed rows or unavailable
 // services/commands. No side effects except recent activation validation.
@@ -1077,6 +1194,15 @@ fn resolve_proposal(m: *Model, state: *view.State, p: *const view.Proposal, out:
                     out.name = destinations.entries[link].name
                     return true
                 }
+                Kind.Place => {
+                    let place = r.ref
+                    if !place_available(m, place, e.id) { return false }
+                    out.action = TargetAction.Place
+                    out.place = place
+                    out.id = catalog.places[place].path
+                    out.name = catalog.places[place].name
+                    return true
+                }
                 Kind.Task => {
                     let ti = r.ref
                     if ti < 0 || ti >= m.task_count { return false }
@@ -1123,10 +1249,8 @@ fn resolve_proposal(m: *Model, state: *view.State, p: *const view.Proposal, out:
             }
         }
         view.Action.OpenPlace => {
-            if p.place < 0 || p.place >= m.place_out_count || p.place >= catalog.locations { return false }
+            if !place_available(m, p.place, null) { return false }
             let place = &catalog.places[p.place]
-            if place.path == null || place.name == null { return false }
-            if !str_equal(place.path, m.places_out[p.place].path) { return false }
             out.action = TargetAction.Place
             out.place = p.place
             out.id = place.path

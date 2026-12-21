@@ -13,7 +13,9 @@ start-window-actions: start-window-actions-plain start-window-actions-composite
 
 start-window-actions-plain: build/start-window-actions-test build/lopix-session build/lopix-wm build/lopix-shell build/lopix-settings
 	$(PRIVATE) timeout 60 dbus-run-session -- /build/start-window-actions-test
+	$(PRIVATE) timeout 60 dbus-run-session -- /build/start-window-actions-test v5
 
 start-window-actions-composite: PRIVATE_EXTRA = --ro-bind "$(abspath $(COMPOSITE))" /composite
 start-window-actions-composite: build/start-window-actions-test build/lopix-session build/lopix-wm build/lopix-shell build/lopix-settings
 	$(PRIVATE) timeout 60 dbus-run-session -- /build/start-window-actions-test composite
+	$(PRIVATE) timeout 60 dbus-run-session -- /build/start-window-actions-test composite v5

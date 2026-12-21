@@ -1,0 +1,800 @@
+import shell.access as ax
+import shell.tray_access as ta
+import shell.tray_view as tv
+import shell.tray_popup as tp
+import shell.tray_menu as tm
+import shell.tray_item as ti
+import lopix.theme.index as th
+import lopix.theme.metrics
+import lopix.draw.canvas
+import lopix.draw.text
+import lopix.draw.xcb
+import lopix.ui.control
+import lopix.ui.state as st
+import lopix.ui.popup as popup_ui
+import lopix.access.bridge as at
+import lopix.x11.core
+import lopix.x11.events as ev
+import lopix.x11.keyboard as kb
+import lopix.x11.properties
+import shared.bus as bus
+import shared.notification_bus as nb
+import std.env
+import std.io
+import std.mem
+import std.os
+
+extern "libglib-2.0.so.0" fn g_file_get_contents(path: *const u8, contents: **u8, length: *i64, error: **void) -> i32
+extern "libglib-2.0.so.0" fn g_file_set_contents(path: *const u8, data: *const u8, size: i64, error: **void) -> i32
+extern "libglib-2.0.so.0" fn g_free(p: *void)
+extern "libc.so.6" fn open(path: *const u8, flags: i32, mode: i32) -> i32
+extern "libc.so.6" fn close(fd: i32) -> i32
+extern "libc.so.6" fn write(fd: i32, buf: *const u8, n: i64) -> i64
+
+const WIN_X = 40
+const WIN_Y = 40
+const TITLE = "Lopix Tray Access"
+const CONTROL_PATH = "/tmp/tray-access-control"
+const LOG_PATH = "/tmp/tray-access-log"
+const DUMP_PATH = "/tmp/tray-access-dump"
+const SLOT_MAX = 3
+const SLOT_MENU = 0
+
+var d: Display
+var win: u32
+var root: u32
+var keys: kb.Keyboard
+var theme: th.Theme
+var nm: NativeMetrics
+var cfg: tv.TrayConfig
+var catalog: tv.TrayCatalog
+var view: tv.TrayView
+var items: [SLOT_MAX]ti.TrayItem
+var slot_conn: [SLOT_MAX]*void
+var slot_bound: [SLOT_MAX]bool
+var tmenu: tm.TrayMenu
+var menu_conn: *void
+var menu_bound: bool
+var popup: tp.TrayPopup
+var popup_token: i64 = 800
+var popup_opens: i64 = 0
+var acc: ta.TrayAccess
+var vctx: ta.TrayAccessView
+var last_present: [SLOT_MAX]bool
+var last_gen: [SLOT_MAX]u64
+var last_rev: [SLOT_MAX]u64
+var next_generation: u64 = 100
+var ctrl: *void
+var win_w: i64
+var win_h: i64
+var scale: i64
+var last_seq: i64
+var dirty: bool
+var log_fd: i32 = -1
+var log_buf: [2048]u8
+var log_len: i64
+var task_ctrl: Control
+var task_gen: i64 = 1
+var task_activations: i64 = 0
+var legacy_dispatch_ok: bool = true
+var screen_w: i64 = 1366
+var screen_h: i64 = 768
+
+fn parse_i(text: *const u8, out: *i64) -> bool {
+    let n = str_len(text)
+    if n <= 0 { return false }
+    var i: i64 = 0
+    var neg = false
+    if text[0] == '-' as u8 { neg = true; i = 1; if n == 1 { return false } }
+    var value: i64 = 0
+    while i < n {
+        let c = text[i]
+        if c < '0' as u8 || c > '9' as u8 { return false }
+        value = value * 10 + (c - '0' as u8) as i64
+        i += 1
+    }
+    if neg { value = -value }
+    out[0] = value
+    return true
+}
+
+fn log_reset() {
+    var s: [1]u8
+    s[0] = 0
+    g_file_set_contents(LOG_PATH, &s[0], 0, null)
+}
+fn log_begin() { log_len = 0 }
+fn log_ch(ch: u8) {
+    if log_len < 2047 { log_buf[log_len] = ch; log_len += 1 }
+}
+fn log_text(s: *const u8) {
+    if s == null { return }
+    var i: i64 = 0
+    while s[i] != 0 { log_ch(s[i]); i += 1 }
+}
+fn log_i(v: i64) {
+    var digits: [32]u8
+    var n: i64 = 0
+    var x = v
+    if x < 0 { log_ch('-' as u8); x = -x }
+    if x == 0 { digits[0] = '0' as u8; n = 1 }
+    else { while x > 0 { digits[n] = ('0' as u8) + (x % 10) as u8; n += 1; x /= 10 } }
+    while n > 0 { n -= 1; log_ch(digits[n]) }
+}
+fn log_u(v: u64) {
+    if v == 0 { log_ch('0' as u8); return }
+    var digits: [32]u8
+    var n: i64 = 0
+    var x = v
+    while x > 0 { digits[n] = ('0' as u8) + (x % 10) as u8; n += 1; x /= 10 }
+    while n > 0 { n -= 1; log_ch(digits[n]) }
+}
+fn log_b(v: bool) { if v { log_text("1") } else { log_text("0") } }
+fn log_end() {
+    log_ch('\n' as u8)
+    if log_fd >= 0 { write(log_fd, &log_buf[0], log_len) }
+}
+fn out_begin() { log_len = 0 }
+fn out_text(s: *const u8) { log_text(s) }
+fn out_i(v: i64) { log_i(v) }
+fn out_u(v: u64) { log_u(v) }
+fn out_b(v: bool) { log_b(v) }
+fn out_end() { log_ch('\n' as u8) }
+fn dump_write() { g_file_set_contents(DUMP_PATH, &log_buf[0], log_len, null) }
+
+fn next_token(text: *const u8, n: i64, pos: *i64, out: *u8, cap: i64) -> bool {
+    var i = pos[0]
+    while i < n && (text[i] == ' ' as u8 || text[i] == '\n' as u8 || text[i] == '\r' as u8 || text[i] == '\t' as u8) { i += 1 }
+    if i >= n { pos[0] = i; return false }
+    var j = i
+    while j < n && text[j] != ' ' as u8 && text[j] != '\n' as u8 && text[j] != '\r' as u8 && text[j] != '\t' as u8 { j += 1 }
+    var len = j - i
+    if len > cap - 1 { len = cap - 1 }
+    for k in 0..len { out[k] = text[i+k] }
+    out[len] = 0
+    pos[0] = j
+    return true
+}
+
+fn host_bind(slot: i64, svc: *const u8, path: *const u8) -> bool {
+    if slot < 0 || slot >= SLOT_MAX || svc == null || path == null { return false }
+    if slot_bound[slot] {
+        let old = slot_conn[slot]
+        if slot == SLOT_MENU && menu_bound { tm.menu_unbind(&tmenu); menu_bound = false }
+        ti.tray_unbind(&items[slot])
+        ti.tray_detach(&items[slot])
+        if old != null { bus.close_bus(old) }
+        slot_conn[slot] = null
+        slot_bound[slot] = false
+    }
+    var owner: nb.BusName
+    if !nb.lookup(ctrl, svc, &owner, null) { return false }
+    let c = bus.open_bus()
+    if c == null { return false }
+    if !ti.tray_attach(&items[slot], c) { bus.close_bus(c); return false }
+    next_generation += 1
+    if !ti.tray_bind(&items[slot], svc, &owner.value[0], path, next_generation) {
+        ti.tray_detach(&items[slot])
+        bus.close_bus(c)
+        return false
+    }
+    slot_conn[slot] = c
+    slot_bound[slot] = true
+    if slot == SLOT_MENU {
+        if menu_conn == null { menu_conn = bus.open_bus() }
+        if menu_conn != null && tm.menu_attach(&tmenu, menu_conn) &&
+           tm.menu_bind(&tmenu, &items[slot]) { menu_bound = true }
+    }
+    return true
+}
+
+fn host_unbind(slot: i64) -> bool {
+    if slot < 0 || slot >= SLOT_MAX { return false }
+    if !slot_bound[slot] { return false }
+    let old = slot_conn[slot]
+    if slot == SLOT_MENU {
+        if popup.live { tp.tray_popup_dismiss(&popup); tp.tray_popup_sync(&popup) }
+        if menu_bound { tm.menu_unbind(&tmenu); menu_bound = false }
+    }
+    ti.tray_unbind(&items[slot])
+    ti.tray_detach(&items[slot])
+    if old != null { bus.close_bus(old) }
+    slot_conn[slot] = null
+    slot_bound[slot] = false
+    return true
+}
+
+fn rebuild_catalog() -> bool {
+    var present: [SLOT_MAX]bool
+    var gens: [SLOT_MAX]u64
+    var revs: [SLOT_MAX]u64
+    for i in 0..SLOT_MAX {
+        var p = false
+        var g: u64 = 0
+        var r: u64 = 0
+        if slot_bound[i] {
+            let it = &items[i]
+            if it.available && !it.owner_gone && it.snapshot.generation != 0 &&
+               it.snapshot.generation == it.generation && it.snapshot.revision == it.revision {
+                p = true
+                g = it.snapshot.generation
+                r = it.snapshot.revision
+            }
+        }
+        present[i] = p; gens[i] = g; revs[i] = r
+    }
+    var changed = false
+    for i in 0..SLOT_MAX {
+        if present[i] != last_present[i] || gens[i] != last_gen[i] || revs[i] != last_rev[i] { changed = true }
+    }
+    if !changed { return false }
+    var rev = catalog.revision
+    if rev == 0 { rev = 1 }
+    rev += 1
+    tv.tray_catalog_begin(&catalog, 1u64, rev)
+    for i in 0..SLOT_MAX {
+        if present[i] { tv.tray_catalog_add(&catalog, &items[i].snapshot) }
+        last_present[i] = present[i]
+        last_gen[i] = gens[i]
+        last_rev[i] = revs[i]
+    }
+    return true
+}
+
+fn dispatch_action(p: *const tv.TrayProposal) -> bool {
+    if p == null || !p.has_item || p.item_generation == 0 { return false }
+    for i in 0..SLOT_MAX {
+        if !slot_bound[i] { continue }
+        let it = &items[i]
+        if it.snapshot.generation != p.item_generation { continue }
+        var ok = false
+        if p.action == tv.TrayViewAction.Activate {
+            ok = ti.tray_activate(it, p.item_revision, 0, 0)
+        } else if p.action == tv.TrayViewAction.Menu {
+            ok = ti.tray_context(it, p.item_revision, 0, 0)
+        } else if p.action == tv.TrayViewAction.Secondary {
+            ok = ti.tray_secondary(it, p.item_revision, 0, 0)
+        }
+        log_begin()
+        log_text("dispatch action="); log_i(p.action)
+        log_text(" gen="); log_u(p.item_generation)
+        log_text(" ok="); log_b(ok)
+        log_end()
+        return ok
+    }
+    return false
+}
+
+fn legacy_request(context: *void, id: i64, request: i64, value: i64) -> bool {
+    if id <= 0 || id > ax.LIMIT || !ax.online || ax.entries[id-1].name == null { return false }
+    let r = &ax.entries[id-1].route
+    if r.kind != ax.Kind.Task { return false }
+    if r.generation != task_gen { legacy_dispatch_ok = false; return false }
+    if request != at.Request.Activate && request != at.Request.Focus { return false }
+    if request == at.Request.Activate { task_activations += 1 }
+    log_begin()
+    log_text("legacy task id="); log_i(id)
+    log_text(" req="); log_i(request)
+    log_text(" gen="); log_i(r.generation)
+    log_text(" count="); log_i(task_activations)
+    log_end()
+    return true
+}
+
+fn publish_legacy_task() {
+    task_ctrl.name = "Task One"
+    if task_gen > 1 { task_ctrl.name = "Task Two" }
+    task_ctrl.role = Role.Task
+    task_ctrl.bounds = Box { x: WIN_X + 20, y: WIN_Y + 90, w: 72, h: 40 }
+    task_ctrl.disabled = false
+    task_ctrl.focused = false
+    task_ctrl.selected = false
+    let route = ax.Route { kind: ax.Kind.Task, panel: 1, widget: 1, window: 77,
+        generation: task_gen, index: 0 }
+    ax.offer(route, task_ctrl, Box {}, 100)
+    if !ax.online { legacy_dispatch_ok = false }
+}
+
+fn on_host_pointer(action: i64, button: i64, x: i64, y: i64) {
+    var p = tv.tray_view_pointer(&view, &catalog, &cfg, &nm, action, button, x, y)
+    if action == Pointer.Up && p.action != tv.TrayViewAction.None {
+        if tv.tray_view_commit(&view, &catalog, &cfg, &nm, &p) { dispatch_action(&p) }
+    }
+    dirty = true
+}
+
+fn on_host_key(sym: u32, down: bool, shift: bool) {
+    var p = tv.tray_view_key(&view, &catalog, &cfg, &nm, sym, down, shift)
+    if p.action != tv.TrayViewAction.None {
+        if tv.tray_view_commit(&view, &catalog, &cfg, &nm, &p) { dispatch_action(&p) }
+    }
+    dirty = true
+}
+
+fn make_view_ctx() {
+    vctx = ta.TrayAccessView { bridge: &ax.bridge, surface: 1,
+        origin_x: WIN_X, origin_y: WIN_Y, scale: scale,
+        view: &view, cat: &catalog, cfg: &cfg, metrics: &nm }
+}
+
+fn popup_click(action: *const ta.TrayAccessAction) -> bool {
+    let now = os_clock_ns() / 1000000
+    let cx = action.box.x + action.box.w / 2
+    let cy = action.box.y + action.box.h / 2
+    var e1 = ev.Event { kind: 4, detail: 1, window: action.window, root_x: cx as i16, root_y: cy as i16, time: now as u32 }
+    if !tp.tray_popup_handle(&popup, &e1, now) { return false }
+    var e2 = ev.Event { kind: 5, detail: 1, window: action.window, root_x: cx as i16, root_y: cy as i16, time: (now+1) as u32 }
+    return tp.tray_popup_handle(&popup, &e2, now+1)
+}
+
+fn tray_key(context: *void, key: ControlKey, req: at.Request) -> bool {
+    make_view_ctx()
+    if !ta.tray_access_sync(&acc, &vctx, &popup) { return false }
+    var ref = ta.TrayAccessRef {}
+    if !ta.tray_access_lookup(&acc, key, &ref) {
+        log_begin(); log_text("atspi missing key object="); log_i(key.object); log_end()
+        return false
+    }
+    if req == at.Request.Focus {
+        let ok = ta.tray_access_focus(&acc, &vctx, &popup, &ref)
+        log_begin()
+        log_text("atspi focus kind="); log_i(ref.kind)
+        log_text(" object="); log_i(key.object)
+        log_text(" ok="); log_b(ok)
+        log_end()
+        if ok { dirty = true }
+        return ok
+    }
+    if req != at.Request.Activate && req != at.Request.Select { return false }
+    var action = ta.TrayAccessAction {}
+    let made = ta.tray_access_activate(&acc, &vctx, &popup, &ref, &action)
+    var ok = false
+    if made {
+        if action.kind == ta.TrayAccessActionKind.TrayProposal {
+            ok = tv.tray_view_commit(&view, &catalog, &cfg, &nm, &action.proposal)
+            if ok { dispatch_action(&action.proposal) }
+        } else if action.kind == ta.TrayAccessActionKind.ToggleOverflow {
+            let cx = action.logical.x + action.logical.w / 2
+            let cy = action.logical.y + action.logical.h / 2
+            var p = tv.tray_view_pointer(&view, &catalog, &cfg, &nm, Pointer.Down, 1, cx, cy)
+            p = tv.tray_view_pointer(&view, &catalog, &cfg, &nm, Pointer.Up, 1, cx, cy)
+            if p.action != tv.TrayViewAction.None {
+                if tv.tray_view_commit(&view, &catalog, &cfg, &nm, &p) { dispatch_action(&p) }
+            }
+            ok = true
+        } else if action.kind == ta.TrayAccessActionKind.PopupRow {
+            ok = popup_click(&action)
+        }
+    }
+    log_begin()
+    log_text("atspi activate kind="); log_i(ref.kind)
+    log_text(" object="); log_i(key.object)
+    log_text(" made="); log_b(made)
+    log_text(" action="); log_i(action.kind)
+    log_text(" ok="); log_b(ok)
+    log_end()
+    dirty = true
+    return ok
+}
+
+fn dump_view() {
+    out_begin()
+    let n = tv.tray_view_desc_count(&view, &catalog, &cfg, &nm)
+    for slot in 0..n {
+        var dsc = tv.TrayDesc {}
+        if tv.tray_view_describe(&view, &catalog, &cfg, &nm, slot, &dsc) {
+            let x = WIN_X + (dsc.bounds.x * scale + 50) / 100
+            let y = WIN_Y + (dsc.bounds.y * scale + 50) / 100
+            let x2 = WIN_X + ((dsc.bounds.x + dsc.bounds.w) * scale + 50) / 100
+            let y2 = WIN_Y + ((dsc.bounds.y + dsc.bounds.h) * scale + 50) / 100
+            out_text("view x="); out_i(x)
+            out_text(" y="); out_i(y)
+            out_text(" w="); out_i(x2 - x)
+            out_text(" h="); out_i(y2 - y)
+            out_text(" kind="); out_i(dsc.kind)
+            out_text(" gen="); out_u(dsc.item_generation)
+            out_text(" rev="); out_u(dsc.item_revision)
+            out_text(" vrev="); out_u(tv.tray_view_revision(&view))
+            out_text(" attn="); out_b(dsc.attention)
+            out_text(" focus="); out_b(dsc.focused)
+            out_text(" sel="); out_b(dsc.selected)
+            out_text(" desc="); out_text(dsc.description)
+            out_text(" name="); out_text(dsc.name)
+            out_end()
+        }
+    }
+    dump_write()
+}
+
+fn dump_popup() {
+    out_begin()
+    if tp.tray_popup_live(&popup) {
+        let levels = tp.tray_popup_levels(&popup)
+        for level in 0..levels {
+            let count = tp.tray_popup_row_count(&popup, level)
+            for index in 0..count {
+                var row = tp.TrayPopupRow {}
+                if tp.tray_popup_row(&popup, level, index, &row) {
+                    out_text("row level="); out_i(level)
+                    out_text(" idx="); out_i(index)
+                    out_text(" id="); out_i(row.key.object - 1)
+                    out_text(" x="); out_i(row.bounds.x)
+                    out_text(" y="); out_i(row.bounds.y)
+                    out_text(" w="); out_i(row.bounds.w)
+                    out_text(" h="); out_i(row.bounds.h)
+                    out_text(" enabled="); out_b(row.enabled)
+                    out_text(" actionable="); out_b(row.actionable)
+                    out_text(" sep="); out_b(row.separator)
+                    out_text(" focus="); out_b(row.focused)
+                    out_text(" checked="); out_b(row.checked)
+                    out_text(" role="); out_i(row.role)
+                    out_text(" action="); out_i(row.action)
+                    out_text(" name="); out_text(row.name)
+                    out_end()
+                }
+            }
+        }
+    }
+    dump_write()
+}
+
+fn paint() {
+    var c: Canvas
+    if !target(&d, win, win_w as i32, win_h as i32, 1.0, &c) { return }
+    defer finish(&c)
+    fill(&c, Box { x: 0, y: 0, w: win_w, h: win_h }, 0, theme.face)
+    tv.tray_view_paint(&c, &theme, &view, &catalog, &cfg, &nm)
+    present(&d, &c)
+}
+
+fn open_popup_cmd() -> bool {
+    if !menu_bound || !tmenu.available || !slot_bound[SLOT_MENU] {
+        log_begin(); log_text("popup not-ready menu="); log_b(menu_bound)
+        log_text(" available="); log_b(tmenu.available)
+        log_text(" slot="); log_b(slot_bound[SLOT_MENU])
+        log_text(" count="); log_i(tmenu.layout.count)
+        log_end()
+        return false
+    }
+    popup_token += 1
+    popup_opens += 1
+    let anchor_box = Box { x: WIN_X + 180, y: WIN_Y + 40, w: 96, h: 32 }
+    let anchor_key = ControlKey { surface: 1, page: 1, object: 1, generation: popup_opens, name: 1, part: 0 }
+    var pcfg = tp.TrayPopupConfig {
+        display: &d, owner_window: win, surface: 1,
+        generation: items[SLOT_MENU].snapshot.generation as i64,
+        anchor: anchor_key, token: popup_token, theme: theme, percent: scale, compact: false,
+        measure: popup_ui.PopupMeasure { monitor: 1, topology: 1,
+            work: Box { x: 0, y: 0, w: screen_w, h: screen_h },
+            anchor: anchor_box, width: 0, height: 0, edge: popup_ui.PopupEdge.Below, rtl: false } }
+    let ok = tp.tray_popup_open(&popup, &tmenu, &items[SLOT_MENU], &pcfg, false)
+    var levels: i64 = 0
+    if tp.tray_popup_live(&popup) { levels = tp.tray_popup_levels(&popup) }
+    log_begin()
+    if ok { log_text("popup opened") } else { log_text("popup open failed") }
+    log_text(" ok="); log_b(ok); log_text(" token="); log_i(popup_token)
+    log_text(" levels="); log_i(levels); log_end()
+    dirty = true
+    return ok
+}
+
+fn handle_command(text: *const u8, n: i64) -> bool {
+    var pos: i64 = 0
+    var tok: [512]u8
+    if !next_token(text, n, &pos, &tok[0], 512) { return true }
+    var seq: i64 = 0
+    if !parse_i(&tok[0], &seq) { return true }
+    if seq <= last_seq { return true }
+    last_seq = seq
+    if !next_token(text, n, &pos, &tok[0], 512) { return true }
+    if str_equal(&tok[0], "quit") { return false }
+    if str_equal(&tok[0], "bind") {
+        var slot: i64 = -1
+        var svcbuf: [256]u8
+        var pathbuf: [256]u8
+        if !next_token(text, n, &pos, &tok[0], 512) || !parse_i(&tok[0], &slot) { return true }
+        if !next_token(text, n, &pos, &svcbuf[0], 256) || !next_token(text, n, &pos, &pathbuf[0], 256) { return true }
+        let ok = host_bind(slot, &svcbuf[0], &pathbuf[0])
+        log_begin(); log_text("bind slot="); log_i(slot); log_text(" ok="); log_b(ok); log_end()
+        dirty = true
+        return true
+    }
+    if str_equal(&tok[0], "unbind") {
+        var slot: i64 = -1
+        if !next_token(text, n, &pos, &tok[0], 512) || !parse_i(&tok[0], &slot) { return true }
+        let ok = host_unbind(slot)
+        log_begin(); log_text("unbind slot="); log_i(slot); log_text(" ok="); log_b(ok); log_end()
+        dirty = true
+        return true
+    }
+    if str_equal(&tok[0], "refresh") {
+        var ok = false
+        for i in 0..SLOT_MAX { if slot_bound[i] && ti.tray_refresh(&items[i]) { ok = true } }
+        log_begin(); log_text("refresh ok="); log_b(ok); log_end()
+        dirty = true
+        return true
+    }
+    if str_equal(&tok[0], "geom") {
+        var len: i64 = 0
+        if !next_token(text, n, &pos, &tok[0], 512) || !parse_i(&tok[0], &len) { return true }
+        var ok = false
+        if len > 0 {
+            cfg.strip.w = len
+            win_w = cfg.strip.x + cfg.strip.w + 8
+            if win_w < 360 { win_w = 360 }
+            ok = true
+        }
+        log_begin(); log_text("geom ok="); log_b(ok); log_text(" len="); log_i(len); log_end()
+        dirty = true
+        return true
+    }
+    if str_equal(&tok[0], "popup-open") {
+        open_popup_cmd()
+        return true
+    }
+    if str_equal(&tok[0], "popup-close") {
+        if popup.live { tp.tray_popup_dismiss(&popup); tp.tray_popup_sync(&popup) }
+        dirty = true
+        log_begin(); log_text("popup closed live="); log_b(popup.live); log_end()
+        return true
+    }
+    if str_equal(&tok[0], "legacy-bump") {
+        task_gen += 1
+        dirty = true
+        log_begin(); log_text("legacy bump gen="); log_i(task_gen); log_end()
+        return true
+    }
+    if str_equal(&tok[0], "status") {
+        let ok = ta.tray_access_sync(&acc, &vctx, &popup)
+        log_begin(); log_text("status sync="); log_b(ok)
+        log_text(" rev="); log_i(view.revision as i64)
+        log_text(" strip="); log_i(view.layout.strip_count)
+        log_text(" hidden="); log_i(view.layout.hidden_count)
+        log_text(" overflow="); log_b(view.layout.has_overflow)
+        log_text(" open="); log_b(view.layout.overflow_open)
+        log_text(" popup="); log_b(popup.live)
+        log_text(" levels="); log_i(popup.level_count)
+        log_text(" task="); log_i(task_activations)
+        log_text(" legacy="); log_b(legacy_dispatch_ok)
+        log_end()
+        return true
+    }
+    if str_equal(&tok[0], "dump-view") {
+        let ok = ta.tray_access_sync(&acc, &vctx, &popup)
+        dump_view()
+        log_begin(); log_text("dump-view ok="); log_b(ok); log_end()
+        return true
+    }
+    if str_equal(&tok[0], "dump-popup") {
+        let ok = ta.tray_access_sync(&acc, &vctx, &popup)
+        dump_popup()
+        log_begin(); log_text("dump-popup ok="); log_b(ok); log_end()
+        return true
+    }
+    if str_equal(&tok[0], "probe") {
+        var ok = ta.tray_access_sync(&acc, &vctx, &popup)
+        var ref = ta.TrayAccessRef {}
+        var have = ta.tray_access_at(&acc, 0, &ref)
+        var first = have && ta.tray_access_validate(&acc, &vctx, &popup, &ref)
+        var stable = true
+        for i in 0..4 {
+            if !ta.tray_access_sync(&acc, &vctx, &popup) { stable = false }
+            var same = ta.TrayAccessRef {}
+            if !ta.tray_access_lookup(&acc, ref.key, &same) || same.epoch != ref.epoch { stable = false }
+        }
+        let repeated = ta.tray_access_validate(&acc, &vctx, &popup, &ref)
+        var empty = vctx
+        empty.view = null
+        empty.cat = null
+        empty.cfg = null
+        empty.metrics = null
+        if !ta.tray_access_sync(&acc, &empty, &popup) { ok = false }
+        var gone = false
+        var gone_ref = ta.TrayAccessRef {}
+        if !ta.tray_access_lookup(&acc, ref.key, &gone_ref) { gone = true }
+        let stale = !ta.tray_access_validate(&acc, &vctx, &popup, &ref)
+        var fresh = ta.TrayAccessRef {}
+        let found = ta.tray_access_lookup(&acc, ref.key, &fresh)
+        let newer = found && fresh.epoch > ref.epoch
+        let fresh_ok = found && ta.tray_access_validate(&acc, &vctx, &popup, &fresh)
+        log_begin(); log_text("probe ok="); log_b(ok)
+        log_text(" first="); log_b(first)
+        log_text(" stable="); log_b(stable)
+        log_text(" repeated="); log_b(repeated)
+        log_text(" gone="); log_b(gone)
+        log_text(" stale="); log_b(stale)
+        log_text(" newer="); log_b(newer)
+        log_text(" fresh="); log_b(fresh_ok)
+        log_end()
+        return true
+    }
+    return true
+}
+
+fn poll_control() -> bool {
+    var contents: *u8
+    var length: i64
+    if g_file_get_contents(CONTROL_PATH, &contents, &length, null) == 0 || contents == null { return true }
+    defer g_free(contents as *void)
+    return handle_command(contents, length)
+}
+
+fn run_host() -> i64 {
+    rebuild_catalog()
+    publish_legacy_task()
+    ax.finish_frame()
+    make_view_ctx()
+    if !ta.tray_access_sync(&acc, &vctx, &popup) { return 7 }
+    paint()
+    var contents: *u8
+    var length: i64
+    if g_file_get_contents(CONTROL_PATH, &contents, &length, null) != 0 && contents != null {
+        g_free(contents as *void)
+    }
+    while true {
+        var changed = false
+        for i in 0..SLOT_MAX {
+            if slot_bound[i] { ti.tray_pump(&items[i]) }
+        }
+        if slot_bound[SLOT_MENU] && menu_conn != null && items[SLOT_MENU].available {
+            if !menu_bound || !tm.menu_item_matches(&tmenu, &items[SLOT_MENU]) {
+                if tm.menu_bind(&tmenu, &items[SLOT_MENU]) {
+                    menu_bound = true
+                    log_begin(); log_text("menu bound"); log_end()
+                }
+            }
+        }
+        if menu_bound {
+            tm.menu_pump(&tmenu)
+            if popup.live { tp.tray_popup_sync(&popup) }
+        }
+        if rebuild_catalog() { changed = true }
+        if popup.live {
+            let now = os_clock_ns() / 1000000
+            if tp.tray_popup_due(&popup, now) { changed = true }
+        }
+        var handled = false
+        var loop_count: i64 = 0
+        while loop_count < 32 {
+            var e: ev.Event
+            let pending_ev = ev.next(&d, false, &e)
+            if pending_ev < 0 { return 3 }
+            if pending_ev == 0 { break }
+            loop_count += 1
+            handled = true
+            if popup.live {
+                let now = os_clock_ns() / 1000000
+                if tp.tray_popup_handle(&popup, &e, now) {
+                    dirty = true
+                    continue
+                }
+            }
+            if e.kind == 2 || e.kind == 3 {
+                kb.observe(&keys, &e)
+                var key: kb.Key
+                if kb.resolve(&keys, &e, &key) {
+                    var sym = key.sym
+                    if sym == 0xfe20 { sym = 0xff09 }
+                    let shift = (e.state & 1) != 0
+                    if e.kind == 2 {
+                        if kb.press(&keys, &e, &key) { on_host_key(sym, true, shift) }
+                    } else { on_host_key(sym, false, shift) }
+                }
+            } else if e.window == win && e.kind == 4 {
+                let lx = (e.x as i64 * 100) / scale
+                let ly = (e.y as i64 * 100) / scale
+                on_host_pointer(Pointer.Down, e.detail as i64, lx, ly)
+            } else if e.window == win && e.kind == 5 {
+                let lx = (e.x as i64 * 100) / scale
+                let ly = (e.y as i64 * 100) / scale
+                on_host_pointer(Pointer.Up, e.detail as i64, lx, ly)
+            } else if e.window == win && (e.kind == 6 || e.kind == 7) {
+                let lx = (e.x as i64 * 100) / scale
+                let ly = (e.y as i64 * 100) / scale
+                on_host_pointer(Pointer.Move, 0, lx, ly)
+            } else if e.window == win && e.kind == 8 {
+                on_host_pointer(Pointer.Leave, 0, 0, 0)
+            } else if e.kind == 12 && e.window == win {
+                dirty = true
+            }
+        }
+        if !handled {
+            if !poll_control() { return 0 }
+            let rc = ax.pump(&dirty)
+            if !ax.online { return 4 }
+            if rebuild_catalog() { changed = true }
+            handled = true
+        }
+        if changed { dirty = true }
+        make_view_ctx()
+        if !ta.tray_access_sync(&acc, &vctx, &popup) { return 6 }
+        if dirty {
+            publish_legacy_task()
+            ax.finish_frame()
+            paint()
+            dirty = false
+        }
+        if !handled { os_sleep_ms(2) }
+    }
+    return 0
+}
+
+fn main(argc: i64, argv: **u8) -> i64 {
+    if argc < 5 { io_println("usage: tray-access-host scale strip_len popup_w popup_h"); return 1 }
+    if !parse_i(argv[1], &scale) || scale < 75 || scale > 400 { return 1 }
+    var strip_len: i64 = 0
+    if !parse_i(argv[2], &strip_len) || strip_len <= 0 { return 1 }
+    var popup_w: i64 = 0
+    if !parse_i(argv[3], &popup_w) || popup_w <= 0 { return 1 }
+    var popup_h: i64 = 0
+    if !parse_i(argv[4], &popup_h) || popup_h <= 0 { return 1 }
+
+    var appearance = th.Appearance { light: false, compact: false, accent: 0, scale: scale,
+        reduced_motion: false, high_contrast: false, large_text: false }
+    if !th.resolve(appearance, &theme) { return 2 }
+    var scratch: Canvas
+    if !image(1, 1, 1.0, &scratch) { return 2 }
+    let measured = measure_text(&scratch, "Ag", text_style(&theme, 0), TextOptions {})
+    finish(&scratch)
+    var line = measured.logical.h
+    if line < 1 { line = 18 }
+    nm = native_metrics(&theme, line, false)
+
+    cfg = tv.TrayConfig { orientation: ti.TrayOrientation.Horizontal, thickness: 48,
+        strip: Box { x: 8, y: 4, w: strip_len, h: 48 },
+        popup: Box { x: 8, y: 64, w: popup_w, h: popup_h }, scale: scale }
+    win_w = cfg.strip.x + cfg.strip.w + 8
+    if cfg.popup.x + cfg.popup.w + 8 > win_w { win_w = cfg.popup.x + cfg.popup.w + 8 }
+    if win_w < 360 { win_w = 360 }
+    win_h = cfg.popup.y + cfg.popup.h + 8
+    if cfg.strip.y + cfg.strip.h + 12 > win_h { win_h = cfg.strip.y + cfg.strip.h + 12 }
+    tv.tray_view_init(&view)
+    tv.tray_catalog_begin(&catalog, 1u64, 1u64)
+    ta.tray_access_init(&acc)
+    log_reset()
+    var logpath: [128]u8
+    for i in 0..str_len(LOG_PATH) { logpath[i] = LOG_PATH[i] }
+    logpath[str_len(LOG_PATH)] = 0
+    log_fd = open(&logpath[0], 1089, 420)
+
+    if !connect(null, &d) { return 3 }
+    root = d.screen.root
+    screen_w = d.screen.width as i64
+    screen_h = d.screen.height as i64
+    let events: u32 = 0x2800F
+    win = window(&d, root, WIN_X as i16, WIN_Y as i16, win_w as u16, win_h as u16, 0, events, true)
+    if win == 0 { return 3 }
+    put8(&d, win, 39, 31, TITLE[..])
+    if !kb.open(&d, null, &keys) { return 3 }
+    if !map_window(&d, win) { return 3 }
+
+    ctrl = bus.open_bus()
+    if ctrl == null { return 5 }
+    ax.start(legacy_request)
+    if !ax.online { return 5 }
+    if !ax.set_key_dispatch(tray_key, null) { return 5 }
+    if !ax.online { return 5 }
+    ax.frame(screen_w, screen_h, true)
+    if !ax.online { return 5 }
+    make_view_ctx()
+
+    let rc = run_host()
+    var released = false
+    if rc == 0 { released = ta.tray_access_release(&acc, &ax.bridge) }
+    if !released {
+        ax.stop()
+        released = ta.tray_access_release(&acc, null)
+    } else {
+        ax.stop()
+    }
+    if ctrl != null { bus.close_bus(ctrl) }
+    if menu_conn != null { bus.close_bus(menu_conn) }
+    for i in 0..SLOT_MAX {
+        if slot_conn[i] != null { bus.close_bus(slot_conn[i]) }
+    }
+    if log_fd >= 0 { close(log_fd) }
+    kb.close(&keys)
+    destroy(&d, win)
+    disconnect(&d)
+    return rc
+}

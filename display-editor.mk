@@ -9,6 +9,6 @@ $(DISPLAY_TESTS): build/display-editor-test build/lopix-session build/lopix-wm b
 	mkdir -p build/$@
 	$(PRIVATE) timeout 65 dbus-run-session -- /build/display-editor-test $(DISPLAY_ARGS)
 
-build/display-editor-test: tests/display_editor/run.fsc src/settings/monitors.fsc display-editor.mk tests/response/close.fsc tests/workflows/driver.fsc $(wildcard tests/integration/*.fsc) $(SHARED_INPUTS) | build
+build/display-editor-test: tests/display_editor/run.fsc tests/settings_input/clipboard.fsc tests/settings_flows/native.fsc src/settings/monitors.fsc display-editor.mk tests/response/close.fsc tests/workflows/driver.fsc $(wildcard tests/integration/*.fsc) $(SHARED_INPUTS) | build
 	$(COMPILE) -I tests --check $<
 	$(COMPILE) -I tests $< -o $@

@@ -1,5 +1,5 @@
 include Makefile
-SCENES := taskbar-graphite-48-100-plain taskbar-silver-36-125-cm taskbar-silver-48-100-plain taskbar-graphite-36-125-cm taskbar-mono-48-100-plain taskbar-mono-36-125-cm
+SCENES := taskbar-preferences-48-100-plain taskbar-graphite-48-100-plain taskbar-silver-36-125-cm taskbar-silver-48-100-plain taskbar-graphite-36-125-cm taskbar-mono-48-100-plain taskbar-mono-36-125-cm
 .PHONY: settings-taskbar $(SCENES)
 settings-taskbar: $(SCENES)
 $(SCENES): PRIVATE_EXTRA = --ro-bind "$(abspath $(COMPOSITE))" /composite \

@@ -1,5 +1,6 @@
 include Makefile
 SCENES := taskbarhost-preferences-48-100-plain taskbarhost-graphite-48-100-plain taskbarhost-silver-36-125-cm taskbarhost-silver-48-100-plain taskbarhost-graphite-36-125-cm taskbarhost-mono-48-100-plain taskbarhost-mono-36-125-cm
+.NOTPARALLEL: settings-taskbar-host
 .PHONY: settings-taskbar-host $(SCENES)
 settings-taskbar-host: $(SCENES)
 $(SCENES): PRIVATE_EXTRA = --ro-bind "$(abspath $(COMPOSITE))" /composite \

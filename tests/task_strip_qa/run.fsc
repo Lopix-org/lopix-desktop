@@ -1,0 +1,764 @@
+// Independent black-box QA for public task strips and grouped window choices.
+//
+// Uses the public Shell, real Session (task preference service), real WM and
+// deterministic independent Xlib clients on private dual outputs. Only the
+// documented Session task-preference client API and isolated configuration
+// files are used. No production module is imported for task behavior.
+import std.io
+import std.os
+import std.fs
+import std.mem
+import integration.xlib
+import integration.process as proc
+import shared.task_preferences as tp
+import lopix.config.file as config
+
+extern "libX11.so.6" fn XFetchName(d: *void, id: i64, name: **u8) -> i32
+
+const CFGDIR = "/tmp/home/.config/lopix"
+const TASKFILE = "/tmp/home/.config/lopix/task-preferences.conf"
+const LAYOUTFILE = "/tmp/home/.config/lopix/layout.conf"
+const PINSFILE = "/tmp/home/.config/lopix/pins.conf"
+const STARTFILE = "/tmp/home/.config/lopix/start-preferences.conf"
+const DESKTOPFILE = "/tmp/home/.config/lopix/desktop.conf"
+
+const LAYOUT_REV: i64 = 11
+const LAYOUT5 = "version=5\nrevision=11\nnext_id=17179869188\npanels=2\npanel=1\ndisplay=3a39312e30\nmonitor=6c656674\nlength_percent=100\nthickness=0\nedge=1\nalignment=1\ntask_options=00\npanel=2\ndisplay=3a39312e30\nmonitor=7269676874\nlength_percent=100\nthickness=0\nedge=1\nalignment=1\ntask_options=00\ninstances=3\nid=17179869185\nkind=2\nsurface=1\npanel=1\nx=0\ny=0\nsize=0\ntask_options=10\nid=17179869186\nkind=2\nsurface=1\npanel=1\nx=0\ny=0\nsize=0\ntask_options=10\nid=17179869187\nkind=2\nsurface=1\npanel=2\nx=0\ny=0\nsize=0\ntask_options=10\nend\n"
+
+const PINS_DOC = "version=1\nfiles.desktop\nend\n"
+const START_DOC = "version=1\nrevision=1\nlayout=0\nrecent_enabled=0\nclear_cutoff=0\nend\n"
+const PREFS1 = "version=1\nrevision=1\nentry=i,17179869185,1,1,1,1,1\nentry=i,17179869186,0,0,0,0,1\nentry=i,17179869187,1,0,0,0,1\nend\n"
+const CONTROL_SAVED = "version=1\nrevision=2\nentry=i,17179869185,1,1,0,1,1\nend\n"
+const SAVED2 = "version=1\nrevision=2\nentry=i,17179869185,1,1,0,1,1\nentry=i,17179869186,0,0,0,0,1\nentry=i,17179869187,1,0,0,0,1\nend\n"
+
+const PAIR_A = "journal\0Journal\0"
+const PAIR_B = "ledger\0Ledger\0"
+const PAIR_C = "notes\0Notes\0"
+const PAIR_S = "sticky\0Sticky\0"
+
+const A1: i64 = 0
+const A2: i64 = 1
+const B: i64 = 2
+const C: i64 = 3
+const S: i64 = 4
+const NCLIENTS: i64 = 5
+
+var server_pid: i32
+var wm_pid: i32
+var session_pid: i32
+var shell_pid: i32
+var xtest: *void
+var api: tp.Client
+var cdisp: [NCLIENTS]*void
+var cwin: [NCLIENTS]i64
+
+var plan_atom: i64
+var applied_atom: i64
+var current_atom: i64
+var desktop_atom: i64
+var home_atom: i64
+
+struct Cell { x: i64, w: i64 }
+
+fn write_text(path: *const u8, text: *const u8) -> bool {
+    return config.atomic_write(path, text[0..str_len(text)])
+}
+
+fn file_text(path: *const u8, expected: *const u8) -> bool {
+    var buf: [16384]u8
+    let n = config.read_file(path, buf[..])
+    let len = str_len(expected)
+    if n != len { return false }
+    return mem_cmp_bytes(&buf, expected, len) == 0
+}
+
+fn park() {
+    if xtest == null { return }
+    XTestFakeMotionEvent(xtest, 0, 5, 5, 0)
+    XSync(xtest, 0)
+}
+
+fn click_cell(x: i64, y: i64) {
+    XTestFakeMotionEvent(xtest, 0, x as i32, y as i32, 0)
+    XSync(xtest, 0)
+    os_sleep_ms(35)
+    XTestFakeButtonEvent(xtest, 1, 1, 0)
+    os_sleep_ms(25)
+    XTestFakeButtonEvent(xtest, 1, 0, 0)
+    XSync(xtest, 0)
+}
+
+fn tap_key(sym: i64) {
+    let code = XKeysymToKeycode(xtest, sym)
+    if code == 0 { return }
+    XTestFakeKeyEvent(xtest, code as i32, 1, 0)
+    XTestFakeKeyEvent(xtest, code as i32, 0, 0)
+    XSync(xtest, 0)
+}
+
+fn cell_geom(area_x: i64, area_w: i64, count: i64, row: i64) -> Cell {
+    var cw: i64 = 160 + 36
+    var visible = count
+    if visible > area_w / 44 { visible = area_w / 44 }
+    if visible < 1 { visible = 1 }
+    var used = area_w
+    if visible * cw < used { used = visible * cw }
+    let width = used / visible
+    let rem = used % visible
+    var before = rem
+    var extra: i64 = 0
+    if row < rem { before = row; extra = 1 }
+    let x = area_x + row * width + before + (width + extra) / 2
+    return Cell { x: x, w: width + extra }
+}
+
+// Panel 1 (left, 0..512) holds two Tasks instances after a 48 px workspace
+// switcher; panel 2 (right, 512..1024) holds one. The fixture applies two
+// workspaces, so the flow reservation is 48 px and each equal share is exact.
+fn click_row(panel_left: bool, inst_slot: i64, count: i64, row: i64) {
+    var area_x: i64
+    var area_w: i64
+    if panel_left {
+        area_w = 232
+        area_x = 48 + inst_slot * 232
+    } else {
+        area_w = 464
+        area_x = 560
+    }
+    let c = cell_geom(area_x, area_w, count, row)
+    click_cell(c.x, 744)
+}
+
+fn active_is(id: i64) -> bool {
+    var value: [1]i64
+    return read32(root, active, WINDOW, value[..]) == 1 && value[0] == id
+}
+
+fn focus_id() -> i64 {
+    var actual: i64
+    var revert: i32
+    XGetInputFocus(display, &actual, &revert)
+    return actual
+}
+
+fn wait_recipient(idx: i64, timeout_ms: i64) -> bool {
+    let id = cwin[idx]
+    var elapsed: i64 = 0
+    while elapsed <= timeout_ms {
+        if active_is(id) && focus_id() == id { return true }
+        os_sleep_ms(10)
+        elapsed += 10
+    }
+    return false
+}
+
+fn drain_one(idx: i64) {
+    if cdisp[idx] == null || cwin[idx] == 0 { return }
+    var e: Event
+    while XCheckTypedWindowEvent(cdisp[idx], cwin[idx], 3, &e) != 0 {}
+    while XCheckTypedWindowEvent(cdisp[idx], cwin[idx], 2, &e) != 0 {}
+}
+
+fn drain_all() {
+    for i in 0..NCLIENTS { drain_one(i) }
+}
+
+fn key_to(idx: i64) -> bool {
+    if xtest == null || cdisp[idx] == null || cwin[idx] == 0 { return false }
+    drain_all()
+    let code = XKeysymToKeycode(xtest, 0x61)
+    if code == 0 { return false }
+    XTestFakeKeyEvent(xtest, code as i32, 1, 0)
+    XTestFakeKeyEvent(xtest, code as i32, 0, 0)
+    XSync(xtest, 0)
+    var e: Event
+    var got = false
+    for i in 0..50 {
+        if XCheckTypedWindowEvent(cdisp[idx], cwin[idx], 2, &e) != 0 { got = true; break }
+        os_sleep_ms(10)
+    }
+    os_sleep_ms(25)
+    var extra = false
+    for j in 0..NCLIENTS {
+        if j == idx { continue }
+        var other: Event
+        while XCheckTypedWindowEvent(cdisp[j], cwin[j], 2, &other) != 0 { extra = true }
+    }
+    drain_all()
+    return got && !extra
+}
+
+fn confirm_recipient(idx: i64) -> bool {
+    if !wait_recipient(idx, 1000) { return false }
+    if !key_to(idx) { return false }
+    park()
+    return true
+}
+
+fn diagnose(idx: i64) {
+    io_print("  expected-client="); io_print_i64(cwin[idx])
+    io_print(" active=")
+    var value: [1]i64
+    if read32(root, active, WINDOW, value[..]) == 1 { io_print_i64(value[0]) } else { io_print("none") }
+    io_print(" focus="); io_print_i64(focus_id())
+    io_print(" current=")
+    if read32(root, current_atom, CARDINAL, value[..]) == 1 { io_print_i64(value[0]) } else { io_print("none") }
+    io_print(" hidden=")
+    if has(cwin[idx], state, hidden) { io_print("yes") } else { io_print("no") }
+    io_println("")
+}
+
+fn wait_minimized(idx: i64, timeout_ms: i64) -> bool {
+    let id = cwin[idx]
+    var elapsed: i64 = 0
+    while elapsed <= timeout_ms {
+        var st: [2]i64
+        if read32(id, wm_state, wm_state, st[..]) == 2 && st[0] == 3 &&
+           has(id, state, hidden) && !active_is(id) && focus_id() != id {
+            os_sleep_ms(80)
+            if active_is(id) || focus_id() == id { elapsed += 80; continue }
+            return true
+        }
+        os_sleep_ms(10)
+        elapsed += 10
+    }
+    return false
+}
+
+fn activate_client(idx: i64) -> bool {
+    let id = cwin[idx]
+    if active_is(id) && focus_id() == id { return true }
+    send(root, SUBSTRUCTURE | REDIRECT, id, active, 2, 0, 0)
+    XSync(display, 0)
+    return wait_recipient(idx, 1000)
+}
+
+fn publish_plan(rev: i64) -> bool {
+    let plan = [1, rev, 2, 2, 1, 3, 79, 110, 101, 2, 3, 84, 119, 111]
+    put(root, plan_atom, CARDINAL, plan[..])
+    XSync(display, 0)
+    return true
+}
+
+fn wait_applied(rev: i64, current_id: i64) -> bool {
+    var data: [16]i64
+    for i in 0..300 {
+        let n = read32(root, applied_atom, CARDINAL, data[..])
+        if n >= 15 && data[1] == rev && data[n-1] == current_id { return true }
+        os_sleep_ms(10)
+    }
+    return false
+}
+
+fn wait_current(ordinal: i64) -> bool {
+    var value: [1]i64
+    for i in 0..300 {
+        if read32(root, current_atom, CARDINAL, value[..]) == 1 && value[0] == ordinal {
+            return true
+        }
+        os_sleep_ms(10)
+    }
+    return false
+}
+
+fn select_workspace(ordinal: i64) -> bool {
+    send(root, SUBSTRUCTURE | REDIRECT, root, current_atom, ordinal, 0, 1)
+    XSync(display, 0)
+    let id = ordinal + 1
+    return wait_current(ordinal) && wait_applied(1, id)
+}
+
+fn wait_marker(id: i64, home: i64, pin: i64) -> bool {
+    var data: [5]i64
+    for i in 0..300 {
+        if read32(id, home_atom, CARDINAL, data[..]) == 5 &&
+           data[0] == 1 && data[1] == home && data[2] == pin { return true }
+        os_sleep_ms(10)
+    }
+    return false
+}
+
+fn wait_list(n: i64) -> bool {
+    var ids: [16]i64
+    for i in 0..300 {
+        if read32(root, clients_key, WINDOW, ids[..]) == n { return true }
+        os_sleep_ms(10)
+    }
+    return false
+}
+
+fn make_client(idx: i64, pair: []const u8, title: *const u8, x: i32, y: i32, w: i32, h: i32) -> bool {
+    let cd = XOpenDisplay(null)
+    if cd == null { return false }
+    cdisp[idx] = cd
+    let id = XCreateSimpleWindow(cd, root, x, y, w, h, 0, 0, 0)
+    if id == 0 { return false }
+    cwin[idx] = id
+    XChangeProperty(cd, id, 67, 31, 8, 0, pair.ptr as *const void, pair.len as i32)
+    XChangeProperty(cd, id, 39, 31, 8, 0, title as *const void, str_len(title) as i32)
+    XSelectInput(cd, id, 1)
+    XMapWindow(cd, id)
+    XSync(cd, 0)
+    return true
+}
+
+fn panel_at(x: i64, y: i64, w: i64, h: i64) -> bool {
+    var top: i64
+    var parent: i64
+    var children: *i64
+    var n: i32
+    if XQueryTree(display, root, &top, &parent, &children, &n) == 0 || children == null { return false }
+    defer XFree(children)
+    for i in 0..(n as i64) {
+        let id = children[i]
+        var a: Attributes
+        if XGetWindowAttributes(display, id, &a) == 0 || a.mapped != 2 { continue }
+        if a.override_redirect != 0 { continue }
+        var nm: *u8
+        if XFetchName(display, id, &nm) == 0 || nm == null { continue }
+        defer XFree(nm)
+        if !str_equal(nm, "Lopix Panel") { continue }
+        var rx: i32 = 0
+        var ry: i32 = 0
+        var child: i64
+        if XTranslateCoordinates(display, id, root, 0, 0, &rx, &ry, &child) == 0 { continue }
+        if rx as i64 == x && ry as i64 == y && a.rect.w as i64 == w && a.rect.h as i64 == h { return true }
+    }
+    return false
+}
+
+fn wait_docks(timeout_ms: i64) -> bool {
+    var elapsed: i64 = 0
+    while elapsed <= timeout_ms {
+        if panel_at(0, 720, 512, 48) && panel_at(512, 720, 512, 48) { return true }
+        os_sleep_ms(10)
+        elapsed += 10
+    }
+    return false
+}
+
+fn mapped_ids(out: []i64) -> i64 {
+    var top: i64
+    var parent: i64
+    var children: *i64
+    var n: i32
+    if XQueryTree(display, root, &top, &parent, &children, &n) == 0 || children == null { return 0 }
+    defer XFree(children)
+    var count: i64 = 0
+    for i in 0..(n as i64) {
+        let id = children[i]
+        var a: Attributes
+        if XGetWindowAttributes(display, id, &a) == 0 || a.mapped != 2 { continue }
+        if count < out.len { out[count] = id; count += 1 }
+    }
+    return count
+}
+
+fn new_mapped_count(before: *const i64, n: i64) -> i64 {
+    var now: [96]i64
+    let m = mapped_ids(now[..])
+    var fresh: i64 = 0
+    for i in 0..m {
+        var seen = false
+        for j in 0..n { if before[j] == now[i] { seen = true; break } }
+        if !seen { fresh += 1 }
+    }
+    return fresh
+}
+
+fn wait_new_surface(before: *const i64, n: i64, timeout_ms: i64) -> bool {
+    var elapsed: i64 = 0
+    while elapsed <= timeout_ms {
+        if new_mapped_count(before, n) > 0 { return true }
+        os_sleep_ms(10)
+        elapsed += 10
+    }
+    return false
+}
+
+fn wait_surface_gone(before: *const i64, n: i64, timeout_ms: i64) -> bool {
+    var elapsed: i64 = 0
+    while elapsed <= timeout_ms {
+        if new_mapped_count(before, n) == 0 { return true }
+        os_sleep_ms(10)
+        elapsed += 10
+    }
+    return false
+}
+
+fn wait_session_ready(wired: bool) -> bool {
+    let target = tp.instance_target(17179869185)
+    var doc: tp.Document
+    for i in 0..300 {
+        if tp.fetch(&api, &target, LAYOUT_REV, &doc) == tp.Status.Ok {
+            if doc.revision != 1 { return false }
+            if wired { return doc.count == 3 }
+            return doc.count == 0
+        }
+        os_sleep_ms(10)
+    }
+    return false
+}
+
+fn boot(wired: bool) -> i64 {
+    if fs_mkdir_p(CFGDIR, 448) != 0 { return 1 }
+    fs_unlink(TASKFILE)
+    fs_unlink(DESKTOPFILE)
+    if !write_text(LAYOUTFILE, LAYOUT5) { return 2 }
+    if !write_text(PINSFILE, PINS_DOC) { return 3 }
+    if !write_text(STARTFILE, START_DOC) { return 4 }
+    if wired {
+        if !write_text(TASKFILE, PREFS1) { return 5 }
+    }
+    let srv = ["/server", ":91", "--headless", "--width", "1024", "--height", "768", "--auth-out", "/tmp/auth"]
+    server_pid = proc.start(srv[..])
+    if server_pid <= 0 { return 6 }
+    var connected = false
+    for i in 0..300 {
+        if fs_exists("/tmp/auth") && connect() {
+            connected = true
+            break
+        }
+        os_sleep_ms(10)
+    }
+    if !connected { return 7 }
+    init_atoms()
+    xtest = XOpenDisplay(null)
+    if xtest == null { return 8 }
+    plan_atom = atom("_LOPIX_WORKSPACE_PLAN_V1")
+    applied_atom = atom("_LOPIX_WORKSPACE_APPLIED_V1")
+    current_atom = atom("_NET_CURRENT_DESKTOP")
+    desktop_atom = atom("_NET_WM_DESKTOP")
+    home_atom = atom("_LOPIX_WM_HOME_V1")
+    let wm = ["/build/lopix-wm"]
+    wm_pid = proc.start(wm[..])
+    if wm_pid <= 0 || !proc.owner_is(selection, true) { return 9 }
+    let west = ["xrandr", "--setmonitor", "left", "512/135x768/203+0+0", "Lopix-0"]
+    let east = ["xrandr", "--setmonitor", "right", "512/135x768/203+512+0", "none"]
+    if !proc.run(west[..], 0) || !proc.run(east[..], 0) { return 10 }
+    if !publish_plan(1) || !wait_applied(1, 1) || !wait_current(0) { return 11 }
+    if !make_client(A1, PAIR_A[..], "Journal draft", 40, 90, 160, 120) { return 12 }
+    if !make_client(A2, PAIR_A[..], "Journal saved", 40, 230, 160, 120) { return 12 }
+    if !make_client(B, PAIR_B[..], "Budget review", 620, 100, 160, 120) { return 12 }
+    if !make_client(C, PAIR_C[..], "Meeting notes", 40, 380, 160, 120) { return 12 }
+    if !make_client(S, PAIR_S[..], "Sticky memo", 760, 300, 160, 120) { return 12 }
+    if !wait_list(NCLIENTS) { return 13 }
+    if !wait_marker(cwin[A1], 1, 0) || !wait_marker(cwin[A2], 1, 0) ||
+       !wait_marker(cwin[B], 1, 0) { return 13 }
+    send(root, SUBSTRUCTURE | REDIRECT, cwin[C], desktop_atom, 1, 2, 1)
+    XSync(display, 0)
+    if !wait_marker(cwin[C], 2, 0) { return 14 }
+    send(root, SUBSTRUCTURE | REDIRECT, cwin[S], desktop_atom, 4294967295, 2, 1)
+    XSync(display, 0)
+    if !wait_marker(cwin[S], 1, 1) { return 15 }
+    let sess = ["/build/lopix-session", "--preferences-only"]
+    session_pid = proc.start(sess[..])
+    if session_pid <= 0 { return 16 }
+    if !tp.open_client(&api) { return 17 }
+    if !wait_session_ready(wired) { return 18 }
+    let shell = ["/build/lopix-shell"]
+    shell_pid = proc.start(shell[..])
+    if shell_pid <= 0 { return 19 }
+    if !wait_docks(1500) { return 20 }
+    os_sleep_ms(300)
+    return 0
+}
+
+fn cleanup() {
+    if api.bus != null { tp.close_client(&api) }
+    if shell_pid > 0 { proc.stop(shell_pid, 15); shell_pid = 0 }
+    if session_pid > 0 { proc.stop(session_pid, 15); session_pid = 0 }
+    if wm_pid > 0 { proc.stop(wm_pid, 15); wm_pid = 0 }
+    for i in 0..NCLIENTS {
+        if cdisp[i] != null { XCloseDisplay(cdisp[i]); cdisp[i] = null }
+        cwin[i] = 0
+    }
+    if xtest != null { XCloseDisplay(xtest); xtest = null }
+    if display != null { XCloseDisplay(display); display = null }
+    if server_pid > 0 { proc.stop(server_pid, 15); server_pid = 0 }
+}
+
+fn report(name: *const u8, code: i64, fail_idx: i64) -> i64 {
+    if code == 0 {
+        io_print("PHASE "); io_print(name); io_println(": PASS")
+        return 0
+    }
+    io_print("FAIL phase="); io_print(name); io_print(" code="); io_print_i64(code); io_println("")
+    if fail_idx >= 0 { diagnose(fail_idx) }
+    return 1
+}
+
+fn phase_default_activation() -> i64 {
+    if !select_workspace(0) { return 1 }
+    if !activate_client(B) { return 2 }
+    // Default left strip shows all monitors and the current workspace plus
+    // sticky clients: rows are [Journal group, Budget, Sticky memo].
+    click_row(true, 0, 3, 1)
+    if !confirm_recipient(B) { return 3 }
+    click_row(true, 0, 3, 2)
+    if !confirm_recipient(S) { return 4 }
+    // In the expected three-row strip x=193 is Budget. If the off-workspace
+    // Meeting notes were wrongly visible (four rows), x=193 addresses it.
+    click_cell(193, 744)
+    if !confirm_recipient(B) { return 5 }
+    // Default active single policy minimizes on the next deliberate click.
+    click_row(true, 0, 3, 1)
+    if !wait_minimized(B, 800) { return 6 }
+    click_row(true, 0, 3, 1)
+    if !confirm_recipient(B) { return 7 }
+    // The right output strip has the same default rows and geometry.
+    click_row(false, 0, 3, 2)
+    if !confirm_recipient(S) { return 8 }
+    return 0
+}
+
+fn phase_default_picker() -> i64 {
+    if !select_workspace(0) { return 1 }
+    if !activate_client(S) { return 2 }
+    park()
+    var before: [96]i64
+    let n = mapped_ids(before[..])
+    click_row(true, 0, 3, 0)
+    if !wait_new_surface(&before[0], n, 700) { return 3 }
+    if !active_is(cwin[S]) || focus_id() != cwin[S] { return 4 }
+    tap_key(0xff1b)
+    if !wait_surface_gone(&before[0], n, 700) { return 5 }
+    if !confirm_recipient(S) { return 6 }
+    return 0
+}
+
+fn phase_session_control() -> i64 {
+    if fs_exists(TASKFILE) { return 1 }
+    let target = tp.instance_target(17179869185)
+    var doc: tp.Document
+    if tp.fetch(&api, &target, LAYOUT_REV, &doc) != tp.Status.Ok { return 2 }
+    if doc.revision != 1 || doc.count != 0 { return 3 }
+    if fs_exists(TASKFILE) { return 4 }
+    if !file_text(LAYOUTFILE, LAYOUT5) || !file_text(PINSFILE, PINS_DOC) ||
+       !file_text(STARTFILE, START_DOC) || fs_exists(DESKTOPFILE) { return 5 }
+    let policy = tp.Policy { monitors:1, workspaces:1, active_single:0, groups:1, previews:1 }
+    var saved: tp.Document
+    if tp.commit(&api, &target, LAYOUT_REV, &policy, &saved) != tp.Status.Ok { return 6 }
+    if saved.revision != 2 || saved.count != 1 { return 7 }
+    if !file_text(TASKFILE, CONTROL_SAVED) { return 8 }
+    if !file_text(LAYOUTFILE, LAYOUT5) || !file_text(PINSFILE, PINS_DOC) ||
+       !file_text(STARTFILE, START_DOC) || fs_exists(DESKTOPFILE) { return 9 }
+    return 0
+}
+
+fn run_controls() -> i64 {
+    var failures: i64 = 0
+    let code = phase_default_activation()
+    if code != 0 { diagnose(B); failures += report("default-filter-minimize-visible", code, B) }
+    else { failures += report("default-filter-minimize-visible", 0, -1) }
+    if failures != 0 { return 1 }
+    let p = phase_default_picker()
+    if p != 0 { diagnose(S); failures += report("default-group-picker", p, S) }
+    else { failures += report("default-group-picker", 0, -1) }
+    if failures != 0 { return 2 }
+    let s = phase_session_control()
+    if s != 0 { failures += report("control-session-api-bytes", s, -1) }
+    else { failures += report("control-session-api-bytes", 0, -1) }
+    return failures
+}
+
+fn wait_member_idx(timeout_ms: i64) -> i64 {
+    var elapsed: i64 = 0
+    while elapsed <= timeout_ms {
+        if active_is(cwin[A1]) && focus_id() == cwin[A1] { return A1 }
+        if active_is(cwin[A2]) && focus_id() == cwin[A2] { return A2 }
+        os_sleep_ms(10)
+        elapsed += 10
+    }
+    return -1
+}
+
+fn phase_wired_filters() -> i64 {
+    // L1: output-left + all workspaces. On the same panel L2 is all-monitors
+    // + current workspace. Rows in L1 are [Journal group, Meeting notes].
+    if !select_workspace(0) { return 1 }
+    if !activate_client(B) { return 2 }
+    click_row(true, 0, 2, 1)
+    if !wait_current(1) { return 3 }
+    if !confirm_recipient(C) { return 4 }
+    // L1 active_single=ActivateOnly: a second single click must not minimize.
+    click_row(true, 0, 2, 1)
+    os_sleep_ms(150)
+    if has(cwin[C], state, hidden) { return 5 }
+    if !confirm_recipient(C) { return 6 }
+    // L1 groups=Cycle: each deliberate click cycles between group members and
+    // activates one directly (never opens a picker). A1/A2 live on workspace 1.
+    click_row(true, 0, 2, 0)
+    let first = wait_member_idx(1000)
+    if first < 0 { return 7 }
+    if !confirm_recipient(first) { return 8 }
+    if !wait_current(0) { return 9 }
+    var before: [96]i64
+    let n = mapped_ids(before[..])
+    click_row(true, 0, 2, 0)
+    let second = wait_member_idx(1000)
+    if second < 0 { return 10 }
+    if second == first { return 11 }
+    if !confirm_recipient(second) { return 12 }
+    if new_mapped_count(&before[0], n) != 0 { return 13 }
+    let n2 = mapped_ids(before[..])
+    click_row(true, 0, 2, 0)
+    let third = wait_member_idx(1000)
+    if third != first { return 14 }
+    if !confirm_recipient(third) { return 15 }
+    if new_mapped_count(&before[0], n2) != 0 { return 16 }
+    return 0
+}
+
+fn phase_wired_l2_minimize() -> i64 {
+    // L2: all monitors + current workspace. On workspace 1 its three rows are
+    // [Journal group, Budget (right output), Sticky memo].
+    if !select_workspace(0) { return 1 }
+    click_row(true, 1, 3, 1)
+    if !confirm_recipient(B) { return 2 }
+    click_row(true, 1, 3, 1)
+    if !wait_minimized(B, 800) { return 3 }
+    click_row(true, 1, 3, 1)
+    if !confirm_recipient(B) { return 4 }
+    return 0
+}
+
+fn phase_wired_l2_workspace() -> i64 {
+    if !select_workspace(0) { return 1 }
+    // Sticky memo is visible on the current workspace of the current filter.
+    click_row(true, 1, 3, 2)
+    if !confirm_recipient(S) { return 2 }
+    if !select_workspace(1) { return 3 }
+    // On workspace 2 the current-workspace filter drops workspace-1 clients
+    // but keeps the sticky one: rows [Meeting notes, Sticky memo].
+    click_row(true, 1, 2, 1)
+    if !confirm_recipient(S) { return 4 }
+    click_row(true, 1, 2, 0)
+    if !confirm_recipient(C) { return 5 }
+    return 0
+}
+
+fn phase_wired_picker() -> i64 {
+    if !select_workspace(0) { return 1 }
+    if !activate_client(S) { return 2 }
+    park()
+    var before: [96]i64
+    let n = mapped_ids(before[..])
+    // L2 groups=OpenPicker, independent of the same-panel L1 Cycle setting.
+    click_row(true, 1, 3, 0)
+    if !wait_new_surface(&before[0], n, 700) { return 3 }
+    if !active_is(cwin[S]) || focus_id() != cwin[S] { return 4 }
+    tap_key(0xff1b)
+    if !wait_surface_gone(&before[0], n, 700) { return 5 }
+    if !confirm_recipient(S) { return 6 }
+    return 0
+}
+
+fn phase_wired_right_output() -> i64 {
+    if !select_workspace(0) { return 1 }
+    // R1: output-right + current workspace. Rows [Budget, Sticky memo];
+    // left-output clients are excluded even on this current workspace.
+    click_row(false, 0, 2, 0)
+    if !confirm_recipient(B) { return 2 }
+    click_row(false, 0, 2, 1)
+    if !confirm_recipient(S) { return 3 }
+    return 0
+}
+
+fn phase_wired_persistence() -> i64 {
+    if !file_text(TASKFILE, PREFS1) { return 1 }
+    if !proc.stop(shell_pid, 15) { return 2 }
+    shell_pid = 0
+    if !file_text(LAYOUTFILE, LAYOUT5) || !file_text(PINSFILE, PINS_DOC) ||
+       !file_text(STARTFILE, START_DOC) || fs_exists(DESKTOPFILE) { return 3 }
+    let target = tp.instance_target(17179869185)
+    var doc: tp.Document
+    if tp.fetch(&api, &target, LAYOUT_REV, &doc) != tp.Status.Ok { return 4 }
+    if doc.revision != 1 || doc.count != 3 { return 5 }
+    let policy = tp.Policy { monitors:1, workspaces:1, active_single:0, groups:1, previews:1 }
+    var saved: tp.Document
+    if tp.commit(&api, &target, LAYOUT_REV, &policy, &saved) != tp.Status.Ok { return 6 }
+    if saved.revision != 2 || saved.count != 3 { return 7 }
+    if !file_text(TASKFILE, SAVED2) { return 8 }
+    if !file_text(LAYOUTFILE, LAYOUT5) || !file_text(PINSFILE, PINS_DOC) ||
+       !file_text(STARTFILE, START_DOC) || fs_exists(DESKTOPFILE) { return 9 }
+    let shell = ["/build/lopix-shell"]
+    shell_pid = proc.start(shell[..])
+    if shell_pid <= 0 { return 10 }
+    if !wait_docks(1500) { return 11 }
+    os_sleep_ms(300)
+    if !file_text(TASKFILE, SAVED2) { return 12 }
+    if !select_workspace(0) { return 13 }
+    // L1 now uses the saved active_single=Minimize while keeping cycle.
+    click_row(true, 0, 2, 1)
+    if !wait_current(1) { return 14 }
+    if !confirm_recipient(C) { return 15 }
+    click_row(true, 0, 2, 1)
+    if !wait_minimized(C, 800) { return 16 }
+    click_row(true, 0, 2, 1)
+    if !confirm_recipient(C) { return 17 }
+    click_row(true, 0, 2, 0)
+    let member = wait_member_idx(1000)
+    if member < 0 { return 18 }
+    if !wait_current(0) { return 19 }
+    if !confirm_recipient(member) { return 20 }
+    // The other entries remain independent: L2 still minimizes.
+    click_row(true, 1, 3, 1)
+    if !confirm_recipient(B) { return 21 }
+    click_row(true, 1, 3, 1)
+    if !wait_minimized(B, 800) { return 22 }
+    click_row(true, 1, 3, 1)
+    if !confirm_recipient(B) { return 23 }
+    if !file_text(TASKFILE, SAVED2) { return 24 }
+    return 0
+}
+
+fn run_wired() -> i64 {
+    let f = phase_wired_filters()
+    if f != 0 { diagnose(C); return report("wired-l1-output-allworkspace-activate-cycle", f, C) }
+    report("wired-l1-output-allworkspace-activate-cycle", 0, -1)
+    let m = phase_wired_l2_minimize()
+    if m != 0 { diagnose(B); return report("wired-l2-allmon-current-minimize", m, B) }
+    report("wired-l2-allmon-current-minimize", 0, -1)
+    let w = phase_wired_l2_workspace()
+    if w != 0 { diagnose(S); return report("wired-l2-workspace-sticky-current", w, S) }
+    report("wired-l2-workspace-sticky-current", 0, -1)
+    let p = phase_wired_picker()
+    if p != 0 { diagnose(S); return report("wired-l2-independent-picker", p, S) }
+    report("wired-l2-independent-picker", 0, -1)
+    let r = phase_wired_right_output()
+    if r != 0 { diagnose(B); return report("wired-r1-output-right", r, B) }
+    report("wired-r1-output-right", 0, -1)
+    let s = phase_wired_persistence()
+    if s != 0 { diagnose(C); return report("wired-persistence-session-bytes", s, C) }
+    report("wired-persistence-session-bytes", 0, -1)
+    return 0
+}
+
+fn main(argc: i64, argv: **u8) -> i64 {
+    if argc != 2 {
+        io_println("usage: task-strip-qa-live <controls|wired>")
+        return 2
+    }
+    let wired = str_equal(argv[1], "wired")
+    if !wired && !str_equal(argv[1], "controls") {
+        io_println("unknown mode")
+        return 2
+    }
+    if !fs_exists("/server") || !fs_exists("/gallery") {
+        io_println("task-strip-qa-live requires the private isolated fixture")
+        return 2
+    }
+    let code = boot(wired)
+    if code != 0 {
+        io_print("BOOT FAIL "); io_print_i64(code); io_println("")
+        cleanup()
+        return code + 20
+    }
+    var result: i64
+    if wired { result = run_wired() }
+    else { result = run_controls() }
+    io_print("Task strip QA "); io_print(argv[1]); io_print(" result "); io_print_i64(result); io_println("")
+    cleanup()
+    return result
+}

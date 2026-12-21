@@ -26,7 +26,7 @@ struct Gesture { window: i64, serial: u64, navigation: i64 }
 
 fn status(w: *Controller) -> r.Description {
     var s = r.describe(&w.host)
-    s.busy = s.busy || w.prepared.pending
+    s.busy = s.busy || w.prepared.pending || w.phase == Phase.Reading
     return s
 }
 fn gesture(w: *const Controller) -> Gesture {
@@ -144,8 +144,25 @@ fn guard(w: *Controller) {
     }
 }
 
+fn clean_read(w: *Controller) -> bool {
+    let a = &w.host.editor.apps
+    let f = &w.watch.flight
+    return a.pending && a.watched && a.request.op == apps.Op.Read && !w.local_invalid &&
+        w.expected[0] == 0 && r.can_switch_tab(&w.host) &&
+        (a.queued || (!f.prepared && f.input.op == apps.Op.Read && f.destination.ticket.serial != 0))
+}
+
+fn prepare_target(w: *Controller) {
+    let p = &w.history.pending
+    w.prepared = apps.State { watched:w.host.watched }
+    apps.select_type(&w.prepared,0,p.target.view.association)
+    if !w.prepared.pending { cancel(w,p.ticket) }
+}
+
 fn propose(w: *Controller,g: Gesture,move: n.Move,destination: n.Visit) -> n.Ticket {
-    if !current(w,g) || status(w).busy { return n.Ticket {} }
+    if !current(w,g) { return n.Ticket {} }
+    let busy = status(w).busy
+    if busy && (move == n.Move.Close || !clean_read(w)) { return n.Ticket {} }
     if str_equal(w.host.descriptor.id,c.DEFAULT_APPS) { w.view.association = w.host.editor.apps.target }
     let t = n.propose(&w.history,move,w.view,destination)
     if t.serial == 0 { return t }
@@ -169,10 +186,12 @@ fn propose(w: *Controller,g: Gesture,move: n.Move,destination: n.Visit) -> n.Tic
                 return n.Ticket {}
             }
             if !same_scope(w,v) || !r.ready(&w.host) {
-                w.prepared = apps.State { watched:w.host.watched }
-                apps.select_type(&w.prepared,0,v.view.association)
-                if !w.prepared.pending { cancel(w,t); return n.Ticket {} }
                 w.phase = Phase.Reading
+                // Back may beat the outgoing read. Keep the validated visit
+                // on its own history ticket until the sole worker is free.
+                if busy || w.watch.flight.detached { return t }
+                prepare_target(w)
+                if !w.prepared.pending { return n.Ticket {} }
                 return t
             }
         }
@@ -207,8 +226,14 @@ fn arrive(w: *Controller,t: n.Ticket,live: []const ui.InputNode) -> n.Arrival {
         }
         // The synchronous registry can accept a read-only mount when its
         // read fails. Roll back the value state before publishing history.
-        // No worker or recording is live and no connection changes hands.
+        // The worker owns a copy. Retire only the clean source document,
+        // and only detach its flight once the destination really mounted.
         let before = *h
+        let departing = !app && h.editor.apps.pending
+        if departing {
+            if !clean_read(w) { cancel(w,t); return n.Arrival {} }
+            h.editor.apps = apps.State {}
+        }
         // A custom scheme on Files can also be the Web association. Move
         // that same object through the tab change without rereading it.
         if reuse {
@@ -233,6 +258,7 @@ fn arrive(w: *Controller,t: n.Ticket,live: []const ui.InputNode) -> n.Arrival {
             cancel(w,t)
             return n.Arrival {}
         }
+        if departing && !before.editor.apps.queued { w.watch.flight.detached = true }
         w.phase = Phase.Idle
     }
     let result = n.commit(&w.history,t,live)
@@ -250,9 +276,16 @@ fn decide(w: *Controller,t: n.Ticket,d: r.Decision) -> bool {
 }
 
 fn complete(w: *Controller,g: Gesture) -> bool {
-    if !w.host.mounted || g.window != w.history.window || g.serial != w.host.serial ||
+    let detached = w.watch.flight.detached
+    if (!w.host.mounted && !detached) || g.window != w.history.window || g.serial != w.host.serial ||
         g.navigation != w.history.serial { return false }
     let t = w.history.pending.ticket
+    if detached {
+        if !w.watch.turn || !collect(w) { return false }
+        release_flight(&w.watch)
+        if w.phase == Phase.Reading { prepare_target(w) }
+        return true
+    }
     if w.host.watched && (!connected_turn(w) || !collect(w)) { return false }
     if w.prepared.pending {
         if w.host.watched { publish(w,&w.prepared) }
@@ -277,6 +310,7 @@ fn complete(w: *Controller,g: Gesture) -> bool {
         publish(w,a)
         h.serial += 1
         h.editor.reflow = true
+        if w.phase == Phase.Reading && !a.pending { prepare_target(w) }
     } else if !r.complete(h) { return false }
     if w.expected[0] != 0 && !a.pending {
         let s = status(w)
@@ -339,7 +373,7 @@ fn dispose(w: *Controller) -> bool {
 // A turn borrows the editor sender until end_turn, never during dispatch.
 struct Flight {
     destination: owner.Job, input: apps.Request, stamp: Gesture,
-    prepared: bool, phase: Phase, running: bool, rejected: bool,
+    prepared: bool, phase: Phase, running: bool, rejected: bool, detached: bool,
 }
 struct Watch {
     endpoint: *owner.Endpoint, turn: bool, ticket: owner.Ticket, flight: Flight,
@@ -440,15 +474,19 @@ fn collect(w: *Controller) -> bool {
     return true
 }
 
-fn publish(w: *Controller,s: *apps.State) {
-    let v = &w.watch
-    let f = &v.flight
-    let t = f.destination.ticket
-    let valid = !f.rejected && matches_flight(w) && apps.job.destination.ticket.serial == t.serial
+fn release_flight(v: *Watch) -> bool {
+    let t = v.flight.destination.ticket
     let accepted = owner.finish(v.endpoint,&t)
     if accepted { v.ticket = owner.begin(v.endpoint,&t.owner) }
-    let prepared = f.prepared
     v.flight = Flight {}
+    return accepted
+}
+
+fn publish(w: *Controller,s: *apps.State) {
+    let f = &w.watch.flight
+    let valid = !f.rejected && matches_flight(w) && apps.job.destination.ticket.serial == f.destination.ticket.serial
+    let prepared = f.prepared
+    let accepted = release_flight(&w.watch)
     if valid && accepted {
         apps.adopt(s)
         return

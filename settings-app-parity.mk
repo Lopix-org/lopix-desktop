@@ -20,6 +20,7 @@ $(APP_CASES): all $(APP_EDITOR) build/settings-app-observer
 	$(PRIVATE) timeout 30 dbus-run-session -- /build/settings-app-observer light
 	$(PRIVATE) timeout 30 dbus-run-session -- /build/settings-app-observer compact
 	$(PRIVATE) timeout 30 dbus-run-session -- /build/settings-app-observer resume
+	$(PRIVATE) timeout 30 dbus-run-session -- env HANDLER_PEER=1 /build/settings-app-observer resume
 	$(PRIVATE) timeout 45 dbus-run-session -- /build/settings-app-observer
 	$(PRIVATE) timeout 30 dbus-run-session -- /build/settings-app-observer reveal
 	$(PRIVATE) timeout 30 dbus-run-session -- /build/settings-app-observer scaled

@@ -1,0 +1,988 @@
+// Public Shell tray acceptance observer. It runs the real Lopix server, WM
+// and Shell on a private display and bus, with independent fixture
+// applications, Xlib/XTEST observation and retained captures. Each suite
+// reports a named failing phase; positive expectations never weaken.
+
+import tray_shell.x11 as x11
+import shared.bus
+import shared.notification_bus as nbus
+import notifications.wire
+import shell.appearance
+import lopix.theme.index
+import std.io
+import std.mem
+import std.os
+import std.process
+import std.fs
+
+extern "libc.so.6" fn kill(pid: i32, sig: i32) -> i32
+extern "libc.so.6" fn waitpid(pid: i32, status: *i32, options: i32) -> i32
+extern "libc.so.6" fn access(path: *const u8, mode: i32) -> i32
+
+const SVC_A = "org.lopix.TrayQaSniA"
+const SVC_B = "org.lopix.TrayQaSniB"
+const WATCHER_SERVICE = "org.kde.StatusNotifierWatcher"
+const CONTROL = "org.lopix.TrayShellQa"
+const CONTROL_PATH = "/Control"
+const SNI = "org.kde.StatusNotifierItem"
+
+const COLOR_A = 0xE83C96
+const COLOR_B = 0x3CE8D2
+const ATTN_A = 0x7C3CF0
+const LAUNCHER = 0xFF7840
+
+struct ActionRec {
+    kind: [33]u8,
+    x: i32,
+    y: i32,
+    delta: i32,
+    orient: [17]u8,
+    count: u64,
+}
+
+fn now_ms() -> i64 { return os_clock_ns()/1000000 }
+
+fn start_raw(args: []const *const u8) -> i32 {
+    let p = proc_spawn(args,null)
+    if p == null { return 0 }
+    let pid = proc_pid(p) as i32
+    proc_close(p)
+    return pid
+}
+
+fn stop_raw(pid: i32) -> bool {
+    if pid <= 0 { return false }
+    if kill(pid,15) != 0 { return false }
+    var status: i32
+    let rc = waitpid(pid,&status,0)
+    return rc == pid && (status & 0x7f) == 0
+}
+
+fn kill_raw(pid: i32) -> bool {
+    if pid <= 0 { return false }
+    if kill(pid,9) != 0 { return false }
+    var status: i32
+    return waitpid(pid,&status,0) == pid
+}
+
+fn put_text(buf: *u8, pos: *i64, text: *const u8) {
+    var i: i64 = 0
+    while text[i] != 0 {
+        buf[pos[0]] = text[i]
+        pos[0] += 1
+        i += 1
+    }
+}
+
+fn put_char(buf: *u8, pos: *i64, ch: u8) {
+    buf[pos[0]] = ch
+    pos[0] += 1
+}
+
+fn gallery_path(buf: *u8, mode: *const u8, suite: *const u8, tag: *const u8) -> *const u8 {
+    var pos: i64 = 0
+    put_text(buf,&pos,"/gallery/")
+    put_text(buf,&pos,mode)
+    put_char(buf,&pos,45)
+    put_text(buf,&pos,suite)
+    put_char(buf,&pos,45)
+    put_text(buf,&pos,tag)
+    put_text(buf,&pos,".png")
+    buf[pos] = 0
+    return buf as *const u8
+}
+
+fn capture_png(obs: *const x11.Conn, mode: *const u8, suite: *const u8, tag: *const u8) -> bool {
+    var buf: [160]u8
+    let path = gallery_path(&buf,mode,suite,tag)
+    x11.sync(obs)
+    var status: ProcStatus
+    let args: [5]*const u8 = ["magick","import","-window","root",path]
+    let rc = proc_run(args[..],null,&status)
+    return rc == 0 && status.exited && status.exit_code == 0 && fs_exists(path)
+}
+
+fn report_phase(phase: *const u8, ok: bool, detail: *const u8) {
+    io_print("PHASE ")
+    io_print(phase)
+    if ok { io_print(": PASS") } else { io_print(": FAIL") }
+    if detail != null && detail[0] != 0 {
+        io_print(" - ")
+        io_print(detail)
+    }
+    io_println("")
+}
+
+fn copy_text(out: []u8, s: *const u8) {
+    for i in 0..out.len {
+        if s[i] == 0 { mem_copy_bytes(out.ptr,s,i+1); return }
+    }
+    out[0] = 0
+}
+
+fn r_add[T](it: *Iter, kind: i32, x: T) -> bool {
+    return dbus_message_iter_append_basic(it,kind,&x as *const void) != 0
+}
+
+fn r_take[T](it: *Iter, x: *T) {
+    dbus_message_iter_get_basic(it,x as *void)
+    dbus_message_iter_next(it)
+}
+
+fn r_str(it: *Iter) -> *const u8 {
+    var s: *const u8
+    r_take(it,&s)
+    return s
+}
+
+fn ctl_action(c: *void, svc: *const u8, out: *ActionRec) -> bool {
+    let m = dbus_message_new_method_call(svc,CONTROL_PATH,CONTROL,"GetAction")
+    if m == null { return false }
+    defer dbus_message_unref(m)
+    let r = dbus_connection_send_with_reply_and_block(c,m,1500,null)
+    if r == null { return false }
+    defer dbus_message_unref(r)
+    if dbus_message_has_signature(r,"siiist") == 0 { return false }
+    var it: Iter
+    if dbus_message_iter_init(r,&it) == 0 { return false }
+    copy_text(out.kind[..],r_str(&it))
+    r_take(&it,&out.x)
+    r_take(&it,&out.y)
+    r_take(&it,&out.delta)
+    copy_text(out.orient[..],r_str(&it))
+    r_take(&it,&out.count)
+    return true
+}
+
+fn ctl_status(c: *void, svc: *const u8, value: *const u8) -> bool {
+    let m = dbus_message_new_method_call(svc,CONTROL_PATH,CONTROL,"SetStatus")
+    if m == null { return false }
+    var it: Iter
+    dbus_message_iter_init_append(m,&it)
+    if !r_add(&it,'s',value) { dbus_message_unref(m); return false }
+    defer dbus_message_unref(m)
+    let r = dbus_connection_send_with_reply_and_block(c,m,1500,null)
+    if r == null { return false }
+    defer dbus_message_unref(r)
+    return dbus_message_get_type(r) == 2
+}
+
+fn ctl_reset(c: *void, svc: *const u8) -> bool {
+    let m = dbus_message_new_method_call(svc,CONTROL_PATH,CONTROL,"ResetAction")
+    if m == null { return false }
+    defer dbus_message_unref(m)
+    let r = dbus_connection_send_with_reply_and_block(c,m,1500,null)
+    if r == null { return false }
+    defer dbus_message_unref(r)
+    return dbus_message_get_type(r) == 2
+}
+
+fn wait_bus_owner(c: *void, name: *const u8, ms: i64) -> bool {
+    let end = now_ms()+ms
+    loop {
+        if nbus.bus_pid(c,name) > 1 { return true }
+        if now_ms() >= end { break }
+        os_sleep_ms(10)
+    }
+    return false
+}
+
+fn cm_live(obs: *const x11.Conn, composited: bool, owner: i64) -> bool {
+    if !composited { return true }
+    return owner != 0 && x11.XGetSelectionOwner(obs.dpy,obs.cm) == owner
+}
+
+fn start_compositor(obs: *const x11.Conn) -> i64 {
+    let cmd: [2]*const u8 = ["/composite","-n"]
+    let pid = start_raw(cmd[..])
+    if pid == 0 { return 0 }
+    let end = now_ms()+2000
+    loop {
+        let owner = x11.XGetSelectionOwner(obs.dpy,obs.cm)
+        if owner != 0 { return owner }
+        if now_ms() >= end { break }
+        os_sleep_ms(10)
+    }
+    return 0
+}
+
+fn wait_dock(obs: *const x11.Conn, ms: i64, out: *x11.Rect) -> i64 {
+    let end = now_ms()+ms
+    loop {
+        let id = x11.find_dock(obs,out)
+        if id != 0 { return id }
+        if now_ms() >= end { break }
+        os_sleep_ms(10)
+    }
+    return 0
+}
+
+fn wait_dock_gone(obs: *const x11.Conn, ms: i64) -> bool {
+    let end = now_ms()+ms
+    var rect: x11.Rect
+    loop {
+        if x11.find_dock(obs,&rect) == 0 { return true }
+        if now_ms() >= end { break }
+        os_sleep_ms(10)
+    }
+    return false
+}
+
+fn wait_client_listed(obs: *const x11.Conn, win: i64, ms: i64) -> bool {
+    let key = x11.atom(obs,"_NET_CLIENT_LIST")
+    let end = now_ms()+ms
+    loop {
+        var list: [64]i64
+        let n = x11.read32(obs,obs.root,key,x11.WINDOW,list[..])
+        if n > 0 {
+            for i in 0..n {
+                if list[i] == win { return true }
+            }
+        }
+        if now_ms() >= end { break }
+        os_sleep_ms(10)
+    }
+    return false
+}
+
+fn wait_named_mapped(obs: *const x11.Conn, name: *const u8, mapped: bool, ms: i64) -> i64 {
+    let end = now_ms()+ms
+    loop {
+        let id = x11.find_named(obs,name)
+        if id != 0 {
+            let state = x11.map_state(obs,id)
+            if mapped && state == 2 { return id }
+            if !mapped && state != 2 { return id }
+        }
+        if now_ms() >= end { break }
+        os_sleep_ms(10)
+    }
+    return 0
+}
+
+fn wait_color(obs: *const x11.Conn, dock: x11.Rect, rgb: i64, ms: i64, out: *x11.ColorBounds) -> bool {
+    let end = now_ms()+ms
+    loop {
+        var img = x11.grab(obs,dock.x,dock.y,dock.w,dock.h)
+        if img.xi != null {
+            let c = x11.find_color(&img,rgb)
+            x11.free_image(&img)
+            if c.found && c.count >= 4 {
+                *out = c
+                return true
+            }
+        }
+        if now_ms() >= end { break }
+        os_sleep_ms(25)
+    }
+    return false
+}
+
+fn wait_color_gone(obs: *const x11.Conn, dock: x11.Rect, rgb: i64, ms: i64) -> bool {
+    let end = now_ms()+ms
+    var gone_ms = now_ms()
+    loop {
+        var img = x11.grab(obs,dock.x,dock.y,dock.w,dock.h)
+        var count: i64 = -1
+        if img.xi != null {
+            count = x11.count_color(&img,rgb)
+            x11.free_image(&img)
+        }
+        if count == 0 {
+            if now_ms()-gone_ms >= 60 { return true }
+        } else {
+            gone_ms = now_ms()
+        }
+        if now_ms() >= end { break }
+        os_sleep_ms(25)
+    }
+    return false
+}
+
+fn center(b: *const x11.ColorBounds, out_x: *i32, out_y: *i32) {
+    *out_x = b.x + b.w/2
+    *out_y = b.y + b.h/2
+}
+
+fn panel_baseline(obs: *const x11.Conn, dock: x11.Rect, mode: *const u8, suite: *const u8, label: *const u8) -> i64 {
+    var theme: Theme
+    if !resolve(Appearance { scale: 100 },&theme) {
+        report_phase(label,false,"theme resolve")
+        return 12
+    }
+    var launcher = x11.ColorBounds {}
+    var painted = false
+    let paint_end = now_ms()+3500
+    loop {
+        var img = x11.grab(obs,dock.x,dock.y,dock.w,dock.h)
+        if img.xi != null {
+            launcher = x11.find_color(&img,LAUNCHER)
+            x11.free_image(&img)
+            if launcher.found && launcher.count >= 8 { painted = true; break }
+        }
+        if now_ms() >= paint_end { break }
+        os_sleep_ms(25)
+    }
+    var img = x11.grab(obs,dock.x,dock.y,dock.w,dock.h)
+    if img.xi == null {
+        report_phase(label,false,"panel capture failed")
+        return 12
+    }
+    launcher = x11.find_color(&img,LAUNCHER)
+    var ink: i64 = 0
+    for y in 0..(img.h as i64) {
+        for x in 0..(img.w as i64) {
+            let px = x11.image_pixel(&img,x as i32,y as i32)
+            if px != theme.panel as i64 {
+                let gx = dock.x + x as i32
+                let gy = dock.y + y as i32
+                if !launcher.found || gx < launcher.x || gx >= launcher.x+launcher.w ||
+                   gy < launcher.y || gy >= launcher.y+launcher.h { ink += 1 }
+            }
+        }
+    }
+    x11.free_image(&img)
+    if !painted || !launcher.found || launcher.count < 8 {
+        report_phase(label,false,"launcher artwork not discovered in dock")
+        capture_png(obs,mode,suite,"fail-launcher")
+        return 12
+    }
+    if ink < 20 {
+        report_phase(label,false,"clock/panel ink not discovered in dock")
+        capture_png(obs,mode,suite,"fail-clock")
+        return 12
+    }
+    var lx: i32; var ly: i32
+    center(&launcher,&lx,&ly)
+    x11.pointer_button(obs,lx,ly,1)
+    let opened = wait_named_mapped(obs,"Lopix Start",true,1200)
+    if opened == 0 {
+        report_phase("panel-launcher",false,"launcher click did not open Start")
+        capture_png(obs,mode,suite,"fail-launcher-click")
+        return 12
+    }
+    x11.key(obs,0xff1b)
+    let closed = wait_named_mapped(obs,"Lopix Start",false,1200)
+    if closed == 0 {
+        report_phase("panel-launcher",false,"Escape did not close Start")
+        capture_png(obs,mode,suite,"fail-launcher-close")
+        return 12
+    }
+    let xmsg_args: [6]*const u8 = ["xmessage","-title","TrayQaWindow","-geometry","200x100+220+100","TrayQaWindow"]
+    let xmsg = proc_spawn(xmsg_args[..],null)
+    if xmsg == null {
+        report_phase("panel-show-desktop",false,"xmessage spawn failed")
+        return 12
+    }
+    defer { proc_kill(xmsg); proc_wait(xmsg,null) }
+    let win = wait_named_mapped(obs,"TrayQaWindow",true,2000)
+    if win == 0 {
+        report_phase("panel-show-desktop",false,"real client not listed/mapped")
+        return 12
+    }
+    if !wait_client_listed(obs,win,1500) {
+        report_phase("panel-show-desktop",false,"real client not listed by WM")
+        return 12
+    }
+    os_sleep_ms(120)
+    let sx = dock.x + dock.w - 8
+    let sy = dock.y + dock.h/2
+    var hidden = false
+    x11.pointer_button(obs,sx,sy,1)
+    let end = now_ms()+1200
+    while now_ms() < end {
+        if x11.wm_state_of(obs,win) == 3 { hidden = true; break }
+        os_sleep_ms(15)
+    }
+    if !hidden {
+        report_phase("panel-show-desktop",false,"show desktop did not minimize real client")
+        capture_png(obs,mode,suite,"fail-show-desktop")
+        return 12
+    }
+    var restored = false
+    x11.pointer_button(obs,sx,sy,1)
+    let end2 = now_ms()+1200
+    while now_ms() < end2 {
+        if x11.wm_state_of(obs,win) == 1 { restored = true; break }
+        os_sleep_ms(15)
+    }
+    if !restored {
+        report_phase("panel-show-desktop",false,"show desktop did not restore real client")
+        capture_png(obs,mode,suite,"fail-show-restore")
+        return 12
+    }
+    report_phase(label,true,"launcher, clock and show desktop usable")
+    return 0
+}
+
+fn action_count(bus: *void, svc: *const u8) -> u64 {
+    var rec: ActionRec
+    if !ctl_action(bus,svc,&rec) { return 0xffffffffffffffff }
+    return rec.count
+}
+
+fn wait_action(bus: *void, svc: *const u8, kind: *const u8, wanted: u64, ms: i64, out: *ActionRec) -> bool {
+    let end = now_ms()+ms
+    loop {
+        var rec: ActionRec
+        if ctl_action(bus,svc,&rec) && rec.count >= wanted {
+            *out = rec
+            if kind[0] != 0 && !str_equal(&rec.kind[0],kind) { return false }
+            return true
+        }
+        if now_ms() >= end { break }
+        os_sleep_ms(10)
+    }
+    return false
+}
+
+fn xembed_press(obs: *const x11.Conn, win: i64, out: []i64) -> i64 {
+    return x11.read32(obs,win,obs.press_prop,x11.CARDINAL,out)
+}
+
+fn wait_press(obs: *const x11.Conn, win: i64, wanted: i64, button: i64,
+              ms: i64, out: *i64) -> bool {
+    let end = now_ms()+ms
+    var words: [4]i64
+    loop {
+        if xembed_press(obs,win,words[..]) >= 4 {
+            if words[0] == wanted && (button == 0 || words[1] == button) {
+                for i in 0..4 { out[i] = words[i] }
+                return true
+            }
+            if words[0] > wanted { return false }
+        }
+        if now_ms() >= end { break }
+        os_sleep_ms(10)
+    }
+    return false
+}
+
+fn rect_inside(inner: x11.Rect, outer: x11.Rect) -> bool {
+    return inner.x >= outer.x && inner.y >= outer.y &&
+        inner.x + inner.w <= outer.x + outer.w &&
+        inner.y + inner.h <= outer.y + outer.h
+}
+
+fn suite_sni(obs: *const x11.Conn, bus: *void, mode: *const u8) -> i64 {
+    let composited = str_equal(mode,"composite")
+    var dock: x11.Rect
+    let dock_id = wait_dock(obs,4000,&dock)
+    if dock_id == 0 {
+        report_phase("shell-dock",false,"real Shell dock not mapped")
+        capture_png(obs,mode,"sni","fail-dock")
+        return 40
+    }
+    let base = panel_baseline(obs,dock,mode,"sni","panel-baseline")
+    if base != 0 { return base }
+    capture_png(obs,mode,"sni","empty")
+    var cm_owner: i64 = 0
+    if composited { cm_owner = x11.XGetSelectionOwner(obs.dpy,obs.cm) }
+
+    // Phase sni-watcher: the public Shell must own the SNI watcher service.
+    let watcher_pid = nbus.bus_pid(bus,WATCHER_SERVICE)
+    if watcher_pid <= 1 {
+        report_phase("sni-watcher",false,"public Shell does not own org.kde.StatusNotifierWatcher")
+        capture_png(obs,mode,"sni","fail-watcher")
+        return 41
+    }
+    report_phase("sni-watcher",true,"")
+
+    var args_a = ["/build/tray-sni-app",SVC_A,"/StatusNotifierItem","A"]
+    let app_a = proc_spawn(args_a[..],null)
+    if app_a == null { report_phase("sni-app-spawn",false,"fixture A spawn failed"); return 42 }
+    defer { proc_kill(app_a); proc_wait(app_a,null) }
+    var args_b = ["/build/tray-sni-app",SVC_B,"/StatusNotifierItem","B"]
+    var app_b: *Process = proc_spawn(args_b[..],null)
+    if app_b == null { report_phase("sni-app-spawn",false,"fixture B spawn failed"); return 42 }
+    defer { if app_b != null { proc_kill(app_b); proc_wait(app_b,null) } }
+    if !wait_bus_owner(bus,SVC_A,2000) || !wait_bus_owner(bus,SVC_B,2000) {
+        report_phase("sni-app-bus",false,"fixture applications not on bus")
+        return 43
+    }
+    var box_a = x11.ColorBounds {}
+    var box_b = x11.ColorBounds {}
+    if !wait_color(obs,dock,COLOR_A,3500,&box_a) || !wait_color(obs,dock,COLOR_B,3500,&box_b) {
+        report_phase("sni-visible",false,"unique SNI fixture colors not visible on real panel")
+        capture_png(obs,mode,"sni","fail-visible")
+        return 44
+    }
+    if !cm_live(obs,composited,cm_owner) {
+        report_phase("sni-compositor",false,"compositor selection lost before active capture")
+        return 45
+    }
+    capture_png(obs,mode,"sni","active")
+    report_phase("sni-visible",true,"")
+
+    var ax: i32; var ay: i32; var bx: i32; var by: i32
+    center(&box_a,&ax,&ay)
+    center(&box_b,&bx,&by)
+    var rec: ActionRec
+    x11.pointer_button(obs,ax,ay,1)
+    if !wait_action(bus,SVC_A,"Activate",1,1500,&rec) {
+        report_phase("sni-activate",false,"left click did not deliver one Activate to item A")
+        capture_png(obs,mode,"sni","fail-activate")
+        return 46
+    }
+    if action_count(bus,SVC_B) != 0 {
+        report_phase("sni-activate",false,"pointer action reached unintended item B")
+        return 46
+    }
+    x11.pointer_button(obs,ax,ay,3)
+    if !wait_action(bus,SVC_A,"ContextMenu",2,1500,&rec) {
+        report_phase("sni-context",false,"right click did not deliver ContextMenu")
+        return 47
+    }
+    if action_count(bus,SVC_B) != 0 {
+        report_phase("sni-context",false,"context action reached unintended item B")
+        return 47
+    }
+    x11.pointer_button(obs,ax,ay,2)
+    if !wait_action(bus,SVC_A,"SecondaryActivate",3,1500,&rec) {
+        report_phase("sni-secondary",false,"middle click did not deliver SecondaryActivate")
+        return 48
+    }
+    x11.pointer_button(obs,ax,ay,4)
+    if !wait_action(bus,SVC_A,"Scroll",4,1500,&rec) || rec.delta == 0 ||
+       !str_equal(&rec.orient[0],"vertical") {
+        report_phase("sni-scroll",false,"wheel did not deliver typed vertical Scroll")
+        return 49
+    }
+    x11.pointer_button(obs,bx,by,1)
+    if !wait_action(bus,SVC_B,"Activate",1,1500,&rec) {
+        report_phase("sni-second-item",false,"item B did not receive its own Activate")
+        return 50
+    }
+    if action_count(bus,SVC_A) != 4 {
+        report_phase("sni-second-item",false,"item A received item B pointer action")
+        return 50
+    }
+    report_phase("sni-typed-actions",true,"")
+
+    var active_img = x11.grab(obs,dock.x,dock.y,dock.w,dock.h)
+    if active_img.xi == null { return 51 }
+    defer x11.free_image(&active_img)
+    if !ctl_status(bus,SVC_A,"NeedsAttention") {
+        report_phase("sni-attention",false,"status control failed")
+        return 51
+    }
+    var attention_ok = false
+    let end_att = now_ms()+3000
+    while now_ms() < end_att {
+        var img = x11.grab(obs,dock.x,dock.y,dock.w,dock.h)
+        if img.xi != null {
+            let attn = x11.find_color(&img,ATTN_A)
+            let changed = x11.different_pixels(&active_img,&img)
+            x11.free_image(&img)
+            if attn.found && attn.count >= 4 { attention_ok = true; break }
+            if changed >= 16 && x11.find_color(&active_img,ATTN_A).count == 0 {
+                // A distinct attention rendering inside the discovered item
+                // bounds is also accepted as a visible attention state.
+                var probe = x11.grab(obs,box_a.x,box_a.y,box_a.w,box_a.h)
+                var nowp = x11.grab(obs,box_a.x,box_a.y,box_a.w,box_a.h)
+                var diff: i64 = -1
+                if probe.xi != null && nowp.xi != null { diff = x11.different_pixels(&probe,&nowp) }
+                if probe.xi != null { x11.free_image(&probe) }
+                if nowp.xi != null { x11.free_image(&nowp) }
+                if diff > 8 { attention_ok = true; break }
+            }
+        }
+        os_sleep_ms(30)
+    }
+    if !attention_ok {
+        report_phase("sni-attention",false,"attention state painted no distinct pixels on real panel")
+        capture_png(obs,mode,"sni","fail-attention")
+        return 52
+    }
+    capture_png(obs,mode,"sni","attention")
+    report_phase("sni-attention",true,"")
+
+    // Client exit retires only that item.
+    proc_kill(app_b)
+    proc_wait(app_b,null)
+    app_b = null
+    if !wait_color_gone(obs,dock,COLOR_B,2500) {
+        report_phase("sni-exit",false,"exited item B color remained on panel")
+        capture_png(obs,mode,"sni","fail-exit")
+        return 53
+    }
+    if wait_color(obs,dock,ATTN_A,1000,&box_a) == false {
+        report_phase("sni-exit",false,"surviving item A disappeared after item B exit")
+        return 53
+    }
+    capture_png(obs,mode,"sni","exit")
+    report_phase("sni-exit",true,"")
+
+    // Replacement app with the same service name and a new owner.
+    var args_b2 = ["/build/tray-sni-app",SVC_B,"/StatusNotifierItem","B"]
+    let app_b2 = proc_spawn(args_b2[..],null)
+    if app_b2 == null { report_phase("sni-replacement",false,"replacement spawn failed"); return 54 }
+    defer { proc_kill(app_b2); proc_wait(app_b2,null) }
+    if !wait_bus_owner(bus,SVC_B,2000) {
+        report_phase("sni-replacement",false,"replacement not on bus")
+        return 54
+    }
+    var box_b2 = x11.ColorBounds {}
+    if !wait_color(obs,dock,COLOR_B,3500,&box_b2) {
+        report_phase("sni-replacement",false,"replacement color not visible")
+        capture_png(obs,mode,"sni","fail-replacement")
+        return 54
+    }
+    center(&box_b2,&bx,&by)
+    x11.pointer_button(obs,bx,by,1)
+    if !wait_action(bus,SVC_B,"Activate",1,1500,&rec) {
+        report_phase("sni-replacement",false,"replacement did not receive Activate")
+        return 54
+    }
+    report_phase("sni-replacement",true,"")
+
+    // Real Shell restart without killing either application, then redocking.
+    let pid = shell_pid()
+    if pid <= 0 { report_phase("sni-restart",false,"Shell pid unavailable"); return 55 }
+    if kill(pid,15) != 0 {
+        report_phase("sni-restart",false,"Shell SIGTERM failed")
+        return 55
+    }
+    var status: i32
+    waitpid(pid,&status,0)
+    if !wait_dock_gone(obs,2500) {
+        report_phase("sni-restart",false,"Shell dock survived stop")
+        return 55
+    }
+    if nbus.bus_pid(bus,SVC_A) <= 1 || nbus.bus_pid(bus,SVC_B) <= 1 {
+        report_phase("sni-restart",false,"restart killed an application")
+        return 55
+    }
+    let restart_args: [1]*const u8 = ["/build/lopix-shell"]
+    let new_shell = start_raw(restart_args[..])
+    set_shell_pid(new_shell)
+    if new_shell == 0 {
+        report_phase("sni-restart",false,"Shell restart spawn failed")
+        return 55
+    }
+    let new_dock_id = wait_dock(obs,4000,&dock)
+    if new_dock_id == 0 || new_dock_id == dock_id {
+        report_phase("sni-restart",false,"restarted Shell dock not mapped")
+        capture_png(obs,mode,"sni","fail-restart-dock")
+        return 55
+    }
+    if !wait_color(obs,dock,ATTN_A,4000,&box_a) || !wait_color(obs,dock,COLOR_B,4000,&box_b2) {
+        report_phase("sni-restart",false,"applications did not re-register and redock after Shell restart")
+        capture_png(obs,mode,"sni","fail-restart")
+        return 56
+    }
+    capture_png(obs,mode,"sni","restart")
+    let before = action_count(bus,SVC_A)
+    center(&box_a,&ax,&ay)
+    x11.pointer_button(obs,ax,ay,1)
+    if !wait_action(bus,SVC_A,"Activate",before+1,1800,&rec) {
+        report_phase("sni-restart-action",false,"restarted Shell did not deliver pointer action once")
+        return 57
+    }
+    report_phase("sni-restart",true,"")
+    let after = panel_baseline(obs,dock,mode,"sni","panel-after-tray")
+    if after != 0 { return after }
+    report_phase("sni-complete",true,"")
+    return 0
+}
+
+var g_shell_pid: i32 = 0
+fn shell_pid() -> i32 { return g_shell_pid }
+fn set_shell_pid(pid: i32) { g_shell_pid = pid }
+
+fn suite_xembed(obs: *const x11.Conn, bus: *void, mode: *const u8) -> i64 {
+    let composited = str_equal(mode,"composite")
+    var dock: x11.Rect
+    let dock_id = wait_dock(obs,4000,&dock)
+    if dock_id == 0 {
+        report_phase("shell-dock",false,"real Shell dock not mapped")
+        capture_png(obs,mode,"xembed","fail-dock")
+        return 60
+    }
+    let base = panel_baseline(obs,dock,mode,"xembed","panel-baseline")
+    if base != 0 { return base }
+    capture_png(obs,mode,"xembed","empty")
+    var cm_owner: i64 = 0
+    if composited { cm_owner = x11.XGetSelectionOwner(obs.dpy,obs.cm) }
+
+    // Phase xembed-manager: the public Shell must own the system tray selection.
+    let owner = x11.XGetSelectionOwner(obs.dpy,obs.selection)
+    if owner == 0 {
+        report_phase("xembed-manager",false,"public Shell does not own _NET_SYSTEM_TRAY_S0")
+        capture_png(obs,mode,"xembed","fail-manager")
+        return 61
+    }
+    var hint_words: [4]i64
+    if x11.read32(obs,owner,obs.orientation,x11.CARDINAL,hint_words[..]) != 1 {
+        report_phase("xembed-manager",false,"tray selection owner lacks orientation hint")
+        return 61
+    }
+    report_phase("xembed-manager",true,"")
+
+    var args_a = ["/build/tray-xembed-app","A"]
+    let app_a = proc_spawn(args_a[..],null)
+    if app_a == null { report_phase("xembed-app-spawn",false,"fixture A spawn failed"); return 62 }
+    defer { proc_kill(app_a); proc_wait(app_a,null) }
+    var args_b = ["/build/tray-xembed-app","B"]
+    var app_b: *Process = proc_spawn(args_b[..],null)
+    if app_b == null { report_phase("xembed-app-spawn",false,"fixture B spawn failed"); return 62 }
+    defer { if app_b != null { proc_kill(app_b); proc_wait(app_b,null) } }
+
+    let end_dock = now_ms()+4000
+    var win_a: i64 = 0
+    var win_b: i64 = 0
+    loop {
+        if win_a == 0 { win_a = x11.find_descendant(obs,obs.root,obs.id_prop,1,0) }
+        if win_b == 0 { win_b = x11.find_descendant(obs,obs.root,obs.id_prop,2,0) }
+        if win_a != 0 && win_b != 0 &&
+           x11.parent_of(obs,win_a) != obs.root && x11.parent_of(obs,win_b) != obs.root { break }
+        if now_ms() >= end_dock { break }
+        os_sleep_ms(20)
+    }
+    var box_a = x11.ColorBounds {}
+    var box_b = x11.ColorBounds {}
+    if win_a == 0 || win_b == 0 || x11.parent_of(obs,win_a) == obs.root ||
+       x11.parent_of(obs,win_b) == obs.root ||
+       !wait_color(obs,dock,COLOR_A,3000,&box_a) || !wait_color(obs,dock,COLOR_B,3000,&box_b) {
+        report_phase("xembed-docked",false,"legacy clients not reparented and painted on real panel")
+        capture_png(obs,mode,"xembed","fail-docked")
+        return 63
+    }
+    var ra: x11.Rect
+    var rb: x11.Rect
+    if !x11.abs_rect(obs,win_a,&ra) || !x11.abs_rect(obs,win_b,&rb) ||
+       !rect_inside(ra,dock) || !rect_inside(rb,dock) {
+        report_phase("xembed-bounds",false,"embedded client bounds outside real dock")
+        capture_png(obs,mode,"xembed","fail-bounds")
+        return 64
+    }
+    if !cm_live(obs,composited,cm_owner) {
+        report_phase("xembed-compositor",false,"compositor selection lost before capture")
+        return 64
+    }
+    capture_png(obs,mode,"xembed","active")
+    report_phase("xembed-docked",true,"")
+
+    var words: [4]i64
+    x11.pointer_button(obs,ra.x+ra.w/2,ra.y+ra.h/2,1)
+    if !wait_press(obs,win_a,1,1,1500,&words) || words[3] != 1 {
+        report_phase("xembed-pointer",false,"left click not delivered once to client A")
+        capture_png(obs,mode,"xembed","fail-pointer")
+        return 65
+    }
+    if xembed_press(obs,win_b,words[..]) >= 1 && words[0] != 0 {
+        report_phase("xembed-pointer",false,"click on A reached client B")
+        return 65
+    }
+    x11.pointer_button(obs,rb.x+rb.w/2,rb.y+rb.h/2,1)
+    if !wait_press(obs,win_b,1,1,1500,&words) {
+        report_phase("xembed-pointer",false,"left click not delivered once to client B")
+        return 65
+    }
+    x11.pointer_button(obs,ra.x+ra.w/2,ra.y+ra.h/2,3)
+    if !wait_press(obs,win_a,2,3,1500,&words) {
+        report_phase("xembed-pointer",false,"right click not delivered once to client A")
+        return 66
+    }
+    if xembed_press(obs,win_b,words[..]) >= 1 && words[0] != 1 {
+        report_phase("xembed-pointer",false,"right click on A reached client B")
+        return 66
+    }
+    report_phase("xembed-pointer",true,"")
+
+    proc_kill(app_b)
+    proc_wait(app_b,null)
+    app_b = null
+    if !wait_color_gone(obs,dock,COLOR_B,2500) {
+        report_phase("xembed-exit",false,"exited client B color remained on panel")
+        capture_png(obs,mode,"xembed","fail-exit")
+        return 67
+    }
+    if !wait_color(obs,dock,COLOR_A,1000,&box_a) {
+        report_phase("xembed-exit",false,"surviving client A disappeared")
+        return 67
+    }
+    capture_png(obs,mode,"xembed","exit")
+    report_phase("xembed-exit",true,"")
+
+    var args_b2 = ["/build/tray-xembed-app","B"]
+    let app_b2 = proc_spawn(args_b2[..],null)
+    if app_b2 == null { report_phase("xembed-replacement",false,"replacement spawn failed"); return 68 }
+    defer { proc_kill(app_b2); proc_wait(app_b2,null) }
+    var win_b2: i64 = 0
+    let end_rep = now_ms()+4000
+    loop {
+        if win_b2 == 0 { win_b2 = x11.find_descendant(obs,obs.root,obs.id_prop,2,0) }
+        if win_b2 != 0 && x11.parent_of(obs,win_b2) != obs.root { break }
+        if now_ms() >= end_rep { break }
+        os_sleep_ms(20)
+    }
+    var box_b2 = x11.ColorBounds {}
+    if win_b2 == 0 || x11.parent_of(obs,win_b2) == obs.root ||
+       !wait_color(obs,dock,COLOR_B,3000,&box_b2) {
+        report_phase("xembed-replacement",false,"replacement client not docked and painted")
+        capture_png(obs,mode,"xembed","fail-replacement")
+        return 68
+    }
+    var rb2: x11.Rect
+    if !x11.abs_rect(obs,win_b2,&rb2) {
+        report_phase("xembed-replacement",false,"replacement bounds unavailable")
+        return 68
+    }
+    x11.pointer_button(obs,rb2.x+rb2.w/2,rb2.y+rb2.h/2,1)
+    if !wait_press(obs,win_b2,1,1,1500,&words) {
+        report_phase("xembed-replacement",false,"replacement did not receive pointer press")
+        return 68
+    }
+    report_phase("xembed-replacement",true,"")
+
+    let pid = shell_pid()
+    if pid <= 0 { report_phase("xembed-restart",false,"Shell pid unavailable"); return 69 }
+    if kill(pid,15) != 0 {
+        report_phase("xembed-restart",false,"Shell SIGTERM failed")
+        return 69
+    }
+    var status: i32
+    waitpid(pid,&status,0)
+    if !wait_dock_gone(obs,2500) {
+        report_phase("xembed-restart",false,"Shell dock survived stop")
+        return 69
+    }
+    // Clients must survive manager loss and return to the root for redocking.
+    var alive_a = false
+    var alive_b = false
+    let end_root = now_ms()+2000
+    loop {
+        var aa: x11.Attributes
+        var ab: x11.Attributes
+        alive_a = x11.attrs(obs,win_a,&aa) && x11.parent_of(obs,win_a) == obs.root
+        alive_b = x11.attrs(obs,win_b2,&ab) && x11.parent_of(obs,win_b2) == obs.root
+        if alive_a && alive_b { break }
+        if now_ms() >= end_root { break }
+        os_sleep_ms(15)
+    }
+    if !alive_a || !alive_b {
+        report_phase("xembed-restart",false,"Shell stop destroyed or stranded embedded clients")
+        capture_png(obs,mode,"xembed","fail-restart-survive")
+        return 70
+    }
+    let restart_args: [1]*const u8 = ["/build/lopix-shell"]
+    let new_shell = start_raw(restart_args[..])
+    set_shell_pid(new_shell)
+    if new_shell == 0 {
+        report_phase("xembed-restart",false,"Shell restart spawn failed")
+        return 70
+    }
+    let new_dock_id = wait_dock(obs,4000,&dock)
+    if new_dock_id == 0 || new_dock_id == dock_id {
+        report_phase("xembed-restart",false,"restarted Shell dock not mapped")
+        capture_png(obs,mode,"xembed","fail-restart-dock")
+        return 70
+    }
+    let end_redock = now_ms()+4500
+    loop {
+        if x11.parent_of(obs,win_a) != obs.root && x11.parent_of(obs,win_b2) != obs.root { break }
+        if now_ms() >= end_redock { break }
+        os_sleep_ms(20)
+    }
+    if x11.parent_of(obs,win_a) == obs.root || x11.parent_of(obs,win_b2) == obs.root ||
+       !wait_color(obs,dock,COLOR_A,3000,&box_a) || !wait_color(obs,dock,COLOR_B,3000,&box_b2) {
+        report_phase("xembed-restart",false,"clients did not redock and repaint after Shell restart")
+        capture_png(obs,mode,"xembed","fail-restart")
+        return 71
+    }
+    capture_png(obs,mode,"xembed","restart")
+    if !x11.abs_rect(obs,win_a,&ra) {
+        report_phase("xembed-restart",false,"redocked client bounds unavailable")
+        return 72
+    }
+    x11.pointer_button(obs,ra.x+ra.w/2,ra.y+ra.h/2,1)
+    if !wait_press(obs,win_a,3,1,1800,&words) {
+        report_phase("xembed-restart",false,"redocked client did not receive next press once")
+        return 72
+    }
+    report_phase("xembed-restart",true,"")
+    let after = panel_baseline(obs,dock,mode,"xembed","panel-after-tray")
+    if after != 0 { return after }
+    report_phase("xembed-complete",true,"")
+    return 0
+}
+
+fn main(argc: i64, argv: **u8) -> i64 {
+    if argc != 3 { io_println("usage: tray-shell-test plain|composite sni|xembed"); return 2 }
+    let mode = argv[1] as *const u8
+    let suite = argv[2] as *const u8
+    let composited = str_equal(mode,"composite")
+    if !str_equal(mode,"plain") && !composited { return 2 }
+    if !str_equal(suite,"sni") && !str_equal(suite,"xembed") { return 2 }
+    var obs = x11.Conn {}
+    // Launch the private headless server first, then connect independently.
+    let server_args: [9]*const u8 = ["/server",":91","--headless","--width","1024","--height","768","--auth-out","/tmp/auth"]
+    let srv = start_raw(server_args[..])
+    if srv == 0 { io_println("PHASE server-start: FAIL - /server spawn failed"); return 3 }
+    defer kill_raw(srv)
+    let end = now_ms()+3500
+    loop {
+        if access("/tmp/auth",4) == 0 {
+            var c = x11.open(null)
+            if c.dpy != null { obs = c; break }
+        }
+        if now_ms() >= end { break }
+        os_sleep_ms(10)
+    }
+    if obs.dpy == null { io_println("PHASE display-open: FAIL - private display unavailable"); return 4 }
+    defer x11.close(&obs)
+    var cm_owner: i64 = 0
+    if composited {
+        cm_owner = start_compositor(&obs)
+        if cm_owner == 0 {
+            io_println("PHASE compositor: FAIL - private compositor selection unavailable")
+            return 5
+        }
+    }
+    let wm_args: [1]*const u8 = ["/build/lopix-wm"]
+    if start_raw(wm_args[..]) == 0 {
+        io_println("PHASE wm-start: FAIL - /build/lopix-wm spawn failed")
+        return 6
+    }
+    let end_wm = now_ms()+2500
+    let check = x11.atom(&obs,"_NET_SUPPORTING_WM_CHECK")
+    var wm_ok = false
+    loop {
+        var words: [2]i64
+        if x11.read32(&obs,obs.root,check,x11.WINDOW,words[..]) >= 1 && words[0] != 0 {
+            wm_ok = true
+            break
+        }
+        if now_ms() >= end_wm { break }
+        os_sleep_ms(10)
+    }
+    if !wm_ok {
+        io_println("PHASE wm-start: FAIL - real WM did not publish check window")
+        return 6
+    }
+    let shell_args: [1]*const u8 = ["/build/lopix-shell"]
+    let shell = start_raw(shell_args[..])
+    if shell == 0 {
+        io_println("PHASE shell-start: FAIL - /build/lopix-shell spawn failed")
+        return 7
+    }
+    set_shell_pid(shell)
+    defer kill_raw(shell)
+    var bus = open_bus()
+    if bus == null {
+        io_println("PHASE bus-start: FAIL - private session bus unavailable")
+        return 8
+    }
+    defer close_bus(bus)
+    var rc: i64 = 0
+    if str_equal(suite,"sni") { rc = suite_sni(&obs,bus,mode) } else { rc = suite_xembed(&obs,bus,mode) }
+    if rc == 0 {
+        io_print("tray shell result 0 ")
+        io_print(mode); io_print(" "); io_println(suite)
+    } else {
+        io_print("tray shell result "); io_print_i64(rc)
+        io_print(" "); io_print(mode); io_print(" "); io_println(suite)
+    }
+    return rc
+}

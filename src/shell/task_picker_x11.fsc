@@ -1,8 +1,9 @@
 // Private reusable X11 presenter for the  group picker. Owns one mapped
-// override-redirect picker surface, the real task_preview capture lifecycle
-// and rendering, bounded event/timer handling and typed proposals. The host
-// owns the shared event loop, model refresh, activation commit and public
-// wiring. Passive hover never grabs the keyboard or changes X input focus.
+// override-redirect picker surface, one independent live preview capture and
+// policy per visible window card, bounded event/timer handling and typed
+// proposals. The host owns the shared event loop, model refresh, activation
+// commit and public wiring. Passive hover never grabs the keyboard or changes
+// X input focus.
 import lopix.x11.core as x
 import lopix.x11.events as ev
 import lopix.x11.windows as win
@@ -22,6 +23,9 @@ import shared.task_groups as groups
 import std.mem
 
 const PV_EVENTS = ev.EXPOSURE | ev.STRUCTURE | ev.KEYBOARD | ev.POINTER
+const MAX_SLOTS = 8
+const MAX_OVERRIDES = 32
+const TITLE_MAX = 256
 
 struct PickerViewConfig {
     display: *const Display,
@@ -36,6 +40,13 @@ struct PickerViewConfig {
     compact: bool,
 }
 
+struct TitleOverride {
+    used: bool,
+    target: u32,
+    len: i64,
+    bytes: [TITLE_MAX]u8,
+}
+
 struct PickerView {
     display: *const Display,
     config: PickerViewConfig,
@@ -47,12 +58,16 @@ struct PickerView {
     keys: kb.Keyboard,
     keys_ready: bool,
     grabs: ActiveGrabs,
+    // Compatibility service probe: keeps the public "picker.capture.available"
+    // shape used by task_live while every visible card owns an independent
+    // capture and preview policy below.
     capture: px.Capture,
-    preview: tp.Preview,
-    env: tp.Env,
-    title: px.Title,
+    captures: [MAX_SLOTS]px.Capture,
+    previews: [MAX_SLOTS]tp.Preview,
+    damaged_mask: u64,
+    overrides: [MAX_OVERRIDES]TitleOverride,
+    title_tmp: px.Title,
     dirty: bool,
-    damaged: bool,
     paints: u64,
     held: [256]bool,
     last_release_code: u16,
@@ -67,6 +82,11 @@ fn pv_viewable(d: *const Display, id: u32) -> bool {
     return a.map_state == 2
 }
 
+fn pv_capture_clean_one(cap: *const px.Capture) -> bool {
+    return !cap.valid && cap.pixmap == 0 && cap.damage == 0 &&
+        cap.width == 0 && cap.height == 0
+}
+
 fn task_picker_view_init(pv: *PickerView, display: *const Display) -> bool {
     if pv == null || display == null || display.conn == null { return false }
     *pv = PickerView {}
@@ -76,6 +96,13 @@ fn task_picker_view_init(pv: *PickerView, display: *const Display) -> bool {
     pv.picker.hover = -1
     pv.picker.press = -1
     if !px.init(display,&pv.capture) { return false }
+    for s in 0..MAX_SLOTS {
+        if !px.init(display,&pv.captures[s]) {
+            for k in 0..s { px.shutdown(display,&pv.captures[k]) }
+            px.shutdown(display,&pv.capture)
+            return false
+        }
+    }
     pv.initialized = true
     return true
 }
@@ -95,20 +122,71 @@ fn pv_layout_config(cfg: *const PickerViewConfig) -> pick.LayoutConfig {
         compact: cfg.compact }
 }
 
+// Host-supplied client title override keyed by the WM frame target id. This
+// lets the host apply reparented client titles before the very first paint.
+fn task_picker_view_title_override(pv: *PickerView, target: u32, text: []const u8) -> bool {
+    if pv == null || !pv.initialized || target == 0 { return false }
+    var n = text.len
+    if n < 0 { n = 0 }
+    if n > TITLE_MAX - 1 { n = TITLE_MAX - 1 }
+    var slot: i64 = -1
+    for i in 0..MAX_OVERRIDES {
+        if pv.overrides[i].used && pv.overrides[i].target == target { slot = i; break }
+    }
+    if slot < 0 {
+        for i in 0..MAX_OVERRIDES {
+            if !pv.overrides[i].used { slot = i; break }
+        }
+    }
+    if slot < 0 { return false }
+    let o = &pv.overrides[slot]
+    o.used = true
+    o.target = target
+    o.len = n
+    for i in 0..n { o.bytes[i] = text[i] }
+    o.bytes[n] = 0
+    if pv.live {
+        for k in 0..pv.picker.count {
+            if pv.picker.targets[k].id == target {
+                if pick.set_title(&pv.picker,k,o.bytes[..n]) { pv.dirty = true }
+            }
+        }
+    }
+    return true
+}
+
+fn task_picker_view_clear_title_overrides(pv: *PickerView) -> bool {
+    if pv == null || !pv.initialized { return false }
+    for i in 0..MAX_OVERRIDES { pv.overrides[i] = TitleOverride {} }
+    return true
+}
+
 fn pv_refresh_titles(pv: *PickerView, view: *const tf.View, model: *const groups.Model) -> bool {
     if pv == null || !pv.initialized || pv.picker.phase == pick.Phase.Idle { return false }
     if !pick.validate(&pv.picker,view,model) { return false }
     var changed = false
     for i in 0..pv.picker.count {
         let t = pv.picker.targets[i]
-        px.read_title(pv.display,t.id,&pv.title)
-        var n = pv.title.length
+        var applied = false
+        for oi in 0..MAX_OVERRIDES {
+            let o = &pv.overrides[oi]
+            if o.used && o.target == t.id {
+                let n = o.len
+                if pick.set_title(&pv.picker,i,o.bytes[..n]) { changed = true }
+                applied = true
+                break
+            }
+        }
+        if applied { continue }
+        px.read_title(pv.display,t.id,&pv.title_tmp)
+        var n = pv.title_tmp.length
         if n < 0 { n = 0 }
         if n > 256 { n = 256 }
-        if pick.set_title(&pv.picker,i,pv.title.bytes[..n]) { changed = true }
+        if pick.set_title(&pv.picker,i,pv.title_tmp.bytes[..n]) { changed = true }
     }
     return changed
 }
+
 
 fn pv_paint(pv: *PickerView) -> bool {
     if pv == null || pv.display == null || !pv.open || pv.window == 0 { return false }
@@ -118,16 +196,35 @@ fn pv_paint(pv: *PickerView) -> bool {
     if !render.target(pv.display,pv.window,l.bounds.w as i32,l.bounds.h as i32,
         pv.config.theme.scale,&c) { return false }
     defer finish(&c)
-    let usable = tp.has_image(&pv.preview) && pv.capture.valid && pv.capture.pixels != null
-    var pixels: *const u8 = null
-    var pw: i64 = 0
-    var ph: i64 = 0
-    if usable {
-        pixels = pv.capture.pixels
-        pw = pv.capture.width
-        ph = pv.capture.height
+    var pixels: [MAX_SLOTS]*const u8
+    var widths: [MAX_SLOTS]i64
+    var heights: [MAX_SLOTS]i64
+    var usable: [MAX_SLOTS]bool
+    var fallback: [MAX_SLOTS]bool
+    for j in 0..MAX_SLOTS {
+        pixels[j] = null
+        widths[j] = 0
+        heights[j] = 0
+        usable[j] = false
+        fallback[j] = false
     }
-    paint.paint_picker(&c,&pv.config.theme,&pv.picker,pixels,pw,ph,usable)
+    for j in 0..l.visible {
+        let index = l.scroll + j
+        if index < 0 || index >= pv.picker.count { continue }
+        let s = index % MAX_SLOTS
+        if tp.has_image(&pv.previews[s]) && pv.captures[s].valid &&
+           pv.captures[s].pixels != null {
+            pixels[j] = pv.captures[s].pixels
+            widths[j] = pv.captures[s].width
+            heights[j] = pv.captures[s].height
+            usable[j] = true
+        }
+        fallback[j] = tp.shows_fallback(&pv.previews[s])
+    }
+    paint.paint_picker(&c,&pv.config.theme,&pv.picker,
+        &pixels[0] as *const *const u8,&widths[0] as *const i64,
+        &heights[0] as *const i64,&usable[0] as *const bool,
+        &fallback[0] as *const bool)
     if !render.present(pv.display,&c) { return false }
     pv.paints += 1
     pv.dirty = false
@@ -138,6 +235,21 @@ fn pv_clear_keys(pv: *PickerView) {
     for i in 0..256 { pv.held[i] = false }
     pv.last_release_code = 0
     pv.last_release_time = 0
+}
+
+fn pv_cancel_previews(pv: *PickerView) -> bool {
+    var had = false
+    for s in 0..MAX_SLOTS {
+        let idle = pv.previews[s].phase == tp.Phase.Idle &&
+            pv.captures[s].pixmap == 0 && pv.captures[s].damage == 0 &&
+            !pv.captures[s].valid
+        if !idle {
+            had = true
+            px.cancel(pv.display,&pv.captures[s],&pv.previews[s])
+        }
+    }
+    pv.damaged_mask = 0
+    return had
 }
 
 fn pv_abort(pv: *PickerView) {
@@ -151,11 +263,10 @@ fn pv_abort(pv: *PickerView) {
         x.destroy(pv.display,pv.window)
         pv.window = 0
     }
-    px.cancel(pv.display,&pv.capture,&pv.preview)
+    if pv.initialized { pv_cancel_previews(pv) }
     pv.open = false
     pv.live = false
     pv.dirty = false
-    pv.damaged = false
     pv.proposal = pick.Proposal {}
     pick.abort(&pv.picker)
 }
@@ -172,11 +283,10 @@ fn pv_finish(pv: *PickerView) {
         x.destroy(pv.display,pv.window)
         pv.window = 0
     }
-    px.cancel(pv.display,&pv.capture,&pv.preview)
+    if pv.initialized { pv_cancel_previews(pv) }
     pv.open = false
     pv.live = false
     pv.dirty = false
-    pv.damaged = false
 }
 
 fn pv_open_window(pv: *PickerView) -> bool {
@@ -213,63 +323,85 @@ fn pv_open_window(pv: *PickerView) -> bool {
     return true
 }
 
-fn pv_service_env(pv: *PickerView, env: *const tp.Env) -> tp.Env {
-    var e = *env
-    e.service = px.service(pv.display,&pv.capture)
-    return e
-}
-
-// Advance the selected preview through task_preview and task_preview_x11
-// only: delay, capture, damage renewal, compositor loss and retirement.
+// Advance every visible card independently through task_preview and
+// task_preview_x11: per-card delay, capture, damage renewal, compositor loss
+// and retirement. Cards that leave the visible window are cancelled at once.
 fn pv_preview_advance(pv: *PickerView, view: *const tf.View, model: *const groups.Model,
                       env: *const tp.Env, now_ms: i64) -> bool {
     if !pv.open { return false }
-    if !pick.has_preview(&pv.picker) {
-        let had = pv.preview.phase != tp.Phase.Idle
-        if had { px.cancel(pv.display,&pv.capture,&pv.preview) }
-        pv.damaged = false
-        return had
-    }
-    let before_gen = pv.preview.generation
-    let before_phase = pv.preview.phase
-    let before_cause = pv.preview.cause
-    let before_w = pv.preview.width
-    let before_h = pv.preview.height
-    let target = pick.selected_target(&pv.picker)
-    var adjusted = pv_service_env(pv,env)
-    if target.id == 0 {
-        if pv.preview.phase != tp.Phase.Idle {
-            px.cancel(pv.display,&pv.capture,&pv.preview)
-        }
-    } else {
-        px.synchronize(pv.display,&pv.capture,&pv.preview,view,model,target,&adjusted)
-        let same = pv.preview.target.id == target.id &&
-            pv.preview.target.serial == target.serial
-        if !same || pv.preview.phase == tp.Phase.Idle {
-            px.begin(pv.display,&pv.capture,&pv.preview,view,model,target,&adjusted,now_ms)
-        }
-        if pv.damaged {
-            pv.damaged = false
-            tp.damage(&pv.preview,view,model,target,&adjusted,now_ms)
-            px.invalidate(pv.display,&pv.capture)
-        }
-        var out: tp.Decision
-        if tp.tick(&pv.preview,view,model,target,&adjusted,now_ms,&out) {
-            if out.action == tp.Action.RequestImage {
-                var res: px.CaptureResult
-                let ok = px.acquire(pv.display,&pv.capture,out.target,out.source,&res)
-                let accepted = tp.image_result(&pv.preview,out.generation,
-                    ok && res.ok,res.width,res.height,now_ms)
-                if !accepted && pv.capture.valid {
-                    px.discard(pv.display,&pv.capture)
-                }
+    var changed = false
+    let l = &pv.picker.layout
+    var keep_mask: u32 = 0
+    if pv.picker.phase == pick.Phase.Open && l.ok {
+        for j in 0..l.visible {
+            let idx = l.scroll + j
+            if idx >= 0 && idx < pv.picker.count {
+                keep_mask |= (1u32 << (idx % MAX_SLOTS))
             }
         }
     }
-    if pv.preview.generation != before_gen || pv.preview.phase != before_phase ||
-       pv.preview.cause != before_cause || pv.preview.width != before_w ||
-       pv.preview.height != before_h { return true }
-    return pv.damaged
+    for s in 0..MAX_SLOTS {
+        let mask = 1u32 << s
+        if (keep_mask & mask) == 0 {
+            let dmask = 1u64 << s
+            if (pv.damaged_mask & dmask) != 0 { pv.damaged_mask &= ~dmask }
+            let idle = pv.previews[s].phase == tp.Phase.Idle &&
+                pv.captures[s].pixmap == 0 && pv.captures[s].damage == 0 &&
+                !pv.captures[s].valid
+            if !idle {
+                px.cancel(pv.display,&pv.captures[s],&pv.previews[s])
+                changed = true
+            }
+        }
+    }
+    // Keep the compatibility service probe current for task_live's
+    // picker.capture.available check.
+    px.service(pv.display,&pv.capture)
+    if pv.picker.phase != pick.Phase.Open || !l.ok { return changed }
+    for j in 0..l.visible {
+        let idx = l.scroll + j
+        if idx < 0 || idx >= pv.picker.count { continue }
+        let s = idx % MAX_SLOTS
+        let target = pv.picker.targets[idx]
+        let pv_p = &pv.previews[s]
+        let cap = &pv.captures[s]
+        var card_env = *env
+        card_env.service = px.service(pv.display,cap)
+        let before_gen = pv_p.generation
+        let before_phase = pv_p.phase
+        let before_cause = pv_p.cause
+        let before_w = pv_p.width
+        let before_h = pv_p.height
+        px.synchronize(pv.display,cap,pv_p,view,model,target,&card_env)
+        let same = pv_p.target.id == target.id && pv_p.target.serial == target.serial
+        if !same || pv_p.phase == tp.Phase.Idle {
+            px.begin(pv.display,cap,pv_p,view,model,target,&card_env,now_ms)
+        }
+        let dmask = 1u64 << s
+        if (pv.damaged_mask & dmask) != 0 {
+            pv.damaged_mask &= ~dmask
+            tp.damage(pv_p,view,model,target,&card_env,now_ms)
+            px.invalidate(pv.display,cap)
+        }
+        var out: tp.Decision
+        if tp.tick(pv_p,view,model,target,&card_env,now_ms,&out) {
+            if out.action == tp.Action.RequestImage {
+                var res: px.CaptureResult
+                let ok = px.acquire(pv.display,cap,out.target,out.source,&res)
+                let accepted = tp.image_result(pv_p,out.generation,
+                    ok && res.ok,res.width,res.height,now_ms)
+                if !accepted && cap.valid {
+                    px.discard(pv.display,cap)
+                }
+            }
+        }
+        if pv_p.generation != before_gen || pv_p.phase != before_phase ||
+           pv_p.cause != before_cause || pv_p.width != before_w ||
+           pv_p.height != before_h {
+            changed = true
+        }
+    }
+    return changed
 }
 
 fn pv_start_common(pv: *PickerView, view: *const tf.View, model: *const groups.Model,
@@ -278,11 +410,10 @@ fn pv_start_common(pv: *PickerView, view: *const tf.View, model: *const groups.M
     if pv == null || !pv.initialized || pv.live || !pv_config_ok(cfg) { return false }
     if cfg.display != pv.display { return false }
     if pv.capture.pixels == null { return false }
-    px.cancel(pv.display,&pv.capture,&pv.preview)
+    pv_cancel_previews(pv)
     pv.picker.phase = pick.Phase.Idle
     pv.proposal = pick.Proposal {}
     pv.dirty = false
-    pv.damaged = false
     pv.window = 0
     pv.open = false
     pv_clear_keys(pv)
@@ -364,13 +495,24 @@ fn task_picker_view_timeout(pv: *const PickerView, now_ms: i64) -> i32 {
     if pv.picker.phase == pick.Phase.Waiting {
         return pick.timeout_ms(&pv.picker,now_ms)
     }
-    if pv.damaged { return 0 }
-    if pv.picker.phase == pick.Phase.Open && pv.preview.phase == tp.Phase.Waiting &&
-       pv.preview.due_ms > 0 {
-        let left = pv.preview.due_ms - now_ms
-        if left <= 0 { return 0 }
-        if left > 2147483647 { return 2147483647 }
-        return left as i32
+    if pv.damaged_mask != 0 { return 0 }
+    if pv.picker.phase == pick.Phase.Open && pv.picker.layout.ok {
+        let l = &pv.picker.layout
+        var best: i64 = -1
+        for j in 0..l.visible {
+            let idx = l.scroll + j
+            if idx < 0 || idx >= pv.picker.count { continue }
+            let s = idx % MAX_SLOTS
+            if pv.previews[s].phase == tp.Phase.Waiting && pv.previews[s].due_ms > 0 {
+                let left = pv.previews[s].due_ms - now_ms
+                if left <= 0 { return 0 }
+                if best < 0 || left < best { best = left }
+            }
+        }
+        if best >= 0 {
+            if best > 2147483647 { return 2147483647 }
+            return best as i32
+        }
     }
     return -1
 }
@@ -437,14 +579,20 @@ fn pv_event_ours(pv: *const PickerView, e: *const ev.Event) -> bool {
 
 // Forward one host-display event. Events on the picker window (or grabbed
 // pointer/keyboard events reported to it) are consumed; unrelated application
-// events return false unchanged. Preview damage/selection notices always
-// reach the capture object, so a shared dispatcher never loses input.
+// events return false unchanged. Preview damage and XFixes selection notices
+// are broadcast to every capture slot so compositor replacement invalidates
+// all cards, while damage only marks the capture that owns the Damage XID.
 fn task_picker_view_handle(pv: *PickerView, e: *const ev.Event,
         view: *const tf.View, model: *const groups.Model,
         env: *const tp.Env, now_ms: i64) -> bool {
     if pv == null || !pv.initialized || e == null { return false }
     if pv.keys_ready { kb.observe(&pv.keys,e) }
-    if px.on_event(&pv.capture,e) { pv.damaged = true }
+    px.on_event(&pv.capture,e)
+    for s in 0..MAX_SLOTS {
+        if px.on_event(&pv.captures[s],e) {
+            pv.damaged_mask |= (1u64 << s)
+        }
+    }
     if !pv.live { return false }
     if !pv.open || pv.window == 0 { return false }
     let ours = pv_event_ours(pv,e)
@@ -499,6 +647,8 @@ fn task_picker_view_handle(pv: *PickerView, e: *const ev.Event,
         if sym == 0 {
             if !pv_key_fallback(pv,e,&sym) { return true }
         }
+        // Menu or Shift+F10 requests the selected card's command surface.
+        if sym == 0xffc7 && (e.state & 1) != 0 { sym = 0xff67 }
         if !pick.key(&pv.picker,sym,true,repeat,e.time) { return true }
         if pv.picker.phase == pick.Phase.Idle {
             pv_finish(pv)
@@ -510,16 +660,16 @@ fn task_picker_view_handle(pv: *PickerView, e: *const ev.Event,
         return true
     }
     if e.kind == 4 {
-        if e.detail == 4 || e.detail == 5 {
-            var steps: i64 = 3
-            if e.detail == 4 { steps = -3 }
+        if e.detail >= 4 && e.detail <= 7 {
+            var steps: i64 = 1
+            if e.detail == 4 || e.detail == 6 { steps = -1 }
             if !pick.scroll_by(&pv.picker,steps) { return true }
             if pv_preview_advance(pv,view,model,env,now_ms) { pv.dirty = true }
             pv.dirty = true
             if !pv_paint(pv) { pv_abort(pv) }
             return true
         }
-        if e.detail != 1 { return true }
+        if e.detail != 1 && e.detail != 3 { return true }
         let lx = (e.root_x as i64) - l.bounds.x
         let ly = (e.root_y as i64) - l.bounds.y
         if !pick.press(&pv.picker,lx,ly,e.detail as u8,e.time) { return true }
@@ -533,7 +683,7 @@ fn task_picker_view_handle(pv: *PickerView, e: *const ev.Event,
         return true
     }
     if e.kind == 5 {
-        if e.detail != 1 { return true }
+        if e.detail != 1 && e.detail != 3 { return true }
         let lx = (e.root_x as i64) - l.bounds.x
         let ly = (e.root_y as i64) - l.bounds.y
         if !pick.release(&pv.picker,lx,ly,e.detail as u8,e.time) { return true }
@@ -582,9 +732,6 @@ fn task_picker_view_focus_index(pv: *PickerView, view: *const tf.View,
     if env == null || pv.picker.mode != pick.Mode.Keyboard { return false }
     if !pick.sync(&pv.picker,view,model) { pv_abort(pv); return false }
     if !pick.focus_index(&pv.picker,index) { return false }
-    // Revalidate the old capture against the current target, privacy and
-    // policy before the first paint, exactly like keyboard movement and
-    // Expose. Never present A's pixels beside B's newly selected title.
     if pv_preview_advance(pv,view,model,env,now_ms) { pv.dirty = true }
     pv.dirty = true
     if !pv_paint(pv) { pv_abort(pv); return false }
@@ -600,6 +747,7 @@ fn task_picker_view_dispose(pv: *PickerView) {
     }
     if pv.initialized && pv.display != null {
         px.shutdown(pv.display,&pv.capture)
+        for s in 0..MAX_SLOTS { px.shutdown(pv.display,&pv.captures[s]) }
     }
     pv.initialized = false
     pv.live = false
@@ -681,25 +829,92 @@ fn task_picker_view_clear_proposal(pv: *PickerView) {
     if pv != null { pv.proposal = pick.Proposal {} }
 }
 
+fn pv_card_slot(pv: *const PickerView, index: i64) -> i64 {
+    if pv == null || !pv.open || !pv.picker.layout.ok { return -1 }
+    let l = &pv.picker.layout
+    if index < l.scroll || index >= l.scroll + l.visible { return -1 }
+    if index < 0 || index >= pv.picker.count { return -1 }
+    return index % MAX_SLOTS
+}
+
+fn task_picker_view_card_image(pv: *const PickerView, index: i64) -> bool {
+    let s = pv_card_slot(pv,index)
+    if s < 0 { return false }
+    return tp.has_image(&pv.previews[s]) && pv.captures[s].valid &&
+        pv.captures[s].pixels != null
+}
+
+fn task_picker_view_card_phase(pv: *const PickerView, index: i64) -> i64 {
+    let s = pv_card_slot(pv,index)
+    if s < 0 { return tp.Phase.Idle }
+    return pv.previews[s].phase
+}
+
+fn task_picker_view_card_cause(pv: *const PickerView, index: i64) -> i64 {
+    let s = pv_card_slot(pv,index)
+    if s < 0 { return tp.Cause.None }
+    return pv.previews[s].cause
+}
+
+fn task_picker_view_card_requests(pv: *const PickerView, index: i64) -> i64 {
+    let s = pv_card_slot(pv,index)
+    if s < 0 { return 0 }
+    return pv.captures[s].requests
+}
+
+fn task_picker_view_card_damage_events(pv: *const PickerView, index: i64) -> i64 {
+    let s = pv_card_slot(pv,index)
+    if s < 0 { return 0 }
+    return pv.captures[s].damage_events
+}
+
+fn pv_focus_slot(pv: *const PickerView) -> i64 {
+    if pv == null || !pv.open || !pv.picker.layout.ok { return -1 }
+    let l = &pv.picker.layout
+    let sel = pick.selected(&pv.picker)
+    if sel >= l.scroll && sel < l.scroll + l.visible && sel < pv.picker.count {
+        return sel % MAX_SLOTS
+    }
+    if l.visible > 0 && l.scroll >= 0 && l.scroll < pv.picker.count {
+        return l.scroll % MAX_SLOTS
+    }
+    return -1
+}
+
 fn task_picker_view_preview_image(pv: *const PickerView) -> bool {
-    if pv == null { return false }
-    return tp.has_image(&pv.preview) && pv.capture.valid
+    if pv == null || !pv.open || !pv.picker.layout.ok { return false }
+    let l = &pv.picker.layout
+    for j in 0..l.visible {
+        let idx = l.scroll + j
+        if idx < 0 || idx >= pv.picker.count { continue }
+        let s = idx % MAX_SLOTS
+        if tp.has_image(&pv.previews[s]) && pv.captures[s].valid &&
+           pv.captures[s].pixels != null { return true }
+    }
+    return false
 }
 
 fn task_picker_view_preview_phase(pv: *const PickerView) -> i64 {
     if pv == null { return tp.Phase.Idle }
-    return pv.preview.phase
+    let s = pv_focus_slot(pv)
+    if s < 0 { return tp.Phase.Idle }
+    return pv.previews[s].phase
 }
 
 fn task_picker_view_preview_cause(pv: *const PickerView) -> i64 {
     if pv == null { return tp.Cause.None }
-    return pv.preview.cause
+    let s = pv_focus_slot(pv)
+    if s < 0 { return tp.Cause.None }
+    return pv.previews[s].cause
 }
 
 fn task_picker_view_capture_clean(pv: *const PickerView) -> bool {
     if pv == null { return false }
-    return !pv.capture.valid && pv.capture.pixmap == 0 && pv.capture.damage == 0 &&
-        pv.capture.width == 0 && pv.capture.height == 0
+    if !pv_capture_clean_one(&pv.capture) { return false }
+    for s in 0..MAX_SLOTS {
+        if !pv_capture_clean_one(&pv.captures[s]) { return false }
+    }
+    return true
 }
 
 fn task_picker_view_initialized(pv: *const PickerView) -> bool {

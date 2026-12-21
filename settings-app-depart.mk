@@ -1,6 +1,6 @@
 include Makefile
 
-DEPART_CASES := $(foreach scheme,graphite silver,$(foreach scene,plain composite,$(addprefix depart-$(scheme)-$(scene)-,responsive switchready cancel switchcancel current switch)))
+DEPART_CASES := $(foreach scheme,graphite silver,$(foreach scene,plain composite,$(addprefix depart-$(scheme)-$(scene)-,responsive switchready cancel switchcancel pointer current switch)))
 .PHONY: settings-app-depart $(DEPART_CASES)
 settings-app-depart: $(DEPART_CASES)
 

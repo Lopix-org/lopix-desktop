@@ -1,0 +1,715 @@
+//  reusable task strip options controller.
+//
+// This module owns the edit-time, owner-bound Session preference path for ONE
+// checked task-strip target (legacy panel or v5 Tasks instance) on one
+// dedicated bounded worker. It never renders, never touches the Shell event
+// thread's bus and never mounts itself into public startup.
+//
+// The caller opens a controller for one stable target, optional legacy panel
+// fallback and the layout revision that validates that target. The worker
+// installs a Session owner watch before its first read, fetches the canonical
+// document through shared.task_preferences and resolves the observed policy
+// (exact entry, supplied legacy fallback, or defaults). Only a deliberate
+// Apply with the token from the current Ready snapshot, a valid policy that
+// differs from the resolved observed policy and a non-exhausted revision is
+// written. Any refusal, owner replacement, layout change, stale token or
+// transport failure clears edit authorization and requires an explicit fresh
+// read; an uncertain write is never replayed.
+
+import shared.bus as bus
+import shared.task_preferences as tpref
+import std.os as os
+import std.sync
+import std.mem
+
+extern "libc.so.6" fn eventfd(initial: u32, flags: i32) -> i32
+@link_name("close")
+extern "libc.so.6" fn fd_close(fd: i32) -> i32
+extern "libc.so.6" fn poll(fds: *PollFd, n: i64, timeout: i32) -> i32
+extern "libdbus-1.so.3" fn dbus_bus_add_match(c: *void, rule: *const u8, err: *void)
+extern "libdbus-1.so.3" fn dbus_connection_flush(c: *void)
+extern "libdbus-1.so.3" fn dbus_connection_read_write(c: *void, timeout: i32) -> i32
+extern "libdbus-1.so.3" fn dbus_connection_pop_message(c: *void) -> *void
+extern "libdbus-1.so.3" fn dbus_message_unref(m: *void)
+extern "libdbus-1.so.3" fn dbus_message_is_signal(m: *void, iface: *const u8, name: *const u8) -> i32
+extern "libdbus-1.so.3" fn dbus_message_has_signature(m: *void, sig: *const u8) -> i32
+extern "libdbus-1.so.3" fn dbus_message_iter_init(m: *void, it: *Iter) -> i32
+extern "libdbus-1.so.3" fn dbus_message_iter_get_basic(it: *Iter, value: *void)
+extern "libdbus-1.so.3" fn dbus_connection_get_unix_fd(c: *void, fd: *i32) -> i32
+extern "libdbus-1.so.3" fn dbus_bus_name_has_owner(c: *void, name: *const u8, err: *void) -> i32
+
+struct PollFd { fd: i32, events: i16, ready: i16 }
+
+const SESSION_NAME = "org.lopix.Session1"
+const OWNER_CHANGE = "org.freedesktop.DBus"
+const MATCH_SESSION = "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.lopix.Session1'"
+const MAX_WATCH_MESSAGES = 64
+const MAX_READ_ATTEMPTS = 4
+
+const CMD_NONE = 0
+const CMD_REFRESH = 1
+const CMD_SAVE = 2
+
+enum Status {
+    Idle = 0,
+    Reading = 1,
+    Ready = 2,
+    Saving = 3,
+    Conflict = 4,
+    Failed = 5,
+    Unavailable = 6,
+}
+
+enum Source {
+    Default = 0,
+    Exact = 1,
+    Fallback = 2,
+}
+
+enum Failure {
+    None = 0,
+    ServiceRefused = 1,
+    InvalidDocument = 2,
+    Transport = 3,
+    OwnerChanged = 4,
+    Concurrent = 5,
+    Exhausted = 6,
+}
+
+// Host-visible immutable observation. `token` is nonzero only while `status`
+// is Ready and the observation is bound to the current owner, document and
+// target. `source` says whether the resolved policy came from the target's
+// own entry, the supplied legacy panel fallback, or defaults. `document_revision`
+// is the persisted task-preferences.conf revision the observation was taken at.
+struct Snapshot {
+    target: tpref.Target,
+    fallback: tpref.Target,
+    has_fallback: bool,
+    layout_revision: i64,
+    policy: tpref.Policy,
+    has_policy: bool,
+    source: i64,
+    document_revision: u32,
+    owner: u64,
+    generation: u64,
+    token: u64,
+    status: i64,
+    pending: bool,
+    reading: bool,
+    recoverable: bool,
+    failure: i64,
+}
+
+struct Controller {
+    mutex: Mutex,
+    wake: i32,
+    notify: i32,
+    worker: Thread,
+    started: bool,
+    stopping: bool,
+    cmd_active: bool,
+    cmd_kind: i64,
+    cmd_policy: tpref.Policy,
+    cmd_token: u64,
+    cmd_generation: u64,
+    bind_target: tpref.Target,
+    bind_fallback: tpref.Target,
+    bind_has_fallback: bool,
+    bind_layout_revision: i64,
+    pub: Snapshot,
+    publish_count: u64,
+}
+
+struct Worker {
+    client: tpref.Client,
+    watch: *void,
+    watch_fd: i32,
+    watch_epoch: u64,
+    read_epoch: u64,
+    owner_known: bool,
+    owner_name: [256]u8,
+    owner_hash: u64,
+    generation: u64,
+    token_seq: u64,
+    target: tpref.Target,
+    fallback: tpref.Target,
+    has_fallback: bool,
+    layout_revision: i64,
+    policy: tpref.Policy,
+    has_policy: bool,
+    source: i64,
+    doc_revision: u32,
+    need_read: bool,
+}
+
+fn tse_fnv(data: *const u8, len: i64) -> u64 {
+    var h: u64 = 1469598103934665603u64
+    for i in 0..len {
+        h ^= data[i] as u64
+        h *= 1099511628211u64
+    }
+    if h == 0 { return 1 }
+    return h
+}
+
+fn tse_signal_wake(c: *Controller) {
+    let one = 1i64
+    if c.wake >= 0 { os.os_write(c.wake as i64,&one as *const u8,8) }
+}
+
+fn tse_notify_host(c: *Controller) {
+    let one = 1i64
+    if c.notify >= 0 { os.os_write(c.notify as i64,&one as *const u8,8) }
+}
+
+fn tse_drain_fd(fd: i32) {
+    var value: i64 = 0
+    if fd >= 0 { os.os_read(fd as i64,&value as *u8,8) }
+}
+
+fn tse_owner_signal(m: *void) -> bool {
+    if dbus_message_is_signal(m,OWNER_CHANGE,"NameOwnerChanged") == 0 { return false }
+    if dbus_message_has_signature(m,"sss") == 0 { return false }
+    var it: Iter
+    if dbus_message_iter_init(m,&it) == 0 { return false }
+    var name: *const u8
+    dbus_message_iter_get_basic(&it,&name as *void)
+    if name == null { return false }
+    return str_equal(name,SESSION_NAME)
+}
+
+fn tse_drain_watch(w: *Worker) -> i64 {
+    if w.watch == null { return 0 }
+    if dbus_connection_read_write(w.watch,0) == 0 {
+        close_bus(w.watch)
+        w.watch = null
+        w.watch_fd = -1
+        return 0
+    }
+    var changed: i64 = 0
+    for k in 0..MAX_WATCH_MESSAGES {
+        let m = dbus_connection_pop_message(w.watch)
+        if m == null { break }
+        if tse_owner_signal(m) { changed += 1 }
+        dbus_message_unref(m)
+    }
+    if changed > 0 { w.watch_epoch += changed as u64 }
+    return changed
+}
+
+fn tse_watch_install(w: *Worker) -> bool {
+    if w.watch != null { return true }
+    let s = open_bus()
+    if s == null { return false }
+    dbus_bus_add_match(s,MATCH_SESSION,null)
+    dbus_connection_flush(s)
+    var fd: i32 = -1
+    if dbus_connection_get_unix_fd(s,&fd) == 0 || fd < 0 {
+        close_bus(s)
+        return false
+    }
+    w.watch = s
+    w.watch_fd = fd
+    return true
+}
+
+fn tse_copy_owner(dst: *u8, src: *const u8) {
+    let n = str_len(src)
+    if n > 255 { mem_copy_bytes(dst,src,255); dst[255] = 0; return }
+    mem_copy_bytes(dst,src,n)
+    dst[n] = 0
+}
+
+fn tse_owner_exists(w: *Worker) -> bool {
+    var c: *void = null
+    if w.watch != null { c = w.watch }
+    else if w.client.bus != null { c = w.client.bus }
+    if c == null { return false }
+    return dbus_bus_name_has_owner(c,SESSION_NAME,null) != 0
+}
+
+fn tse_owner_string_ok(s: *const u8) -> bool {
+    if s == null || s[0] != ':' { return false }
+    let n = str_len(s)
+    return n > 1 && n <= 255
+}
+
+fn tse_fill_snapshot(s: *Snapshot, w: *Worker, status: i64, token: u64,
+                     pending: bool, reading: bool, recoverable: bool, failure: i64) {
+    s.target = w.target
+    s.fallback = w.fallback
+    s.has_fallback = w.has_fallback
+    s.layout_revision = w.layout_revision
+    s.policy = w.policy
+    s.has_policy = w.has_policy
+    s.source = w.source
+    s.document_revision = w.doc_revision
+    s.owner = 0
+    if w.owner_known { s.owner = w.owner_hash }
+    s.generation = w.generation
+    s.token = token
+    s.status = status
+    s.pending = pending
+    s.reading = reading
+    s.recoverable = recoverable
+    s.failure = failure
+}
+
+fn tse_publish(c: *Controller, w: *Worker, status: i64, token: u64,
+               pending: bool, reading: bool, recoverable: bool, failure: i64) {
+    mutex_lock(&c.mutex)
+    tse_fill_snapshot(&c.pub,w,status,token,pending,reading,recoverable,failure)
+    c.publish_count += 1
+    mutex_unlock(&c.mutex)
+    tse_notify_host(c)
+}
+
+fn tse_clear_command(c: *Controller) {
+    c.cmd_active = false
+    c.cmd_kind = CMD_NONE
+    c.cmd_token = 0
+    c.cmd_generation = 0
+}
+
+fn tse_queue_read_locked(c: *Controller, w: *Worker) {
+    c.cmd_active = true
+    c.cmd_kind = CMD_REFRESH
+    c.cmd_token = 0
+    c.cmd_generation = 0
+    tse_fill_snapshot(&c.pub,w,Status.Reading,0,false,true,false,Failure.None)
+    c.publish_count += 1
+}
+
+fn tse_resolve(w: *Worker, doc: *const tpref.Document) {
+    var p: tpref.Policy
+    if tpref.lookup(doc,&w.target,&p) {
+        w.policy = p
+        w.source = Source.Exact
+    } else if w.has_fallback && tpref.lookup(doc,&w.fallback,&p) {
+        w.policy = p
+        w.source = Source.Fallback
+    } else {
+        w.policy = tpref.default_policy()
+        w.source = Source.Default
+    }
+    w.has_policy = true
+    w.doc_revision = doc.revision
+}
+
+fn tse_do_read(c: *Controller, w: *Worker) {
+    if !tse_watch_install(w) {
+        mutex_lock(&c.mutex)
+        tse_clear_command(c)
+        w.owner_known = false
+        tse_fill_snapshot(&c.pub,w,Status.Unavailable,0,false,false,true,Failure.Transport)
+        c.publish_count += 1
+        mutex_unlock(&c.mutex)
+        tse_notify_host(c)
+        return
+    }
+    var attempts: i64 = 0
+    while attempts < MAX_READ_ATTEMPTS {
+        attempts += 1
+        if tse_drain_watch(w) != 0 { w.owner_known = false }
+        if w.watch == null && !tse_watch_install(w) {
+            w.owner_known = false
+            w.read_epoch = w.watch_epoch
+            continue
+        }
+        let epoch_before = w.watch_epoch
+        if w.client.bus == null {
+            if !tpref.open_client(&w.client) {
+                mutex_lock(&c.mutex)
+                tse_clear_command(c)
+                w.owner_known = false
+                tse_fill_snapshot(&c.pub,w,Status.Unavailable,0,false,false,true,Failure.Transport)
+                c.publish_count += 1
+                mutex_unlock(&c.mutex)
+                tse_notify_host(c)
+                return
+            }
+        }
+        var doc: tpref.Document
+        let read_t0 = os.os_clock_ns() / 1000000
+        let st = tpref.fetch(&w.client,&w.target,w.layout_revision,&doc)
+        let read_ms = os.os_clock_ns() / 1000000 - read_t0
+        let during = tse_drain_watch(w)
+        if during != 0 || w.watch_epoch != epoch_before || w.watch == null {
+            w.owner_known = false
+            w.read_epoch = w.watch_epoch
+            continue
+        }
+        mutex_lock(&c.mutex)
+        tse_clear_command(c)
+        if st == tpref.Status.Ok {
+            if !tse_owner_string_ok(&w.client.owner[0]) {
+                w.owner_known = false
+                tse_fill_snapshot(&c.pub,w,Status.Failed,0,false,false,true,Failure.Transport)
+                c.publish_count += 1
+                mutex_unlock(&c.mutex)
+                tse_notify_host(c)
+                return
+            }
+            if !w.owner_known || !str_equal(&w.owner_name[0],&w.client.owner[0]) {
+                w.generation += 1
+                tse_copy_owner(&w.owner_name[0],&w.client.owner[0])
+                let n = str_len(&w.owner_name[0])
+                w.owner_hash = tse_fnv(&w.owner_name[0],n)
+            }
+            w.owner_known = true
+            w.token_seq += 1
+            if w.token_seq == 0 { w.token_seq = 1 }
+            tse_resolve(w,&doc)
+            w.read_epoch = w.watch_epoch
+            tse_fill_snapshot(&c.pub,w,Status.Ready,w.token_seq,false,false,false,Failure.None)
+            c.publish_count += 1
+            mutex_unlock(&c.mutex)
+            tse_notify_host(c)
+            return
+        }
+        let missing_owner = !tse_owner_exists(w)
+        if missing_owner { w.owner_known = false }
+        var mapped = Status.Failed
+        var why = Failure.Transport
+        if missing_owner {
+            mapped = Status.Unavailable
+            why = Failure.Transport
+        } else if st == tpref.Status.Rejected {
+            mapped = Status.Conflict
+            why = Failure.ServiceRefused
+        } else if st == tpref.Status.Invalid {
+            mapped = Status.Failed
+            why = Failure.InvalidDocument
+        } else if st == tpref.Status.Stale {
+            mapped = Status.Conflict
+            why = Failure.Concurrent
+        } else if read_ms >= 1000 {
+            mapped = Status.Failed
+            why = Failure.Transport
+        } else {
+            // A live Session refused the request (for example a stale layout
+            // revision or removed target) and requires an explicit reread.
+            mapped = Status.Conflict
+            why = Failure.ServiceRefused
+        }
+        tse_fill_snapshot(&c.pub,w,mapped,0,false,false,true,why)
+        c.publish_count += 1
+        mutex_unlock(&c.mutex)
+        tse_notify_host(c)
+        return
+    }
+    mutex_lock(&c.mutex)
+    tse_clear_command(c)
+    w.owner_known = false
+    tse_fill_snapshot(&c.pub,w,Status.Failed,0,false,false,true,Failure.OwnerChanged)
+    c.publish_count += 1
+    mutex_unlock(&c.mutex)
+    tse_notify_host(c)
+}
+
+fn tse_reject_save_locked(c: *Controller, w: *Worker, status: i64, failure: i64) {
+    w.token_seq += 1
+    tse_clear_command(c)
+    tse_fill_snapshot(&c.pub,w,status,0,false,false,true,failure)
+    c.publish_count += 1
+}
+
+fn tse_do_save(c: *Controller, w: *Worker, policy: tpref.Policy,
+               token: u64, generation: u64) {
+    if w.watch == null { tse_watch_install(w) }
+    let pre = tse_drain_watch(w)
+    var valid = token != 0 && token == w.token_seq && generation == w.generation &&
+        w.has_policy && w.owner_known && w.watch != null &&
+        tpref.valid_target(&w.target) && tpref.valid_policy(&policy) &&
+        !tpref.same_policy(&w.policy,&policy) &&
+        tpref.next_revision(w.doc_revision) != 0 &&
+        pre == 0 && w.watch_epoch == w.read_epoch
+    if !valid {
+        mutex_lock(&c.mutex)
+        if pre != 0 || w.watch_epoch != w.read_epoch {
+            w.owner_known = false
+            w.need_read = true
+        }
+        tse_reject_save_locked(c,w,Status.Conflict,Failure.Concurrent)
+        mutex_unlock(&c.mutex)
+        tse_notify_host(c)
+        return
+    }
+    mutex_lock(&c.mutex)
+    let stopping = c.stopping
+    mutex_unlock(&c.mutex)
+    if stopping { return }
+    let epoch_before = w.watch_epoch
+    var saved: tpref.Document
+    let st = tpref.commit(&w.client,&w.target,w.layout_revision,&policy,&saved)
+    let during = tse_drain_watch(w)
+    if during != 0 || w.watch_epoch != epoch_before || w.watch == null {
+        mutex_lock(&c.mutex)
+        w.token_seq += 1
+        w.owner_known = false
+        tse_clear_command(c)
+        tse_fill_snapshot(&c.pub,w,Status.Failed,0,false,false,true,Failure.OwnerChanged)
+        c.publish_count += 1
+        w.need_read = true
+        mutex_unlock(&c.mutex)
+        tse_notify_host(c)
+        return
+    }
+    mutex_lock(&c.mutex)
+    if st == tpref.Status.Ok {
+        w.token_seq += 1
+        if w.token_seq == 0 { w.token_seq = 1 }
+        var exact: tpref.Policy
+        if tpref.lookup(&saved,&w.target,&exact) {
+            w.policy = exact
+            w.source = Source.Exact
+        } else {
+            w.policy = policy
+            w.source = Source.Exact
+        }
+        w.has_policy = true
+        w.doc_revision = saved.revision
+        w.read_epoch = w.watch_epoch
+        tse_clear_command(c)
+        tse_fill_snapshot(&c.pub,w,Status.Ready,w.token_seq,false,false,false,Failure.None)
+        c.publish_count += 1
+        mutex_unlock(&c.mutex)
+        tse_notify_host(c)
+        return
+    }
+    var mapped = Status.Failed
+    var why = Failure.Transport
+    let owner_live = tse_owner_exists(w)
+    if !owner_live {
+        w.owner_known = false
+        why = Failure.Transport
+    } else if st == tpref.Status.Rejected || st == tpref.Status.Stale ||
+              st == tpref.Status.Invalid || st == tpref.Status.Unavailable {
+        mapped = Status.Conflict
+        why = Failure.ServiceRefused
+    }
+    tse_reject_save_locked(c,w,mapped,why)
+    mutex_unlock(&c.mutex)
+    tse_notify_host(c)
+}
+
+fn tse_worker(ctx: *Controller) {
+    let c = ctx
+    var w: Worker
+    w.watch_fd = -1
+    mutex_lock(&c.mutex)
+    w.target = c.bind_target
+    w.fallback = c.bind_fallback
+    w.has_fallback = c.bind_has_fallback
+    w.layout_revision = c.bind_layout_revision
+    mutex_unlock(&c.mutex)
+    tse_watch_install(&w)
+    var running = true
+    while running {
+        mutex_lock(&c.mutex)
+        let stop = c.stopping
+        mutex_unlock(&c.mutex)
+        if stop { break }
+
+        let changed = tse_drain_watch(&w)
+        var wake_host = false
+        if changed != 0 {
+            mutex_lock(&c.mutex)
+            let was_save = c.cmd_active && c.cmd_kind == CMD_SAVE
+            w.owner_known = false
+            w.token_seq += 1
+            if was_save || !c.cmd_active {
+                if was_save { tse_clear_command(c) }
+                tse_queue_read_locked(c,&w)
+            } else {
+                c.pub.token = 0
+                c.pub.status = Status.Reading
+                c.pub.reading = true
+                c.pub.pending = false
+                c.pub.recoverable = false
+                c.pub.owner = 0
+                c.pub.failure = Failure.OwnerChanged
+                c.publish_count += 1
+            }
+            wake_host = true
+            mutex_unlock(&c.mutex)
+        }
+        if w.need_read {
+            w.need_read = false
+            mutex_lock(&c.mutex)
+            if !c.stopping && !c.cmd_active {
+                tse_queue_read_locked(c,&w)
+                wake_host = true
+            }
+            mutex_unlock(&c.mutex)
+        }
+        if wake_host { tse_notify_host(c) }
+
+        var have = false
+        var kind: i64 = CMD_NONE
+        var policy: tpref.Policy
+        var token: u64 = 0
+        var generation: u64 = 0
+        mutex_lock(&c.mutex)
+        if c.cmd_active {
+            have = true
+            kind = c.cmd_kind
+            policy = c.cmd_policy
+            token = c.cmd_token
+            generation = c.cmd_generation
+        }
+        mutex_unlock(&c.mutex)
+        if have {
+            if kind == CMD_REFRESH { tse_do_read(c,&w) }
+            else if kind == CMD_SAVE { tse_do_save(c,&w,policy,token,generation) }
+            else {
+                mutex_lock(&c.mutex)
+                tse_clear_command(c)
+                mutex_unlock(&c.mutex)
+            }
+            continue
+        }
+        var fds: [2]PollFd
+        var n: i64 = 1
+        fds[0] = PollFd { fd:c.wake, events:1 }
+        if w.watch_fd >= 0 {
+            fds[1] = PollFd { fd:w.watch_fd, events:1 }
+            n = 2
+        }
+        let rc = poll(&fds[0],n,-1)
+        if rc < 0 { continue }
+        if (fds[0].ready & 1) != 0 { tse_drain_fd(c.wake) }
+    }
+    tpref.close_client(&w.client)
+    if w.watch != null { close_bus(w.watch) }
+}
+
+// Open one edit-time observation bound to a checked target, optional legacy
+// panel fallback and live layout revision. Starts one worker and one initial
+// read-only Get; never calls Session on the caller's thread and never writes.
+fn open(c: *Controller, target: tpref.Target, fallback: tpref.Target,
+        has_fallback: bool, layout_revision: i64) -> bool {
+    if c == null { return false }
+    if c.started { return false }
+    if !tpref.valid_target(&target) || layout_revision < 1 || layout_revision > tpref.MAX_INSTANCE_ID {
+        return false
+    }
+    if has_fallback && !tpref.valid_target(&fallback) { return false }
+    *c = Controller {}
+    c.wake = -1
+    c.notify = -1
+    c.bind_target = target
+    c.bind_fallback = fallback
+    c.bind_has_fallback = has_fallback
+    c.bind_layout_revision = layout_revision
+    c.wake = eventfd(0,0x80800)
+    if c.wake < 0 { c.wake = -1; *c = Controller {}; return false }
+    c.notify = eventfd(0,0x80800)
+    if c.notify < 0 {
+        fd_close(c.wake)
+        *c = Controller {}
+        return false
+    }
+    c.cmd_active = true
+    c.cmd_kind = CMD_REFRESH
+    c.pub = Snapshot { target: target, fallback: fallback, has_fallback: has_fallback,
+        layout_revision: layout_revision, status: Status.Reading, reading: true }
+    c.worker = thread_spawn(tse_worker,c)
+    if !thread_valid(c.worker) {
+        fd_close(c.wake)
+        fd_close(c.notify)
+        *c = Controller {}
+        return false
+    }
+    c.started = true
+    return true
+}
+
+fn close(c: *Controller) {
+    if c == null || !c.started { return }
+    mutex_lock(&c.mutex)
+    c.stopping = true
+    tse_clear_command(c)
+    mutex_unlock(&c.mutex)
+    tse_signal_wake(c)
+    if thread_valid(c.worker) { thread_join(&c.worker) }
+    if c.wake >= 0 { fd_close(c.wake) }
+    if c.notify >= 0 { fd_close(c.notify) }
+    *c = Controller {}
+}
+
+// Queue one fresh checked read-only observation. Rejected while another read
+// or save is current. Never writes.
+fn refresh(c: *Controller) -> bool {
+    if c == null || !c.started { return false }
+    mutex_lock(&c.mutex)
+    if c.stopping || c.cmd_active || c.pub.pending || c.pub.reading {
+        mutex_unlock(&c.mutex)
+        return false
+    }
+    c.cmd_active = true
+    c.cmd_kind = CMD_REFRESH
+    c.cmd_token = 0
+    c.cmd_generation = 0
+    c.pub.token = 0
+    c.pub.status = Status.Reading
+    c.pub.reading = true
+    c.pub.pending = false
+    c.pub.recoverable = false
+    c.pub.failure = Failure.None
+    c.publish_count += 1
+    mutex_unlock(&c.mutex)
+    tse_signal_wake(c)
+    tse_notify_host(c)
+    return true
+}
+
+// Explicit Apply: queue exactly one checked single-target commit if and only
+// if the token matches the current Ready observation, no operation is
+// current, the policy is valid and differs from the resolved observed policy,
+// and the document revision is not exhausted. Returns false without queueing
+// or writing otherwise.
+fn apply(c: *Controller, policy: tpref.Policy, token: u64) -> bool {
+    if c == null || !c.started || token == 0 { return false }
+    if !tpref.valid_policy(&policy) { return false }
+    mutex_lock(&c.mutex)
+    if c.stopping || c.cmd_active || c.pub.pending || c.pub.reading ||
+       c.pub.status != Status.Ready || c.pub.token == 0 ||
+       c.pub.token != token || !c.pub.has_policy ||
+       !tpref.valid_target(&c.pub.target) ||
+       tpref.same_policy(&c.pub.policy,&policy) ||
+       tpref.next_revision(c.pub.document_revision) == 0 {
+        mutex_unlock(&c.mutex)
+        return false
+    }
+    c.cmd_active = true
+    c.cmd_kind = CMD_SAVE
+    c.cmd_policy = policy
+    c.cmd_token = token
+    c.cmd_generation = c.pub.generation
+    c.pub.pending = true
+    c.pub.status = Status.Saving
+    c.publish_count += 1
+    mutex_unlock(&c.mutex)
+    tse_signal_wake(c)
+    tse_notify_host(c)
+    return true
+}
+
+fn snapshot(c: *Controller, out: *Snapshot) -> bool {
+    if c == null || out == null || !c.started { return false }
+    mutex_lock(&c.mutex)
+    *out = c.pub
+    mutex_unlock(&c.mutex)
+    return true
+}
+
+fn event_fd(c: *Controller) -> i32 {
+    if c == null || !c.started { return -1 }
+    return c.notify
+}
+
+fn take_event(c: *Controller) {
+    if c == null || !c.started { return }
+    tse_drain_fd(c.notify)
+}

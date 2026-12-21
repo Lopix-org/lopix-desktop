@@ -1,4 +1,5 @@
 include settings-candidate.mk
+include tests/settings_display_parity/access.mk
 
 DISPLAY_EDITOR ?= $(NATIVE_SETTINGS)
 PARITY := tests/settings_display_parity
@@ -11,8 +12,9 @@ settings-display-parity: $(SINGLE) $(DUAL)
 
 define observer
 build/native-$(1): tests/display_$(1)/run.fsc $$(wildcard $$(PARITY)/*.fsc tests/integration/*.fsc src/settings/*.fsc) tests/response/close.fsc tests/workflows/driver.fsc $$(SHARED_INPUTS) settings-display-parity.mk | build
-	$$(COMPILE) -I tests --overlay $$(PARITY)/profile.fsc $$(PARITY)/native.fsc --check $$<
-	$$(COMPILE) -I tests --overlay $$(PARITY)/profile.fsc $$(PARITY)/native.fsc $$< -o $$@
+	$$(DISPLAY_COMPILE) --overlay $$(PARITY)/profile.fsc $$(PARITY)/native.fsc --check $$<
+	$$(DISPLAY_COMPILE) --overlay $$(PARITY)/profile.fsc $$(PARITY)/native.fsc $$< -o $$@
+build/native-$(1): $$(DISPLAY_INPUTS)
 $(filter native-$(1) native-$(1)-%,$(SINGLE) $(DUAL)): build/native-$(1)
 endef
 $(foreach suite,editor saved position scale,$(eval $(call observer,$(suite))))

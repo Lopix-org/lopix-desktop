@@ -1,8 +1,10 @@
 include display-drivers.mk
+include tests/settings_display_parity/access.mk
 
 build/display-scale: tests/display_scale/run.fsc tests/workflows/driver.fsc \
 		tests/response/close.fsc $(wildcard tests/integration/*.fsc) $(SHARED_INPUTS) display-scale.mk | build
-	$(COMPILE) -I tests $< -o $@
+	$(DISPLAY_COMPILE) $< -o $@
+build/display-scale: $(DISPLAY_INPUTS)
 
 .PHONY: display-scale display-scale-composite
 display-scale-composite: SCALE_CM = --ro-bind "$(abspath $(COMPOSITE))" /composite

@@ -1,5 +1,5 @@
 include Makefile
-SCENES := desktops-graphite-48-100-plain desktops-silver-36-125-cm desktops-silver-48-100-plain desktops-graphite-36-125-cm
+SCENES := desktops-graphite-48-100-plain desktops-silver-36-125-cm desktops-silver-48-100-plain desktops-graphite-36-125-cm desktops-mono-48-100-plain desktops-mono-36-125-cm
 .PHONY: settings-desktops $(SCENES)
 settings-desktops: $(SCENES)
 $(SCENES): PRIVATE_EXTRA = --ro-bind "$(abspath $(COMPOSITE))" /composite \

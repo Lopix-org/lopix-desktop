@@ -1,5 +1,10 @@
 include Makefile
 
+# Native observers exercise the actual public sibling by default. In a
+# diagnosis build keep their separate native subject available.
+NATIVE_SETTINGS ?= $(if $(filter legacy,$(SETTINGS_HOST)),build/lopix-settings-candidate,build/lopix-settings)
+NATIVE_BIND = $(if $(filter-out build/lopix-settings,$(NATIVE_SETTINGS)),--ro-bind "$(abspath $(NATIVE_SETTINGS))" /build/lopix-settings)
+
 .PHONY: settings-candidate
 CANDIDATE_SCENES ?= graphite-48-100-opaque graphite-48-125-cm graphite-36-100-cm graphite-36-125-opaque \
                silver-48-100-cm silver-48-125-opaque silver-36-100-opaque silver-36-125-cm
@@ -16,7 +21,7 @@ build/candidate-%: tests/settings_candidate/%.fsc $(wildcard tests/settings_cand
 	$(COMPILE) -I tests --check $<
 	$(COMPILE) -I tests $< -o $@
 
-build/lopix-settings-candidate: src/settings/candidate.fsc $(wildcard src/settings/*.fsc src/settings/modules/*.fsc) $(SHARED_INPUTS) settings-candidate.mk | build
+build/lopix-settings-candidate: src/settings/candidate.fsc $(SETTINGS_INPUTS) settings-candidate.mk | build
 	$(COMPILE) --check $<
 	$(COMPILE) $< -o $@
 

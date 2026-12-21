@@ -61,8 +61,38 @@ check: $(LIB_INPUTS)
 build/lopix-wm: $(SHARED_INPUTS)
 build/lopix-session: src/session/main.fsc $(wildcard src/session/*.fsc) $(SHARED_INPUTS) | build
 	$(COMPILE) $< -o $@
-build/lopix-settings: src/settings/main.fsc $(wildcard src/settings/*.fsc) $(SHARED_INPUTS) | build
+# Temporary diagnosis selector. A single surviving stamp makes a change of
+# host invalidate the public executable even when both sources are older.
+SETTINGS_HOST ?= native
+ifeq ($(SETTINGS_HOST),native)
+SETTINGS_ENTRY := src/settings/candidate.fsc
+SESSION_DRIVER := build/settings-session-test
+SESSION_TIMEOUT := 100
+session-integration session-recovery: private PRIVATE_EXTRA = --bind "$(CURDIR)/build/$@" /gallery
+else ifeq ($(SETTINGS_HOST),legacy)
+SETTINGS_ENTRY := src/settings/main.fsc
+SESSION_DRIVER := build/session-test
+SESSION_TIMEOUT := 35
+else
+$(error SETTINGS_HOST must be native or legacy)
+endif
+
+SETTINGS_STAMP := build/.settings-$(SETTINGS_HOST)
+$(SETTINGS_STAMP): | build
+	rm -f build/.settings-native build/.settings-legacy
+	touch $@
+
+SETTINGS_INPUTS := $(wildcard src/settings/*.fsc src/settings/modules/*.fsc) $(SHARED_INPUTS)
+build/lopix-settings: $(SETTINGS_ENTRY) $(SETTINGS_INPUTS) $(SETTINGS_STAMP) | build
 	$(COMPILE) $< -o $@
+
+# Only the editor input profile changes. Keep the same entry point and Session fixtures.
+NATIVE_SESSION_PROFILE = -I tests --overlay tests/session/profile.fsc tests/settings_session/native.fsc
+build/settings-session-test: tests/session/run.fsc $(wildcard tests/settings_session/*.fsc tests/session/*.fsc tests/integration/*.fsc tests/response/*.fsc tests/workflows/*.fsc src/session/*.fsc) $(SHARED_INPUTS) | build
+	$(COMPILE) $(NATIVE_SESSION_PROFILE) --check $<
+	$(COMPILE) $(NATIVE_SESSION_PROFILE) $< -o $@
+
+# The short-preview child always re-enters through /build/session-test.
 build/session-test: tests/session/run.fsc $(wildcard tests/session/*.fsc src/session/*.fsc) $(SHARED_INPUTS) | build
 	$(COMPILE) $< -o $@
 
@@ -70,13 +100,18 @@ build/session-test: tests/session/run.fsc $(wildcard tests/session/*.fsc src/ses
 check: session-check
 session-check: $(LIB_INPUTS)
 	$(COMPILE) --check src/session/main.fsc
-	$(COMPILE) --check src/settings/main.fsc
+	$(COMPILE) --check $(SETTINGS_ENTRY)
 	$(COMPILE) --check tests/session/run.fsc
-session-integration: build/lopix-session build/lopix-settings build/session-test
-	$(PRIVATE) timeout 35 dbus-run-session -- /build/session-test
+ifeq ($(SETTINGS_HOST),native)
+	$(COMPILE) $(NATIVE_SESSION_PROFILE) --check tests/session/run.fsc
+endif
 
 .PHONY: session-recovery
-session-recovery: build/lopix-session build/lopix-settings build/lopix-wm build/lopix-shell build/session-test
-	$(PRIVATE) timeout 35 dbus-run-session -- /build/session-test recovery
+session-recovery: build/lopix-wm build/lopix-shell
+session-integration session-recovery: build/lopix-session build/lopix-settings build/session-test $(SESSION_DRIVER)
+ifeq ($(SETTINGS_HOST),native)
+	mkdir -p build/$@
+endif
+	$(PRIVATE) timeout $(SESSION_TIMEOUT) dbus-run-session -- /$(SESSION_DRIVER) $(if $(filter session-recovery,$@),recovery)
 
 -include shell.mk

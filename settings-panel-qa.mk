@@ -16,6 +16,6 @@ $(PANEL_QA): build/panel-qa build/lopix-settings build/lopix-session build/lopix
 	rm -f build/$@/orca.log
 	$(PRIVATE) timeout 75 dbus-run-session -- /build/panel-qa $(subst -, ,$(patsubst panelqa-%,%,$@))
 
-build/panel-qa: tests/settings_panel_qa/run.fsc $(wildcard tests/settings_panel_qa/*.fsc tests/settings_frame_access/*.fsc tests/integration/*.fsc tests/response/*.fsc tests/settings_collection_parity/ui.fsc tests/shortcuts/product.fsc tests/workflows/driver.fsc) $(SHARED_INPUTS) settings-panel-qa.mk | build
+build/panel-qa: tests/settings_panel_qa/run.fsc $(wildcard tests/settings_panel_qa/*.fsc tests/settings_frame_access/*.fsc tests/integration/*.fsc tests/response/*.fsc tests/settings_collection_parity/ui.fsc tests/shortcuts/product.fsc tests/arch_routes/state.fsc tests/workflows/driver.fsc) $(SHARED_INPUTS) settings-panel-qa.mk | build
 	$(COMPILE) -I tests -I tests/shortcuts --check $<
 	$(COMPILE) -I tests -I tests/shortcuts $< -o $@

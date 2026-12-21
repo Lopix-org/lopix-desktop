@@ -21,6 +21,7 @@ import lopix.ui.control
 import std.mem
 import std.sync
 import std.os as os
+import std.fs
 import std.env as env
 
 extern "libglib-2.0.so.0" fn g_idle_add(cb: fn(*void) -> i32, data: *void) -> u32
@@ -30,6 +31,7 @@ extern "libglib-2.0.so.0" fn g_get_monotonic_time() -> i64
 extern "libgio-2.0.so.0" fn g_app_info_launch_default_for_uri(uri: *const u8, context: *void, error: **void) -> i32
 
 enum Mode { Main, Options }
+enum PrefOp { Fetch, Save, Probe }
 enum SaveTag { None, Layout, RecentOn, RecentOff, RecentCleared }
 enum AccessResult { None, Changed }
 
@@ -71,6 +73,10 @@ struct Host {
     recent_opt_out: bool,
     recent_enable_pending: bool,
     recent_dirty: bool,
+    recent_sig_ok: bool,
+    recent_sig_size: i64,
+    recent_sig_mtime: i64,
+    recent_sig_ino: u64,
     recent_source_ok: bool,
     recent_source: [4097]u8,
     // status line
@@ -135,6 +141,11 @@ fn pref_thread(ctx: *i64) {
         while pref_cmd_seq <= processed && pref_stop == 0 {
             cond_wait(&pref_cond, &pref_mutex)
         }
+        if pref_stop != 0 {
+            stop = true
+            mutex_unlock(&pref_mutex)
+            break
+        }
         seq = pref_cmd_seq
         if seq > processed {
             kind = pref_cmd_kind
@@ -142,16 +153,20 @@ fn pref_thread(ctx: *i64) {
             has = true
             processed = seq
         }
-        if pref_stop != 0 { stop = true }
         mutex_unlock(&pref_mutex)
         if has {
             var status: i64 = sp.Status.Unavailable
             var out = sp.defaults()
-            if kind == 1 {
+            if kind == PrefOp.Fetch {
                 if c.bus == null { sp.open_client(&c) }
                 if c.bus != null { status = sp.fetch(&c, &out) }
-            } else {
+            } else if kind == PrefOp.Save {
                 if c.bus != null { status = sp.save(&c, &desired, &out) }
+            } else if kind == PrefOp.Probe {
+                if c.bus != null && sp.probe(&c) && c.has_known { status = sp.Status.Ok }
+            } else {
+                // Unknown operations are refused without touching the client.
+                status = sp.Status.Invalid
             }
             mutex_lock(&pref_mutex)
             pref_res_kind = kind
@@ -189,7 +204,7 @@ fn recent_source_path() -> bool {
     if env.env_has("XDG_DATA_HOME") {
         var raw: [1024]u8
         let rn = env.env_get("XDG_DATA_HOME", raw[..])
-        if rn > 0 && raw[0] == '/' && rn < 1900 {
+        if rn > 0 && rn < 1024 && raw[0] == 47 && rn + 32 < 2048 {
             for i in 0..rn { buf[n] = raw[i]; n += 1 }
             base_ok = true
         }
@@ -198,9 +213,9 @@ fn recent_source_path() -> bool {
         n = 0
         var home: [1024]u8
         let hn = env.env_get("HOME", home[..])
-        if hn <= 0 || home[0] != '/' || hn > 1000 { return false }
+        if hn <= 0 || hn >= 1024 || home[0] != 47 { return false }
         let mid = "/.local/share"
-        if hn + 13 + 20 >= 4096 { return false }
+        if hn + 14 + str_len(suffix) + 1 >= 2048 { return false }
         for i in 0..hn { buf[n] = home[i]; n += 1 }
         for i in 0..13 { buf[n] = mid[i]; n += 1 }
         let sn0 = str_len(suffix)
@@ -211,7 +226,7 @@ fn recent_source_path() -> bool {
         return h.recent_source_ok
     }
     let sn = str_len(suffix)
-    if n + sn + 1 >= 4096 { return false }
+    if n + sn + 1 >= 4096 || n + sn + 1 >= 2048 { return false }
     for i in 0..sn { buf[n] = suffix[i]; n += 1 }
     for i in 0..n { h.recent_source[i] = buf[i] }
     h.recent_source[n] = 0
@@ -411,11 +426,11 @@ fn pump_pref() {
         h.inflight_tag = h.save_tag
         h.save_want = false
         let desired = h.want
-        pref_submit(2, &desired)
+        pref_submit(PrefOp.Save, &desired)
     } else {
         let fallback = sp.defaults()
         h.fetch_user = true
-        pref_submit(1, &fallback)
+        pref_submit(PrefOp.Fetch, &fallback)
     }
 }
 
@@ -436,7 +451,7 @@ fn schedule_authority_refresh() {
     let fallback = sp.defaults()
     h.fetch_user = false
     h.save_want = false
-    pref_submit(1, &fallback)
+    pref_submit(PrefOp.Fetch, &fallback)
 }
 
 fn retire_recent_model() -> bool {
@@ -559,7 +574,7 @@ fn adopt_save_ok(res: *const sp.StartPreferences, tag: i64) {
         set_status("Recent files unavailable - Source path rejected")
     } else if !(h.recent_opt_out && tag != SaveTag.RecentOff) {
         match tag {
-            SaveTag.Layout => { set_status("Layout saved") }
+            SaveTag.Layout => { if !h.layout_unsaved { set_status("Layout saved") } }
             SaveTag.RecentOn => { set_status("Recent files on") }
             SaveTag.RecentOff => { set_status("Recent files off") }
             SaveTag.RecentCleared => { set_status("Recent files cleared") }
@@ -615,9 +630,10 @@ fn adopt_fetch_fail(status: i64) {
 }
 
 fn adopt_probe_ok() {
+    // A healthy probe changes no state; do not rebuild options or churn
+    // accessible generations while the user is interacting with them.
     h.inflight = false
     if h.save_want { pump_pref() }
-    if h.open_flag && h.mode == Mode.Options { sync_options() }
 }
 
 fn adopt_probe_fail() {
@@ -682,7 +698,36 @@ fn init() {
     if thread_valid(pref_worker) {
         let fallback = sp.defaults()
         h.fetch_user = false
-        pref_submit(1, &fallback)
+        pref_submit(PrefOp.Fetch, &fallback)
+    }
+}
+
+fn stat_recent(out: *FsStat) -> bool {
+    if !h.recent_source_ok || h.recent_source[0] == 0 { return false }
+    if fs_lstat(&h.recent_source[0], out) != 0 { return false }
+    return out.kind == FS_KIND_FILE
+}
+
+fn recent_source_changed() -> bool {
+    var st: FsStat
+    let ok = stat_recent(&st)
+    if ok != h.recent_sig_ok { return true }
+    if !ok { return false }
+    return st.size != h.recent_sig_size || st.mtime_ns != h.recent_sig_mtime || st.ino != h.recent_sig_ino
+}
+
+fn mark_recent_sig() {
+    var st: FsStat
+    let ok = stat_recent(&st)
+    h.recent_sig_ok = ok
+    if ok {
+        h.recent_sig_size = st.size
+        h.recent_sig_mtime = st.mtime_ns
+        h.recent_sig_ino = st.ino
+    } else {
+        h.recent_sig_size = 0
+        h.recent_sig_mtime = 0
+        h.recent_sig_ino = 0
     }
 }
 
@@ -715,34 +760,35 @@ fn poll(busy: bool) -> bool {
     }
     mutex_unlock(&pref_mutex)
     if has && h.inflight && seq == pref_next_seq {
-        if kind == 1 {
+        if kind == PrefOp.Fetch {
             if status == sp.Status.Ok { adopt_fetch_ok(&res) }
             else { adopt_fetch_fail(status) }
-        } else if kind == 3 {
-            if status == sp.Status.Ok { adopt_probe_ok() }
-            else { adopt_probe_fail() }
-        } else {
+            changed = true
+        } else if kind == PrefOp.Save {
             if status == sp.Status.Ok { adopt_save_ok(&res, h.inflight_tag) }
             else { adopt_save_fail(status) }
+            changed = true
+        } else if kind == PrefOp.Probe {
+            if status == sp.Status.Ok { adopt_probe_ok() }
+            else { adopt_probe_fail(); changed = true }
         }
-        changed = true
     }
     let now_us = g_get_monotonic_time()
     if !h.inflight && !h.save_want && now_us >= probe_next {
         probe_next = now_us + 500000
         let fallback = sp.defaults()
         if h.binding_ok {
-            pref_submit(3, &fallback)
+            pref_submit(PrefOp.Probe, &fallback)
         } else {
             h.fetch_user = false
-            pref_submit(1, &fallback)
+            pref_submit(PrefOp.Fetch, &fallback)
         }
     }
     // Periodic refresh lets newly recorded source activity appear after an
     // explicit enable or after a clear, without any activation-path read.
     if sm.recent_enabled(&h.model) && now_us >= recent_next {
         recent_next = now_us + 500000
-        h.recent_dirty = true
+        if recent_source_changed() { h.recent_dirty = true }
     }
     // Refresh the recent source after explicit consent, including while the
     // options overlay is open, from the event-loop poll rather than an
@@ -751,6 +797,7 @@ fn poll(busy: bool) -> bool {
         capture_selection()
         let rs = sm.refresh_recent(&h.model)
         h.recent_dirty = false
+        mark_recent_sig()
         if rs != 0 && rs != 1 && rs != 3 {
             // Only surface genuine read failures; Missing means no history.
             set_status("Recent files could not be read")
@@ -911,7 +958,7 @@ fn commit_pin_plan(next: *const contract.Pins) -> bool {
         if h.open_flag { project_now(true); restore_selection() }
         return false
     }
-    if pins.pin_status != null { set_status(pins.pin_status) }
+    if pins.pin_status != null { set_status(pins.pin_status) } else { clear_status() }
     catalog.match_pins()
     sm.pins_changed(&h.model)
     if h.open_flag {
@@ -1207,6 +1254,25 @@ fn key(sym: u32, down: bool, mods: i64, text_ptr: *const u8, text_len: i64, text
     if down {
         if sym == 0xff1b {
             if h.state.query_len > 0 {
+                // A selected Settings destination keeps the public Escape
+                // dismissal; ordinary filtering still clears the query and
+                // restores the pre-query identity through start_view.
+                let rows0 = sm.rows(&h.model)
+                var sel = h.state.focus
+                if sel < 0 && rows0.count > 0 { sel = 0 }
+                if sel >= 0 && sel < rows0.count {
+                    let r = &rows0.slots[sel]
+                    if !r.missing && r.entry >= 0 {
+                        var tp = sv.Proposal { action: sv.Action.Activate, entry: r.entry, pin: r.pin,
+                            pinned: r.pin >= 0, generation: h.state.generation, revision: h.state.revision }
+                        var target: sm.Target
+                        if sm.resolve_proposal(&h.model, &h.state, &tp, &target) &&
+                           target.action == sm.TargetAction.Destination {
+                            h.gen += 1
+                            return 1
+                        }
+                    }
+                }
                 sm.project_unfiltered(&h.model, &h.state)
                 let ce = counts()
                 let pe = sv.key(&h.state, sym, true, mods, &h.geo, &ce,
@@ -1342,6 +1408,7 @@ var wd: i64 = 1
         let wc = counts()
         sv.wheel(&h.state, &h.geo, &wc, wd)
         h.gen += 1
+        bump_access()
         return true
     }
     if action == Pointer.Down && button == 3 {
@@ -1403,6 +1470,7 @@ fn wheel(delta: i64) -> bool {
     let wcc = counts()
     sv.wheel(&h.state, &h.geo, &wcc, delta)
     h.gen += 1
+    bump_access()
     return true
 }
 
@@ -1446,7 +1514,7 @@ fn ctrl_arm(keycode: u8) -> bool {
     return false
 }
 
-fn ctrl_release(keycode: u8) -> bool {
+fn ctrl_release(keycode: u8, stamp: u32) -> bool {
     if !h.ctrl_active { return false }
     let armed_key = h.ctrl_key
     let place = h.ctrl_place
@@ -1487,7 +1555,7 @@ fn ctrl_release(keycode: u8) -> bool {
     if !sm.resolve_proposal(&h.model, &h.state, &p, &target) { return false }
     var f: i64 = 0
     if target.action == sm.TargetAction.Task || target.action == sm.TargetAction.Place { f = 1 }
-    return handle_target(&target, keycode as u32, f)
+    return handle_target(&target, stamp, f)
 }
 
 fn catalog_reload() {
@@ -1507,9 +1575,10 @@ fn tasks_changed() -> bool {
     let changed = build_tasks()
     if changed {
         if h.open_flag { project_now(true); restore_selection() }
+        else { bump_access() }
         h.gen += 1
         if h.mode == Mode.Options { sync_options() }
-    } else if changed { bump_access() }
+    }
     return changed
 }
 

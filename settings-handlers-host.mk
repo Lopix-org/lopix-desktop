@@ -14,6 +14,6 @@ $(SCENES): build/lopix-settings build/handlers-host-observer build/lopix-session
 	rm -f build/$@/orca.log
 	$(PRIVATE) timeout 75 dbus-run-session -- /build/handlers-host-observer $(subst -, ,$(patsubst handlers-host-%,%,$@))
 
-build/handlers-host-%: tests/settings_handlers_host/%.fsc $(wildcard tests/settings_handlers_host/*.fsc tests/settings_frame_access/*.fsc tests/integration/*.fsc tests/response/*.fsc tests/settings_collection_parity/ui.fsc tests/shortcuts/product.fsc src/settings/*.fsc src/settings/modules/*.fsc) $(SHARED_INPUTS) settings-handlers.mk | build
+build/handlers-host-%: tests/settings_handlers_host/%.fsc $(wildcard tests/settings_handlers_host/*.fsc tests/settings_frame_access/*.fsc tests/integration/*.fsc tests/response/*.fsc tests/settings_collection_parity/ui.fsc tests/shortcuts/product.fsc src/settings/*.fsc src/settings/modules/*.fsc) $(SHARED_INPUTS) settings-handlers-host.mk | build
 	$(COMPILE) -I tests -I tests/shortcuts --check $<
 	$(COMPILE) -I tests -I tests/shortcuts $< -o $@

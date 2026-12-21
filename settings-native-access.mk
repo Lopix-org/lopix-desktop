@@ -9,6 +9,8 @@ build/native-access-test: tests/settings_native_access/run.fsc $(wildcard tests/
 	$(COMPILE) -I tests --check $<
 	$(COMPILE) -I tests $< -o $@
 
+build/native-access-test: tests/settings_document_references/measure.fsc
+
 $(ACCESS_RUNS): PRIVATE_EXTRA = --bind "$(CURDIR)/build/$@" /gallery \
 	--ro-bind "$(ORCA_ROOT)" /reader --setenv PATH /reader/usr/bin:/usr/bin --setenv LD_LIBRARY_PATH /reader/usr/lib \
 	--setenv PYTHONPATH /reader/usr/lib/python3.14/site-packages --setenv GI_TYPELIB_PATH /reader/usr/lib/girepository-1.0 \

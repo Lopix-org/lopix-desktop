@@ -17,3 +17,5 @@ $(SCENES): build/lopix-settings build/bindings-host-observer build/lopix-session
 build/bindings-host-%: tests/settings_bindings_host/%.fsc $(wildcard tests/settings_bindings_host/*.fsc tests/arch_routes/*.fsc tests/settings_frame_access/*.fsc tests/integration/*.fsc tests/response/*.fsc tests/settings_collection_parity/ui.fsc tests/settings_action_recovery/text.fsc tests/shortcuts/product.fsc tests/workflows/driver.fsc src/settings/*.fsc src/settings/modules/*.fsc) $(SHARED_INPUTS) settings-bindings-host.mk | build
 	$(COMPILE) -I tests -I tests/shortcuts --check $<
 	$(COMPILE) -I tests -I tests/shortcuts $< -o $@
+
+build/bindings-host-observer: tests/settings_document_references/measure.fsc

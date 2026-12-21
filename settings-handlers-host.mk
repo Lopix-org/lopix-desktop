@@ -18,6 +18,8 @@ build/handlers-host-%: tests/settings_handlers_host/%.fsc $(wildcard tests/setti
 	$(COMPILE) -I tests -I tests/shortcuts --check $<
 	$(COMPILE) -I tests -I tests/shortcuts $< -o $@
 
+build/handlers-host-observer: tests/settings_document_references/measure.fsc
+
 .PHONY: handlers-host-recovery
 settings-handlers-host: handlers-host-recovery
 handlers-host-recovery: build/handlers-host-recovery

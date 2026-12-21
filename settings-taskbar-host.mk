@@ -19,3 +19,5 @@ $(SCENES): build/lopix-settings build/taskbarhost-observer build/lopix-session b
 build/taskbarhost-%: tests/settings_taskbar_host/%.fsc $(wildcard tests/settings_taskbar_host/*.fsc tests/settings_frame_access/*.fsc tests/integration/*.fsc tests/response/*.fsc tests/settings_collection_parity/ui.fsc tests/arch_routes/state.fsc tests/shortcuts/product.fsc tests/workflows/driver.fsc src/settings/*.fsc src/settings/modules/*.fsc) $(SHARED_INPUTS) settings-taskbar-host.mk | build
 	$(COMPILE) -I tests -I tests/shortcuts --check $<
 	$(COMPILE) -I tests -I tests/shortcuts $< -o $@
+
+build/taskbarhost-observer: tests/settings_document_references/measure.fsc

@@ -17,3 +17,5 @@ $(SCENES): build/lopix-settings build/workspace-host-observer build/lopix-sessio
 build/workspace-host-%: tests/settings_workspace_host/%.fsc $(wildcard tests/settings_workspace_host/*.fsc tests/settings_members/*.fsc tests/settings_frame_access/*.fsc tests/integration/*.fsc tests/response/*.fsc tests/settings_collection_parity/ui.fsc tests/settings_action_recovery/text.fsc tests/shortcuts/product.fsc tests/workflows/driver.fsc src/settings/*.fsc src/settings/modules/*.fsc) $(SHARED_INPUTS) settings-workspace-host.mk | build
 	$(COMPILE) -I tests -I tests/shortcuts --check $<
 	$(COMPILE) -I tests -I tests/shortcuts $< -o $@
+
+build/workspace-host-observer: tests/settings_document_references/measure.fsc

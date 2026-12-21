@@ -10,3 +10,12 @@ build/task-live-test: tests/task_live/run.fsc $(wildcard tests/integration/*.fsc
 	$(COMPILE) -I tests $< -o $@
 
 task-live: PRIVATE_EXTRA = --setenv LOPIX_ISOLATED 1 --bind "$(CURDIR)/build/task-live" /gallery
+
+.PHONY: task-live-prefs
+task-live-prefs: build/task-live-prefs-test build/lopix-session | build
+	mkdir -p build/task-live-prefs
+	$(PRIVATE) timeout 30 dbus-run-session -- /build/task-live-prefs-test
+
+build/task-live-prefs-test: tests/task_live/prefs.fsc $(wildcard tests/integration/*.fsc) task-live.mk $(SHARED_INPUTS) | build
+	$(COMPILE) -I tests --check $<
+	$(COMPILE) -I tests $< -o $@

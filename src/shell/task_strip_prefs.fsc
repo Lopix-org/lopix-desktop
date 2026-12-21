@@ -1,6 +1,7 @@
 // Asynchronous task strip preference reader.
-// One background worker owns the Session connection and a D-Bus owner watch.
-// The Shell event thread only enqueues requests and adopts fixed-size results.
+// One background worker owns the Session connection, a D-Bus owner watch and
+// an inotify watch for same-owner preference saves. The Shell event thread
+// only enqueues requests and adopts fixed-size, request-matched results.
 import shared.bus as bus
 import shared.task_preferences as tpref
 import std.os as os
@@ -8,9 +9,12 @@ import std.sync
 import std.mem
 
 extern "libglib-2.0.so.0" fn g_idle_add(cb: fn(*void) -> i32, data: *void) -> u32
+extern "libglib-2.0.so.0" fn g_get_user_config_dir() -> *const u8
 extern "libc.so.6" fn eventfd(initial: u32, flags: i32) -> i32
 extern "libc.so.6" fn close(fd: i32) -> i32
 extern "libc.so.6" fn poll(fds: *PollFd, n: i64, timeout: i32) -> i32
+extern "libc.so.6" fn inotify_init1(flags: i32) -> i32
+extern "libc.so.6" fn inotify_add_watch(fd: i32, path: *const u8, mask: u32) -> i32
 extern "libdbus-1.so.3" fn dbus_bus_add_match(c: *void, rule: *const u8, err: *void)
 extern "libdbus-1.so.3" fn dbus_connection_flush(c: *void)
 extern "libdbus-1.so.3" fn dbus_connection_read_write(c: *void, timeout: i32) -> i32
@@ -22,9 +26,14 @@ extern "libdbus-1.so.3" fn dbus_connection_get_unix_fd(c: *void, fd: *i32) -> i3
 struct PollFd { fd: i32, events: i16, ready: i16 }
 const OWNER_CHANGE = "org.freedesktop.DBus"
 const MATCH_SESSION = "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.lopix.Session1'"
+const PREF_NAME = "task-preferences.conf"
+const EVENT_ERR = 0x08
+const EVENT_HUP = 0x10
+const EVENT_NVAL = 0x20
+const WATCH_BITS = 0x08 | 0x10 | 0x20
+const INOTIFY_BITS = 2 | 8 | 4 | 128 | 256 | 512
 
 var pm: Mutex
-var pc: CondVar
 var p_stop: i64
 var p_wake: i32 = -1
 var p_worker: Thread
@@ -47,13 +56,17 @@ var adopted_pub: i64
 fn wake_cb(data: *void) -> i32 { return 0 }
 
 fn signal_wake() {
+    var fd: i32 = -1
+    mutex_lock(&pm)
+    fd = p_wake
+    mutex_unlock(&pm)
     let one = 1i64
-    if p_wake >= 0 { os.os_write(p_wake as i64,&one as *const u8,8) }
+    if fd >= 0 { os.os_write(fd as i64,&one as *const u8,8) }
 }
 
-fn drain_event() {
+fn drain_event(fd: i32) {
     var value: i64 = 0
-    if p_wake >= 0 { os.os_read(p_wake as i64,&value as *u8,8) }
+    if fd >= 0 { os.os_read(fd as i64,&value as *u8,8) }
 }
 
 fn publish(seq: i64, rev: i64, status: i64, doc: *const tpref.Document) {
@@ -96,6 +109,49 @@ fn drain_watch(w: *void) -> bool {
     return changed
 }
 
+fn contains_pref_name(buf: *const u8, n: i64) -> bool {
+    let needle = PREF_NAME
+    let len = str_len(needle)
+    if n < len { return false }
+    var i: i64
+    while i + len <= n {
+        if mem_cmp_bytes(buf+i,needle,len) == 0 { return true }
+        i += 1
+    }
+    return false
+}
+
+fn open_notify() -> i32 {
+    let fd = inotify_init1(0x80800)
+    if fd < 0 { return -1 }
+    let base = g_get_user_config_dir()
+    if base == null { close(fd); return -1 }
+    var path: [4096]u8
+    let blen = str_len(base)
+    let suffix = "/lopix"
+    let slen = str_len(suffix)
+    if blen + slen >= 4096 { close(fd); return -1 }
+    mem_copy_bytes(&path[0],base,blen)
+    mem_copy_bytes(&path[blen],suffix,slen)
+    path[blen+slen] = 0
+    if inotify_add_watch(fd,&path[0],INOTIFY_BITS as u32) < 0 {
+        close(fd)
+        return -1
+    }
+    return fd
+}
+
+fn read_notify(fd: i32) -> bool {
+    if fd < 0 { return false }
+    var buf: [4096]u8
+    let n = os.os_read(fd as i64,&buf[0],4096)
+    if n <= 0 { return false }
+    return contains_pref_name(&buf[0],n)
+}
+
+var last_processed: i64
+
+
 fn worker(ctx: *i64) {
     var c: tpref.Client
     var watch = bus.open_bus()
@@ -105,7 +161,8 @@ fn worker(ctx: *i64) {
         dbus_connection_flush(watch)
         if dbus_connection_get_unix_fd(watch,&watch_fd) == 0 { watch_fd = -1 }
     }
-    var processed: i64 = 0
+    var notify_fd = open_notify()
+    last_processed = 0
     var running = true
     while running {
         var have = false
@@ -113,35 +170,62 @@ fn worker(ctx: *i64) {
         var target: tpref.Target
         var rev: i64 = 0
         mutex_lock(&pm)
-        if req_has && req_seq > processed {
+        if req_has && req_seq > last_processed {
             seq = req_seq
             target = req_target
             rev = req_rev
-            processed = seq
+            last_processed = seq
             have = true
         }
         if p_stop != 0 { running = false }
+        let wake_fd = p_wake
         mutex_unlock(&pm)
         if !running { break }
         if have {
             run_fetch(&c,seq,target,rev)
             continue
         }
-        var fds: [2]PollFd
+        if notify_fd < 0 { notify_fd = open_notify() }
+        var fds: [3]PollFd
         var n: i64 = 1
-        fds[0] = PollFd { fd:p_wake, events:1 }
+        fds[0] = PollFd { fd:wake_fd, events:1 }
         if watch_fd >= 0 {
-            fds[1] = PollFd { fd:watch_fd, events:1 }
-            n = 2
+            fds[n] = PollFd { fd:watch_fd, events:1 }
+            n += 1
+        }
+        if notify_fd >= 0 {
+            fds[n] = PollFd { fd:notify_fd, events:1 }
+            n += 1
         }
         let rc = poll(&fds[0],n,-1)
         if rc < 0 { continue }
-        if (fds[0].ready & 1) != 0 { drain_event() }
+        if ((fds[0].ready as i64) & WATCH_BITS) != 0 { drain_event(wake_fd) }
         var owner_changed = false
-        if n == 2 && (fds[1].ready & 1) != 0 {
-            owner_changed = drain_watch(watch)
+        var prefs_changed = false
+        var idx: i64 = 1
+        if watch_fd >= 0 {
+            let ready = fds[idx].ready as i64
+            idx += 1
+            if (ready & (EVENT_ERR|EVENT_HUP|EVENT_NVAL)) != 0 {
+                if watch != null { bus.close_bus(watch); watch = null }
+                watch = null
+                watch_fd = -1
+                owner_changed = true
+            } else if (ready & 1) != 0 {
+                owner_changed = drain_watch(watch)
+            }
+        }
+        if notify_fd >= 0 {
+            let ready = fds[idx].ready as i64
+            if (ready & (EVENT_ERR|EVENT_HUP|EVENT_NVAL)) != 0 {
+                close(notify_fd); notify_fd = -1
+            } else if (ready & 1) != 0 {
+                prefs_changed = read_notify(notify_fd)
+            }
         }
         if owner_changed {
+            // Never keep the previous owner's policy while a replacement is
+            // unobserved: publish fail-closed defaults, then fetch fresh.
             var has = false
             var oseq: i64 = 0
             var otarget: tpref.Target
@@ -152,24 +236,44 @@ fn worker(ctx: *i64) {
                 otarget = req_target
                 orev = req_rev
                 has = true
-                processed = oseq
+                last_processed = oseq
             }
             mutex_unlock(&pm)
-            if has { run_fetch(&c,oseq,otarget,orev) }
-            else {
+            if has {
                 var doc = tpref.defaults()
-                publish(0,0,tpref.Status.Unavailable,&doc)
+                publish(oseq,orev,tpref.Status.Unavailable,&doc)
+                run_fetch(&c,oseq,otarget,orev)
             }
+        } else if prefs_changed {
+            // Same owner saved a new document; keep current policy until the
+            // fresh observation is published.
+            var pseq: i64 = 0
+            var ptarget: tpref.Target
+            var prev: i64 = 0
+            var has = false
+            mutex_lock(&pm)
+            if req_has {
+                pseq = req_seq
+                ptarget = req_target
+                prev = req_rev
+                has = true
+                last_processed = pseq
+            }
+            mutex_unlock(&pm)
+            if has { run_fetch(&c,pseq,ptarget,prev) }
         }
     }
     tpref.close_client(&c)
     if watch != null { bus.close_bus(watch) }
+    if notify_fd >= 0 { close(notify_fd) }
 }
 
 fn start() -> bool {
     if p_started { return true }
-    p_wake = eventfd(0,0x80800)
-    if p_wake < 0 { p_wake = -1; return false }
+    let wake = eventfd(0,0x80800)
+    if wake < 0 { return false }
+    mutex_lock(&pm)
+    p_wake = wake
     p_stop = 0
     req_seq = 0
     req_has = false
@@ -177,9 +281,15 @@ fn start() -> bool {
     res_seq = 0
     res_has = false
     adopted_pub = 0
+    mutex_unlock(&pm)
     p_ctx = 0
     p_worker = thread_spawn(worker,&p_ctx)
-    if !thread_valid(p_worker) { return false }
+    if !thread_valid(p_worker) {
+        mutex_lock(&pm)
+        if p_wake >= 0 { close(p_wake); p_wake = -1 }
+        mutex_unlock(&pm)
+        return false
+    }
     p_started = true
     return true
 }
@@ -189,13 +299,14 @@ fn shutdown() {
     mutex_lock(&pm)
     p_stop = 1
     mutex_unlock(&pm)
-    cond_notify_all(&pc)
     signal_wake()
     if thread_valid(p_worker) { thread_join(&p_worker) }
+    mutex_lock(&pm)
     if p_wake >= 0 { close(p_wake); p_wake = -1 }
-    p_started = false
     req_has = false
     res_has = false
+    mutex_unlock(&pm)
+    p_started = false
 }
 
 fn request(target: *const tpref.Target, revision: i64) -> bool {
@@ -216,19 +327,25 @@ fn poll_result(out_doc: *tpref.Document, out_ok: *bool, out_rev: *i64) -> bool {
     mutex_lock(&pm)
     if res_has && res_pub > adopted_pub {
         adopted_pub = res_pub
-        out_doc[0] = res_doc
-        out_ok[0] = res_status == tpref.Status.Ok
-        out_rev[0] = res_rev
-        got = true
+        if res_seq == req_seq && res_rev == req_rev && req_has {
+            out_doc[0] = res_doc
+            out_ok[0] = res_status == tpref.Status.Ok
+            out_rev[0] = res_rev
+            got = true
+        } else {
+            res_has = false
+        }
     }
     mutex_unlock(&pm)
     return got
 }
 
 fn reset() {
+    mutex_lock(&pm)
     res_has = false
     req_has = false
     req_seq = 0
     res_pub = 0
     adopted_pub = 0
+    mutex_unlock(&pm)
 }

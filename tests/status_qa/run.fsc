@@ -1,0 +1,1357 @@
+//  status QA: real public Session --with-notifications, WM and Shell on an
+// isolated private display. Independent tray fixture and D-Bus observer change
+// workspaces and monitor topology while notification history/toasts or a tray
+// menu are open. The suite checks placement, grab release, exact keyboard
+// recipients, non-activating toasts, stale gesture rejection and recovery.
+
+import status_qa.x11 as x11
+import integration.process as proc
+import shared.bus
+import shared.notification_bus as nbus
+import notifications.client as app
+import notifications.wire
+import shared.workspace_bus
+import shared.workspace_plan
+import std.io
+import std.os
+import std.fs
+import std.mem
+import std.process
+
+extern "libX11.so.6" fn XGrabKeyboard(d: *void, id: i64, own: i32, pointer: i32, keyboard: i32, time: i64) -> i32
+extern "libX11.so.6" fn XUngrabKeyboard(d: *void, time: i64) -> i32
+extern "libX11.so.6" fn XGrabPointer(d: *void, id: i64, own: i32, mask: u32, pointer: i32, keyboard: i32, confine: i64, cursor: i64, time: i64) -> i32
+extern "libX11.so.6" fn XUngrabPointer(d: *void, time: i64) -> i32
+
+const TOAST = "Lopix Notification"
+const CENTER = "Lopix Notifications"
+const START = "Lopix Start"
+const WATCHER = "org.kde.StatusNotifierWatcher"
+const SVC_A = "org.lopix.StatusQa.TrayA"
+const CONTROL = "org.lopix.TrayInteractQa"
+const CONTROL_PATH = "/Control"
+const APP_PATH = "/StatusNotifierItem"
+const MENU_PATH = "/MenuBar"
+const SNI_COLOR: i64 = 0xE83C96
+const LAUNCHER: i64 = 0xFF7840
+const APPLIED_KEY = "_LOPIX_WORKSPACE_APPLIED_V1"
+const EV_LIMIT = 256
+const SYM_ESC: i64 = 0xff1b
+const SYM_TAB: i64 = 0xff09
+const SYM_RETURN: i64 = 0xff0d
+const SYM_END: i64 = 0xff57
+const SYM_F4: i64 = 0xffc1
+const LAYOUT_DOC = "version=1\nrevision=1\npanel=1\ndisplay=3a39312e30\nmonitor=7269676874\nlength_percent=100\nthickness=0\nedge=1\nalignment=1\nwidgets=1234\nend\n"
+
+struct Counts { getlayout: u64, about: u64, event: u64, getall: u64, action: u64 }
+struct EventRec { name: [33]u8, id: i32, data: i32, timestamp: u32, count: u64 }
+
+var obs: x11.Conn
+var mode_composite: bool = false
+var cm_owner: i64 = 0
+var cm_pid: i32 = 0
+var srv_pid: i32 = 0
+var sess_pid: i32 = 0
+var fixture_pid: i32 = 0
+var sender: *void = null
+var ctl: *void = null
+var client_a: i64 = 0
+var client_b: i64 = 0
+var plan: Plan
+var active_atom: i64 = 0
+var desktop_atom: i64 = 0
+var current_atom: i64 = 0
+var cm_atom: i64 = 0
+var modetext: *const u8 = "plain"
+
+var act_count: [EV_LIMIT]i64
+var closed_count: [EV_LIMIT]i64
+var closed_reason: [EV_LIMIT]i64
+var last_action_id: i64 = -1
+var last_action_key: [129]u8
+
+fn now_ms() -> i64 { return os_clock_ns()/1000000 }
+
+fn put_text(buf: *u8, pos: *i64, text: *const u8) {
+    var i: i64 = 0
+    while text[i] != 0 { buf[pos[0]] = text[i]; pos[0] += 1; i += 1 }
+}
+
+fn gallery_path(buf: *u8, tag: *const u8) -> *const u8 {
+    var pos: i64 = 0
+    put_text(buf,&pos,"/gallery/")
+    put_text(buf,&pos,modetext)
+    buf[pos] = '-'; pos += 1
+    put_text(buf,&pos,tag)
+    put_text(buf,&pos,".png")
+    buf[pos] = 0
+    return buf as *const u8
+}
+
+fn cm_active(c: *const x11.Conn) -> bool {
+    if !mode_composite { return true }
+    return cm_owner != 0 && x11.owner(c,cm_atom) == cm_owner
+}
+
+fn capture(c: *const x11.Conn, tag: *const u8) -> bool {
+    if !cm_active(c) { return false }
+    var buf: [192]u8
+    let path = gallery_path(&buf,tag)
+    x11.sync(c)
+    var status: ProcStatus
+    let args: [5]*const u8 = ["magick","import","-window","root",path]
+    let rc = proc_run(args[..],null,&status)
+    if !cm_active(c) { return false }
+    let ok = rc == 0 && status.exited && status.exit_code == 0 && fs_exists(path)
+    if ok { io_print("CAPTURE "); io_print(tag); io_println("") }
+    return ok
+}
+
+fn report(phase: *const u8, ok: bool, detail: *const u8) {
+    io_print("PHASE "); io_print(phase)
+    if ok { io_print(": PASS") } else { io_print(": FAIL") }
+    if detail != null && detail[0] != 0 { io_print(" - "); io_print(detail) }
+    io_println("")
+}
+
+fn fail(c: *const x11.Conn, phase: *const u8, tag: *const u8, code: i64, detail: *const u8) -> i64 {
+    report(phase,false,detail)
+    capture(c,tag)
+    return code
+}
+
+fn start_raw(args: []const *const u8) -> i32 {
+    let p = proc_spawn(args,null)
+    if p == null { return 0 }
+    let pid = proc_pid(p) as i32
+    proc_close(p)
+    return pid
+}
+
+fn wait_owner(c: *void, name: *const u8, ms: i64) -> i64 {
+    let end = now_ms()+ms
+    loop {
+        let pid = nbus.bus_pid(c,name)
+        if pid > 1 { return pid }
+        if now_ms() >= end { break }
+        os_sleep_ms(10)
+    }
+    return 0
+}
+
+fn find_named_mapped(c: *const x11.Conn, name: *const u8) -> i64 {
+    let key = x11.atom(c,"WM_NAME")
+    var kids: [128]i64
+    let n = x11.children(c,c.root,kids[..])
+    if n <= 0 { return 0 }
+    var found: i64 = 0
+    for i in 0..n {
+        let id = kids[i]
+        if x11.map_state(c,id) == 2 && x11.match_wm_name(c,id,name,key) { found = id }
+    }
+    return found
+}
+
+fn wait_named(c: *const x11.Conn, name: *const u8, ms: i64) -> i64 {
+    let end = now_ms()+ms
+    loop {
+        let id = find_named_mapped(c,name)
+        if id != 0 { return id }
+        if now_ms() >= end { break }
+        os_sleep_ms(15)
+    }
+    return 0
+}
+
+fn wait_named_stable(c: *const x11.Conn, name: *const u8, previous: i64, ms: i64) -> i64 {
+    let end = now_ms()+ms
+    loop {
+        let id = find_named_mapped(c,name)
+        if id != 0 && id != previous {
+            os_sleep_ms(80)
+            if find_named_mapped(c,name) == id { return id }
+        }
+        if now_ms() >= end { break }
+        os_sleep_ms(15)
+    }
+    return 0
+}
+
+fn wait_named_absent(c: *const x11.Conn, name: *const u8, ms: i64) -> bool {
+    let end = now_ms()+ms
+    loop {
+        if find_named_mapped(c,name) == 0 { return true }
+        if now_ms() >= end { break }
+        os_sleep_ms(15)
+    }
+    return false
+}
+
+fn wait_dock_rect(c: *const x11.Conn, want: x11.Rect, ms: i64) -> bool {
+    let end = now_ms()+ms
+    loop {
+        var r: x11.Rect
+        let id = x11.find_dock(c,&r)
+        if id != 0 && r.x == want.x && r.y == want.y && r.w == want.w && r.h == want.h { return true }
+        if now_ms() >= end { break }
+        os_sleep_ms(15)
+    }
+    return false
+}
+
+fn dock_rect(c: *const x11.Conn) -> x11.Rect {
+    var r: x11.Rect
+    if x11.find_dock(c,&r) == 0 { return x11.Rect {} }
+    return r
+}
+
+fn read_workarea(c: *const x11.Conn, out: *x11.Rect) -> bool {
+    var words: [32]i64
+    let n = x11.read32(c,c.root,x11.atom(c,"_NET_WORKAREA"),x11.CARDINAL,words[..])
+    if n < 4 { return false }
+    *out = x11.Rect { x:words[0] as i32, y:words[1] as i32, w:words[2] as i32, h:words[3] as i32 }
+    return true
+}
+
+fn rect_ok(c: *const x11.Conn, r: x11.Rect, monitor: x11.Rect) -> bool {
+    var wa: x11.Rect
+    if !read_workarea(c,&wa) { return false }
+    return r.w > 0 && r.h > 0 && x11.rect_inside(r,monitor) && x11.rect_inside(r,wa)
+}
+
+fn surface_ok(c: *const x11.Conn, id: i64, monitor: x11.Rect) -> bool {
+    var r: x11.Rect
+    if !x11.absolute_rect(c,id,&r) { return false }
+    return rect_ok(c,r,monitor)
+}
+
+fn surface_ok_named(c: *const x11.Conn, name: *const u8, monitor: x11.Rect) -> bool {
+    let id = find_named_mapped(c,name)
+    if id == 0 { return false }
+    return surface_ok(c,id,monitor)
+}
+
+fn keyboard_grabbed(c: *const x11.Conn) -> bool {
+    let r = XGrabKeyboard(c.dpy,c.root,0,1,1,0)
+    if r == 0 {
+        XUngrabKeyboard(c.dpy,0)
+        x11.sync(c)
+        return false
+    }
+    return true
+}
+
+fn pointer_grabbed(c: *const x11.Conn) -> bool {
+    let r = XGrabPointer(c.dpy,c.root,0,76,1,1,0,0,0)
+    if r == 0 {
+        XUngrabPointer(c.dpy,0)
+        x11.sync(c)
+        return false
+    }
+    return true
+}
+
+fn assert_no_grabs(c: *const x11.Conn) -> bool {
+    if keyboard_grabbed(c) { return false }
+    if pointer_grabbed(c) { return false }
+    return true
+}
+
+fn focus_id(c: *const x11.Conn) -> i64 {
+    return x11.get_focus(c)
+}
+
+fn active_window(c: *const x11.Conn) -> i64 {
+    var words: [2]i64
+    if x11.read32(c,c.root,active_atom,x11.WINDOW,words[..]) < 1 { return 0 }
+    return words[0]
+}
+
+fn wait_focus(c: *const x11.Conn, id: i64, ms: i64) -> bool {
+    let end = now_ms()+ms
+    loop {
+        if active_window(c) == id && focus_id(c) == id { return true }
+        if now_ms() >= end { break }
+        os_sleep_ms(10)
+    }
+    return false
+}
+
+fn send_client(c: *const x11.Conn, dest: i64, mask: i64, sender_window: i64, key: i64, d0: i64, d1: i64, d2: i64) {
+    var data: [5]i64 = [d0,d1,d2,0,0]
+    x11.send_message(c,dest,mask,sender_window,key,data)
+}
+
+fn activate_client(c: *const x11.Conn, id: i64) -> bool {
+    send_client(c,c.root,x11.SUBSTRUCTURE_NOTIFY|x11.SUBSTRUCTURE_REDIRECT,id,active_atom,2,0,0)
+    return wait_focus(c,id,1500)
+}
+
+fn wait_applied_plan(c: *const x11.Conn, index: i64, ms: i64) -> bool {
+    let end = now_ms()+ms
+    loop {
+        var words: [1100]i64
+        let n = x11.read32(c,c.root,x11.atom(c,APPLIED_KEY),x11.CARDINAL,words[..])
+        if n > 4 && words[1] == plan.revision as i64 && words[n-1] == plan.spaces.order[index].id as i64 {
+            var cur: [2]i64
+            if x11.read32(c,c.root,current_atom,x11.CARDINAL,cur[..]) == 1 && cur[0] == index { return true }
+        }
+        if now_ms() >= end { break }
+        os_sleep_ms(15)
+    }
+    return false
+}
+
+fn switch_workspace(c: *const x11.Conn, index: i64) -> bool {
+    if index < 0 || index >= plan.spaces.count { return false }
+    send_client(c,c.root,x11.SUBSTRUCTURE_NOTIFY|x11.SUBSTRUCTURE_REDIRECT,c.root,current_atom,index,0,plan.revision as i64)
+    return wait_applied_plan(c,index,2500)
+}
+
+fn wait_workspace_focus(c: *const x11.Conn, index: i64, client: i64, ms: i64) -> bool {
+    if !wait_applied_plan(c,index,ms) { return false }
+    return wait_focus(c,client,ms)
+}
+
+fn setup_workspaces(c: *const x11.Conn) -> bool {
+    var get = WorkspaceEdit { op: WorkspaceOp.Get, revision: 0, id: 0, position: 0, name: null }
+    if !workspace_request(ctl,get,&plan) { return false }
+    if plan.spaces.count != 1 { return false }
+    var add = WorkspaceEdit { op: WorkspaceOp.Add, revision: plan.revision, id: 0, position: 0, name: "Two" }
+    if !workspace_request(ctl,add,&plan) { return false }
+    if plan.spaces.count != 2 { return false }
+    return wait_applied_plan(c,0,2500)
+}
+
+fn move_client_to(client: i64, index: i64) -> bool {
+    send_client(&obs,client,x11.SUBSTRUCTURE_NOTIFY|x11.SUBSTRUCTURE_REDIRECT,client,desktop_atom,index,2,plan.revision as i64)
+    let end = now_ms()+1500
+    loop {
+        var w: [2]i64
+        if x11.read32(&obs,client,desktop_atom,x11.CARDINAL,w[..]) == 1 && w[0] == index { return true }
+        if now_ms() >= end { break }
+        os_sleep_ms(10)
+    }
+    return false
+}
+
+fn drain_window_keys(c: *const x11.Conn, win: i64) -> i64 {
+    x11.sync(c)
+    var count: i64 = 0
+    var e: x11.Event
+    while x11.pending(c) > 0 {
+        x11.next(c,&e)
+        if e.head.kind == 2 && e.head.window == win { count += 1 }
+    }
+    return count
+}
+
+fn count_keys_for(c: *const x11.Conn, win: i64) -> i64 {
+    x11.sync(c)
+    var count: i64 = 0
+    var e: x11.Event
+    while x11.pending(c) > 0 {
+        x11.next(c,&e)
+        if e.head.kind == 2 && e.head.window == win { count += 1 }
+    }
+    return count
+}
+
+fn key_to(c: *const x11.Conn, target: i64, other: i64, ms: i64) -> bool {
+    drain_window_keys(c,target)
+    drain_window_keys(c,other)
+    if !x11.tap(c,0x61) { return false }
+    let end = now_ms()+ms
+    var got_target: i64 = 0
+    var got_other: i64 = 0
+    loop {
+        got_target += count_keys_for(c,target)
+        got_other += count_keys_for(c,other)
+        if got_target > 0 || got_other > 0 { break }
+        if now_ms() >= end { break }
+        os_sleep_ms(10)
+    }
+    os_sleep_ms(80)
+    got_target += count_keys_for(c,target)
+    got_other += count_keys_for(c,other)
+    return got_target == 1 && got_other == 0
+}
+
+fn key_consumed_not_client(c: *const x11.Conn, sym: i64, other_a: i64, other_b: i64) -> bool {
+    drain_window_keys(c,other_a)
+    drain_window_keys(c,other_b)
+    x11.tap(c,sym)
+    os_sleep_ms(90)
+    return count_keys_for(c,other_a) == 0 && count_keys_for(c,other_b) == 0
+}
+
+fn press_key(c: *const x11.Conn, sym: i64) {
+    x11.key_down(c,sym)
+    os_sleep_ms(30)
+    x11.key_up(c,sym)
+    os_sleep_ms(35)
+}
+
+fn type_string(c: *const x11.Conn, s: *const u8) -> bool {
+    var i: i64 = 0
+    while s[i] != 0 {
+        press_key(c,s[i] as i64)
+        i += 1
+    }
+    return i > 0
+}
+
+fn copy_text(out: []u8, s: *const u8) {
+    for i in 0..out.len {
+        if s[i] == 0 { mem_copy_bytes(out.ptr,s,i+1); return }
+    }
+    out[0] = 0
+}
+
+fn handle_signal(m: *void) {
+    if dbus_message_is_signal(m,NAME,"ActionInvoked") != 0 {
+        if dbus_message_has_signature(m,"us") == 0 { return }
+        var it: Iter
+        if dbus_message_iter_init(m,&it) == 0 { return }
+        var id: u32
+        take(&it,&id)
+        let key = string_arg(&it)
+        if id < EV_LIMIT as u32 {
+            act_count[id as i64] += 1
+            last_action_id = id as i64
+            var i: i64 = 0
+            while i < 128 && key[i] != 0 { last_action_key[i] = key[i]; i += 1 }
+            last_action_key[i] = 0
+        }
+    } else if dbus_message_is_signal(m,NAME,"NotificationClosed") != 0 {
+        if dbus_message_has_signature(m,"uu") == 0 { return }
+        var it: Iter
+        if dbus_message_iter_init(m,&it) == 0 { return }
+        var id: u32
+        var reason: u32
+        take(&it,&id)
+        take(&it,&reason)
+        if id < EV_LIMIT as u32 {
+            closed_count[id as i64] += 1
+            closed_reason[id as i64] = reason as i64
+        }
+    }
+}
+
+fn drain_events(c: *void) {
+    loop {
+        let m = dbus_connection_pop_message(c)
+        if m != null {
+            handle_signal(m)
+            dbus_message_unref(m)
+            continue
+        }
+        if dbus_connection_read_write(c,0) == 0 { return }
+        let m2 = dbus_connection_pop_message(c)
+        if m2 == null { return }
+        handle_signal(m2)
+        dbus_message_unref(m2)
+    }
+}
+
+fn pump(c: *void, id: i64, acts: i64, closes: i64, reason: i64, ms: i64) -> i64 {
+    let end = now_ms()+ms
+    loop {
+        drain_events(c)
+        if acts >= 0 && closed_count[id] > 0 && reason >= 0 && closed_reason[id] != reason { return -1 }
+        if acts < 0 {
+            if act_count[id] > 0 || closed_count[id] > 0 { return -2 }
+        } else if act_count[id] >= acts && closed_count[id] >= closes {
+            return 1
+        }
+        if now_ms() >= end { break }
+        os_sleep_ms(10)
+    }
+    return 0
+}
+
+fn wait_action(c: *void, id: i64, acts: i64, closes: i64, reason: i64, ms: i64) -> bool {
+    return pump(c,id,acts,closes,reason,ms) == 1
+}
+
+fn expect_notice_quiet(c: *void, id: i64, ms: i64) -> bool {
+    return pump(c,id,-1,0,-1,ms) == 0
+}
+
+fn reset_notice(id: i64) {
+    if id >= 0 && id < EV_LIMIT {
+        act_count[id] = 0
+        closed_count[id] = 0
+        closed_reason[id] = 0
+    }
+}
+
+fn r_take[T](it: *Iter, x: *T) {
+    dbus_message_iter_get_basic(it,x as *void)
+    dbus_message_iter_next(it)
+}
+
+fn r_str(it: *Iter) -> *const u8 {
+    var s: *const u8
+    r_take(it,&s)
+    return s
+}
+
+fn control_send(c: *void, m: *void) -> *void {
+    if m == null { return null }
+    let r = dbus_connection_send_with_reply_and_block(c,m,1500,null)
+    dbus_message_unref(m)
+    return r
+}
+
+fn ctl_counts(c: *void, svc: *const u8, out: *Counts) -> bool {
+    let m = dbus_message_new_method_call(svc,CONTROL_PATH,CONTROL,"GetCounts")
+    let r = control_send(c,m)
+    if r == null { return false }
+    defer dbus_message_unref(r)
+    if dbus_message_has_signature(r,"ttttt") == 0 { return false }
+    var it: Iter
+    if dbus_message_iter_init(r,&it) == 0 { return false }
+    r_take(&it,&out.getlayout)
+    r_take(&it,&out.about)
+    r_take(&it,&out.event)
+    r_take(&it,&out.getall)
+    r_take(&it,&out.action)
+    return true
+}
+
+fn ctl_event(c: *void, svc: *const u8, out: *EventRec) -> bool {
+    let m = dbus_message_new_method_call(svc,CONTROL_PATH,CONTROL,"GetEvent")
+    let r = control_send(c,m)
+    if r == null { return false }
+    defer dbus_message_unref(r)
+    if dbus_message_has_signature(r,"siiut") == 0 { return false }
+    var it: Iter
+    if dbus_message_iter_init(r,&it) == 0 { return false }
+    copy_text(out.name[..],r_str(&it))
+    r_take(&it,&out.id)
+    r_take(&it,&out.data)
+    r_take(&it,&out.timestamp)
+    r_take(&it,&out.count)
+    return true
+}
+
+fn wait_counts_event(c: *void, svc: *const u8, want: u64, ms: i64) -> bool {
+    let end = now_ms()+ms
+    loop {
+        var counts: Counts
+        if ctl_counts(c,svc,&counts) && counts.event >= want { return true }
+        if now_ms() >= end { break }
+        os_sleep_ms(15)
+    }
+    return false
+}
+
+fn wait_color(c: *const x11.Conn, dock: x11.Rect, rgb: i64, ms: i64, out: *x11.ColorBounds) -> bool {
+    let end = now_ms()+ms
+    loop {
+        var img = x11.grab(c,dock.x,dock.y,dock.w,dock.h)
+        if img.xi != null {
+            let b = x11.find_color(&img,rgb)
+            x11.free_image(&img)
+            if b.found && b.count >= 4 { *out = b; return true }
+        }
+        if now_ms() >= end { break }
+        os_sleep_ms(25)
+    }
+    return false
+}
+
+fn new_override_count(c: *const x11.Conn, before: []const i64, nb: i64) -> i64 {
+    var now: [64]i64
+    let nn = x11.mapped_overrides(c,now[..])
+    var count: i64 = 0
+    for i in 0..nn {
+        if !x11.has_window(before,nb,now[i]) { count += 1 }
+    }
+    return count
+}
+
+fn new_popup(c: *const x11.Conn, before: []const i64, nb: i64, ms: i64) -> i64 {
+    let end = now_ms()+ms
+    loop {
+        var now: [64]i64
+        let nn = x11.mapped_overrides(c,now[..])
+        let id = x11.new_override(before,nb,now[..],nn)
+        if id != 0 {
+            var r: x11.Rect
+            if x11.absolute_rect(c,id,&r) && r.w > 0 && r.h > 0 { return id }
+        }
+        if now_ms() >= end { break }
+        os_sleep_ms(15)
+    }
+    return 0
+}
+
+fn wait_unmapped(c: *const x11.Conn, id: i64, ms: i64) -> bool {
+    let end = now_ms()+ms
+    loop {
+        if id == 0 || x11.map_state(c,id) != 2 { return true }
+        if now_ms() >= end { break }
+        os_sleep_ms(15)
+    }
+    return false
+}
+
+fn wait_overrides_gone(c: *const x11.Conn, before: []const i64, nb: i64, popup: i64, ms: i64) -> bool {
+    let end = now_ms()+ms
+    loop {
+        if wait_unmapped(c,popup,0) && new_override_count(c,before,nb) == 0 { return true }
+        if now_ms() >= end { break }
+        os_sleep_ms(15)
+    }
+    return false
+}
+
+fn right_click_tray(c: *const x11.Conn, dock: x11.Rect, rgb: i64, before: []i64, nb: *i64, ms: i64) -> i64 {
+    var b: x11.ColorBounds
+    if !wait_color(c,dock,rgb,2500,&b) { return 0 }
+    let cx = b.x + b.w/2
+    let cy = b.y + b.h/2
+    nb[0] = x11.mapped_overrides(c,before)
+    x11.pointer_move(c,cx,cy)
+    os_sleep_ms(20)
+    x11.pointer_button(c,cx,cy,3)
+    return new_popup(c,before,nb[0],ms)
+}
+
+fn click_launcher(c: *const x11.Conn, dock: x11.Rect) -> bool {
+    var img = x11.grab(c,dock.x,dock.y,dock.w,dock.h)
+    if img.xi == null { return false }
+    let b = x11.find_color(&img,LAUNCHER)
+    x11.free_image(&img)
+    if !b.found { return false }
+    let cx = b.x + b.w/2
+    let cy = b.y + b.h/2
+    x11.pointer_move(c,cx,cy)
+    os_sleep_ms(20)
+    x11.pointer_button(c,cx,cy,1)
+    return true
+}
+
+fn open_history(c: *const x11.Conn, dock: x11.Rect, previous: i64, ms: i64) -> i64 {
+    press_key(c,SYM_F4)
+    var start = wait_named(c,START,1200)
+    if start == 0 {
+        if !click_launcher(c,dock) { return 0 }
+        start = wait_named(c,START,1500)
+    }
+    if start == 0 { return 0 }
+    os_sleep_ms(100)
+    if !type_string(c,"notifications") { return 0 }
+    os_sleep_ms(120)
+    press_key(c,SYM_RETURN)
+    let end = now_ms()+ms
+    loop {
+        let center = find_named_mapped(c,CENTER)
+        if center != 0 && center != previous && find_named_mapped(c,START) == 0 {
+            os_sleep_ms(100)
+            if find_named_mapped(c,CENTER) == center { return center }
+        }
+        if now_ms() >= end { break }
+        os_sleep_ms(20)
+    }
+    return 0
+}
+
+fn click_toast_body(c: *const x11.Conn) -> bool {
+    let id = find_named_mapped(c,TOAST)
+    if id == 0 { return false }
+    var r: x11.Rect
+    if !x11.absolute_rect(c,id,&r) { return false }
+    let x = r.x + r.w/2
+    let y = r.y + (r.h*2)/5
+    x11.pointer_move(c,x,y)
+    os_sleep_ms(30)
+    x11.pointer_button(c,x,y,1)
+    return true
+}
+
+fn post_toast(c: *void, id: i64, timeout_ms: i32, mode: i32) -> i64 {
+    return app.post(c,id as u32,timeout_ms,mode) as i64
+}
+
+fn close_notice(c: *void, id: i64) -> bool {
+    if id <= 0 { return true }
+    return app.close_id(c,id as u32)
+}
+
+fn left_mon() -> x11.Rect { return x11.Rect { x:0, y:0, w:683, h:768 } }
+fn right_mon() -> x11.Rect { return x11.Rect { x:683, y:0, w:683, h:768 } }
+fn right_dock() -> x11.Rect { return x11.Rect { x:683, y:720, w:683, h:48 } }
+fn left_dock() -> x11.Rect { return x11.Rect { x:0, y:720, w:683, h:48 } }
+
+fn phase_baseline(c: *const x11.Conn) -> i64 {
+    if !wait_dock_rect(c,right_dock(),4000) { return fail(c,"baseline-right","fail-dock",20,"right panel dock missing") }
+    let toast1 = post_toast(sender,0,0,0)
+    if toast1 == 0 { return fail(c,"baseline-right","fail-toast",21,"toast post failed") }
+    let tid = wait_named_stable(c,TOAST,0,4000)
+    if tid == 0 || !surface_ok(c,tid,right_mon()) {
+        return fail(c,"baseline-right","fail-toast-bounds",22,"right toast not inside right monitor workarea")
+    }
+    if active_window(c) != client_a || focus_id(c) != client_a {
+        return fail(c,"baseline-right","fail-toast-focus",23,"toast changed real client focus")
+    }
+    if !assert_no_grabs(c) {
+        return fail(c,"baseline-right","fail-toast-grab",24,"non-modal toast held input grab")
+    }
+    if !capture(c,"baseline-toast-right") { return fail(c,"baseline-right","fail-capture",25,"capture/cm failure") }
+    if !expect_notice_quiet(sender,toast1,250) {
+        return fail(c,"baseline-right","fail-toast-auto",26,"toast produced action before input")
+    }
+    if !click_toast_body(c) { return fail(c,"baseline-right","fail-toast-click",27,"toast body click failed") }
+    if !wait_action(sender,toast1,1,1,2,2000) {
+        return fail(c,"baseline-right","fail-toast-action",28,"fresh toast body click did not invoke default action once")
+    }
+    if active_window(c) != client_a || focus_id(c) != client_a {
+        return fail(c,"baseline-right","fail-toast-action-focus",29,"toast activation changed focus")
+    }
+    if !wait_named_absent(c,TOAST,1500) { return fail(c,"baseline-right","fail-toast-dismiss",30,"toast did not close after action") }
+    report("baseline-right",true,"right monitor toast contained, non-activating and actionable")
+    return 0
+}
+
+fn phase_history_workspace(c: *const x11.Conn) -> i64 {
+    if !wait_dock_rect(c,right_dock(),3000) { return fail(c,"history-workspace","fail-dock",40,"right dock missing") }
+    if !activate_client(c,client_a) { return fail(c,"history-workspace","fail-focus-a",41,"client A focus missing") }
+    let n1 = post_toast(sender,0,0,0)
+    if n1 == 0 { return fail(c,"history-workspace","fail-post",42,"notification post failed") }
+    if wait_named_stable(c,TOAST,0,3000) == 0 { return fail(c,"history-workspace","fail-toast",43,"toast not shown") }
+    let center = open_history(c,dock_rect(c),0,4000)
+    if center == 0 || !surface_ok(c,center,right_mon()) {
+        return fail(c,"history-workspace","fail-open",44,"history did not open inside right monitor workarea")
+    }
+    if !keyboard_grabbed(c) { return fail(c,"history-workspace","fail-grab",45,"history did not hold keyboard grab") }
+    if active_window(c) != client_a || focus_id(c) != client_a {
+        return fail(c,"history-workspace","fail-focus-open",46,"history open moved real client focus")
+    }
+    if !wait_named_absent(c,TOAST,1200) { return fail(c,"history-workspace","fail-toast-overlap",47,"history did not suppress toast") }
+    if !capture(c,"history-open-right") { return fail(c,"history-workspace","fail-capture",48,"capture/cm failure") }
+    if !key_consumed_not_client(c,SYM_TAB,client_a,client_b) {
+        return fail(c,"history-workspace","fail-key-leak",49,"keyboard input leaked to a client while history grabbed")
+    }
+    if find_named_mapped(c,CENTER) == 0 { return fail(c,"history-workspace","fail-tab-close",50,"Tab unexpectedly closed history") }
+    if !capture(c,"history-tab-right") { return fail(c,"history-workspace","fail-capture-tab",51,"capture/cm failure") }
+
+    if !switch_workspace(c,1) || !wait_workspace_focus(c,1,client_b,2500) {
+        return fail(c,"history-workspace","fail-switch",52,"workspace switch to client B failed")
+    }
+    if find_named_mapped(c,CENTER) != 0 && !surface_ok_named(c,CENTER,right_mon()) {
+        return fail(c,"history-workspace","fail-surface-ws",53,"history surface left valid monitor workarea on workspace switch")
+    }
+    if find_named_mapped(c,CENTER) != 0 {
+        if !keyboard_grabbed(c) { return fail(c,"history-workspace","fail-grab-ws",54,"visible history lost grab on workspace switch") }
+    } else {
+        if !assert_no_grabs(c) { return fail(c,"history-workspace","fail-grab-retire",55,"retired history left a grab behind") }
+    }
+    if !capture(c,"history-workspace2") { return fail(c,"history-workspace","fail-capture-ws",56,"capture/cm failure") }
+    if !expect_notice_quiet(sender,n1,200) {
+        return fail(c,"history-workspace","fail-auto-ws",57,"workspace switch activated a notification")
+    }
+    if find_named_mapped(c,CENTER) != 0 {
+        press_key(c,SYM_ESC)
+        if !wait_named_absent(c,CENTER,1600) { return fail(c,"history-workspace","fail-escape",58,"Escape did not dismiss history") }
+    }
+    if !assert_no_grabs(c) { return fail(c,"history-workspace","fail-release",59,"input remained grabbed after overlay dismissal") }
+    if active_window(c) != client_b || focus_id(c) != client_b {
+        return fail(c,"history-workspace","fail-focus-b",60,"workspace 2 real focus is not client B")
+    }
+    if !key_to(c,client_b,client_a,900) {
+        return fail(c,"history-workspace","fail-key-b",61,"keyboard did not reach exact active client B once")
+    }
+
+    if !switch_workspace(c,0) || !wait_workspace_focus(c,0,client_a,2500) {
+        return fail(c,"history-workspace","fail-switch-back",62,"workspace switch back to client A failed")
+    }
+    let fresh = open_history(c,dock_rect(c),0,4000)
+    if fresh == 0 || !surface_ok(c,fresh,right_mon()) || !keyboard_grabbed(c) {
+        return fail(c,"history-workspace","fail-fresh-open",63,"fresh history open failed after recovery")
+    }
+    if active_window(c) != client_a || focus_id(c) != client_a {
+        return fail(c,"history-workspace","fail-fresh-focus",64,"fresh history moved client A focus")
+    }
+    if !capture(c,"history-fresh-right") { return fail(c,"history-workspace","fail-capture-fresh",65,"capture/cm failure") }
+    press_key(c,SYM_TAB); press_key(c,SYM_TAB); press_key(c,SYM_TAB)
+    press_key(c,SYM_RETURN)
+    if !wait_action(sender,n1,1,1,2,2200) {
+        return fail(c,"history-workspace","fail-fresh-action",66,"fresh history keyboard activation missed original notification")
+    }
+    if active_window(c) != client_a || focus_id(c) != client_a {
+        return fail(c,"history-workspace","fail-action-focus",67,"notification activation changed client A focus")
+    }
+    if !capture(c,"history-invoked-right") { return fail(c,"history-workspace","fail-capture-invoked",68,"capture/cm failure") }
+    press_key(c,SYM_ESC)
+    if !wait_named_absent(c,CENTER,1800) { return fail(c,"history-workspace","fail-fresh-close",69,"history did not close after activation") }
+    if !assert_no_grabs(c) { return fail(c,"history-workspace","fail-fresh-release",70,"grab remained after fresh history close") }
+    if !key_to(c,client_a,client_b,900) {
+        return fail(c,"history-workspace","fail-key-a",71,"keyboard did not recover to exact client A")
+    }
+    report("history-workspace",true,"history retained/retired safely across workspace switch with exact recipient recovery")
+    return 0
+}
+
+fn phase_history_topology(c: *const x11.Conn) -> i64 {
+    if !wait_dock_rect(c,right_dock(),3000) { return fail(c,"history-topology","fail-dock",80,"right dock missing") }
+    if !activate_client(c,client_a) { return fail(c,"history-topology","fail-focus-a",81,"client A focus missing") }
+    let n2 = post_toast(sender,0,0,0)
+    if n2 == 0 { return fail(c,"history-topology","fail-post",82,"notification post failed") }
+    if wait_named_stable(c,TOAST,0,3000) == 0 { return fail(c,"history-topology","fail-toast",83,"toast not shown") }
+    let center = open_history(c,dock_rect(c),0,4000)
+    if center == 0 || !surface_ok(c,center,right_mon()) || !keyboard_grabbed(c) {
+        return fail(c,"history-topology","fail-open",84,"history not open inside right monitor workarea with grab")
+    }
+    if !capture(c,"history-topology-before") { return fail(c,"history-topology","fail-capture-before",85,"capture/cm failure") }
+    let remove = ["xrandr","--delmonitor","right"]
+    if !proc.run(remove[..],0) { return fail(c,"history-topology","fail-xrandr",86,"xrandr delmonitor failed") }
+    if !wait_dock_rect(c,left_dock(),4000) {
+        return fail(c,"history-topology","fail-dock-left",87,"panel did not reflow to surviving left monitor")
+    }
+    var settled = false
+    let settle_end = now_ms()+2800
+    loop {
+        let cid = find_named_mapped(c,CENTER)
+        if cid == 0 {
+            os_sleep_ms(120)
+            if find_named_mapped(c,CENTER) == 0 { settled = true; break }
+        } else if surface_ok(c,cid,left_mon()) {
+            os_sleep_ms(120)
+            if find_named_mapped(c,CENTER) == cid && surface_ok(c,cid,left_mon()) { settled = true; break }
+        }
+        if now_ms() >= settle_end { break }
+        os_sleep_ms(20)
+    }
+    if !settled { return fail(c,"history-topology","fail-retire",88,"history stayed outside surviving workarea after topology change") }
+    let moved = find_named_mapped(c,CENTER)
+    if moved != 0 {
+        if !keyboard_grabbed(c) { return fail(c,"history-topology","fail-grab",89,"history lost grab while visible after topology change") }
+    } else {
+        if !assert_no_grabs(c) { return fail(c,"history-topology","fail-retire-release",90,"retired history kept a grab") }
+    }
+    if find_named_mapped(c,TOAST) != 0 && !surface_ok_named(c,TOAST,left_mon()) {
+        return fail(c,"history-topology","fail-toast-surface",91,"toast left surviving workarea")
+    }
+    if !capture(c,"history-topology-left") { return fail(c,"history-topology","fail-capture-left",92,"capture/cm failure") }
+    if !expect_notice_quiet(sender,n2,200) {
+        return fail(c,"history-topology","fail-auto",93,"topology change activated notification")
+    }
+    if find_named_mapped(c,CENTER) != 0 {
+        press_key(c,SYM_ESC)
+        if !wait_named_absent(c,CENTER,1800) { return fail(c,"history-topology","fail-close",94,"Escape did not close moved history") }
+    }
+    if !assert_no_grabs(c) { return fail(c,"history-topology","fail-release",95,"grab remained after topology history dismissal") }
+    if active_window(c) != client_a || focus_id(c) != client_a {
+        return fail(c,"history-topology","fail-focus-a2",96,"client A focus lost after topology change")
+    }
+    if !key_to(c,client_a,client_b,900) {
+        return fail(c,"history-topology","fail-key-a",97,"keyboard did not reach client A after topology change")
+    }
+
+    let toast2 = post_toast(sender,0,0,0)
+    if toast2 == 0 { return fail(c,"history-topology","fail-post-left",98,"left notification post failed") }
+    let lt = wait_named_stable(c,TOAST,0,3000)
+    if lt == 0 || !surface_ok(c,lt,left_mon()) {
+        return fail(c,"history-topology","fail-toast-left",99,"fresh toast not contained in surviving left workarea")
+    }
+    if !assert_no_grabs(c) { return fail(c,"history-topology","fail-toast-grab-left",100,"left toast held a grab") }
+    if active_window(c) != client_a || focus_id(c) != client_a {
+        return fail(c,"history-topology","fail-toast-focus-left",101,"left toast changed focus")
+    }
+    if !capture(c,"toast-left") { return fail(c,"history-topology","fail-capture-toast-left",102,"capture/cm failure") }
+    if !click_toast_body(c) || !wait_action(sender,toast2,1,1,2,2200) {
+        return fail(c,"history-topology","fail-toast-fresh",103,"fresh left toast body action failed")
+    }
+    if active_window(c) != client_a || focus_id(c) != client_a {
+        return fail(c,"history-topology","fail-toast-focus2",104,"left toast action changed focus")
+    }
+
+    let fresh = open_history(c,dock_rect(c),0,4000)
+    if fresh == 0 || !surface_ok(c,fresh,left_mon()) || !keyboard_grabbed(c) {
+        return fail(c,"history-topology","fail-fresh-history",105,"fresh history not open inside left workarea")
+    }
+    if !capture(c,"history-left-open") { return fail(c,"history-topology","fail-capture-history-left",106,"capture/cm failure") }
+    press_key(c,SYM_TAB); press_key(c,SYM_TAB); press_key(c,SYM_TAB)
+    press_key(c,SYM_RETURN)
+    if !wait_action(sender,n2,1,1,2,2200) {
+        return fail(c,"history-topology","fail-fresh-action",107,"fresh left history activation failed")
+    }
+    if active_window(c) != client_a || focus_id(c) != client_a {
+        return fail(c,"history-topology","fail-fresh-focus",108,"left history activation moved focus")
+    }
+    press_key(c,SYM_ESC)
+    if !wait_named_absent(c,CENTER,1800) { return fail(c,"history-topology","fail-close-left",109,"left history did not close") }
+    if !assert_no_grabs(c) { return fail(c,"history-topology","fail-release-left",110,"grab remained after left history close") }
+    if !key_to(c,client_a,client_b,900) {
+        return fail(c,"history-topology","fail-key-left",111,"keyboard did not recover to client A on left monitor")
+    }
+
+    let east = ["xrandr","--setmonitor","right","683/181x768/203+683+0","none"]
+    if !proc.run(east[..],0) || !wait_dock_rect(c,right_dock(),4000) {
+        return fail(c,"history-topology","fail-restore",112,"right monitor/panel restore failed")
+    }
+    let toast3 = post_toast(sender,0,0,0)
+    if toast3 == 0 { return fail(c,"history-topology","fail-post-recover",113,"recovery notification post failed") }
+    let rt = wait_named_stable(c,TOAST,0,3000)
+    if rt == 0 || !surface_ok(c,rt,right_mon()) {
+        return fail(c,"history-topology","fail-toast-recover",114,"recovery toast not inside right monitor workarea")
+    }
+    if !capture(c,"recovery-toast-right") { return fail(c,"history-topology","fail-capture-recover",115,"capture/cm failure") }
+    if !click_toast_body(c) || !wait_action(sender,toast3,1,1,2,2200) {
+        return fail(c,"history-topology","fail-recover-action",116,"recovery toast action failed")
+    }
+    if active_window(c) != client_a || focus_id(c) != client_a {
+        return fail(c,"history-topology","fail-recover-focus",117,"recovery action changed focus")
+    }
+    report("history-topology",true,"history and toast moved/retired safely on monitor loss and recovered")
+    return 0
+}
+
+fn phase_tray_workspace(c: *const x11.Conn) -> i64 {
+    if !wait_dock_rect(c,right_dock(),3000) { return fail(c,"tray-workspace","fail-dock",120,"right dock missing") }
+    if !activate_client(c,client_a) { return fail(c,"tray-workspace","fail-focus-a",121,"client A focus missing") }
+    let toast_t = post_toast(sender,0,0,0)
+    if toast_t == 0 { return fail(c,"tray-workspace","fail-post",122,"toast post failed") }
+    let tt = wait_named_stable(c,TOAST,0,3000)
+    if tt == 0 || !surface_ok(c,tt,right_mon()) {
+        return fail(c,"tray-workspace","fail-toast",123,"toast not in right monitor workarea")
+    }
+    var before: [64]i64
+    var nb: i64 = 0
+    let popup = right_click_tray(c,dock_rect(c),SNI_COLOR,before[..],&nb,2200)
+    if popup == 0 || !surface_ok(c,popup,right_mon()) {
+        return fail(c,"tray-workspace","fail-open",124,"tray menu popup not contained in right monitor workarea")
+    }
+    if !keyboard_grabbed(c) { return fail(c,"tray-workspace","fail-grab",125,"tray menu did not hold keyboard grab") }
+    if active_window(c) != client_a || focus_id(c) != client_a {
+        return fail(c,"tray-workspace","fail-focus-open",126,"tray menu open moved client A focus")
+    }
+    if find_named_mapped(c,TOAST) == 0 || !surface_ok_named(c,TOAST,right_mon()) {
+        return fail(c,"tray-workspace","fail-toast-coexist",127,"toast missing or misplaced while tray menu open")
+    }
+    if !capture(c,"tray-open-right") { return fail(c,"tray-workspace","fail-capture-open",128,"capture/cm failure") }
+    if !key_consumed_not_client(c,SYM_TAB,client_a,client_b) {
+        return fail(c,"tray-workspace","fail-key-leak",129,"keyboard leaked to client during tray grab")
+    }
+    if !capture(c,"tray-tab-right") { return fail(c,"tray-workspace","fail-capture-tab",130,"capture/cm failure") }
+
+    if !switch_workspace(c,1) || !wait_workspace_focus(c,1,client_b,2500) {
+        return fail(c,"tray-workspace","fail-switch",131,"workspace switch to client B failed")
+    }
+    if find_named_mapped(c,TOAST) != 0 && !surface_ok_named(c,TOAST,right_mon()) {
+        return fail(c,"tray-workspace","fail-toast-ws",132,"toast left monitor workarea on workspace switch")
+    }
+    if x11.map_state(c,popup) == 2 {
+        if !surface_ok(c,popup,right_mon()) { return fail(c,"tray-workspace","fail-popup-ws",133,"tray menu moved outside workarea") }
+        if !keyboard_grabbed(c) { return fail(c,"tray-workspace","fail-grab-ws",134,"visible tray menu lost grab on workspace switch") }
+    } else {
+        if !assert_no_grabs(c) { return fail(c,"tray-workspace","fail-retire-ws",135,"retired tray menu left grab behind") }
+    }
+    var counts: Counts
+    if !ctl_counts(ctl,SVC_A,&counts) || counts.event != 0 {
+        return fail(c,"tray-workspace","fail-event-ws",136,"workspace switch activated tray item")
+    }
+    if !capture(c,"tray-workspace2") { return fail(c,"tray-workspace","fail-capture-ws",137,"capture/cm failure") }
+
+    if !switch_workspace(c,0) || !wait_workspace_focus(c,0,client_a,2500) {
+        return fail(c,"tray-workspace","fail-switch-back",138,"workspace switch back to client A failed")
+    }
+    if x11.map_state(c,popup) == 2 {
+        press_key(c,SYM_ESC)
+        if !wait_unmapped(c,popup,1600) { return fail(c,"tray-workspace","fail-close-before-replace",139,"Escape did not dismiss tray menu") }
+    }
+    if !assert_no_grabs(c) { return fail(c,"tray-workspace","fail-release-before-replace",140,"grab remained before replacement phase") }
+
+    var before2: [64]i64
+    var nb2: i64 = 0
+    let popup2 = right_click_tray(c,dock_rect(c),SNI_COLOR,before2[..],&nb2,2200)
+    if popup2 == 0 || !surface_ok(c,popup2,right_mon()) || !keyboard_grabbed(c) {
+        return fail(c,"tray-workspace","fail-reopen",141,"tray menu reopen failed before stale gesture")
+    }
+    press_key(c,SYM_END)
+    x11.key_down(c,SYM_RETURN)
+    os_sleep_ms(160)
+    if !ctl_counts(ctl,SVC_A,&counts) || counts.event != 0 {
+        return fail(c,"tray-workspace","fail-hold-event",142,"held Enter committed before release")
+    }
+    if !switch_workspace(c,1) || !wait_workspace_focus(c,1,client_b,2500) {
+        return fail(c,"tray-workspace","fail-switch-held",143,"workspace switch while gesture held failed")
+    }
+    let old_pid = fixture_pid
+    if old_pid <= 0 || !proc.stop(old_pid,9) {
+        return fail(c,"tray-workspace","fail-kill-old",144,"could not stop old tray fixture")
+    }
+    fixture_pid = 0
+    var label: [2]u8 = ['A',0]
+    var args = ["/build/status-qa-menu-app",SVC_A,APP_PATH,MENU_PATH,&label[0]]
+    fixture_pid = start_raw(args[..])
+    if fixture_pid == 0 { return fail(c,"tray-workspace","fail-start-new",145,"could not start replacement tray fixture") }
+    if !wait_owner(ctl,SVC_A,2500) { return fail(c,"tray-workspace","fail-register-new",146,"replacement tray fixture did not own name") }
+    if !wait_owner_eq(ctl,SVC_A,fixture_pid,2500) {
+        return fail(c,"tray-workspace","fail-owner-new",147,"replacement tray fixture owner mismatch")
+    }
+    var box: x11.ColorBounds
+    if !wait_color(c,dock_rect(c),SNI_COLOR,4000,&box) {
+        return fail(c,"tray-workspace","fail-visible-new",148,"replacement tray item not painted")
+    }
+    if !wait_overrides_gone(c,before2[..],nb2,popup2,2500) {
+        return fail(c,"tray-workspace","fail-retire-old",149,"old tray menu survived owner replacement")
+    }
+    x11.key_up(c,SYM_RETURN)
+    os_sleep_ms(280)
+    var new_counts: Counts
+    if !ctl_counts(ctl,SVC_A,&new_counts) || new_counts.event != 0 {
+        return fail(c,"tray-workspace","fail-stale-event",150,"stale held Enter actuated replacement tray item")
+    }
+    if !assert_no_grabs(c) { return fail(c,"tray-workspace","fail-grabs-after-replace",151,"grab remained after replacement") }
+    if active_window(c) != client_b || focus_id(c) != client_b {
+        return fail(c,"tray-workspace","fail-focus-b-after-replace",152,"client B focus lost across replacement")
+    }
+
+    var before3: [64]i64
+    var nb3: i64 = 0
+    let popup3 = right_click_tray(c,dock_rect(c),SNI_COLOR,before3[..],&nb3,2200)
+    if popup3 == 0 || !surface_ok(c,popup3,right_mon()) || !keyboard_grabbed(c) {
+        return fail(c,"tray-workspace","fail-fresh-open",153,"fresh tray menu on replacement failed")
+    }
+    if active_window(c) != client_b || focus_id(c) != client_b {
+        return fail(c,"tray-workspace","fail-fresh-focus",154,"fresh tray menu changed client B focus")
+    }
+    x11.tap(c,0x6f)
+    if !wait_unmapped(c,popup3,2000) { return fail(c,"tray-workspace","fail-fresh-close",155,"fresh tray menu did not close on activation") }
+    if !wait_counts_event(ctl,SVC_A,1,2000) { return fail(c,"tray-workspace","fail-fresh-event",156,"replacement tray item produced no Event") }
+    os_sleep_ms(180)
+    var ev: EventRec
+    var after_counts: Counts
+    if !ctl_counts(ctl,SVC_A,&after_counts) || !ctl_event(ctl,SVC_A,&ev) ||
+       after_counts.event != 1 || ev.count != 1 || ev.id != 1 ||
+       !str_equal(&ev.name[0],"clicked") || ev.timestamp == 0 {
+        return fail(c,"tray-workspace","fail-fresh-exact",157,"replacement tray Event was not exactly one clicked id 1")
+    }
+    if active_window(c) != client_b || focus_id(c) != client_b {
+        return fail(c,"tray-workspace","fail-fresh-action-focus",158,"replacement tray activation changed client B focus")
+    }
+    if !key_to(c,client_b,client_a,900) {
+        return fail(c,"tray-workspace","fail-key-b",159,"keyboard did not reach client B after fresh tray control")
+    }
+    if !capture(c,"tray-replaced-invoked") { return fail(c,"tray-workspace","fail-capture-fresh",160,"capture/cm failure") }
+    if !switch_workspace(c,0) || !wait_workspace_focus(c,0,client_a,2500) {
+        return fail(c,"tray-workspace","fail-switch-final",161,"switch back to workspace 1 failed")
+    }
+    if !assert_no_grabs(c) { return fail(c,"tray-workspace","fail-final-grab",162,"grab remained at end of tray workspace phase") }
+    if !key_to(c,client_a,client_b,900) {
+        return fail(c,"tray-workspace","fail-key-a",163,"keyboard did not recover to client A after tray phase")
+    }
+    close_notice(sender,toast_t)
+    drain_events(sender)
+    report("tray-workspace",true,"tray menu stayed contained/retired across workspace switch and stale grant could not actuate replacement")
+    return 0
+}
+
+fn phase_tray_topology(c: *const x11.Conn) -> i64 {
+    if !wait_dock_rect(c,right_dock(),3000) { return fail(c,"tray-topology","fail-dock",180,"right dock missing") }
+    if !activate_client(c,client_a) { return fail(c,"tray-topology","fail-focus-a",181,"client A focus missing") }
+    let toast_t2 = post_toast(sender,0,0,0)
+    if toast_t2 == 0 { return fail(c,"tray-topology","fail-post",182,"toast post failed") }
+    let tt = wait_named_stable(c,TOAST,0,3000)
+    if tt == 0 || !surface_ok(c,tt,right_mon()) {
+        return fail(c,"tray-topology","fail-toast",183,"toast not in right monitor workarea")
+    }
+    var before: [64]i64
+    var nb: i64 = 0
+    let popup = right_click_tray(c,dock_rect(c),SNI_COLOR,before[..],&nb,2200)
+    if popup == 0 || !surface_ok(c,popup,right_mon()) || !keyboard_grabbed(c) {
+        return fail(c,"tray-topology","fail-open",184,"tray menu open not contained/grabbed")
+    }
+    if active_window(c) != client_a || focus_id(c) != client_a {
+        return fail(c,"tray-topology","fail-focus-open",185,"tray menu changed client A focus")
+    }
+    if !capture(c,"tray-topology-before") { return fail(c,"tray-topology","fail-capture-before",186,"capture/cm failure") }
+    press_key(c,SYM_END)
+    x11.key_down(c,SYM_RETURN)
+    os_sleep_ms(160)
+    var counts: Counts
+    if !ctl_counts(ctl,SVC_A,&counts) || counts.event != 0 {
+        return fail(c,"tray-topology","fail-hold-event",187,"held Enter committed before topology change")
+    }
+    let remove = ["xrandr","--delmonitor","right"]
+    if !proc.run(remove[..],0) { return fail(c,"tray-topology","fail-xrandr",188,"xrandr delmonitor failed") }
+    if !wait_dock_rect(c,left_dock(),4000) {
+        return fail(c,"tray-topology","fail-dock-left",189,"panel did not reflow to surviving left monitor")
+    }
+    if !wait_overrides_gone(c,before[..],nb,popup,2500) {
+        return fail(c,"tray-topology","fail-retire-popup",190,"tray menu not dismissed by host workarea change")
+    }
+    let settle_end = now_ms()+2200
+    var toast_settled = false
+    loop {
+        let tid = find_named_mapped(c,TOAST)
+        if tid == 0 { toast_settled = true; break }
+        if surface_ok(c,tid,left_mon()) { toast_settled = true; break }
+        if now_ms() >= settle_end { break }
+        os_sleep_ms(20)
+    }
+    if !toast_settled { return fail(c,"tray-topology","fail-toast-surface",191,"toast left surviving workarea after topology change") }
+    if !assert_no_grabs(c) { return fail(c,"tray-topology","fail-release",192,"grab remained after tray menu dismissal") }
+    if find_named_mapped(c,CENTER) != 0 { return fail(c,"tray-topology","fail-center-unexpected",193,"history surface appeared unexpectedly") }
+    if !capture(c,"tray-topology-left") { return fail(c,"tray-topology","fail-capture-left",194,"capture/cm failure") }
+    x11.key_up(c,SYM_RETURN)
+    os_sleep_ms(260)
+    if !ctl_counts(ctl,SVC_A,&counts) || counts.event != 0 {
+        return fail(c,"tray-topology","fail-stale-event",195,"stale held Enter produced an Event after dismissal")
+    }
+    if active_window(c) != client_a || focus_id(c) != client_a {
+        return fail(c,"tray-topology","fail-focus-a",196,"client A focus lost after tray dismissal")
+    }
+    if !key_to(c,client_a,client_b,900) {
+        return fail(c,"tray-topology","fail-key-a",197,"keyboard did not reach client A after tray dismissal")
+    }
+
+    var before_left: [64]i64
+    var nb_left: i64 = 0
+    let popup_left = right_click_tray(c,dock_rect(c),SNI_COLOR,before_left[..],&nb_left,2200)
+    if popup_left == 0 || !surface_ok(c,popup_left,left_mon()) || !keyboard_grabbed(c) {
+        return fail(c,"tray-topology","fail-open-left",198,"fresh tray menu not contained in surviving left workarea")
+    }
+    if active_window(c) != client_a || focus_id(c) != client_a {
+        return fail(c,"tray-topology","fail-focus-left",199,"left tray menu moved client A focus")
+    }
+    if !capture(c,"tray-left-open") { return fail(c,"tray-topology","fail-capture-left-open",200,"capture/cm failure") }
+    x11.tap(c,0x6f)
+    if !wait_unmapped(c,popup_left,2000) { return fail(c,"tray-topology","fail-left-close",201,"left tray menu did not close on activation") }
+    if !wait_counts_event(ctl,SVC_A,1,2000) { return fail(c,"tray-topology","fail-left-event",202,"left tray item produced no Event") }
+    os_sleep_ms(160)
+    var ev: EventRec
+    var after_counts: Counts
+    if !ctl_counts(ctl,SVC_A,&after_counts) || !ctl_event(ctl,SVC_A,&ev) ||
+       after_counts.event != 1 || ev.count != 1 || ev.id != 1 ||
+       !str_equal(&ev.name[0],"clicked") || ev.timestamp == 0 {
+        return fail(c,"tray-topology","fail-left-exact",203,"left tray Event was not exactly one clicked id 1")
+    }
+    if active_window(c) != client_a || focus_id(c) != client_a {
+        return fail(c,"tray-topology","fail-left-action-focus",204,"left tray activation changed client A focus")
+    }
+    if !key_to(c,client_a,client_b,900) {
+        return fail(c,"tray-topology","fail-key-left",205,"keyboard did not recover to client A after left tray activation")
+    }
+    if !capture(c,"tray-left-invoked") { return fail(c,"tray-topology","fail-capture-left-invoked",206,"capture/cm failure") }
+
+    let east = ["xrandr","--setmonitor","right","683/181x768/203+683+0","none"]
+    if !proc.run(east[..],0) || !wait_dock_rect(c,right_dock(),4000) {
+        return fail(c,"tray-topology","fail-restore",207,"right monitor/panel restore failed")
+    }
+    var before_r: [64]i64
+    var nb_r: i64 = 0
+    let popup_r = right_click_tray(c,dock_rect(c),SNI_COLOR,before_r[..],&nb_r,2200)
+    if popup_r == 0 || !surface_ok(c,popup_r,right_mon()) || !keyboard_grabbed(c) {
+        return fail(c,"tray-topology","fail-recover-open",208,"tray menu did not recover on restored right monitor")
+    }
+    if !capture(c,"tray-recovery-right") { return fail(c,"tray-topology","fail-capture-recover",209,"capture/cm failure") }
+    press_key(c,SYM_ESC)
+    if !wait_unmapped(c,popup_r,1600) { return fail(c,"tray-topology","fail-recover-close",210,"recovery tray Escape failed") }
+    if !assert_no_grabs(c) { return fail(c,"tray-topology","fail-recover-release",211,"grab remained after recovery Escape") }
+    if active_window(c) != client_a || focus_id(c) != client_a {
+        return fail(c,"tray-topology","fail-recover-focus",212,"client A focus lost in recovery")
+    }
+    if !key_to(c,client_a,client_b,900) {
+        return fail(c,"tray-topology","fail-recover-key",213,"keyboard did not reach client A in recovery")
+    }
+    close_notice(sender,toast_t2)
+    drain_events(sender)
+    report("tray-topology",true,"tray menu dismissed on monitor loss, stale gesture rejected, left and restored controls recovered")
+    return 0
+}
+
+fn phase_notification_stale(c: *const x11.Conn) -> i64 {
+    if !wait_dock_rect(c,right_dock(),3000) { return fail(c,"notification-stale","fail-dock",220,"right dock missing") }
+    if !activate_client(c,client_a) { return fail(c,"notification-stale","fail-focus-a",221,"client A focus missing") }
+    let nstale = post_toast(sender,0,0,0)
+    if nstale == 0 { return fail(c,"notification-stale","fail-post",222,"notification post failed") }
+    if wait_named_stable(c,TOAST,0,3000) == 0 { return fail(c,"notification-stale","fail-toast",223,"toast not shown") }
+    let old_center = open_history(c,dock_rect(c),0,4000)
+    if old_center == 0 || !surface_ok(c,old_center,right_mon()) || !keyboard_grabbed(c) {
+        return fail(c,"notification-stale","fail-open",224,"history not open/grabbed")
+    }
+    press_key(c,SYM_TAB); press_key(c,SYM_TAB); press_key(c,SYM_TAB)
+    if !x11.key_down(c,SYM_RETURN) { return fail(c,"notification-stale","fail-keydown",225,"Enter down failed") }
+    os_sleep_ms(140)
+    let replaced = app.post(sender,nstale as u32,0,0) as i64
+    if replaced != nstale { return fail(c,"notification-stale","fail-replace",226,"same-sender replacement failed") }
+    let new_center = wait_named_stable(c,CENTER,old_center,2500)
+    if new_center == 0 || !surface_ok(c,new_center,right_mon()) || !keyboard_grabbed(c) {
+        return fail(c,"notification-stale","fail-refresh",227,"history did not refresh safely after replacement")
+    }
+    if !capture(c,"notification-replaced-armed") { return fail(c,"notification-stale","fail-capture",228,"capture/cm failure") }
+    x11.key_up(c,SYM_RETURN)
+    os_sleep_ms(300)
+    if !expect_notice_quiet(sender,nstale,200) {
+        return fail(c,"notification-stale","fail-stale",229,"stale held Enter actuated replaced notification")
+    }
+    if find_named_mapped(c,CENTER) == 0 { return fail(c,"notification-stale","fail-closed-by-stale",230,"stale gesture dismissed fresh notification") }
+    press_key(c,SYM_TAB); press_key(c,SYM_TAB); press_key(c,SYM_TAB)
+    press_key(c,SYM_RETURN)
+    if !wait_action(sender,nstale,1,1,2,2200) {
+        return fail(c,"notification-stale","fail-fresh",231,"fresh replacement notification activation failed")
+    }
+    if active_window(c) != client_a || focus_id(c) != client_a {
+        return fail(c,"notification-stale","fail-focus",232,"fresh notification activation changed client A focus")
+    }
+    if !capture(c,"notification-fresh-invoked") { return fail(c,"notification-stale","fail-capture-fresh",233,"capture/cm failure") }
+    press_key(c,SYM_ESC)
+    if !wait_named_absent(c,CENTER,1800) { return fail(c,"notification-stale","fail-close",234,"history did not close") }
+    if !assert_no_grabs(c) { return fail(c,"notification-stale","fail-release",235,"grab remained after notification stale phase") }
+    if !key_to(c,client_a,client_b,900) {
+        return fail(c,"notification-stale","fail-key-a",236,"keyboard did not recover to client A after stale notification phase")
+    }
+    report("notification-stale",true,"replaced notification rejected stale Enter and accepted fresh activation")
+    return 0
+}
+
+fn wait_owner_eq(c: *void, name: *const u8, pid: i32, ms: i64) -> bool {
+    let end = now_ms()+ms
+    loop {
+        if pid > 1 && nbus.bus_pid(c,name) == pid as i64 { return true }
+        if now_ms() >= end { break }
+        os_sleep_ms(10)
+    }
+    return false
+}
+
+fn cleanup() {
+    if fixture_pid > 0 { proc.stop(fixture_pid,9); fixture_pid = 0 }
+    if sess_pid > 0 { proc.stop(sess_pid,15); sess_pid = 0 }
+    if sender != null { close_bus(sender); sender = null }
+    if ctl != null { close_bus(ctl); ctl = null }
+    if obs.dpy != null { x11.close(&obs) }
+    if cm_pid > 0 { proc.stop(cm_pid,15); cm_pid = 0 }
+    if srv_pid > 0 { proc.stop(srv_pid,15); srv_pid = 0 }
+}
+
+fn write_layout() -> bool {
+    if fs_mkdir_p("/tmp/home/.config/lopix",448) != 0 { return false }
+    let fd = os_open("/tmp/home/.config/lopix/layout.conf",577,384)
+    if fd < 0 { return false }
+    defer os_close(fd)
+    return os_write(fd,LAYOUT_DOC.ptr,LAYOUT_DOC.len) == LAYOUT_DOC.len
+}
+
+fn run_startup(c: *const x11.Conn) -> i64 {
+    let west = ["xrandr","--setmonitor","left","683/180x768/203+0+0","Lopix-0"]
+    let east = ["xrandr","--setmonitor","right","683/181x768/203+683+0","none"]
+    if !proc.run(west[..],0) || !proc.run(east[..],0) {
+        return fail(c,"startup","fail-xrandr",10,"xrandr --setmonitor failed")
+    }
+    if !write_layout() { return fail(c,"startup","fail-layout",11,"could not write private layout fixture") }
+    var session_args = ["/build/lopix-session","--with-notifications"]
+    sess_pid = start_raw(session_args[..])
+    if sess_pid == 0 { return fail(c,"startup","fail-session",12,"Session spawn failed") }
+    let end = now_ms()+6000
+    loop {
+        if nbus.bus_pid(ctl,"org.lopix.Session1") == sess_pid as i64 &&
+           nbus.bus_pid(ctl,NAME) > 1 && nbus.bus_pid(ctl,WATCHER) > 1 { break }
+        if now_ms() >= end { return fail(c,"startup","fail-services",13,"Session/Shell/notifications services not ready") }
+        os_sleep_ms(20)
+    }
+    if !wait_dock_rect(c,right_dock(),5000) {
+        return fail(c,"startup","fail-dock",14,"Shell panel did not map on right monitor")
+    }
+    let shell_pid = nbus.bus_pid(ctl,WATCHER)
+    var label: [2]u8 = ['A',0]
+    var app_args = ["/build/status-qa-menu-app",SVC_A,APP_PATH,MENU_PATH,&label[0]]
+    fixture_pid = start_raw(app_args[..])
+    if fixture_pid == 0 { return fail(c,"startup","fail-fixture-spawn",15,"tray fixture spawn failed") }
+    if !wait_owner_eq(ctl,SVC_A,fixture_pid,2500) {
+        return fail(c,"startup","fail-fixture-name",16,"tray fixture did not acquire private name")
+    }
+    if fixture_pid as i64 != nbus.bus_pid(ctl,SVC_A) {
+        return fail(c,"startup","fail-fixture-owner",17,"tray fixture owner mismatch")
+    }
+    var box: x11.ColorBounds
+    if !wait_color(c,dock_rect(c),SNI_COLOR,4000,&box) {
+        return fail(c,"startup","fail-fixture-visible",18,"tray fixture item not painted in Shell panel")
+    }
+    var counts: Counts
+    if !ctl_counts(ctl,SVC_A,&counts) || counts.getall == 0 {
+        return fail(c,"startup","fail-fixture-control",19,"tray fixture control did not observe Properties.GetAll")
+    }
+    if shell_pid <= 1 { return fail(c,"startup","fail-shell",20,"Shell watcher owner missing") }
+    if !setup_workspaces(c) { return fail(c,"startup","fail-workspaces",21,"could not add second workspace") }
+    client_a = x11.window(c,70,120,220,140,0x203040,1)
+    client_b = x11.window(c,330,150,220,140,0x402030,1)
+    if client_a == 0 || client_b == 0 { return fail(c,"startup","fail-clients",22,"could not create real clients") }
+    x11.map(c,client_a)
+    x11.map(c,client_b)
+    x11.sync(c)
+    if !activate_client(c,client_a) { return fail(c,"startup","fail-focus-a",23,"WM did not focus client A") }
+    if !move_client_to(client_b,1) { return fail(c,"startup","fail-move-b",24,"could not move client B to workspace 2") }
+    if !activate_client(c,client_a) { return fail(c,"startup","fail-focus-a2",25,"client A focus lost after moving B") }
+    if !key_to(c,client_a,client_b,900) {
+        return fail(c,"startup","fail-key-a",26,"initial keyboard delivery to client A failed")
+    }
+    if !capture(c,"startup-baseline") { return fail(c,"startup","fail-capture",27,"capture/cm failure") }
+    report("startup",true,"private Session services, monitors, tray fixture, workspaces and real clients ready")
+    return 0
+}
+
+fn main(argc: i64, argv: **u8) -> i64 {
+    if argc > 1 && str_equal(argv[1],"composite") { mode_composite = true; modetext = "composite" }
+    let server_args = ["/server",":91","--headless","--width","1366","--height","768","--auth-out","/tmp/auth"]
+    srv_pid = start_raw(server_args[..])
+    if srv_pid == 0 { return prereq("display-server","could not spawn private Lopix server") }
+    let end = now_ms()+4000
+    loop {
+        if fs_exists("/tmp/auth") {
+            obs = x11.open(null)
+            if obs.dpy != null { break }
+        }
+        if now_ms() >= end { break }
+        os_sleep_ms(10)
+    }
+    if obs.dpy == null { cleanup(); return prereq("display-server","private display did not become connectable") }
+    cm_atom = x11.atom(&obs,"_NET_WM_CM_S0")
+    if mode_composite {
+        if !fs_exists("/composite") { cleanup(); return prereq("compositor","composite binary missing in private namespace") }
+        let cm_args = ["/composite","-n"]
+        cm_pid = start_raw(cm_args[..])
+        if cm_pid == 0 { cleanup(); return prereq("compositor","could not spawn compositor") }
+        let cm_end = now_ms()+2500
+        loop {
+            cm_owner = x11.owner(&obs,cm_atom)
+            if cm_owner != 0 { break }
+            if now_ms() >= cm_end { break }
+            os_sleep_ms(10)
+        }
+        if cm_owner == 0 { cleanup(); return prereq("compositor","compositor did not acquire CM selection") }
+    }
+    sender = open_bus()
+    ctl = open_bus()
+    if sender == null || ctl == null { cleanup(); return prereq("private-bus","could not open private D-Bus connections") }
+    active_atom = x11.atom(&obs,"_NET_ACTIVE_WINDOW")
+    desktop_atom = x11.atom(&obs,"_NET_WM_DESKTOP")
+    current_atom = x11.atom(&obs,"_NET_CURRENT_DESKTOP")
+    var result = run_startup(&obs)
+    if result == 0 { result = phase_baseline(&obs) }
+    if result == 0 { result = phase_history_workspace(&obs) }
+    if result == 0 { result = phase_history_topology(&obs) }
+    if result == 0 { result = phase_tray_workspace(&obs) }
+    if result == 0 { result = phase_tray_topology(&obs) }
+    if result == 0 { result = phase_notification_stale(&obs) }
+    if result == 0 {
+        if !capture(&obs,"final-state") { result = fail(&obs,"final","fail-capture",240,"capture/cm failure") }
+        else if mode_composite && !cm_active(&obs) {
+            result = fail(&obs,"final","fail-cm",241,"compositor lifetime owner changed")
+        }
+    }
+    if result == 0 {
+        if !proc.stop(sess_pid,15) {
+            sess_pid = 0
+            result = fail(&obs,"shutdown","fail-session-stop",242,"Session did not exit cleanly on shutdown")
+        } else { sess_pid = 0 }
+    }
+    io_print("status qa result "); io_print_i64(result); io_print(" mode "); io_print(modetext); io_println("")
+    cleanup()
+    return result
+}

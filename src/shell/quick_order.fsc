@@ -34,7 +34,10 @@
 //   without waiting and finished() reports when the worker has closed its
 //   watched connections; close() joins the worker for teardown and is
 //   idempotent, waiting at most for one bounded (1.5 s) in-flight bus call.
-//   Read retries check stop before issuing another read.
+//   Read retries check stop before issuing another read. An accepted SAVE
+//   queued before request_stop is preserved and dispatched once against its
+//   original token/generation/owner/watch binding; its result is never
+//   published after stop. Queued reads are cancelled.
 
 import shared.bus as bus
 import shared.quick_preferences as qp
@@ -437,11 +440,12 @@ fn qo_reject_save_locked(c: *Controller, w: *Worker, status: i64) {
 
 fn qo_do_save(c: *Controller, w: *Worker, order: [ORDER_COUNT]u32,
               token: u64, generation: u64) {
-    if qo_stopping(c) { return }
-    // Never reinstall a watch or rebind authorization here. A save requires
-    // the watch and edit authorization established by the last checked
-    // owner-bound read. A lost watch, owner change or prior-owner/document
-    // token is rejected without calling the service.
+    // An accepted SAVE is dispatched exactly once against the original
+    // checked binding, even if request_stop arrived before dispatch or
+    // while the bounded call is in flight. Never reinstall a watch or
+    // rebind authorization here; a lost watch, owner change or stale
+    // token is rejected without calling the service. Results are never
+    // published after stop.
     let pre = qo_drain_watch(w)
     let watch_ok = w.watch != null && w.watch_epoch == w.read_epoch
     var valid = token != 0 && token == w.token && generation == w.generation &&
@@ -451,79 +455,93 @@ fn qo_do_save(c: *Controller, w: *Worker, order: [ORDER_COUNT]u32,
         qp.next_revision(w.observed.revision) != 0 && pre == 0
     if !valid {
         mutex_lock(&c.mutex)
-        if pre != 0 || !watch_ok {
-            w.owner_known = false
-            w.token = 0
-            w.need_read = true
+        let stopping = c.stopping
+        if stopping {
+            qo_clear_command(c)
+        } else {
+            if pre != 0 || !watch_ok {
+                w.owner_known = false
+                w.token = 0
+                w.need_read = true
+            }
+            qo_reject_save_locked(c,w,Status.Conflict)
         }
-        qo_reject_save_locked(c,w,Status.Conflict)
         mutex_unlock(&c.mutex)
-        qo_notify_host(c)
+        if !stopping { qo_notify_host(c) }
         return
     }
     var desired = w.observed
     desired.order = order
-    // Final shutdown check immediately before submission. An unsent save is
-    // cancelled by close; once submitted it cannot be undone.
-    if qo_stopping(c) { return }
     let epoch_before = w.watch_epoch
     var saved: qp.QuickPreferences
     let status = qp.save(&w.client,&desired,&saved)
     let during = qo_drain_watch(w)
-    if qo_stopping(c) { return }
     if during != 0 || w.watch_epoch != epoch_before || w.watch == null {
         // The owner changed or the watch was lost while the save was in
-        // flight. The outcome is uncertain; discard any reply, invalidate edit
-        // authorization and never replay the write. A fresh read-only
-        // observation follows.
+        // flight. The outcome is uncertain; discard any reply, invalidate
+        // edit authorization and never replay the write.
         mutex_lock(&c.mutex)
-        w.token = 0
-        w.owner_known = false
-        qo_clear_command(c)
-        qo_fill_snapshot(&c.pub,w,Status.Failed,0,false,false,true)
-        c.publish_count += 1
-        w.need_read = true
+        let stopping = c.stopping
+        if stopping {
+            qo_clear_command(c)
+        } else {
+            w.token = 0
+            w.owner_known = false
+            qo_clear_command(c)
+            qo_fill_snapshot(&c.pub,w,Status.Failed,0,false,false,true)
+            c.publish_count += 1
+            w.need_read = true
+        }
         mutex_unlock(&c.mutex)
-        qo_notify_host(c)
+        if !stopping { qo_notify_host(c) }
         return
     }
     if status == qp.Status.Ok {
         mutex_lock(&c.mutex)
-        w.token = qo_next_token()
-        w.observed = saved
-        w.has_observed = true
-        w.read_epoch = w.watch_epoch
-        qo_clear_command(c)
-        qo_fill_snapshot(&c.pub,w,Status.Ready,w.token,false,false,false)
-        c.publish_count += 1
+        let stopping = c.stopping
+        if stopping {
+            qo_clear_command(c)
+        } else {
+            w.token = qo_next_token()
+            w.observed = saved
+            w.has_observed = true
+            w.read_epoch = w.watch_epoch
+            qo_clear_command(c)
+            qo_fill_snapshot(&c.pub,w,Status.Ready,w.token,false,false,false)
+            c.publish_count += 1
+        }
         mutex_unlock(&c.mutex)
-        qo_notify_host(c)
+        if !stopping { qo_notify_host(c) }
         return
     }
     // Rejected, stale, invalid or transport-failed saves never authorize a
-    // replay. Preserve the last checked observation as stale/uneditable and
-    // require a fresh read. Worker-only D-Bus I/O stays outside the shared
-    // lock; the lock covers only publishing and clearing command state.
-    if qo_stopping(c) { return }
+    // replay. Worker-only D-Bus I/O stays outside the shared lock.
+    if qo_stopping(c) {
+        mutex_lock(&c.mutex)
+        qo_clear_command(c)
+        mutex_unlock(&c.mutex)
+        return
+    }
     var mapped = Status.Failed
     let owner_live = qo_owner_exists(w)
     if owner_live &&
        (status == qp.Status.Rejected || status == qp.Status.Stale ||
         status == qp.Status.Invalid || status == qp.Status.Unavailable) {
-        // libdbus reports checked service error replies as a failed call, so
-        // a live owner plus a non-OK save is a service refusal/conflict that
-        // requires a fresh read. The document is preserved by the service.
         mapped = Status.Conflict
     }
     if status == qp.Status.Unavailable && w.client.bus != null {
         qp.close_client(&w.client)
     }
-    if qo_stopping(c) { return }
     mutex_lock(&c.mutex)
-    if !owner_live { w.owner_known = false }
-    qo_reject_save_locked(c,w,mapped)
+    let stopping = c.stopping
+    if stopping {
+        qo_clear_command(c)
+    } else {
+        if !owner_live { w.owner_known = false }
+        qo_reject_save_locked(c,w,mapped)
+    }
     mutex_unlock(&c.mutex)
-    qo_notify_host(c)
+    if !stopping { qo_notify_host(c) }
 }
 
 fn qo_worker(ctx: *Controller) {
@@ -536,8 +554,23 @@ fn qo_worker(ctx: *Controller) {
     while running {
         mutex_lock(&c.mutex)
         let stop = c.stopping
+        var accepted = false
+        var accepted_order: [ORDER_COUNT]u32
+        var accepted_token: u64 = 0
+        var accepted_generation: u64 = 0
+        if stop && c.cmd_active && c.cmd_kind == CMD_SAVE {
+            accepted = true
+            accepted_order = c.cmd_order
+            accepted_token = c.cmd_token
+            accepted_generation = c.cmd_generation
+        }
         mutex_unlock(&c.mutex)
-        if stop { break }
+        if stop {
+            if accepted {
+                qo_do_save(c,&w,accepted_order,accepted_token,accepted_generation)
+            }
+            break
+        }
 
         // Nonblocking owner-event drain. An owner transition or lost watch
         // always removes edit authorization for the old observation and queues
@@ -550,19 +583,21 @@ fn qo_worker(ctx: *Controller) {
             let was_save = c.cmd_active && c.cmd_kind == CMD_SAVE
             w.owner_known = false
             w.token = 0
-            if was_save || !c.cmd_active {
-                if was_save { qo_clear_command(c) }
-                qo_queue_read_locked(c,&w)
-            } else {
-                c.pub.token = 0
-                c.pub.status = Status.Reading
-                c.pub.reading = true
-                c.pub.pending = false
-                c.pub.recoverable = false
-                c.pub.owner = 0
-                c.publish_count += 1
+            if !c.stopping {
+                if was_save || !c.cmd_active {
+                    if was_save { qo_clear_command(c) }
+                    qo_queue_read_locked(c,&w)
+                } else {
+                    c.pub.token = 0
+                    c.pub.status = Status.Reading
+                    c.pub.reading = true
+                    c.pub.pending = false
+                    c.pub.recoverable = false
+                    c.pub.owner = 0
+                    c.publish_count += 1
+                }
+                wake_host = true
             }
-            wake_host = true
             mutex_unlock(&c.mutex)
         }
         if w.need_read {
@@ -646,17 +681,20 @@ fn open(c: *Controller) -> bool {
     return true
 }
 
-// Request worker shutdown without waiting for it. Cancels an unsent queued
-// save; an already submitted bounded call finishes on its own and its result
-// is never published for a stopped controller. The worker closes its own
-// watched connections before marking itself done.
+// Request worker shutdown without waiting for it. Preserves exactly one
+// accepted queued SAVE for dispatch against its original binding; queued
+// reads are cancelled. An in-flight bounded call finishes on its own and
+// its result is never published for a stopped controller. The worker
+// closes its own watched connections before marking itself done.
 fn request_stop(c: *Controller) {
     if c == null || !c.started { return }
     var signal_wake = false
     mutex_lock(&c.mutex)
     if !c.stopping {
         c.stopping = true
-        qo_clear_command(c)
+        if !(c.cmd_active && c.cmd_kind == CMD_SAVE) {
+            qo_clear_command(c)
+        }
         signal_wake = true
     }
     mutex_unlock(&c.mutex)

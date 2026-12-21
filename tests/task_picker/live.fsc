@@ -1,0 +1,982 @@
+//  /  task picker and live preview acceptance.
+//
+// Private real X server, WM, Shell and optional compositor. Real Xlib clients
+// share one unambiguous group identity and one unrelated client stays
+// separate. Observer, client owner and XTEST use independent connections.
+// Geometry of transient Shell surfaces is discovered from the root tree; no
+// assumption about the final picker or preview dimensions is made.
+import std.io
+import std.os
+import std.fs
+import std.mem
+import std.env
+import integration.xlib
+import integration.process as proc
+import shared.layout
+import shared.task_groups as groups
+import lopix.config.file as config
+
+extern "libX11.so.6" fn XFetchName(d: *void, id: i64, name: **u8) -> i32
+extern "libX11.so.6" fn XCreateGC(d: *void, id: i64, mask: i64, values: *void) -> i64
+extern "libX11.so.6" fn XSetForeground(d: *void, gc: i64, pixel: i64) -> i32
+extern "libX11.so.6" fn XFillRectangle(d: *void, id: i64, gc: i64, x: i32, y: i32, w: u32, h: u32) -> i32
+extern "libX11.so.6" fn XFreeGC(d: *void, gc: i64) -> i32
+
+const ROOT_W = 1024
+const ROOT_H = 768
+const CLIENT_W = 235
+const CLIENT_H = 170
+const GROUP_PAIR = "journal\0Journal\0"
+const OTHER_PAIR = "ledger\0Ledger\0"
+const GROUP_SLOT = 0
+const OTHER_SLOT = 1
+const COLOR_MARK_FLOOR = 15
+const COLOR_STALE_CEIL = 8
+
+const A1_TOP: i64 = 0xE02828
+const A1_BOT: i64 = 0x2858E0
+const B1_TOP: i64 = 0x28B848
+const B1_BOT: i64 = 0xA030C8
+const A2_TOP: i64 = 0xF0D020
+const A2_BOT: i64 = 0x20C8B8
+const B2_TOP: i64 = 0xF07020
+const B2_BOT: i64 = 0x8020E0
+const C1_TOP: i64 = 0xE0B000
+const C1_BOT: i64 = 0x00B0E0
+
+var owner: *void
+var xtest: *void
+var server_pid: i32
+var wm_pid: i32
+var shell_pid: i32
+var compositor_pid: i32
+var composite_mode: bool
+var a_id: i64
+var b_id: i64
+var c_id: i64
+var panel_id: i64
+var base_ids: [96]i64
+var base_count: i64
+
+struct Surface { id: i64, x: i32, y: i32, w: i32, h: i32 }
+struct Surfaces { items: [8]Surface, count: i64 }
+struct Band { start: i32, end: i32 }
+struct Bands { items: [16]Band, count: i64 }
+
+fn mark_top(mark: i64, version: i64) -> i64 {
+    if mark == 0 { if version == 1 { return A1_TOP }; return A2_TOP }
+    if mark == 1 { if version == 1 { return B1_TOP }; return B2_TOP }
+    return C1_TOP
+}
+
+fn mark_bottom(mark: i64, version: i64) -> i64 {
+    if mark == 0 { if version == 1 { return A1_BOT }; return A2_BOT }
+    if mark == 1 { if version == 1 { return B1_BOT }; return B2_BOT }
+    return C1_BOT
+}
+
+fn move(x: i32, y: i32) {
+    XTestFakeMotionEvent(xtest, 0, x, y, 0)
+    XSync(xtest, 0)
+}
+
+fn click_at(x: i32, y: i32, button: i32) {
+    move(x, y)
+    os_sleep_ms(30)
+    XTestFakeButtonEvent(xtest, button, 1, 0)
+    XTestFakeButtonEvent(xtest, button, 0, 0)
+    XSync(xtest, 0)
+}
+
+fn press_button(button: i32) {
+    XTestFakeButtonEvent(xtest, button, 1, 0)
+    XSync(xtest, 0)
+}
+
+fn release_button(button: i32) {
+    XTestFakeButtonEvent(xtest, button, 0, 0)
+    XSync(xtest, 0)
+}
+
+fn tap_key(sym: i64) {
+    let code = XKeysymToKeycode(xtest, sym)
+    if code == 0 { return }
+    XTestFakeKeyEvent(xtest, code as i32, 1, 0)
+    XTestFakeKeyEvent(xtest, code as i32, 0, 0)
+    XSync(xtest, 0)
+}
+
+fn capture(path: *const u8) -> bool {
+    os_sleep_ms(120)
+    let args = ["magick", "import", "-window", "root", path]
+    return proc.run(args[..], 0)
+}
+
+fn find_named(name: *const u8) -> i64 {
+    var top: i64
+    var parent: i64
+    var children: *i64
+    var n: i32
+    if XQueryTree(display, root, &top, &parent, &children, &n) == 0 || children == null { return 0 }
+    defer XFree(children)
+    var found: i64 = 0
+    for i in 0..(n as i64) {
+        let id = children[i]
+        var a: Attributes
+        if XGetWindowAttributes(display, id, &a) == 0 || a.mapped != 2 { continue }
+        var nm: *u8
+        if XFetchName(display, id, &nm) == 0 || nm == null { continue }
+        defer XFree(nm)
+        if str_equal(nm, name) { found = id }
+    }
+    return found
+}
+
+fn root_children(out: []i64) -> i64 {
+    var top: i64
+    var parent: i64
+    var children: *i64
+    var n: i32
+    if XQueryTree(display, root, &top, &parent, &children, &n) == 0 || children == null { return 0 }
+    defer XFree(children)
+    var count: i64 = 0
+    for i in 0..(n as i64) {
+        if count < out.len {
+            out[count] = children[i]
+            count += 1
+        }
+    }
+    return count
+}
+
+fn in_baseline(id: i64) -> bool {
+    for i in 0..base_count { if base_ids[i] == id { return true } }
+    return false
+}
+
+fn snapshot_baseline() {
+    var ids: [96]i64
+    let n = root_children(ids[..])
+    base_count = 0
+    for i in 0..n {
+        let id = ids[i]
+        var a: Attributes
+        if XGetWindowAttributes(display, id, &a) == 0 || a.mapped != 2 { continue }
+        if base_count < 96 {
+            base_ids[base_count] = id
+            base_count += 1
+        }
+    }
+}
+
+fn diff_surfaces(out: *Surfaces) -> bool {
+    out[0].count = 0
+    var ids: [96]i64
+    let n = root_children(ids[..])
+    for i in 0..n {
+        let id = ids[i]
+        var a: Attributes
+        if XGetWindowAttributes(display, id, &a) == 0 || a.mapped != 2 { continue }
+        if in_baseline(id) { continue }
+        if a.rect.w < 8 || a.rect.h < 8 { continue }
+        var rx: i32 = 0
+        var ry: i32 = 0
+        var child: i64
+        if XTranslateCoordinates(display, id, root, 0, 0, &rx, &ry, &child) == 0 { rx = a.rect.x; ry = a.rect.y }
+        if out[0].count < 8 {
+            out[0].items[out[0].count] = Surface { id: id, x: rx, y: ry, w: a.rect.w, h: a.rect.h }
+            out[0].count += 1
+        }
+    }
+    return out[0].count > 0
+}
+
+fn wait_new_surface(timeout_ms: i64) -> bool {
+    var surfs: Surfaces
+    var elapsed: i64 = 0
+    while elapsed <= timeout_ms {
+        if diff_surfaces(&surfs) { return true }
+        os_sleep_ms(15)
+        elapsed += 15
+    }
+    return false
+}
+
+fn largest(surfs: *const Surfaces, out: *Surface) -> bool {
+    var found = false
+    var best: i64 = 0
+    for i in 0..surfs.count {
+        let s = &surfs.items[i]
+        let area = (s.w as i64) * (s.h as i64)
+        if !found || area > best {
+            out[0] = *s
+            best = area
+            found = true
+        }
+    }
+    return found
+}
+
+fn window_geometry(id: i64, out: *Rect) -> bool {
+    var a: Attributes
+    if XGetWindowAttributes(display, id, &a) == 0 { return false }
+    var rx: i32 = a.rect.x
+    var ry: i32 = a.rect.y
+    var child: i64
+    XTranslateCoordinates(display, id, root, 0, 0, &rx, &ry, &child)
+    out[0] = Rect { x: rx, y: ry, w: a.rect.w, h: a.rect.h }
+    return true
+}
+
+fn active_window() -> i64 {
+    var v: [1]i64
+    if read32(root, active, WINDOW, v[..]) == 1 { return v[0] }
+    return 0
+}
+
+fn focus_window() -> i64 {
+    var id: i64 = 0
+    var revert: i32 = 0
+    XGetInputFocus(display, &id, &revert)
+    return id
+}
+
+fn wait_active(id: i64, timeout_ms: i64) -> bool {
+    var elapsed: i64 = 0
+    while elapsed <= timeout_ms {
+        if active_window() == id && focus_window() == id { return true }
+        os_sleep_ms(10)
+        elapsed += 10
+    }
+    return false
+}
+
+fn activate(id: i64) -> bool {
+    if active_window() == id && focus_window() == id { return true }
+    send(root, SUBSTRUCTURE | REDIRECT, id, active, 2, 0, 0)
+    XSync(display, 0)
+    return wait_active(id, 700)
+}
+
+fn drain_keys(id: i64) {
+    if id == 0 { return }
+    var e: Event
+    while XCheckTypedWindowEvent(owner, id, 2, &e) != 0 {}
+    while XCheckTypedWindowEvent(owner, id, 3, &e) != 0 {}
+}
+
+fn key_to(target: i64, other1: i64, other2: i64) -> bool {
+    if target == 0 { return false }
+    drain_keys(target)
+    drain_keys(other1)
+    drain_keys(other2)
+    let code = XKeysymToKeycode(xtest, 0x61)
+    if code == 0 { return false }
+    XTestFakeKeyEvent(xtest, code as i32, 1, 0)
+    XTestFakeKeyEvent(xtest, code as i32, 0, 0)
+    XSync(xtest, 0)
+    var e: Event
+    var got = false
+    for i in 0..40 {
+        if XCheckTypedWindowEvent(owner, target, 2, &e) != 0 { got = true; break }
+        os_sleep_ms(10)
+    }
+    os_sleep_ms(20)
+    var extra = false
+    let others = [other1, other2]
+    for id in others {
+        if id != 0 {
+            var e2: Event
+            while XCheckTypedWindowEvent(owner, id, 2, &e2) != 0 { extra = true }
+        }
+    }
+    if got { drain_keys(target) }
+    if other1 != 0 { drain_keys(other1) }
+    if other2 != 0 { drain_keys(other2) }
+    return got && !extra
+}
+
+fn make_client(x: i32, title: *const u8, pair: []const u8, mark: i64) -> i64 {
+    let id = XCreateSimpleWindow(owner, root, x, 120, CLIENT_W, CLIENT_H, 0, 0, 0)
+    if id == 0 { return 0 }
+    XChangeProperty(owner, id, 67, 31, 8, 0, pair.ptr as *const void, pair.len as i32)
+    XChangeProperty(owner, id, 39, 31, 8, 0, title as *const void, str_len(title) as i32)
+    XSelectInput(owner, id, 1)
+    paint_client(id, mark, 1)
+    XMapWindow(owner, id)
+    XSync(owner, 0)
+    return id
+}
+
+fn paint_client(id: i64, mark: i64, version: i64) {
+    let gc = XCreateGC(owner, id, 0, null)
+    if gc == 0 { return }
+    let half: i64 = CLIENT_H/2
+    XSetForeground(owner, gc, mark_top(mark, version))
+    XFillRectangle(owner, id, gc, 0, 0, CLIENT_W as u32, half as u32)
+    XSetForeground(owner, gc, mark_bottom(mark, version))
+    XFillRectangle(owner, id, gc, 0, half as i32, CLIENT_W as u32, (CLIENT_H - half) as u32)
+    XFreeGC(owner, gc)
+    XSync(owner, 0)
+}
+
+fn wait_managed(id: i64) -> bool {
+    var ids: [64]i64
+    for i in 0..200 {
+        let n = read32(root, clients_key, WINDOW, ids[..])
+        for j in 0..n { if ids[j] == id { return true } }
+        os_sleep_ms(10)
+    }
+    return false
+}
+
+fn write_grouped_layout() -> bool {
+    var s = classic_layout()
+    s.panel.task_options = groups.Options { grouped: true, icons_only: false }
+    var doc: LayoutDocument
+    if !format_layout(&s, &doc) { return false }
+    if fs_mkdir_p("/tmp/home/.config/lopix", 448) != 0 { return false }
+    return config.atomic_write("/tmp/home/.config/lopix/layout.conf", doc.data[..doc.len])
+}
+
+fn wait_workarea() -> bool {
+    var area: [4]i64
+    for i in 0..200 {
+        if read32(root, workarea, CARDINAL, area[..]) == 4 && area[3] < ROOT_H { return true }
+        os_sleep_ms(10)
+    }
+    return false
+}
+
+fn ensure_closed() {
+    move(500, 20)
+    os_sleep_ms(120)
+    if find_named("Lopix Start") != 0 {
+        tap_key(0xff1b)
+        os_sleep_ms(80)
+        click_at(5, 5, 1)
+        os_sleep_ms(120)
+    }
+    move(500, 20)
+    os_sleep_ms(80)
+}
+
+fn task_point(slot: i64, x: *i32, y: *i32) -> bool {
+    var r: Rect
+    if !window_geometry(panel_id, &r) { return false }
+    let cell: i64 = 196
+    x[0] = (r.x as i64 + 68 + cell*slot + cell/2) as i32
+    y[0] = (r.y as i64 + r.h as i64/2) as i32
+    return true
+}
+
+fn open_picker_click(slot: i64) -> bool {
+    var x: i32 = 0
+    var y: i32 = 0
+    if !task_point(slot, &x, &y) { return false }
+    snapshot_baseline()
+    click_at(x, y, 1)
+    return wait_new_surface(700)
+}
+
+fn open_hover(slot: i64, timeout_ms: i64) -> bool {
+    var x: i32 = 0
+    var y: i32 = 0
+    if !task_point(slot, &x, &y) { return false }
+    snapshot_baseline()
+    move(x, y)
+    return wait_new_surface(timeout_ms)
+}
+
+fn row_differs(s: *const Surface, base: *void, y: i32) -> bool {
+    let strip = XGetImage(display, s.id, 0, y, s.w, 1, 0xffffffff, 2)
+    if strip == null { return false }
+    defer XDestroyImage(strip)
+    var changed: i64 = 0
+    for x in 0..(s.w as i64) {
+        if XGetPixel(base, x as i32, y) != XGetPixel(strip, x as i32, 0) { changed += 1 }
+    }
+    return changed >= 8
+}
+
+fn scan_bands(s: *const Surface, out: *Bands) -> bool {
+    out[0].count = 0
+    let base = XGetImage(display, s.id, 0, 0, s.w, s.h, 0xffffffff, 2)
+    if base == null { return false }
+    defer XDestroyImage(base)
+    let cx = s.x + s.w/2
+    var y: i32 = 2
+    var in_band = false
+    var start: i32 = 0
+    var end: i32 = 0
+    while y < s.h - 2 {
+        XTestFakeMotionEvent(xtest, 0, cx, s.y+y, 0)
+        XSync(xtest, 0)
+        var hit = false
+        for k in 0..12 {
+            if row_differs(s, base, y) { hit = true; break }
+            os_sleep_ms(3)
+        }
+        if hit {
+            if !in_band {
+                start = y
+                in_band = true
+            }
+            end = y
+        } else if in_band {
+            if out[0].count < 8 {
+                out[0].items[out[0].count] = Band { start: start, end: end }
+                out[0].count += 1
+            }
+            in_band = false
+        }
+        y += 4
+    }
+    if in_band && out[0].count < 16 {
+        out[0].items[out[0].count] = Band { start: start, end: end }
+        out[0].count += 1
+    }
+    return out[0].count > 0
+}
+
+fn choose_member_from_popup(slot: i64, allowed1: i64, allowed2: i64, chosen: *i64) -> bool {
+    let nums = [8, 12, 4, 14, 6, 10, 3, 5, 7, 9, 11, 13, 15, 2, 1]
+    let xs = [8, 12, 4, 14, 2]
+    for n in nums {
+        for xf in xs {
+            var si: i64 = 0
+            while si < 4 {
+                var surfs: Surfaces
+                if !diff_surfaces(&surfs) {
+                    if !open_hover(slot, 1400) { break }
+                    if !diff_surfaces(&surfs) { break }
+                    si = 0
+                }
+                if si >= surfs.count { break }
+                let win = surfs.items[si]
+                let rx = win.x + (win.w * (xf as i32)) / 16
+                let ry = win.y + (win.h * (n as i32)) / 16
+                move(rx, ry)
+                os_sleep_ms(25)
+                click_at(rx, ry, 1)
+                os_sleep_ms(150)
+                let id = active_window()
+                if id == allowed1 || id == allowed2 {
+                    if wait_active(id, 350) {
+                        chosen[0] = id
+                        return true
+                    }
+                }
+                var again: Surfaces
+                if !diff_surfaces(&again) { break }
+                si += 1
+            }
+        }
+    }
+    return false
+}
+
+fn hover_preview_marker(slot: i64, version: i64) -> bool {
+    let nums = [8, 12, 4, 14, 6, 10, 3, 5, 7, 9, 11, 13, 15, 2, 1]
+    let xs = [8, 12, 4]
+    for n in nums {
+        for xf in xs {
+            var surfs: Surfaces
+            if !diff_surfaces(&surfs) {
+                if !open_hover(slot, 1400) { return false }
+                if !diff_surfaces(&surfs) { return false }
+            }
+            var win: Surface
+            if !largest(&surfs, &win) { return false }
+            move(win.x + (win.w * (xf as i32)) / 16, win.y + (win.h * (n as i32)) / 16)
+            var elapsed: i64 = 0
+            while elapsed <= 400 {
+                if group_color_count(version) >= COLOR_MARK_FLOOR { return true }
+                os_sleep_ms(20)
+                elapsed += 20
+            }
+        }
+    }
+    return false
+}
+
+fn surface_color_count(s: *const Surface, rgb: i64, step: i32) -> i64 {
+    if s.w <= 0 || s.h <= 0 { return 0 }
+    let im = XGetImage(display, s.id, 0, 0, s.w, s.h, 0xffffffff, 2)
+    if im == null { return 0 }
+    defer XDestroyImage(im)
+    var count: i64 = 0
+    var y: i32 = 0
+    while y < s.h {
+        var x: i32 = 0
+        while x < s.w {
+            if (XGetPixel(im, x, y) & 0xffffff) == rgb { count += 1 }
+            x += step
+        }
+        y += step
+    }
+    return count
+}
+
+fn surfaces_color_count(rgb: i64) -> i64 {
+    var surfs: Surfaces
+    if !diff_surfaces(&surfs) { return 0 }
+    var total: i64 = 0
+    for i in 0..surfs.count { total += surface_color_count(&surfs.items[i], rgb, 4) }
+    return total
+}
+
+fn group_color_count(version: i64) -> i64 {
+    var total: i64 = 0
+    if version == 1 {
+        total += surfaces_color_count(A1_TOP)
+        total += surfaces_color_count(A1_BOT)
+        total += surfaces_color_count(B1_TOP)
+        total += surfaces_color_count(B1_BOT)
+    } else {
+        total += surfaces_color_count(A2_TOP)
+        total += surfaces_color_count(A2_BOT)
+        total += surfaces_color_count(B2_TOP)
+        total += surfaces_color_count(B2_BOT)
+    }
+    return total
+}
+
+fn unrelated_color_count() -> i64 {
+    return surfaces_color_count(C1_TOP) + surfaces_color_count(C1_BOT)
+}
+
+fn wait_group_marker(version: i64, timeout_ms: i64) -> bool {
+    var elapsed: i64 = 0
+    while elapsed <= timeout_ms {
+        if group_color_count(version) >= COLOR_MARK_FLOOR { return true }
+        os_sleep_ms(20)
+        elapsed += 20
+    }
+    return false
+}
+
+fn surface_content(s: *const Surface) -> i64 {
+    if s.w < 48 || s.h < 24 { return -1 }
+    let im = XGetImage(display, s.id, 0, 0, s.w, s.h, 0xffffffff, 2)
+    if im == null { return -1 }
+    defer XDestroyImage(im)
+    let first = XGetPixel(im, 0, 0) & 0xffffff
+    var stepx: i32 = s.w / 32
+    if stepx < 1 { stepx = 1 }
+    var stepy: i32 = s.h / 32
+    if stepy < 1 { stepy = 1 }
+    var diff: i64 = 0
+    var y: i32 = 0
+    while y < s.h {
+        var x: i32 = 0
+        while x < s.w {
+            if (XGetPixel(im, x, y) & 0xffffff) != first { diff += 1 }
+            x += stepx
+        }
+        y += stepy
+    }
+    return diff
+}
+
+fn boot(phase: *const u8, mode: *const u8) -> i64 {
+    if !write_grouped_layout() { return 10 }
+    let server_args = ["/server", ":91", "--headless", "--width", "1024", "--height", "768", "--auth-out", "/tmp/auth"]
+    server_pid = proc.start(server_args[..])
+    if server_pid <= 0 { return 11 }
+    var connected = false
+    for i in 0..300 {
+        if fs_exists("/tmp/auth") && connect() {
+            connected = true
+            break
+        }
+        os_sleep_ms(10)
+    }
+    if !connected { return 12 }
+    init_atoms()
+    owner = XOpenDisplay(null)
+    if owner == null { return 13 }
+    xtest = XOpenDisplay(null)
+    if xtest == null { return 14 }
+    let cm_key = atom("_NET_WM_CM_S0")
+    if composite_mode {
+        if !fs_exists("/composite") { return 15 }
+        let comp_args = ["/composite", "-n"]
+        compositor_pid = proc.start(comp_args[..])
+        if compositor_pid <= 0 || !proc.owner_is(cm_key, true) { return 16 }
+    } else if XGetSelectionOwner(display, cm_key) != 0 {
+        return 17
+    }
+    let wm_args = ["/build/lopix-wm"]
+    wm_pid = proc.start(wm_args[..])
+    if wm_pid <= 0 || !proc.owner_is(selection, true) { return 18 }
+    a_id = make_client(70, "Journal draft", GROUP_PAIR[..], 0)
+    b_id = make_client(365, "Journal saved", GROUP_PAIR[..], 1)
+    c_id = make_client(665, "Budget review", OTHER_PAIR[..], 2)
+    if a_id == 0 || b_id == 0 || c_id == 0 { return 19 }
+    if !wait_managed(a_id) || !wait_managed(b_id) || !wait_managed(c_id) { return 20 }
+    let shell_args = ["/build/lopix-shell"]
+    shell_pid = proc.start(shell_args[..])
+    if shell_pid <= 0 { return 21 }
+    panel_id = 0
+    for i in 0..400 {
+        panel_id = find_named("Lopix Panel")
+        if panel_id != 0 { break }
+        os_sleep_ms(10)
+    }
+    if panel_id == 0 || !wait_workarea() { return 22 }
+    for i in 0..200 {
+        var r: Rect
+        if window_geometry(panel_id, &r) && r.w >= 200 && r.h >= 24 { break }
+        os_sleep_ms(10)
+    }
+    if !wait_managed(panel_id) { return 23 }
+    os_sleep_ms(300)
+    return 0
+}
+
+fn control_click_select() -> i64 {
+    ensure_closed()
+    if !activate(a_id) { return 1 }
+    if !open_picker_click(GROUP_SLOT) { return 2 }
+    var surfs: Surfaces
+    if !diff_surfaces(&surfs) { return 3 }
+    var win: Surface
+    if !largest(&surfs, &win) { return 4 }
+    var bands: Bands
+    if !scan_bands(&win, &bands) { return 5 }
+    move(500, 20)
+    os_sleep_ms(50)
+    var activated = false
+    for k in 0..bands.count {
+        let idx = bands.count - 1 - k
+        if !activate(a_id) { return 6 }
+        if !diff_surfaces(&surfs) {
+            if !open_picker_click(GROUP_SLOT) { return 7 }
+            if !diff_surfaces(&surfs) { return 8 }
+            if !largest(&surfs, &win) { return 9 }
+        }
+        let rel = (bands.items[idx].start + bands.items[idx].end) / 2
+        click_at(win.x + win.w/2, win.y + rel, 1)
+        os_sleep_ms(200)
+        if wait_active(b_id, 500) {
+            activated = true
+            break
+        }
+        os_sleep_ms(80)
+    }
+    if !activated { return 10 }
+    if active_window() != b_id || focus_window() != b_id { return 11 }
+    if !key_to(b_id, c_id, a_id) { return 12 }
+    if find_named("Lopix Start") != 0 { return 13 }
+    if !capture("/gallery/controls-click.png") { return 14 }
+    return 0
+}
+
+fn control_keyboard_select() -> i64 {
+    ensure_closed()
+    if !activate(a_id) { return 1 }
+    if !open_picker_click(GROUP_SLOT) { return 2 }
+    tap_key(0xff54)
+    os_sleep_ms(60)
+    tap_key(0xff0d)
+    os_sleep_ms(120)
+    if !wait_active(b_id, 500) { return 3 }
+    if focus_window() != b_id { return 4 }
+    if !key_to(b_id, c_id, a_id) { return 5 }
+    if find_named("Lopix Start") != 0 { return 6 }
+    if !capture("/gallery/controls-keyboard.png") { return 7 }
+    return 0
+}
+
+fn control_dismiss() -> i64 {
+    ensure_closed()
+    if !activate(b_id) { return 1 }
+    if !open_picker_click(GROUP_SLOT) { return 2 }
+    tap_key(0xff1b)
+    os_sleep_ms(150)
+    if find_named("Lopix Start") != 0 { return 3 }
+    if active_window() != b_id || focus_window() != b_id { return 4 }
+    if !key_to(b_id, c_id, a_id) { return 5 }
+    if !open_picker_click(GROUP_SLOT) { return 6 }
+    click_at(5, 5, 1)
+    os_sleep_ms(180)
+    if find_named("Lopix Start") != 0 { return 7 }
+    if active_window() != b_id || focus_window() != b_id { return 8 }
+    if !key_to(b_id, c_id, a_id) { return 9 }
+    if !capture("/gallery/controls-dismiss.png") { return 10 }
+    return 0
+}
+
+fn control_remove_under_press() -> i64 {
+    ensure_closed()
+    if !activate(a_id) { return 1 }
+    if !open_picker_click(GROUP_SLOT) { return 2 }
+    var surfs: Surfaces
+    if !diff_surfaces(&surfs) { return 3 }
+    var win: Surface
+    if !largest(&surfs, &win) { return 4 }
+    var bands: Bands
+    if !scan_bands(&win, &bands) || bands.count < 2 { return 5 }
+    move(500, 20)
+    os_sleep_ms(50)
+    let rel = (bands.items[bands.count-1].start + bands.items[bands.count-1].end) / 2
+    let px = win.x + win.w/2
+    let py = win.y + rel
+    move(px, py)
+    os_sleep_ms(30)
+    press_button(1)
+    defer release_button(1)
+    os_sleep_ms(80)
+    if find_named("Lopix Start") == 0 { return 6 }
+    if !capture("/gallery/controls-remove-press.png") { return 7 }
+    XDestroyWindow(owner, b_id)
+    XSync(owner, 0)
+    var closed = false
+    for i in 0..100 {
+        if find_named("Lopix Start") == 0 { closed = true; break }
+        os_sleep_ms(10)
+    }
+    if !closed { return 8 }
+    let replacement = make_client(365, "Journal replacement", GROUP_PAIR[..], 1)
+    if replacement == 0 || !wait_managed(replacement) { return 9 }
+    if !activate(a_id) { return 10 }
+    snapshot_baseline()
+    release_button(1)
+    os_sleep_ms(280)
+    if active_window() != a_id || focus_window() != a_id { return 11 }
+    if !key_to(a_id, replacement, c_id) { return 12 }
+    if find_named("Lopix Start") != 0 { return 13 }
+    XDestroyWindow(owner, replacement)
+    XSync(owner, 0)
+    b_id = 0
+    os_sleep_ms(80)
+    return 0
+}
+
+fn phase_brief_leave() -> i64 {
+    ensure_closed()
+    if !activate(c_id) { return 1 }
+    var x: i32 = 0
+    var y: i32 = 0
+    if !task_point(GROUP_SLOT, &x, &y) { return 2 }
+    snapshot_baseline()
+    move(x, y)
+    os_sleep_ms(130)
+    move(500, 20)
+    var appeared = false
+    for i in 0..60 {
+        var surfs: Surfaces
+        if diff_surfaces(&surfs) { appeared = true; break }
+        os_sleep_ms(10)
+    }
+    if appeared { return 3 }
+    if active_window() != c_id || focus_window() != c_id { return 4 }
+    if !key_to(c_id, a_id, b_id) { return 5 }
+    return 0
+}
+
+fn phase_hover_settle() -> i64 {
+    ensure_closed()
+    if !activate(c_id) { return 1 }
+    if !open_hover(GROUP_SLOT, 1600) {
+        capture("/gallery/hover-missing.png")
+        return 20
+    }
+    if active_window() != c_id || focus_window() != c_id { return 21 }
+    if !key_to(c_id, a_id, b_id) { return 22 }
+    if !capture("/gallery/hover-settle.png") { return 23 }
+    var chosen: i64 = 0
+    if !choose_member_from_popup(GROUP_SLOT, a_id, b_id, &chosen) { return 24 }
+    if !wait_active(chosen, 400) { return 25 }
+    if focus_window() != chosen { return 26 }
+    var other: i64 = b_id
+    if chosen == b_id { other = a_id }
+    if !key_to(chosen, c_id, other) { return 27 }
+    if !capture("/gallery/hover-activated.png") { return 28 }
+    return 0
+}
+
+fn phase_plain_fallback() -> i64 {
+    if composite_mode { return 0 }
+    ensure_closed()
+    if !activate(c_id) { return 1 }
+    if !open_hover(GROUP_SLOT, 1600) {
+        capture("/gallery/plain-fallback-missing.png")
+        return 30
+    }
+    var surfs: Surfaces
+    if !diff_surfaces(&surfs) { return 31 }
+    var win: Surface
+    if !largest(&surfs, &win) { return 32 }
+    if surface_content(&win) < 30 { return 33 }
+    if !capture("/gallery/plain-fallback.png") { return 34 }
+    var chosen: i64 = 0
+    if !choose_member_from_popup(GROUP_SLOT, a_id, b_id, &chosen) { return 35 }
+    if !wait_active(chosen, 400) { return 36 }
+    if focus_window() != chosen { return 37 }
+    var other: i64 = b_id
+    if chosen == b_id { other = a_id }
+    if !key_to(chosen, c_id, other) { return 38 }
+    return 0
+}
+
+fn phase_composite_image() -> i64 {
+    if !composite_mode { return 0 }
+    ensure_closed()
+    if !activate(c_id) { return 1 }
+    var have_surface = open_hover(GROUP_SLOT, 1600)
+    if !have_surface {
+        capture("/gallery/thumbnail-missing.png")
+        return 40
+    }
+    if !wait_group_marker(1, 1400) && !hover_preview_marker(GROUP_SLOT, 1) {
+        ensure_closed()
+        if !open_picker_click(GROUP_SLOT) {
+            capture("/gallery/thumbnail-missing.png")
+            return 41
+        }
+        if !wait_group_marker(1, 1400) {
+            capture("/gallery/thumbnail-missing.png")
+            return 42
+        }
+    }
+    if unrelated_color_count() >= COLOR_STALE_CEIL { return 43 }
+    if !capture("/gallery/thumbnail-before.png") { return 44 }
+    paint_client(a_id, 0, 2)
+    paint_client(b_id, 1, 2)
+    var updated = false
+    var stale = true
+    for i in 0..100 {
+        let fresh = group_color_count(2)
+        let old = group_color_count(1)
+        if fresh >= COLOR_MARK_FLOOR { updated = true }
+        if updated && old < COLOR_STALE_CEIL {
+            stale = false
+            break
+        }
+        os_sleep_ms(20)
+    }
+    if !updated { return 45 }
+    if stale { return 46 }
+    if unrelated_color_count() >= COLOR_STALE_CEIL { return 47 }
+    if !capture("/gallery/thumbnail-updated.png") { return 48 }
+    if !proc.stop(compositor_pid, 15) { return 49 }
+    compositor_pid = 0
+    let cm_key = atom("_NET_WM_CM_S0")
+    if !proc.owner_is(cm_key, false) { return 50 }
+    var retired = false
+    for i in 0..120 {
+        let fresh = group_color_count(2)
+        let old = group_color_count(1)
+        if fresh < COLOR_STALE_CEIL && old < COLOR_STALE_CEIL {
+            retired = true
+            break
+        }
+        os_sleep_ms(20)
+    }
+    if !retired { return 51 }
+    if !capture("/gallery/thumbnail-retired.png") { return 52 }
+    ensure_closed()
+    if !activate(c_id) { return 53 }
+    if !open_picker_click(GROUP_SLOT) { return 54 }
+    var chosen: i64 = 0
+    if !choose_member_from_popup(GROUP_SLOT, a_id, b_id, &chosen) { return 55 }
+    if !wait_active(chosen, 500) { return 56 }
+    if focus_window() != chosen { return 57 }
+    var other: i64 = b_id
+    if chosen == b_id { other = a_id }
+    if !key_to(chosen, c_id, other) { return 58 }
+    if !capture("/gallery/thumbnail-activated.png") { return 59 }
+    return 0
+}
+
+fn report(name: *const u8, code: i64) -> i64 {
+    io_print("PHASE ")
+    io_print(name)
+    if code == 0 {
+        io_println(" PASS")
+        return 0
+    }
+    io_print(" FAIL ")
+    io_print_i64(code)
+    io_println("")
+    return 1
+}
+
+fn cleanup() {
+    ensure_closed()
+    if compositor_pid > 0 {
+        proc.stop(compositor_pid, 15)
+        compositor_pid = 0
+    }
+    if shell_pid > 0 {
+        proc.stop(shell_pid, 15)
+        shell_pid = 0
+    }
+    if wm_pid > 0 {
+        proc.stop(wm_pid, 15)
+        wm_pid = 0
+    }
+    if owner != null { XCloseDisplay(owner); owner = null }
+    if xtest != null { XCloseDisplay(xtest); xtest = null }
+    if display != null { XCloseDisplay(display); display = null }
+    if server_pid > 0 {
+        proc.stop(server_pid, 15)
+        server_pid = 0
+    }
+}
+
+fn main(argc: i64, argv: **u8) -> i64 {
+    if argc != 3 {
+        io_println("usage: task-picker-live <controls|preview> <plain|composite>")
+        return 2
+    }
+    let phase = argv[1]
+    let mode = argv[2]
+    if !str_equal(mode, "plain") && !str_equal(mode, "composite") {
+        io_println("unknown mode")
+        return 2
+    }
+    if !str_equal(phase, "controls") && !str_equal(phase, "preview") {
+        io_println("unknown phase")
+        return 2
+    }
+    if !env_has("LOPIX_ISOLATED") || !fs_exists("/server") || !fs_exists("/gallery") {
+        io_println("task-picker-live requires the private isolated fixture")
+        return 2
+    }
+    composite_mode = str_equal(mode, "composite")
+    let booted = boot(phase, mode)
+    if booted != 0 {
+        io_print("BOOT FAIL ")
+        io_print_i64(booted)
+        io_println("")
+        cleanup()
+        return 1
+    }
+    var failures: i64 = 0
+    if str_equal(phase, "controls") {
+        failures += report("control-click-select", control_click_select())
+        failures += report("control-keyboard-select", control_keyboard_select())
+        failures += report("control-dismiss", control_dismiss())
+        failures += report("control-remove-under-press", control_remove_under_press())
+    } else {
+        failures += report("preview-brief-leave", phase_brief_leave())
+        failures += report("preview-hover-settle", phase_hover_settle())
+        if composite_mode {
+            failures += report("preview-live-thumbnail-retire", phase_composite_image())
+        } else {
+            failures += report("preview-plain-title-fallback", phase_plain_fallback())
+        }
+    }
+    cleanup()
+    if failures == 0 {
+        io_println("TASK_PICKER_OK")
+        return 0
+    }
+    io_print("TASK_PICKER_FAILURES ")
+    io_print_i64(failures)
+    io_println("")
+    return 1
+}

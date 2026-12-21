@@ -4,6 +4,16 @@
 // proposes generation-checked actions. Borrowed entry and place strings
 // are never copied into results; rows carry catalog indices so identity
 // survives query, layout and catalog changes.
+//
+// Focus encoding: -1 search, -2 switch, 0..rows-1 rows,
+// rows..rows+visible_places-1 places, then Settings and Edit pins.
+// Places are only visible in Classic. State.scroll is the first visible
+// row, aligned to a grid line in Grid. All row geometry, hit testing,
+// painting and description go through the same scrolled row_box.
+//
+// Modifiers are module-local: bit 1 shift, bit 2 control. Pointer and
+// key presses use separate capture slots; a release fires only for a
+// matching press on the same stable target, generation and revision.
 import lopix.draw.canvas
 import lopix.draw.text
 import lopix.draw.icons
@@ -16,22 +26,29 @@ import std.math
 import std.mem
 
 enum Layout { Classic, Compact, Grid }
-enum Action { None, Activate, OpenPlace, Settings, EditPins, ClearSearch, Cancel, FocusSearch, PinToggle, PinMove }
-enum HitKind { None, Search, Switch, Row, Place, Command, EditArrow }
+enum Action { None, Activate, OpenPlace, Settings, EditPins, ClearSearch, Cancel, FocusSearch, PinToggle, PinMove, ToggleView }
+enum HitKind { None, Search, Switch, Row, Place, Command }
 enum DescKind { Search, Switch, Row, Place, Settings, EditPins }
+
+const ROW_CAP = 4096
 
 struct Entry { id: *const u8, name: *const u8, glyph: i64 }
 struct Place { name: *const u8, path: *const u8 }
 struct Row { entry: i64, pin: i64, missing: bool }
-struct Rows { slots: [4096]Row, count: i64 }
+struct Rows { slots: [ROW_CAP]Row, count: i64 }
 struct Counts { rows: i64, places: i64 }
-struct Proposal { action: i64, entry: i64, pin: i64, place: i64, generation: i64, direction: i64 }
+struct Proposal { action: i64, entry: i64, pin: i64, place: i64, generation: i64, revision: i64, direction: i64, pinned: bool }
 struct Hit { kind: i64, index: i64 }
+struct Press {
+    kind: i64, active: bool, generation: i64, revision: i64,
+    row: i64, place: i64, command: i64, entry: i64, pin: i64, missing: bool, sym: u32,
+}
 struct State {
-    generation: i64, layout: i64, show_all: bool, edit_mode: bool,
+    generation: i64, revision: i64, layout: i64, show_all: bool, edit_mode: bool,
     focus: i64, scroll: i64, query: [256]u8, query_len: i64,
-    armed: i64, armed_key: u32, saved_focus: i64,
-    press_generation: i64, press_entry: i64, press_place: i64, press_row: i64, press_kind: i64,
+    saved_id: [4096]u8, saved_id_len: i64, has_saved: bool,
+    last_entry: i64, last_pin: i64, has_last: bool,
+    key_press: Press, pointer_press: Press,
 }
 struct Geometry {
     layout: i64,
@@ -43,41 +60,198 @@ struct Desc { kind: i64, name: *const u8, bounds: Box, selected: bool, focused: 
 type IconPainter = fn(*const Canvas, *const Theme, Box, i64) -> bool
 
 fn new_state(layout: i64) -> State {
-    return State { layout: layout, focus: -1, scroll: 0, armed: -1 }
+    return State { layout: layout, focus: -1, scroll: 0 }
 }
 
-fn set_query(s: *State, text: *const u8) {
-    if text == null { s.query_len = 0; return }
-    var n = str_len(text)
-    if n > 255 { n = 255 }
-    if s.query_len == 0 { s.saved_focus = s.focus }
-    mem_copy_bytes(&s.query, text, n)
+fn cancel_presses(s: *State) {
+    s.key_press.active = false
+    s.pointer_press.active = false
+}
+
+fn places_visible(g: *const Geometry) -> bool {
+    return g.layout == Layout.Classic && g.right.w > 0
+}
+
+fn visible_place_count(g: *const Geometry, places_len: i64) -> i64 {
+    if !places_visible(g) || places_len <= 0 || g.pitch <= 0 || g.right.h <= 0 { return 0 }
+    let fits = g.right.h / g.pitch
+    if fits < places_len { return fits }
+    return places_len
+}
+
+fn id_matches(buf: *const u8, len: i64, id: *const u8) -> bool {
+    if id == null || len <= 0 || str_len(id) != len { return false }
+    return mem_cmp_bytes(buf, id, len) == 0
+}
+
+fn settings_focus(counts: *const Counts, g: *const Geometry) -> i64 {
+    return counts.rows + visible_place_count(g, counts.places)
+}
+
+fn edit_focus(counts: *const Counts, g: *const Geometry) -> i64 {
+    return settings_focus(counts, g) + 1
+}
+
+fn visible_lines(g: *const Geometry) -> i64 {
+    if g.pitch <= 0 || g.left.h <= 0 { return 0 }
+    return g.left.h / g.pitch
+}
+
+fn total_lines(g: *const Geometry, counts: *const Counts) -> i64 {
+    if counts.rows <= 0 { return 0 }
+    if g.layout == Layout.Grid {
+        if g.columns <= 0 { return 0 }
+        return (counts.rows + g.columns - 1) / g.columns
+    }
+    return counts.rows
+}
+
+fn visible_rows(g: *const Geometry, counts: *const Counts) -> i64 {
+    let lines = visible_lines(g)
+    if lines <= 0 || counts.rows <= 0 { return 0 }
+    if g.layout == Layout.Grid {
+        if g.columns <= 0 { return 0 }
+        let n = lines * g.columns
+        if n > counts.rows { return counts.rows }
+        return n
+    }
+    if lines > counts.rows { return counts.rows }
+    return lines
+}
+
+fn row_visible(s: *const State, g: *const Geometry, counts: *const Counts, row: i64) -> bool {
+    if row < 0 || row >= counts.rows || row < s.scroll { return false }
+    return row < s.scroll + visible_rows(g, counts)
+}
+
+fn max_scroll_line(g: *const Geometry, counts: *const Counts) -> i64 {
+    let n = total_lines(g, counts) - visible_lines(g)
+    if n < 0 { return 0 }
+    return n
+}
+
+fn scroll_line_of(s: *const State, g: *const Geometry) -> i64 {
+    if s.scroll <= 0 { return 0 }
+    if g.layout == Layout.Grid && g.columns > 0 { return s.scroll / g.columns }
+    return s.scroll
+}
+
+fn ensure_visible(s: *State, g: *const Geometry, counts: *const Counts) {
+    if s.focus < 0 || s.focus >= counts.rows || counts.rows <= 0 { return }
+    let vis = visible_lines(g)
+    if vis <= 0 { return }
+    var line = s.focus
+    if g.layout == Layout.Grid && g.columns > 0 { line = s.focus / g.columns }
+    var first = scroll_line_of(s, g)
+    if line < first { first = line }
+    else if line >= first + vis { first = line - vis + 1 }
+    let max_first = max_scroll_line(g, counts)
+    if first < 0 { first = 0 }
+    if first > max_first { first = max_first }
+    if g.layout == Layout.Grid && g.columns > 0 { s.scroll = first * g.columns }
+    else { s.scroll = first }
+}
+
+fn scroll_by_lines(s: *State, g: *const Geometry, counts: *const Counts, delta: i64) {
+    if counts.rows <= 0 || visible_lines(g) <= 0 { s.scroll = 0; return }
+    var first = scroll_line_of(s, g) + delta
+    let max_first = max_scroll_line(g, counts)
+    if first < 0 { first = 0 }
+    if first > max_first { first = max_first }
+    if g.layout == Layout.Grid && g.columns > 0 { s.scroll = first * g.columns }
+    else { s.scroll = first }
+}
+
+fn wheel(s: *State, g: *const Geometry, counts: *const Counts, delta: i64) {
+    scroll_by_lines(s, g, counts, delta)
+}
+
+// Change layout without losing the focused row identity: the row ordinal
+// is preserved, the press is cancelled and the scroll is re-aligned.
+fn set_layout(s: *State, layout: i64, g: *const Geometry, counts: *const Counts) {
+    s.layout = layout
+    cancel_presses(s)
+    s.scroll = 0
+    if s.focus >= 0 && s.focus < counts.rows { ensure_visible(s, g, counts) }
+}
+
+fn remember_last(s: *State, rows: *const Rows) {
+    if rows != null && s.focus >= 0 && s.focus < rows.count {
+        let r = &rows.slots[s.focus]
+        if !r.missing && r.entry >= 0 { s.last_entry = r.entry; s.last_pin = r.pin; s.has_last = true }
+    }
+}
+
+fn capture_saved(s: *State, entries: []const Entry, rows: *const Rows) {
+    if rows == null { return }
+    var entry = -1
+    if s.focus >= 0 && s.focus < rows.count {
+        let r = &rows.slots[s.focus]
+        if !r.missing && r.entry >= 0 { entry = r.entry }
+    }
+    if entry < 0 && s.has_last { entry = s.last_entry }
+    if entry < 0 || entry >= entries.len || entries[entry].id == null { s.has_saved = false; s.saved_id_len = 0; return }
+    let n = str_len(entries[entry].id)
+    if n <= 0 || n > 4096 { s.has_saved = false; s.saved_id_len = 0; return }
+    mem_copy_bytes(&s.saved_id, entries[entry].id, n)
+    s.saved_id[n] = 0
+    s.saved_id_len = n
+    s.has_saved = true
+}
+
+fn set_query(s: *State, text: *const u8, entries: []const Entry, rows: *const Rows) {
+    if s.query_len == 0 && !s.has_saved {
+        capture_saved(s, entries, rows)
+    }
+    var n: i64 = 0
+    if text != null { n = str_len(text) }
+    if n > 255 {
+        n = 255
+        // Never split a UTF-8 sequence: drop the trailing partial character.
+        while n > 0 && (text[n - 1] & 0x80) != 0 { n -= 1 }
+    }
+    if n > 0 { mem_copy_bytes(&s.query, text, n) }
     s.query[n] = 0
     s.query_len = n
     s.focus = -1
     s.scroll = 0
+    cancel_presses(s)
+    s.revision += 1
 }
 
-fn clear_query(s: *State) {
-    s.query_len = 0; s.query[0] = 0
-    // Restore the selection that was active before the query was typed.
-    s.focus = s.saved_focus
+fn clear_query(s: *State, entries: []const Entry, rows: *const Rows, g: *const Geometry, counts: *const Counts) {
+    s.query_len = 0
+    s.query[0] = 0
+    cancel_presses(s)
+    s.revision += 1
+    if s.has_saved && rows != null {
+        var found = -1
+        for i in 0..rows.count {
+            let r = &rows.slots[i]
+            if !r.missing && r.entry >= 0 && r.entry < entries.len && id_matches(&s.saved_id, s.saved_id_len, entries[r.entry].id) { found = i; break }
+        }
+        s.has_saved = false
+        s.saved_id_len = 0
+        s.has_last = false
+        if found >= 0 { s.focus = found; ensure_visible(s, g, counts); return }
+    }
+    s.has_saved = false
+    s.saved_id_len = 0
+    s.has_last = false
+    s.focus = -1
     s.scroll = 0
 }
 
-// Host calls this on catalog reload. Any press captured before the bump
-// is rejected on release, even if the pointer or key is still held.
-fn bump_generation(s: *State) { s.generation += 1; s.press_kind = HitKind.None }
+fn bump_generation(s: *State) { s.generation += 1; s.has_last = false; cancel_presses(s) }
 
-// Query overrides the pinned view. Empty pins produce an empty pinned
-// list; the host decides whether to offer an empty-state message.
 fn rows(entries: []const Entry, pins: []const i64, show_all: bool, query: *const u8, out: *Rows) {
     out.count = 0
     if query != null && query[0] != 0 {
         let needle = search.key(query)
         if needle == null { return }
         defer search.g_free(needle)
-        for i,&e in entries {
+        for i, &e in entries {
+            if out.count >= ROW_CAP { break }
             var hit = false
             if e.name != null {
                 let folded = search.key(e.name)
@@ -92,306 +266,489 @@ fn rows(entries: []const Entry, pins: []const i64, show_all: bool, query: *const
         return
     }
     if show_all {
-        for i in 0..entries.len { out.slots[out.count] = Row { entry: i, pin: -1 }; out.count += 1 }
+        for i in 0..entries.len {
+            if out.count >= ROW_CAP { break }
+            out.slots[out.count] = Row { entry: i, pin: -1 }; out.count += 1
+        }
         return
     }
     for i in 0..pins.len {
-        out.slots[out.count] = Row { entry: pins[i], pin: i, missing: pins[i] < 0 }
+        if out.count >= ROW_CAP { break }
+        let pin = pins[i]
+        out.slots[out.count] = Row { entry: pin, pin: i, missing: pin < 0 || pin >= entries.len }
         out.count += 1
+    }
+}
+
+fn split_footer(g: *Geometry, footer_y: i64, toolbar_h: i64) {
+    var settings_w = (g.body.w - 8) / 2
+    if settings_w < 1 { settings_w = g.body.w }
+    g.settings = Box { x: g.body.x, y: footer_y, w: settings_w, h: toolbar_h }
+    let edit_w = g.body.w - settings_w - 8
+    if edit_w < 1 {
+        g.edit = Box { x: g.body.x, y: footer_y, w: 0, h: toolbar_h }
+    } else {
+        g.edit = Box { x: g.body.x + settings_w + 8, y: footer_y, w: edit_w, h: toolbar_h }
     }
 }
 
 fn geometry(panel_w: i64, panel_h: i64, layout: i64, t: *const Theme, m: *const NativeMetrics) -> Geometry {
     var g = Geometry { layout: layout, panel: Box { w: panel_w, h: panel_h }, divider_x: -1 }
-    let margin = 8
+    if panel_w <= 0 || panel_h <= 0 { return g }
+    var margin = 8
+    if panel_w < 32 { margin = 4 }
+    if panel_w < 16 { margin = 0 }
     g.search = Box { x: margin, y: margin, w: panel_w - 2 * margin, h: m.field_height }
     let switch_y = margin + m.field_height + 8
     g.switch = Box { x: margin, y: switch_y, w: panel_w - 2 * margin, h: m.toolbar_height }
-    g.body = Box { x: margin, y: switch_y + m.toolbar_height + 8, w: panel_w - 2 * margin,
-        h: panel_h - switch_y - m.toolbar_height - 8 - m.toolbar_height - 8 }
-    if g.body.h < 0 { g.body.h = 0 }
+    let footer_y = panel_h - m.toolbar_height - 8
+    let body_y = switch_y + m.toolbar_height + 8
+    var body_h = footer_y - 8 - body_y
+    if body_h < 0 { body_h = 0 }
+    g.body = Box { x: margin, y: body_y, w: panel_w - 2 * margin, h: body_h }
     g.icon = 24
-    g.pitch = m.list_pitch
-    if g.pitch < 32 { g.pitch = 32 }
-    g.list_head = Box { x: margin, y: g.body.y, w: 0, h: 0 }
-    g.settings = Box { x: margin, y: panel_h - m.toolbar_height - 8, w: 0, h: m.toolbar_height }
-    g.edit = Box { x: margin, y: panel_h - m.toolbar_height - 8, w: 0, h: m.toolbar_height }
+    if m.list_pitch > 32 { g.pitch = m.list_pitch } else { g.pitch = 32 }
+    g.columns = 1
     if layout == Layout.Classic {
         let left_w = (g.body.w - 16) * 55 / 100
-        g.left = Box { x: margin, y: g.body.y, w: left_w, h: g.body.h }
-        g.divider_x = margin + left_w + 8
-        g.right = Box { x: g.divider_x + 8, y: g.body.y, w: g.body.w - left_w - 24, h: g.body.h }
-        if g.right.w < 0 { g.right.w = 0 }
-        g.list_head = Box { x: margin, y: g.body.y, w: left_w, h: m.caption_height }
-        g.places_head = Box { x: g.right.x, y: g.body.y, w: g.right.w, h: m.caption_height }
-        g.settings.w = g.left.w
-        g.edit = Box { x: g.right.x, y: g.settings.y, w: g.right.w, h: m.toolbar_height }
-        g.icon = 28
+        let right_w = g.body.w - left_w - 24
+        if left_w >= 96 && right_w >= 96 {
+            g.left = Box { x: margin, y: g.body.y, w: left_w, h: g.body.h }
+            g.divider_x = margin + left_w + 8
+            g.right = Box { x: g.divider_x + 8, y: g.body.y, w: right_w, h: g.body.h }
+            g.settings = Box { x: margin, y: footer_y, w: left_w, h: m.toolbar_height }
+            g.edit = Box { x: g.right.x, y: footer_y, w: right_w, h: m.toolbar_height }
+            g.icon = 28
+            g.list_head = Box { x: margin, y: g.body.y, w: left_w, h: 0 }
+            g.places_head = Box { x: g.right.x, y: g.body.y, w: right_w, h: 0 }
+        } else {
+            // Measured fallback: a two-column Classic cannot fit, so use a
+            // single column and hide Places rather than zero-width boxes.
+            g.layout = Layout.Compact
+            g.left = g.body
+            g.right = Box {}
+            split_footer(&g, footer_y, m.toolbar_height)
+        }
     } else if layout == Layout.Grid {
         g.left = g.body
-        g.cell = 72
-        g.columns = g.body.w / g.cell
-        if g.columns < 2 { g.columns = 2 }
-        g.pitch = g.cell + 8
-        g.settings.w = g.body.w
+        g.right = Box {}
+        if g.body.w <= 0 {
+            g.columns = 1
+            g.cell = 0
+            g.pitch = 32
+        } else {
+            let cols = g.body.w / 128
+            if cols < 2 { g.columns = 2; g.cell = g.body.w / 2 } else { g.columns = cols; g.cell = 128 }
+            if g.cell < 1 { g.cell = 1; g.columns = 1 }
+            g.pitch = g.cell + 8
+        }
+        g.icon = 32
+        split_footer(&g, footer_y, m.toolbar_height)
     } else {
         g.left = g.body
-        g.settings.w = g.body.w
-        g.edit = Box { x: margin, y: panel_h - m.toolbar_height - 8, w: 0, h: m.toolbar_height }
+        g.right = Box {}
+        split_footer(&g, footer_y, m.toolbar_height)
     }
-    g.settings.w = max_i64(g.settings.w, 0)
-    g.edit.w = max_i64(g.edit.w, 0)
+    if g.settings.w < 0 { g.settings.w = 0 }
+    if g.edit.w < 0 { g.edit.w = 0 }
+    if g.left.w < 0 { g.left.w = 0 }
+    if g.right.w < 0 { g.right.w = 0 }
     return g
 }
 
-fn row_box(g: *const Geometry, row: i64) -> Box {
+fn row_box(s: *const State, g: *const Geometry, row: i64) -> Box {
+    if row < 0 || row < s.scroll { return Box {} }
     if g.layout == Layout.Grid {
+        if g.columns <= 0 || g.cell <= 0 { return Box {} }
         let col = row % g.columns
         let line = row / g.columns
-        let cell_w = g.left.w / g.columns
-        return Box { x: g.left.x + col * cell_w, y: g.left.y + line * g.pitch,
-            w: cell_w, h: g.pitch }
+        let first = s.scroll / g.columns
+        return Box { x: g.left.x + col * g.cell, y: g.left.y + (line - first) * g.pitch,
+            w: g.cell, h: g.pitch }
     }
-    return Box { x: g.left.x, y: g.left.y + row * g.pitch, w: g.left.w, h: g.pitch }
+    return Box { x: g.left.x, y: g.left.y + (row - s.scroll) * g.pitch, w: g.left.w, h: g.pitch }
 }
 
 fn place_box(g: *const Geometry, index: i64) -> Box {
+    if !places_visible(g) || index < 0 { return Box {} }
     return Box { x: g.right.x, y: g.right.y + index * g.pitch, w: g.right.w, h: g.pitch }
 }
 
-fn hit(g: *const Geometry, x: i64, y: i64, counts: *const Counts) -> Hit {
+fn hit(s: *const State, g: *const Geometry, x: i64, y: i64, counts: *const Counts) -> Hit {
     if contains(g.search, x, y) { return Hit { kind: HitKind.Search } }
     if contains(g.switch, x, y) { return Hit { kind: HitKind.Switch } }
-    if contains(g.settings, x, y) && g.settings.w > 0 { return Hit { kind: HitKind.Command, index: 0 } }
-    if contains(g.edit, x, y) && g.edit.w > 0 { return Hit { kind: HitKind.Command, index: 1 } }
-    if g.layout == Layout.Classic && contains(g.right, x, y) {
+    if g.settings.w > 0 && contains(g.settings, x, y) { return Hit { kind: HitKind.Command, index: 0 } }
+    if g.edit.w > 0 && contains(g.edit, x, y) { return Hit { kind: HitKind.Command, index: 1 } }
+    if places_visible(g) && contains(g.right, x, y) {
         let index = (y - g.right.y) / g.pitch
-        if index >= 0 && index < counts.places { return Hit { kind: HitKind.Place, index: index } }
+        if index >= 0 && index < visible_place_count(g, counts.places) { return Hit { kind: HitKind.Place, index: index } }
         return Hit { kind: HitKind.None }
     }
     if contains(g.left, x, y) {
         if g.layout == Layout.Grid {
-            let col = (x - g.left.x) / (g.left.w / g.columns)
+            if g.cell <= 0 || g.columns <= 0 { return Hit { kind: HitKind.None } }
+            let col = (x - g.left.x) / g.cell
+            if col < 0 || col >= g.columns { return Hit { kind: HitKind.None } }
             let line = (y - g.left.y) / g.pitch
-            let index = line * g.columns + col
-            if index >= 0 && index < counts.rows { return Hit { kind: HitKind.Row, index: index } }
+            let row = (scroll_line_of(s, g) + line) * g.columns + col
+            if row_visible(s, g, counts, row) { return Hit { kind: HitKind.Row, index: row } }
             return Hit { kind: HitKind.None }
         }
-        let index = (y - g.left.y) / g.pitch
-        if index >= 0 && index < counts.rows { return Hit { kind: HitKind.Row, index: index } }
+        let index = s.scroll + (y - g.left.y) / g.pitch
+        if row_visible(s, g, counts, index) { return Hit { kind: HitKind.Row, index: index } }
     }
     return Hit { kind: HitKind.None }
 }
 
-fn visible_rows(g: *const Geometry, counts: *const Counts) -> i64 {
-    let n = (g.left.h + g.pitch - 1) / g.pitch
-    if n < 1 { return 1 }
-    if n > counts.rows { return counts.rows }
-    return n
+fn focus_at_index(index: i64, rows_n: i64, places_n: i64) -> i64 {
+    if index == 0 { return -1 }
+    if index == 1 { return -2 }
+    if index < 2 + rows_n { return index - 2 }
+    if index < 2 + rows_n + places_n { return rows_n + index - 2 - rows_n }
+    if index == 2 + rows_n + places_n { return rows_n + places_n }
+    return rows_n + places_n + 1
 }
 
-fn ensure_visible(s: *State, g: *const Geometry, counts: *const Counts) {
-    if s.focus < 0 || s.focus >= counts.rows { return }
-    let vis = visible_rows(g, counts)
-    if s.focus < s.scroll { s.scroll = s.focus }
-    if s.focus >= s.scroll + vis { s.scroll = s.focus - vis + 1 }
-    if s.scroll < 0 { s.scroll = 0 }
-    if counts.rows > 0 && s.scroll > counts.rows - 1 { s.scroll = counts.rows - 1 }
+fn index_of_focus(focus: i64, rows_n: i64, places_n: i64) -> i64 {
+    if focus == -1 { return 0 }
+    if focus == -2 { return 1 }
+    if focus >= 0 && focus < rows_n { return 2 + focus }
+    if focus >= rows_n && focus < rows_n + places_n { return 2 + rows_n + (focus - rows_n) }
+    if focus == rows_n + places_n { return 2 + rows_n + places_n }
+    if focus == rows_n + places_n + 1 { return 2 + rows_n + places_n + 1 }
+    return -1
 }
 
-fn key(s: *State, sym: u32, down: bool, mods: i64, g: *const Geometry, counts: *const Counts, rows: *const Rows) -> Proposal {
-    var p = Proposal { entry: -1, pin: -1, place: -1, generation: s.generation }
+fn traverse_focus(s: *State, g: *const Geometry, counts: *const Counts, backwards: bool) {
+    var rows_n = counts.rows
+    if rows_n < 0 { rows_n = 0 }
+    let places_n = visible_place_count(g, counts.places)
+    let total = 2 + rows_n + places_n + 2
+    var pos = index_of_focus(s.focus, rows_n, places_n)
+    if backwards {
+        if pos < 0 { pos = total }
+        else { pos = pos - 1 }
+        if pos < 0 { pos = total - 1 }
+    } else {
+        if pos < 0 { pos = -1 }
+        pos = pos + 1
+        if pos >= total { pos = 0 }
+    }
+    s.focus = focus_at_index(pos, rows_n, places_n)
+    if s.focus >= 0 && s.focus < rows_n { ensure_visible(s, g, counts) }
+}
+
+fn capture_key_press(s: *State, sym: u32, g: *const Geometry, counts: *const Counts, rows: *const Rows) {
+    var p = Press { generation: s.generation, revision: s.revision, row: -1, place: -1, command: -1, entry: -1, pin: -1, sym: sym }
+    if s.focus == -2 {
+        p.kind = HitKind.Switch
+    } else if s.focus >= 0 && s.focus < counts.rows && rows != null && s.focus < rows.count {
+        let r = &rows.slots[s.focus]
+        if r.missing || r.entry < 0 { return }
+        p.kind = HitKind.Row
+        p.row = s.focus
+        p.entry = r.entry
+        p.pin = r.pin
+        p.missing = r.missing
+    } else if s.focus >= counts.rows && s.focus < counts.rows + visible_place_count(g, counts.places) {
+        p.kind = HitKind.Place
+        p.place = s.focus - counts.rows
+    } else if s.focus == settings_focus(counts, g) && g.settings.w > 0 {
+        p.kind = HitKind.Command
+        p.command = 0
+    } else if s.focus == edit_focus(counts, g) && g.edit.w > 0 {
+        p.kind = HitKind.Command
+        p.command = 1
+    } else { return }
+    s.key_press = p
+    s.key_press.active = true
+}
+
+fn key(s: *State, sym: u32, down: bool, mods: i64, g: *const Geometry, counts: *const Counts, entries: []const Entry, rows: *const Rows) -> Proposal {
+    var p = Proposal { entry: -1, pin: -1, place: -1, generation: s.generation, revision: s.revision }
     if !down {
-        // Release fires only for the press captured earlier, and only if
-        // the generation and stable entry identity are unchanged.
-        if s.armed_key == sym && (sym == 0x20 || sym == 0xff0d || sym == 0xff8d) {
-            s.armed_key = 0
-            if s.press_kind == HitKind.Row && s.press_generation == s.generation &&
-               s.press_row >= 0 && s.press_row < rows.count &&
-               rows.slots[s.press_row].entry == s.press_entry {
-                p.action = Action.Activate
-                p.entry = s.press_entry
-                p.pin = rows.slots[s.press_row].pin
+        if (sym == 0x20 || sym == 0xff0d || sym == 0xff8d) && s.key_press.active && s.key_press.sym == sym {
+            let press = s.key_press
+            s.key_press.active = false
+            if press.generation != s.generation || press.revision != s.revision { return p }
+            if press.kind == HitKind.Row {
+                if press.row >= 0 && press.row < rows.count && rows.slots[press.row].entry == press.entry &&
+                    rows.slots[press.row].pin == press.pin && rows.slots[press.row].missing == press.missing {
+                    p.action = Action.Activate
+                    p.entry = press.entry
+                    p.pin = press.pin
+                    p.pinned = press.pin >= 0
+                }
+            } else if press.kind == HitKind.Place {
+                if press.place >= 0 && press.place < counts.places && places_visible(g) {
+                    p.action = Action.OpenPlace
+                    p.place = press.place
+                }
+            } else if press.kind == HitKind.Command {
+                if press.command == 0 && g.settings.w > 0 { p.action = Action.Settings }
+                else if press.command == 1 && g.edit.w > 0 { p.action = Action.EditPins }
+            } else if press.kind == HitKind.Switch {
+                s.show_all = !s.show_all
+                s.focus = -2
+                s.scroll = 0
+                s.revision += 1
+                p.action = Action.ToggleView
+                p.revision = s.revision
             }
         }
         return p
     }
-    if sym == 0xff52 || sym == 0xff54 { // Up / Down
-        if (mods & 2) != 0 && s.edit_mode { // Ctrl+Up/Down: pin edit handoff
-            p.action = Action.PinMove
-            p.direction = 1
-            if sym == 0xff52 { p.direction = -1 }
-            p.pin = s.focus
-            return p
+    remember_last(s, rows)
+    if (mods & 2) != 0 && (sym == 0xff52 || sym == 0xff54) && s.edit_mode {
+        // Ctrl+Up/Down: pin move from the stable row identity, not focus.
+        if s.focus >= 0 && s.focus < rows.count {
+            let r = &rows.slots[s.focus]
+            if !r.missing && r.pin >= 0 && r.entry >= 0 {
+                p.action = Action.PinMove
+                p.entry = r.entry
+                p.pin = r.pin
+                p.pinned = true
+                if sym == 0xff52 { p.direction = -1 } else { p.direction = 1 }
+            }
         }
-        if g.layout == Layout.Grid {
-            let step = g.columns
-            if s.focus < 0 { s.focus = 0 } else if sym == 0xff52 { s.focus -= step } else { s.focus += step }
-        } else if s.focus >= counts.rows && s.focus < counts.rows + counts.places {
+        return p
+    }
+    if sym == 0xff09 || sym == 0xfe20 {
+        let backwards = sym == 0xfe20 || (mods & 1) != 0
+        traverse_focus(s, g, counts, backwards)
+        return p
+    }
+    if sym == 0xff1b {
+        s.key_press.active = false
+        if s.query_len > 0 {
+            clear_query(s, entries, rows, g, counts)
+            p.action = Action.ClearSearch
+            p.generation = s.generation
+            p.revision = s.revision
+        } else { p.action = Action.Cancel }
+        return p
+    }
+    if sym == 0x20 || sym == 0xff0d || sym == 0xff8d {
+        if !s.key_press.active { capture_key_press(s, sym, g, counts, rows) }
+        return p
+    }
+    if (mods & 2) != 0 && sym == 0x70 {
+        if s.focus >= 0 && s.focus < rows.count {
+            let r = &rows.slots[s.focus]
+            if !r.missing && r.entry >= 0 {
+                p.action = Action.PinToggle
+                p.entry = r.entry
+                p.pin = r.pin
+                p.pinned = r.pin >= 0
+            }
+        }
+        return p
+    }
+    // Navigation cancels any in-flight activation press.
+    s.key_press.active = false
+    if sym == 0xff52 || sym == 0xff54 { // Up / Down
+        let places_n = visible_place_count(g, counts.places)
+        if s.focus >= counts.rows && s.focus < counts.rows + places_n {
             if sym == 0xff52 { s.focus -= 1 } else { s.focus += 1 }
             if s.focus < counts.rows { s.focus = counts.rows }
-            if s.focus >= counts.rows + counts.places { s.focus = counts.rows + counts.places - 1 }
+            if s.focus >= counts.rows + places_n { s.focus = counts.rows + places_n - 1 }
+            return p
+        }
+        if s.focus < 0 {
+            if sym == 0xff54 && counts.rows > 0 { s.focus = 0 }
+            return p
+        }
+        if s.focus >= counts.rows { return p }
+        if g.layout == Layout.Grid && g.columns > 0 {
+            if sym == 0xff52 {
+                if s.focus >= g.columns { s.focus -= g.columns }
+            } else if s.focus + g.columns < counts.rows { s.focus += g.columns }
         } else {
-            if s.focus < 0 { s.focus = 0 } else if sym == 0xff52 { s.focus -= 1 } else { s.focus += 1 }
-            if s.focus < 0 { s.focus = 0 }
-            if s.focus >= counts.rows { s.focus = counts.rows - 1 }
+            if sym == 0xff52 { if s.focus > 0 { s.focus -= 1 } }
+            else if s.focus + 1 < counts.rows { s.focus += 1 }
         }
         ensure_visible(s, g, counts)
         return p
     }
-    if sym == 0xff51 || sym == 0xff53 { // Left / Right: grid neighbours only.
-        if g.layout == Layout.Grid && counts.rows > 0 {
-            if s.focus < 0 { s.focus = 0 } else if sym == 0xff51 { s.focus -= 1 } else { s.focus += 1 }
-            if s.focus < 0 { s.focus = 0 }
-            if s.focus >= counts.rows { s.focus = counts.rows - 1 }
+    if sym == 0xff51 || sym == 0xff53 { // Left / Right: grid line only.
+        if g.layout == Layout.Grid && g.columns > 0 && s.focus >= 0 && s.focus < counts.rows {
+            let col = s.focus % g.columns
+            if sym == 0xff51 { if col > 0 { s.focus -= 1 } }
+            else if col + 1 < g.columns && s.focus + 1 < counts.rows { s.focus += 1 }
             ensure_visible(s, g, counts)
         }
         return p
     }
     if sym == 0xff50 { // Home
-        s.focus = 0; s.scroll = 0; return p
+        if counts.rows > 0 { s.focus = 0; s.scroll = 0 }
+        return p
     }
-    if sym == 0xff57 { // End
-        s.focus = counts.rows - 1; ensure_visible(s, g, counts); return p
+    if sym == 0xff57 { // End: reveal the final row and its incomplete line.
+        if counts.rows > 0 { s.focus = counts.rows - 1; ensure_visible(s, g, counts) }
+        return p
     }
-    if sym == 0xff55 || sym == 0xff56 { // PageUp / PageDown
+    if sym == 0xff55 || sym == 0xff56 { // PageUp / PageDown by visible lines.
+        if counts.rows <= 0 { return p }
         let step = visible_rows(g, counts)
+        if step <= 0 { return p }
+        if s.focus < 0 || s.focus >= counts.rows { s.focus = 0 }
         if sym == 0xff55 { s.focus -= step } else { s.focus += step }
         if s.focus < 0 { s.focus = 0 }
         if s.focus >= counts.rows { s.focus = counts.rows - 1 }
         ensure_visible(s, g, counts)
         return p
     }
-    if sym == 0x20 || sym == 0xff0d || sym == 0xff8d {
-        s.armed_key = sym
-        // Capture generation and stable entry identity at press time.
-        s.press_generation = s.generation
-        s.press_row = s.focus
-        s.press_kind = HitKind.None
-        if s.focus >= 0 && s.focus < rows.count {
-            s.press_entry = rows.slots[s.focus].entry
-            s.press_kind = HitKind.Row
-        }
-        return p
-    }
-    if sym == 0xff09 { // Tab: search -> rows -> places -> settings -> edit -> search
-        let settings_slot = counts.rows + counts.places
-        let edit_slot = settings_slot + 1
-        if s.focus < 0 { s.focus = 0 }
-        else if s.focus < counts.rows { s.focus = counts.rows }
-        else if s.focus < settings_slot { s.focus = settings_slot }
-        else if s.focus == settings_slot { s.focus = edit_slot }
-        else { s.focus = -1 }
-        ensure_visible(s, g, counts)
-        return p
-    }
-    if sym == 0xff1b { // Escape
-        if s.query_len > 0 { clear_query(s); p.action = Action.ClearSearch }
-        else { p.action = Action.Cancel }
-        return p
-    }
-    if (mods & 2) != 0 && sym == 0x70 { // Ctrl+P
-        p.action = Action.PinToggle
-        p.pin = s.focus
-        return p
-    }
     return p
 }
 
 fn pointer(s: *State, action: i64, x: i64, y: i64, g: *const Geometry, counts: *const Counts, rows: *const Rows) -> Proposal {
-    var p = Proposal { entry: -1, pin: -1, place: -1, generation: s.generation }
-    let h = hit(g, x, y, counts)
-    if action == 0 { return p } // Move: host tracks hover separately.
+    var p = Proposal { entry: -1, pin: -1, place: -1, generation: s.generation, revision: s.revision }
+    if action == 0 { return p }
+    let h = hit(s, g, x, y, counts)
     if action == 1 {
-        // Capture generation and stable identity at press time.
-        s.press_generation = s.generation
-        s.press_kind = h.kind
-        s.press_row = h.index
+        if h.kind == HitKind.None { s.pointer_press.active = false; return p }
+        var press = Press { kind: h.kind, generation: s.generation, revision: s.revision,
+            row: h.index, place: -1, command: -1, entry: -1, pin: -1 }
         if h.kind == HitKind.Row {
-            s.armed = h.index; s.focus = h.index
-            if h.index >= 0 && h.index < rows.count { s.press_entry = rows.slots[h.index].entry }
+            if h.index < 0 || h.index >= rows.count { s.pointer_press.active = false; return p }
+            let r = &rows.slots[h.index]
+            press.row = h.index
+            press.entry = r.entry
+            press.pin = r.pin
+            press.missing = r.missing
+            s.focus = h.index
         } else if h.kind == HitKind.Place {
-            s.armed = h.index
-            s.press_place = h.index
+            press.place = h.index
+            s.focus = counts.rows + h.index
         } else if h.kind == HitKind.Search {
-            s.focus = -1; p.action = Action.FocusSearch
+            if s.query_len == 0 { remember_last(s, rows) }
+            s.focus = -1
+            p.action = Action.FocusSearch
+            return p
         } else if h.kind == HitKind.Switch {
-            s.show_all = !s.show_all; s.focus = 0; s.scroll = 0
+            press.kind = HitKind.Switch
+            s.focus = -2
+        } else if h.kind == HitKind.Command {
+            press.command = h.index
+            if h.index == 0 { s.focus = settings_focus(counts, g) } else { s.focus = edit_focus(counts, g) }
         }
+        s.pointer_press = press
+        s.pointer_press.active = true
         return p
     }
-    // Release fires only if the generation and target identity survived.
-    if h.kind == HitKind.Row && s.press_kind == HitKind.Row && s.press_generation == s.generation &&
-       h.index == s.press_row && h.index >= 0 && h.index < rows.count &&
-       rows.slots[h.index].entry == s.press_entry {
-        p.action = Action.Activate; p.entry = s.press_entry
-        p.pin = rows.slots[h.index].pin
-    } else if h.kind == HitKind.Place && s.press_kind == HitKind.Place &&
-       s.press_generation == s.generation && h.index == s.press_place {
-        p.action = Action.OpenPlace; p.place = h.index
-    } else if h.kind == HitKind.Command && h.index == 0 {
-        p.action = Action.Settings
-    } else if h.kind == HitKind.Command && h.index == 1 {
-        p.action = Action.EditPins
+    if action != 2 { return p }
+    if !s.pointer_press.active { return p }
+    let press = s.pointer_press
+    s.pointer_press.active = false
+    if press.generation != s.generation || press.revision != s.revision { return p }
+    if press.kind == HitKind.Row {
+        if h.kind != HitKind.Row || h.index != press.row { return p }
+        if press.row < 0 || press.row >= rows.count { return p }
+        let r = &rows.slots[press.row]
+        if r.entry != press.entry || r.pin != press.pin || r.missing != press.missing { return p }
+        if press.missing || press.entry < 0 { return p }
+        p.action = Action.Activate
+        p.entry = press.entry
+        p.pin = press.pin
+        p.pinned = press.pin >= 0
+    } else if press.kind == HitKind.Place {
+        if h.kind != HitKind.Place || h.index != press.place { return p }
+        p.action = Action.OpenPlace
+        p.place = press.place
+    } else if press.kind == HitKind.Command {
+        if h.kind != HitKind.Command || h.index != press.command { return p }
+        if press.command == 0 { p.action = Action.Settings } else { p.action = Action.EditPins }
+    } else if press.kind == HitKind.Switch {
+        if h.kind != HitKind.Switch { return p }
+        s.show_all = !s.show_all
+        s.focus = -2
+        s.scroll = 0
+        s.revision += 1
+        p.action = Action.ToggleView
+        p.revision = s.revision
     }
-    s.armed = -1
-    s.press_kind = HitKind.None
     return p
 }
 
-fn accept(p: *const Proposal, generation: i64) -> bool {
-    return p.action != Action.None && p.generation == generation
+fn accept(p: *const Proposal, generation: i64, revision: i64) -> bool {
+    return p.action != Action.None && p.generation == generation && p.revision == revision
 }
 
-// Slot order: search, switch, rows, places, settings, edit.
 fn describe(s: *const State, entries: []const Entry, rows: *const Rows, places: []const Place,
             g: *const Geometry, slot: i64, out: *Desc) -> bool {
     if slot == 0 {
         *out = Desc { kind: DescKind.Search, name: "Search", bounds: g.search,
-            focused: s.focus < 0, enabled: true, actionable: true }
+            focused: s.focus == -1, enabled: true, actionable: true }
         return true
     }
     if slot == 1 {
         *out = Desc { kind: DescKind.Switch, name: "All apps", bounds: g.switch,
-            selected: s.show_all, enabled: true, actionable: true }
+            selected: s.show_all, focused: s.focus == -2, enabled: true, actionable: true }
         return true
     }
-    if slot >= 2 && slot < 2 + rows.count {
-        let r = &rows.slots[slot - 2]
+    let counts = Counts { rows: rows.count, places: places.len }
+    let vis = visible_rows(g, &counts)
+    if slot >= 2 && slot < 2 + vis {
+        let row = s.scroll + (slot - 2)
+        if row < 0 || row >= rows.count { return false }
+        let r = &rows.slots[row]
         var name: *const u8 = "Missing pin"
         var enabled = true
-        if !r.missing && r.entry >= 0 && r.entry < entries.len { name = entries[r.entry].name; }
+        if !r.missing && r.entry >= 0 && r.entry < entries.len { name = entries[r.entry].name }
         else { enabled = false }
-        *out = Desc { kind: DescKind.Row, name: name, bounds: row_box(g, slot - 2),
-            selected: s.focus == slot - 2, focused: s.focus == slot - 2,
+        *out = Desc { kind: DescKind.Row, name: name, bounds: row_box(s, g, row),
+            selected: s.focus == row, focused: s.focus == row,
             enabled: enabled, actionable: enabled }
         return true
     }
-    let place_slot = slot - 2 - rows.count
-    if place_slot >= 0 && place_slot < places.len {
+    let place_slot = slot - 2 - vis
+    let places_n = visible_place_count(g, places.len)
+    if place_slot >= 0 && place_slot < places_n {
         *out = Desc { kind: DescKind.Place, name: places[place_slot].name,
-            bounds: place_box(g, place_slot), enabled: true, actionable: true }
+            bounds: place_box(g, place_slot), focused: s.focus == rows.count + place_slot,
+            enabled: true, actionable: true }
         return true
     }
-    let cmd = place_slot - places.len
+    let cmd = place_slot - places_n
     if cmd == 0 && g.settings.w > 0 {
         *out = Desc { kind: DescKind.Settings, name: "Settings", bounds: g.settings,
-            enabled: true, actionable: true }
+            focused: s.focus == settings_focus(&counts, g), enabled: true, actionable: true }
         return true
     }
     if cmd == 1 && g.edit.w > 0 {
         *out = Desc { kind: DescKind.EditPins, name: "Edit pins", bounds: g.edit,
-            enabled: true, actionable: true }
+            focused: s.focus == edit_focus(&counts, g), enabled: true, actionable: true }
         return true
     }
     return false
 }
 
-fn desc_count(rows: *const Rows, places: []const Place, g: *const Geometry) -> i64 {
-    var n = 2 + rows.count + places.len
+fn desc_count(s: *const State, rows: *const Rows, places: []const Place, g: *const Geometry) -> i64 {
+    let counts = Counts { rows: rows.count, places: places.len }
+    var n = 2 + visible_rows(g, &counts) + visible_place_count(g, places.len)
     if g.settings.w > 0 { n += 1 }
     if g.edit.w > 0 { n += 1 }
     return n
+}
+
+fn icon_percent(t: *const Theme) -> i64 {
+    var p = (t.scale * 100.0 + 0.5) as i64
+    if p < 75 { p = 75 }
+    if p > 400 { p = 400 }
+    return p
+}
+
+fn edit_label(w: i64) -> *const u8 {
+    if w < 100 { return "Edit" }
+    return "Edit pins"
+}
+
+fn focus_ring(c: *const Canvas, t: *const Theme, b: Box, radius: i64, bg: u32) {
+    var ring = t.ring
+    if ring < 1 { ring = 1 }
+    if ring > 3 { ring = 3 }
+    fill(c, b, radius, t.focus)
+    fill(c, inset(b, ring), radius - ring, bg)
 }
 
 fn paint_view(c: *const Canvas, t: *const Theme, m: *const NativeMetrics, g: *const Geometry,
@@ -399,70 +756,105 @@ fn paint_view(c: *const Canvas, t: *const Theme, m: *const NativeMetrics, g: *co
          painter: IconPainter) {
     if c.cr == null || g.panel.w <= 0 || g.panel.h <= 0 { return }
     fill(c, g.panel, t.radius, t.face)
-    // Search field with accent underline when focused.
     control_fill(c, t, g.search, t.radius - 1, 4, t.control)
-    if s.focus < 0 {
-        fill(c, Box { x: g.search.x, y: g.search.y + g.search.h - 1, w: g.search.w, h: 1 }, 0, t.action)
+    if s.focus == -1 {
+        fill(c, Box { x: g.search.x, y: g.search.y + g.search.h - 1, w: g.search.w, h: 1 }, 0, t.focus)
     }
+    let percent = icon_percent(t)
     let icon_box = Box { x: g.search.x + 8, y: g.search.y + (g.search.h - 16) / 2, w: 16, h: 16 }
-    paint_icon(c, Icon.Search, measure_icon(icon_box.x, icon_box.y, 16, 100), t.sub, false)
+    paint_icon(c, Icon.Search, measure_icon(icon_box.x, icon_box.y, 16, percent), t.sub, false)
     if s.query_len > 0 {
         label(c, Box { x: g.search.x + 32, y: g.search.y, w: g.search.w - 40, h: g.search.h },
             &s.query, t.font, t.text_size, 400, t.ink)
     }
-    // Pinned / All apps switch.
+    // Pinned / All apps switch: the active half carries the accent mark.
     control_fill(c, t, g.switch, t.radius - 1, 4, t.control)
-    label(c, Box { x: g.switch.x + 10, y: g.switch.y, w: g.switch.w - 20, h: g.switch.h },
-        "Pinned", t.font, t.text_size, 600, t.ink)
-    label(c, Box { x: g.switch.x + g.switch.w / 2, y: g.switch.y, w: g.switch.w / 2 - 10, h: g.switch.h },
-        "All apps", t.font, t.text_size, 600, t.sub)
-    if g.layout == Layout.Classic {
+    if s.focus == -2 {
+        fill(c, Box { x: g.switch.x, y: g.switch.y + g.switch.h - 2, w: g.switch.w, h: 2 }, 0, t.focus)
+    }
+    let half = g.switch.w / 2
+    if half > 0 {
+        var mark_x = g.switch.x
+        if s.show_all { mark_x = g.switch.x + half }
+        fill(c, Box { x: mark_x + 4, y: g.switch.y + g.switch.h - 4, w: half - 8, h: 2 }, 0, t.action)
+    }
+    var pinned_ink = t.ink
+    var all_ink = t.sub
+    if s.show_all { pinned_ink = t.sub; all_ink = t.ink }
+    label(c, Box { x: g.switch.x + 10, y: g.switch.y, w: half - 10, h: g.switch.h },
+        "Pinned", t.font, t.text_size, 600, pinned_ink)
+    label(c, Box { x: g.switch.x + half, y: g.switch.y, w: half - 10, h: g.switch.h },
+        "All apps", t.font, t.text_size, 600, all_ink)
+    if g.layout == Layout.Classic && g.divider_x > 0 {
         fill(c, Box { x: g.divider_x, y: g.body.y, w: 1, h: g.body.h }, 0, t.separator)
     }
-    for row in 0..rows.count {
-        let b = row_box(g, row)
-        if b.y + b.h < g.left.y || b.y > g.left.y + g.left.h { continue }
+    let counts = Counts { rows: rows.count, places: places.len }
+    let vis = visible_rows(g, &counts)
+    var last = s.scroll + vis
+    if last > rows.count { last = rows.count }
+    for row in s.scroll..last {
+        let b = row_box(s, g, row)
+        if b.w <= 0 || b.y + b.h < g.left.y || b.y > g.left.y + g.left.h { continue }
         let r = &rows.slots[row]
-        if s.focus == row { fill(c, b, t.radius - 1, t.selection) }
-        else if row % 2 == 1 { fill(c, b, t.radius - 1, t.hover) }
+        if s.focus == row { focus_ring(c, t, b, t.radius - 1, t.selection) }
         var icon_size = 24
         if g.layout == Layout.Grid { icon_size = 32 }
         let icon = Box { x: b.x + 8, y: b.y + (b.h - icon_size) / 2, w: icon_size, h: icon_size }
         if r.missing || r.entry < 0 || r.entry >= entries.len {
-            paint_icon(c, Icon.Warning, measure_icon(icon.x, icon.y, icon_size, 100), t.sub, false)
+            paint_icon(c, Icon.Warning, measure_icon(icon.x, icon.y, icon_size, percent), t.sub, false)
         } else if !painter(c, t, icon, r.entry) {
-            paint_icon(c, Icon.Applications, measure_icon(icon.x, icon.y, icon_size, 100), t.sub, false)
+            paint_icon(c, Icon.Applications, measure_icon(icon.x, icon.y, icon_size, percent), t.sub, false)
         }
-        if !r.missing && r.entry >= 0 && r.entry < entries.len {
-            label(c, Box { x: b.x + icon_size + 16, y: b.y, w: b.w - icon_size - 24, h: b.h },
-                entries[r.entry].name, t.font, t.text_size, 400, t.ink)
-        } else {
-            label(c, Box { x: b.x + icon_size + 16, y: b.y, w: b.w - icon_size - 24, h: b.h },
-                "Missing pin", t.font, t.text_size, 400, t.sub)
+        if b.w - icon_size - 16 > 0 {
+            var ink = t.ink
+            if s.focus == row { ink = t.on_selection }
+            if !r.missing && r.entry >= 0 && r.entry < entries.len {
+                label(c, Box { x: b.x + icon_size + 16, y: b.y, w: b.w - icon_size - 16, h: b.h },
+                    entries[r.entry].name, t.font, t.text_size, 400, ink)
+            } else {
+                label(c, Box { x: b.x + icon_size + 16, y: b.y, w: b.w - icon_size - 16, h: b.h },
+                    "Missing pin", t.font, t.text_size, 400, t.sub)
+            }
         }
-        if s.edit_mode && g.layout != Layout.Grid {
+        if s.edit_mode && g.layout != Layout.Grid && b.w > 40 {
             let arrow = Box { x: b.x + b.w - 24, y: b.y + (b.h - 16) / 2, w: 16, h: 16 }
-            paint_icon(c, Icon.Disclosure, measure_icon(arrow.x, arrow.y, 16, 100), t.sub, false)
+            paint_icon(c, Icon.Disclosure, measure_icon(arrow.x, arrow.y, 16, percent), t.sub, false)
         }
     }
-    if g.layout == Layout.Classic {
-        for i in 0..places.len {
+    if places_visible(g) {
+        let places_n = visible_place_count(g, places.len)
+        for i in 0..places_n {
             let b = place_box(g, i)
-            if b.y + b.h < g.right.y || b.y > g.right.y + g.right.h { continue }
+            if b.w <= 0 || b.y + b.h < g.right.y || b.y > g.right.y + g.right.h { continue }
+            let focused = s.focus == counts.rows + i
+            if focused { focus_ring(c, t, b, t.radius - 1, t.selection) }
             let icon = Box { x: b.x + 8, y: b.y + (b.h - 24) / 2, w: 24, h: 24 }
-            paint_icon(c, Icon.Files, measure_icon(icon.x, icon.y, 24, 100), t.sub, false)
-            label(c, Box { x: b.x + 40, y: b.y, w: b.w - 48, h: b.h },
-                places[i].name, t.font, t.text_size, 400, t.ink)
+            var place_ink = t.sub
+            var place_label_ink = t.ink
+            if focused { place_ink = t.on_selection; place_label_ink = t.on_selection }
+            paint_icon(c, Icon.Files, measure_icon(icon.x, icon.y, 24, percent), place_ink, false)
+            if b.w > 48 {
+                label(c, Box { x: b.x + 40, y: b.y, w: b.w - 48, h: b.h },
+                    places[i].name, t.font, t.text_size, 400, place_label_ink)
+            }
         }
     }
     if g.settings.w > 0 {
-        control_fill(c, t, g.settings, t.radius - 1, 4, t.control)
+        let focused = s.focus == settings_focus(&counts, g)
+        if focused { focus_ring(c, t, g.settings, t.radius - 1, t.selection) }
+        else { control_fill(c, t, g.settings, t.radius - 1, 4, t.control) }
+        var settings_ink = t.ink
+        if focused { settings_ink = t.on_selection }
         label(c, Box { x: g.settings.x + 10, y: g.settings.y, w: g.settings.w - 20, h: g.settings.h },
-            "Settings", t.font, t.text_size, 600, t.ink)
+            "Settings", t.font, t.text_size, 600, settings_ink)
     }
     if g.edit.w > 0 {
-        control_fill(c, t, g.edit, t.radius - 1, 4, t.control)
+        let focused = s.focus == edit_focus(&counts, g)
+        if focused { focus_ring(c, t, g.edit, t.radius - 1, t.selection) }
+        else { control_fill(c, t, g.edit, t.radius - 1, 4, t.control) }
+        var edit_ink = t.ink
+        if focused { edit_ink = t.on_selection }
         label(c, Box { x: g.edit.x + 10, y: g.edit.y, w: g.edit.w - 20, h: g.edit.h },
-            "Edit pins", t.font, t.text_size, 600, t.ink)
+            edit_label(g.edit.w), t.font, t.text_size, 600, edit_ink)
     }
 }

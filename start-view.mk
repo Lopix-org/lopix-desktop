@@ -10,8 +10,7 @@ start-view-strict: build/start-view-test
 	$(PRIVATE) timeout 30 /build/start-view-test
 start-view-full: build/start-view-test
 	$(PRIVATE) timeout 30 /build/start-view-test
-start-view-matrix: start-view
-	$(MAKE) -f start-view.mk -B FLAGS='-O2 --memory=strict' build/start-view-test
-	$(PRIVATE) timeout 30 /build/start-view-test
-	$(MAKE) -f start-view.mk -B FLAGS='-O2 --memory=full --no-proof-elision -g1' build/start-view-test
-	$(PRIVATE) timeout 30 /build/start-view-test
+start-view-matrix:
+	$(MAKE) -j1 -f start-view.mk -B start-view
+	$(MAKE) -j1 -f start-view.mk -B FLAGS='-O2 --memory=strict' start-view-strict
+	$(MAKE) -j1 -f start-view.mk -B FLAGS='-O2 --memory=full --no-proof-elision -g1' start-view-full

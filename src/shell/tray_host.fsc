@@ -14,6 +14,10 @@ import std.os
 const HOST_MAX_ITEMS = 8
 const HOST_MAX_FDS = HOST_MAX_ITEMS + 1
 const HOST_MAX_ENTRY = 512
+const HOST_MAX_FAILED = 64
+const WATCHER_SERVICE = "org.kde.StatusNotifierWatcher"
+const WATCHER_PATH = "/StatusNotifierWatcher"
+const WATCHER_IFACE = "org.kde.StatusNotifierWatcher"
 
 struct TrayHostSlot {
     active: bool,
@@ -30,12 +34,17 @@ struct TrayHostFd {
 
 struct TrayHostState {
     active: bool,
+    failed: bool,
     watch_connection: *void,
     watch: TrayWatch,
     slots: [HOST_MAX_ITEMS]TrayHostSlot,
     slot_count: i64,
     revision: u64,
     item_clock: u64,
+    host_registered: bool,
+    host_reg_token: i64,
+    failed_gens: [HOST_MAX_FAILED]u64,
+    failed_count: i64,
 }
 
 fn host_find_slot(h: *const TrayHostState, generation: u64) -> i64 {
@@ -44,6 +53,46 @@ fn host_find_slot(h: *const TrayHostState, generation: u64) -> i64 {
         if h.slots[i].active && h.slots[i].generation == generation { return i }
     }
     return -1
+}
+
+fn host_failed_gen(h: *const TrayHostState, generation: u64) -> bool {
+    if generation == 0 { return false }
+    for i in 0..h.failed_count {
+        if h.failed_gens[i] == generation { return true }
+    }
+    return false
+}
+
+fn host_record_failed(h: *TrayHostState, generation: u64) {
+    if generation == 0 || host_failed_gen(h,generation) { return }
+    if h.failed_count >= HOST_MAX_FAILED { return }
+    let idx = h.failed_count
+    h.failed_gens[idx] = generation
+    h.failed_count = idx + 1
+}
+
+fn host_prune_failed(h: *TrayHostState) {
+    var i: i64 = 0
+    while i < h.failed_count {
+        let gen = h.failed_gens[i]
+        if !h.watch.owned || watch_find(&h.watch,gen) < 0 ||
+           host_find_slot(h,gen) >= 0 {
+            var j = i
+            while j + 1 < h.failed_count {
+                h.failed_gens[j] = h.failed_gens[j+1]
+                j += 1
+            }
+            h.failed_count -= 1
+            h.failed_gens[h.failed_count] = 0u64
+            continue
+        }
+        i += 1
+    }
+}
+
+fn host_clear_failed(h: *TrayHostState) {
+    h.failed_count = 0
+    for i in 0..HOST_MAX_FAILED { h.failed_gens[i] = 0u64 }
 }
 
 fn host_clear_slot(h: *TrayHostState, index: i64) {
@@ -105,10 +154,11 @@ fn host_bind_registration(h: *TrayHostState, reg: *const TrayRegistration) -> bo
     }
     h.item_clock = base + 1u64
     sp.item.revision = h.item_clock
-    if !tray_attach(&sp.item,c) { close_bus(c); return false }
+    if !tray_attach(&sp.item,c) { close_bus(c); host_clear_slot(h,index); return false }
     if !tray_bind(&sp.item,&reg.service[0],&reg.owner[0],&reg.path[0],reg.generation) {
         tray_detach(&sp.item)
         close_bus(c)
+        host_clear_slot(h,index)
         return false
     }
     sp.connection = c
@@ -147,18 +197,50 @@ fn host_retire_missing(h: *TrayHostState) {
     }
 }
 
-// Bind newly confirmed registrations into free slots. Capacity and failed
-// opens are bounded; unbound entries stay in the watcher and are considered
-// again on later pumps after a slot is released.
-fn host_bind_new(h: *TrayHostState) {
-    if !h.watch.owned { return }
+// Register this host exactly once per watcher ownership acquisition. The
+// call uses the existing watcher connection and never opens a connection or
+// waits for a reply. A new RequestName attempt gets a new token, so both a
+// reacquire and a contention takeover register the new active host once.
+fn host_register_if_needed(h: *TrayHostState) {
+    if !h.watch.owned || h.watch.connection == null || h.watch.phase != WatchPhase.Owned { return }
+    if h.watch.unique[0] != ':' { return }
+    if h.host_registered && h.host_reg_token == h.watch.acquire_attempts { return }
+    let m = dbus_message_new_method_call(WATCHER_SERVICE,WATCHER_PATH,WATCHER_IFACE,"RegisterStatusNotifierHost")
+    if m == null { return }
+    defer dbus_message_unref(m)
+    var it: Iter
+    dbus_message_iter_init_append(m,&it)
+    var name: *const u8 = &h.watch.unique[0]
+    if dbus_message_iter_append_basic(&it,'s',&name as *const void) == 0 { return }
+    if dbus_connection_send(h.watch.connection,m,null) == 0 { return }
+    h.host_registered = true
+    h.host_reg_token = h.watch.acquire_attempts
+}
+
+// Bind confirmed registrations into free slots with an explicit bounded
+// number of fresh private connections. Failed generations are skipped until
+// the watcher retires them, so no failure causes repeated opens.
+fn host_bind_new(h: *TrayHostState, max_opens: i64) -> i64 {
+    if !h.watch.owned || max_opens <= 0 { return 0 }
+    var limit = max_opens
+    if limit > HOST_MAX_ITEMS { limit = HOST_MAX_ITEMS }
+    var opens: i64 = 0
+    var bound: i64 = 0
     for i in 0..h.watch.item_count {
-        if h.slot_count >= HOST_MAX_ITEMS { return }
+        if h.slot_count >= HOST_MAX_ITEMS { break }
+        if opens >= limit { break }
         let reg = watch_registration(&h.watch,i)
         if reg == null { continue }
         if host_find_slot(h,reg.generation) >= 0 { continue }
-        if !host_bind_registration(h,reg) { return }
+        if host_failed_gen(h,reg.generation) { continue }
+        opens += 1
+        if host_bind_registration(h,reg) {
+            bound += 1
+        } else {
+            host_record_failed(h,reg.generation)
+        }
     }
+    return bound
 }
 
 // Borrow the private watcher connection and open the host for registrations.
@@ -168,10 +250,15 @@ fn tray_host_attach(h: *TrayHostState) -> bool {
     if h.active || h.watch_connection != null || h.watch.connection != null {
         tray_host_detach(h)
     }
+    h.failed = false
+    h.host_registered = false
+    h.host_reg_token = 0
+    host_clear_failed(h)
     let c = open_bus()
-    if c == null { return false }
+    if c == null { h.failed = true; return false }
     if !watch_attach(&h.watch,c) {
         close_bus(c)
+        h.failed = true
         return false
     }
     h.watch_connection = c
@@ -196,32 +283,84 @@ fn tray_host_detach(h: *TrayHostState) {
         h.watch_connection = null
     }
     h.active = false
+    h.failed = false
+    h.host_registered = false
+    h.host_reg_token = 0
+    host_clear_failed(h)
     h.slot_count = 0
     if was { h.revision += 1 }
+}
+
+// Terminal watcher transport failure: retire every consumer, close the
+// watcher connection and leave an observable failed state. The caller may
+// attach the same struct again to recover.
+fn host_terminal_loss(h: *TrayHostState) {
+    for i in 0..HOST_MAX_ITEMS {
+        if h.slots[i].active || h.slots[i].connection != null {
+            host_release_slot(h,i,true)
+        }
+    }
+    if h.watch_connection != null {
+        watch_detach(&h.watch)
+        close_bus(h.watch_connection)
+        h.watch_connection = null
+    }
+    h.active = false
+    h.failed = true
+    h.host_registered = false
+    h.host_reg_token = 0
+    host_clear_failed(h)
+    h.slot_count = 0
+    h.revision += 1
+}
+
+// Explicit bounded refill outside interactive dispatch: perform the host's
+// own registration send and open at most max_opens private consumer
+// connections for newly confirmed registrations. Returns the number bound,
+// or -1 for a negative bound. The pump itself never opens connections.
+fn tray_host_refill(h: *TrayHostState, max_opens: i64) -> i64 {
+    if max_opens < 0 { return -1 }
+    if !h.active || h.watch_connection == null || h.watch.connection == null ||
+       !h.watch.owned { return 0 }
+    host_register_if_needed(h)
+    host_prune_failed(h)
+    return host_bind_new(h,max_opens)
 }
 
 // One bounded nonblocking turn: advance the watcher, reconcile bindings,
 // pump each attached item at most once and fill slots freed by disconnects.
 // No pending read is waited for and no connection is opened beyond pool bound.
 fn tray_host_pump(h: *TrayHostState) {
-    if h.watch_connection != null { watch_pump(&h.watch) }
+    if h.watch_connection != null {
+        if h.watch.connection != null { watch_pump(&h.watch) }
+        if h.watch.connection == null {
+            host_terminal_loss(h)
+            return
+        }
+    }
     host_retire_missing(h)
-    host_bind_new(h)
+    host_register_if_needed(h)
     for i in 0..HOST_MAX_ITEMS {
         if h.slots[i].active && h.slots[i].connection != null {
             tray_pump(&h.slots[i].item)
-            if h.slots[i].item.connection == null {
+            if h.slots[i].item.sub_blocked {
+                let gen = h.slots[i].generation
+                host_release_slot(h,i,true)
+                host_record_failed(h,gen)
+            } else if h.slots[i].item.connection == null {
+                let gen = h.slots[i].generation
                 host_release_slot(h,i,false)
+                host_record_failed(h,gen)
             }
         }
     }
     host_retire_missing(h)
-    host_bind_new(h)
 }
 
 // Fixed descriptor set for an external poll loop. Each returned entry pairs
 // the descriptor with POLLIN=1 and optional POLLOUT=4 (5 when data is queued).
 fn tray_host_fds(h: *TrayHostState, out: []TrayHostFd) -> i64 {
+    if out.len < HOST_MAX_FDS { return -1 }
     var n: i64 = 0
     if h.watch_connection != null && h.watch.connection != null {
         let ev = watch_events(&h.watch)
@@ -267,6 +406,8 @@ fn tray_host_timeout(h: *TrayHostState) -> i32 {
 }
 
 fn tray_host_count(h: *const TrayHostState) -> i64 { return h.slot_count }
+
+fn tray_host_failed(h: *const TrayHostState) -> bool { return h.failed }
 
 fn tray_host_slot_generation(h: *const TrayHostState, index: i64) -> u64 {
     if index < 0 || index >= HOST_MAX_ITEMS || !h.slots[index].active { return 0u64 }

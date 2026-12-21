@@ -3,7 +3,6 @@ import shell.tray_watch as tw
 import shell.tray_item
 import shared.bus
 import shared.notification_bus
-import notifications.wire
 import std.io
 import std.mem
 import std.os
@@ -21,9 +20,14 @@ const CONTROL = "org.lopix.TrayHostFixture"
 const CONTROL_PATH = "/Control"
 const EXTRA_PREFIX = "org.kde.StatusNotifierItem-920"
 const EXTRA_SUFFIX_A = "1-1"
+const WATCHER_SERVICE = "org.kde.StatusNotifierWatcher"
+const WATCHER_PATH = "/StatusNotifierWatcher"
+const WATCHER_IFACE = "org.kde.StatusNotifierWatcher"
+const PROPS_IFACE = "org.freedesktop.DBus.Properties"
 
 extern "libdbus-1.so.3" fn dbus_bus_release_name(c: *void, name: *const u8, err: *void) -> i32
 extern "libc.so.6" fn kill(pid: i32, sig: i32) -> i32
+extern "libc.so.6" fn shutdown(fd: i32, how: i32) -> i32
 
 struct ActionRec {
     kind: [33]u8,
@@ -40,6 +44,142 @@ struct Counts {
 }
 
 fn now_ms() -> i64 { return os_clock_ns()/1000000 }
+
+fn r_add[T](it: *Iter, kind: i32, x: T) -> bool {
+    return dbus_message_iter_append_basic(it,kind,&x as *const void) != 0
+}
+
+fn r_take[T](it: *Iter, x: *T) {
+    dbus_message_iter_get_basic(it,x as *void)
+    dbus_message_iter_next(it)
+}
+
+fn r_str(it: *Iter) -> *const u8 {
+    var s: *const u8
+    r_take(it,&s)
+    return s
+}
+
+struct HostObserver {
+    conn: *void,
+    reg_host: i64,
+    unreg_host: i64,
+    props_changed: i64,
+}
+
+fn host_obs_init(o: *HostObserver, c: *void) {
+    o.conn = c
+    o.reg_host = 0
+    o.unreg_host = 0
+    o.props_changed = 0
+    dbus_bus_add_match(c,"type='signal',path='/StatusNotifierWatcher',interface='org.kde.StatusNotifierWatcher'",null)
+    dbus_bus_add_match(c,"type='signal',path='/StatusNotifierWatcher',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged'",null)
+    dbus_connection_flush(c)
+}
+
+fn host_obs_pump(o: *HostObserver) {
+    if o.conn == null { return }
+    if dbus_connection_read_write(o.conn,0) == 0 { return }
+    for i in 0..32 {
+        let m = dbus_connection_pop_message(o.conn)
+        if m == null { break }
+        if dbus_message_get_type(m) == 4 &&
+           dbus_message_has_path(m,WATCHER_PATH) != 0 {
+            if dbus_message_is_signal(m,WATCHER_IFACE,"StatusNotifierHostRegistered") != 0 &&
+               dbus_message_has_signature(m,"") != 0 {
+                o.reg_host += 1
+            } else if dbus_message_is_signal(m,WATCHER_IFACE,"StatusNotifierHostUnregistered") != 0 &&
+                      dbus_message_has_signature(m,"") != 0 {
+                o.unreg_host += 1
+            } else if dbus_message_is_signal(m,PROPS_IFACE,"PropertiesChanged") != 0 {
+                o.props_changed += 1
+            }
+        }
+        dbus_message_unref(m)
+    }
+}
+
+// The private watcher runs in this process, so an independent observer reads
+// the property with a nonblocking request while the host pump advances it.
+fn host_prop(h: *TrayHostState, c: *void, out: *bool) -> bool {
+    let m = dbus_message_new_method_call(WATCHER_SERVICE,WATCHER_PATH,PROPS_IFACE,"Get")
+    if m == null { return false }
+    var it: Iter
+    dbus_message_iter_init_append(m,&it)
+    var iface: *const u8 = WATCHER_IFACE
+    var prop: *const u8 = "IsStatusNotifierHostRegistered"
+    if dbus_message_iter_append_basic(&it,'s',&iface as *const void) == 0 ||
+       dbus_message_iter_append_basic(&it,'s',&prop as *const void) == 0 {
+        dbus_message_unref(m); return false
+    }
+    var serial: u32
+    if dbus_connection_send(c,m,&serial) == 0 || serial == 0 {
+        dbus_message_unref(m); return false
+    }
+    dbus_message_unref(m)
+    dbus_connection_flush(c)
+    let end = now_ms()+350
+    loop {
+        host_step(h)
+        dbus_connection_read_write(c,0)
+        for i in 0..16 {
+            let r = dbus_connection_pop_message(c)
+            if r == null { break }
+            let kind = dbus_message_get_type(r)
+            let rs = tw.dbus_message_get_reply_serial(r)
+            if (kind == 2 || kind == 3) && rs == serial {
+                var good = false
+                if kind == 2 && dbus_message_has_signature(r,"v") != 0 &&
+                   dbus_message_iter_init(r,&it) != 0 {
+                    var v: Iter
+                    dbus_message_iter_recurse(&it,&v)
+                    if dbus_message_iter_get_arg_type(&v) == 'b' {
+                        var flag: u32
+                        dbus_message_iter_get_basic(&v,&flag as *void)
+                        *out = flag != 0
+                        good = true
+                    }
+                }
+                dbus_message_unref(r)
+                return good
+            }
+            dbus_message_unref(r)
+        }
+        if now_ms() >= end { break }
+        os_sleep_ms(1)
+    }
+    return false
+}
+
+fn host_step(h: *TrayHostState) {
+    tray_host_pump(h)
+    tray_host_refill(h,HOST_MAX_ITEMS)
+}
+
+fn settle_host_obs(h: *TrayHostState, o: *HostObserver, ms: i64) {
+    let end = now_ms()+ms
+    while now_ms() < end {
+        host_step(h)
+        host_obs_pump(o)
+        os_sleep_ms(2)
+    }
+}
+
+fn wait_host_registered(h: *TrayHostState, obs: *void, o: *HostObserver,
+                        want: i64, ms: i64) -> bool {
+    let end = now_ms()+ms
+    loop {
+        host_step(h)
+        host_obs_pump(o)
+        var on: bool
+        if h.watch.owned && h.watch.phase == tw.WatchPhase.Owned &&
+           h.watch.host_count == 1 && o.reg_host >= want &&
+           host_prop(h,obs,&on) && on { return true }
+        if now_ms() >= end { break }
+        os_sleep_ms(2)
+    }
+    return false
+}
 
 fn copy_text(out: []u8, s: *const u8) {
     for i in 0..out.len {
@@ -61,7 +201,7 @@ fn ctl_text(c: *void, svc: *const u8, member: *const u8, value: *const u8) -> bo
     if m == null { return false }
     var it: Iter
     dbus_message_iter_init_append(m,&it)
-    if !add(&it,'s',value) { dbus_message_unref(m); return false }
+    if !r_add(&it,'s',value) { dbus_message_unref(m); return false }
     return control(c,m)
 }
 
@@ -70,7 +210,7 @@ fn ctl_hold(c: *void, svc: *const u8, flag: u32) -> bool {
     if m == null { return false }
     var it: Iter
     dbus_message_iter_init_append(m,&it)
-    if !add(&it,'b',flag) { dbus_message_unref(m); return false }
+    if !r_add(&it,'b',flag) { dbus_message_unref(m); return false }
     return control(c,m)
 }
 
@@ -91,7 +231,7 @@ fn ctl_signal(c: *void, svc: *const u8, member: *const u8) -> bool {
     if m == null { return false }
     var it: Iter
     dbus_message_iter_init_append(m,&it)
-    if !add(&it,'s',member) { dbus_message_unref(m); return false }
+    if !r_add(&it,'s',member) { dbus_message_unref(m); return false }
     return control(c,m)
 }
 
@@ -100,7 +240,7 @@ fn ctl_name(c: *void, svc: *const u8, member: *const u8, name: *const u8) -> boo
     if m == null { return false }
     var it: Iter
     dbus_message_iter_init_append(m,&it)
-    if !add(&it,'s',name) { dbus_message_unref(m); return false }
+    if !r_add(&it,'s',name) { dbus_message_unref(m); return false }
     return control(c,m)
 }
 
@@ -118,12 +258,12 @@ fn ctl_action(c: *void, svc: *const u8, out: *ActionRec) -> bool {
     if dbus_message_has_signature(r,"siiist") == 0 { return false }
     var it: Iter
     if dbus_message_iter_init(r,&it) == 0 { return false }
-    copy_text(out.kind[..],string_arg(&it))
-    take(&it,&out.x)
-    take(&it,&out.y)
-    take(&it,&out.delta)
-    copy_text(out.orient[..],string_arg(&it))
-    take(&it,&out.count)
+    copy_text(out.kind[..],r_str(&it))
+    r_take(&it,&out.x)
+    r_take(&it,&out.y)
+    r_take(&it,&out.delta)
+    copy_text(out.orient[..],r_str(&it))
+    r_take(&it,&out.count)
     return true
 }
 
@@ -137,9 +277,9 @@ fn ctl_counts(c: *void, svc: *const u8, out: *Counts) -> bool {
     if dbus_message_has_signature(r,"ttt") == 0 { return false }
     var it: Iter
     if dbus_message_iter_init(r,&it) == 0 { return false }
-    take(&it,&out.getall)
-    take(&it,&out.held)
-    take(&it,&out.actions)
+    r_take(&it,&out.getall)
+    r_take(&it,&out.held)
+    r_take(&it,&out.actions)
     return true
 }
 
@@ -186,7 +326,7 @@ fn slot_for_service(h: *TrayHostState, svc: *const u8) -> u64 {
 fn wait_watch_owned(h: *TrayHostState, ms: i64) -> bool {
     let end = now_ms()+ms
     loop {
-        tray_host_pump(h)
+        host_step(h)
         if h.watch.owned && h.watch.phase == tw.WatchPhase.Owned { return true }
         if now_ms() >= end { break }
         os_sleep_ms(2)
@@ -197,7 +337,7 @@ fn wait_watch_owned(h: *TrayHostState, ms: i64) -> bool {
 fn wait_slot_count(h: *TrayHostState, want: i64, ms: i64) -> bool {
     let end = now_ms()+ms
     loop {
-        tray_host_pump(h)
+        host_step(h)
         if h.slot_count == want { return true }
         if now_ms() >= end { break }
         os_sleep_ms(2)
@@ -208,7 +348,7 @@ fn wait_slot_count(h: *TrayHostState, want: i64, ms: i64) -> bool {
 fn wait_watch_count(h: *TrayHostState, want: i64, ms: i64) -> bool {
     let end = now_ms()+ms
     loop {
-        tray_host_pump(h)
+        host_step(h)
         if h.watch.item_count == want { return true }
         if now_ms() >= end { break }
         os_sleep_ms(2)
@@ -219,7 +359,7 @@ fn wait_watch_count(h: *TrayHostState, want: i64, ms: i64) -> bool {
 fn wait_service_bound(h: *TrayHostState, svc: *const u8, ms: i64) -> u64 {
     let end = now_ms()+ms
     loop {
-        tray_host_pump(h)
+        host_step(h)
         let gen = slot_for_service(h,svc)
         if gen != 0u64 { return gen }
         if now_ms() >= end { break }
@@ -231,7 +371,7 @@ fn wait_service_bound(h: *TrayHostState, svc: *const u8, ms: i64) -> u64 {
 fn wait_service_gone(h: *TrayHostState, svc: *const u8, ms: i64) -> bool {
     let end = now_ms()+ms
     loop {
-        tray_host_pump(h)
+        host_step(h)
         if slot_for_service(h,svc) == 0u64 { return true }
         if now_ms() >= end { break }
         os_sleep_ms(2)
@@ -242,7 +382,7 @@ fn wait_service_gone(h: *TrayHostState, svc: *const u8, ms: i64) -> bool {
 fn wait_ready(h: *TrayHostState, gen: u64, ms: i64) -> bool {
     let end = now_ms()+ms
     loop {
-        tray_host_pump(h)
+        host_step(h)
         let it = tray_host_item(h,gen)
         if it != null && it.available && it.phase == TrayPhase.Idle &&
            it.serial == 0 && !it.dirty && !it.more && !it.owner_gone {
@@ -257,7 +397,7 @@ fn wait_ready(h: *TrayHostState, gen: u64, ms: i64) -> bool {
 fn wait_retired(h: *TrayHostState, gen: u64, ms: i64) -> bool {
     let end = now_ms()+ms
     loop {
-        tray_host_pump(h)
+        host_step(h)
         if tray_host_item(h,gen) == null { return true }
         if now_ms() >= end { break }
         os_sleep_ms(2)
@@ -268,7 +408,7 @@ fn wait_retired(h: *TrayHostState, gen: u64, ms: i64) -> bool {
 fn wait_phase(h: *TrayHostState, gen: u64, phase: i64, ms: i64) -> bool {
     let end = now_ms()+ms
     loop {
-        tray_host_pump(h)
+        host_step(h)
         let it = tray_host_item(h,gen)
         if it != null && it.phase == phase && it.serial != 0 { return true }
         if now_ms() >= end { break }
@@ -280,7 +420,7 @@ fn wait_phase(h: *TrayHostState, gen: u64, phase: i64, ms: i64) -> bool {
 fn wait_idle(h: *TrayHostState, gen: u64, ms: i64) -> bool {
     let end = now_ms()+ms
     loop {
-        tray_host_pump(h)
+        host_step(h)
         let it = tray_host_item(h,gen)
         if it != null && it.phase == TrayPhase.Idle && it.serial == 0 && !it.more {
             return true
@@ -294,7 +434,7 @@ fn wait_idle(h: *TrayHostState, gen: u64, ms: i64) -> bool {
 fn wait_title(h: *TrayHostState, gen: u64, title: *const u8, ms: i64) -> bool {
     let end = now_ms()+ms
     loop {
-        tray_host_pump(h)
+        host_step(h)
         let it = tray_host_item(h,gen)
         if it != null && it.available && it.phase == TrayPhase.Idle &&
            it.serial == 0 && !it.dirty && !it.more &&
@@ -308,7 +448,7 @@ fn wait_title(h: *TrayHostState, gen: u64, title: *const u8, ms: i64) -> bool {
 fn wait_unavailable(h: *TrayHostState, gen: u64, ms: i64) -> bool {
     let end = now_ms()+ms
     loop {
-        tray_host_pump(h)
+        host_step(h)
         let it = tray_host_item(h,gen)
         if it != null && !it.available && !it.owner_gone &&
            it.phase == TrayPhase.Idle && it.serial == 0 {
@@ -344,7 +484,7 @@ fn extra_name(index: i64, buf: []u8) -> *const u8 {
 fn wait_host_idle_all(h: *TrayHostState, ms: i64) -> bool {
     let end = now_ms()+ms
     loop {
-        tray_host_pump(h)
+        host_step(h)
         if tray_host_timeout(h) == -1 { return true }
         if now_ms() >= end { break }
         os_sleep_ms(2)
@@ -352,7 +492,7 @@ fn wait_host_idle_all(h: *TrayHostState, ms: i64) -> bool {
     return false
 }
 
-fn ops_setup(h: *TrayHostState, obs: *void, base_fds: i64) -> i64 {
+fn ops_setup(h: *TrayHostState, obs: *void, sig: *HostObserver, base_fds: i64) -> i64 {
     var own_a: BusName
     var own_b: BusName
     var own_c: BusName
@@ -387,6 +527,13 @@ fn ops_setup(h: *TrayHostState, obs: *void, base_fds: i64) -> i64 {
        !str_equal(&it.snapshot.title[0],"Fixture Item") { return 23 }
     if h.slot_count != 3 { return 24 }
     if tray_host_timeout(h) != -1 { return 25 }
+    // A short caller array is refused without writing any entry.
+    var short: [2]TrayHostFd
+    short[0] = TrayHostFd { fd: -77, events: -77 }
+    short[1] = TrayHostFd { fd: -78, events: -78 }
+    if tray_host_fds(h,short[..]) != -1 || short[0].fd != -77 || short[1].fd != -78 { return 36 }
+    var empty_buf: [1]TrayHostFd
+    if tray_host_fds(h,empty_buf[0..0]) != -1 { return 37 }
     var fds: [HOST_MAX_FDS]TrayHostFd
     let nfds = tray_host_fds(h,fds[..])
     if nfds != 4 { return 26 }
@@ -411,9 +558,12 @@ fn ops_setup(h: *TrayHostState, obs: *void, base_fds: i64) -> i64 {
     let rb = itb.revision
     let rc = itc.revision
     let idle_start = now_ms()
+    let reg_before = sig.reg_host
     while now_ms()-idle_start < 120 {
-        tray_host_pump(h)
+        host_step(h)
+        host_obs_pump(sig)
         if tray_host_timeout(h) != -1 { return 32 }
+        if sig.reg_host != reg_before || h.watch.host_count != 1 { return 38 }
         os_sleep_ms(2)
     }
     var ca2: Counts
@@ -433,6 +583,47 @@ fn ops_setup(h: *TrayHostState, obs: *void, base_fds: i64) -> i64 {
     return 0
 }
 
+fn ops_blocked_sub(h: *TrayHostState, obs: *void, sig: *HostObserver) -> i64 {
+    var own_e: BusName
+    if !lookup(obs,SVC_E,&own_e,null) { return 1 }
+    if !ctl_register(obs,SVC_E,SVC_E) { return 2 }
+    let gen_e = wait_service_bound(h,SVC_E,2000)
+    if gen_e == 0u64 || !wait_ready(h,gen_e,2000) { return 3 }
+    let gen_b = slot_for_service(h,SVC_B)
+    if gen_b == 0u64 || h.slot_count != 4 { return 4 }
+    let before_fds = count_fds()
+    let ite = tray_host_item(h,gen_e)
+    if ite == null { return 5 }
+    ite.sub_blocked = true
+    host_step(h)
+    if tray_host_item(h,gen_e) != null || h.slot_count != 3 { return 6 }
+    if count_fds() != before_fds-1 { return 7 }
+    // Sibling remains usable and a refresh still completes.
+    let itb = tray_host_item(h,gen_b)
+    if itb == null || !itb.available || !tray_host_refresh(h,gen_b) { return 8 }
+    if !wait_ready(h,gen_b,2000) { return 9 }
+    // Repeated refills must not reopen the blocked generation.
+    let after_fds = count_fds()
+    for i in 0..20 {
+        host_step(h)
+        host_obs_pump(sig)
+        if slot_for_service(h,SVC_E) != 0u64 || h.slot_count != 3 ||
+           count_fds() != after_fds { return 10 }
+        os_sleep_ms(2)
+    }
+    if h.watch.item_count != 4 || tray_host_item(h,gen_e) != null { return 11 }
+    if !ctl_name(obs,&own_e.value[0],"DropName",SVC_E) { return 12 }
+    let end = now_ms()+2000
+    loop {
+        host_step(h)
+        if h.watch.item_count == 3 && slot_for_service(h,SVC_E) == 0u64 { break }
+        if now_ms() >= end { return 13 }
+        os_sleep_ms(2)
+    }
+    if h.slot_count != 3 || h.failed_count != 0 { return 14 }
+    return 0
+}
+
 fn ops_path_identity(h: *TrayHostState, obs: *void) -> i64 {
     var own_d: BusName
     if !lookup(obs,SVC_D,&own_d,null) { return 1 }
@@ -440,7 +631,7 @@ fn ops_path_identity(h: *TrayHostState, obs: *void) -> i64 {
     let end = now_ms()+2000
     var gen_d: u64 = 0
     loop {
-        tray_host_pump(h)
+        host_step(h)
         for i in 0..HOST_MAX_ITEMS {
             if h.slots[i].active && str_equal(&h.slots[i].item.path[0],PATH_CUSTOM) {
                 gen_d = h.slots[i].generation
@@ -525,7 +716,7 @@ fn ops_actions(h: *TrayHostState, obs: *void, own_a: *const u8, own_b: *const u8
     let end = now_ms()+2000
     var new_rev: u64 = rev_a
     loop {
-        tray_host_pump(h)
+        host_step(h)
         ita = tray_host_item(h,gen_a)
         if ita != null && ita.available && ita.phase == TrayPhase.Idle &&
            ita.serial == 0 && ita.revision > rev_a &&
@@ -572,7 +763,7 @@ fn ops_delayed_sibling(h: *TrayHostState, obs: *void, own_a: *const u8, own_b: *
     let timeout = tray_host_timeout(h)
     if timeout <= 0 || timeout > 1200 { return 15 }
     let t0 = now_ms()
-    tray_host_pump(h)
+    host_step(h)
     if now_ms()-t0 > 100 { return 16 }
 
     // Sibling update and action complete while A stays pending.
@@ -621,7 +812,7 @@ fn ops_delayed_sibling(h: *TrayHostState, obs: *void, own_a: *const u8, own_b: *
     if !wait_idle(h,gen_b,2000) { return 48 }
     if !wait_action(obs,own_b,b_actions_before+2u64,&rec) || rec.x != 73 || rec.y != 74 { return 49 }
     if !ctl_release(obs,own_a) { return 50 }
-    for i in 0..12 { tray_host_pump(h); os_sleep_ms(2) }
+    for i in 0..12 { host_step(h); os_sleep_ms(2) }
     ita = tray_host_item(h,gen_a)
     if ita == null || ita.available { return 51 }
     if !tray_host_refresh(h,gen_a) { return 52 }
@@ -760,7 +951,8 @@ fn ops_capacity(h: *TrayHostState, obs: *void, own_b: *const u8) -> i64 {
     return 0
 }
 
-fn ops_ownership_loss(h: *TrayHostState, obs: *void, own_b: *const u8, own_c: *const u8) -> i64 {
+fn ops_ownership_loss(h: *TrayHostState, obs: *void, sig: *HostObserver,
+                       own_b: *const u8, own_c: *const u8) -> i64 {
     let gen_b = slot_for_service(h,SVC_B)
     let gen_c = slot_for_service(h,SVC_C)
     if gen_b == 0u64 || gen_c == 0u64 { return 1 }
@@ -774,17 +966,27 @@ fn ops_ownership_loss(h: *TrayHostState, obs: *void, own_b: *const u8, own_c: *c
 
     // Release the watcher name from the host's own connection. Ownership loss
     // retires all visible state, closes item connections and reacquires empty.
+    let reg_before = sig.reg_host
+    let unreg_before = sig.unreg_host
     if dbus_bus_release_name(h.watch_connection,WATCHER_SERVICE,null) != 1 { return 4 }
     let end = now_ms()+3000
     var recovered = false
     loop {
-        tray_host_pump(h)
+        host_step(h)
+        host_obs_pump(sig)
+        var on: bool
         if h.watch.owned && h.watch.phase == tw.WatchPhase.Owned && h.slot_count == 0 &&
-           h.watch.item_count == 0 { recovered = true; break }
+           h.watch.item_count == 0 && h.watch.host_count == 1 &&
+           sig.reg_host >= reg_before+1 && host_prop(h,obs,&on) && on {
+            recovered = true; break
+        }
         if now_ms() >= end { break }
         os_sleep_ms(2)
     }
     if !recovered { return 5 }
+    settle_host_obs(h,sig,80)
+    if sig.reg_host != reg_before+1 || sig.unreg_host != unreg_before+1 ||
+       h.watch.host_count != 1 { return 17 }
     if tray_host_item(h,gen_b) != null || tray_host_item(h,gen_c) != null { return 6 }
     if tray_host_timeout(h) != -1 { return 7 }
     var fds: [HOST_MAX_FDS]TrayHostFd
@@ -805,10 +1007,80 @@ fn ops_ownership_loss(h: *TrayHostState, obs: *void, own_b: *const u8, own_c: *c
     return 0
 }
 
+fn ops_terminal_loss(h: *TrayHostState, obs: *void, sig: *HostObserver,
+                      base_fds: i64, own_b: *const u8) -> i64 {
+    let reg_before = sig.reg_host
+    if !tray_host_attach(h) || tray_host_failed(h) { return 1 }
+    if !wait_watch_owned(h,2000) { return 2 }
+    if !wait_host_registered(h,obs,sig,reg_before+1,2000) { return 3 }
+    var on: bool
+    if !host_prop(h,obs,&on) || !on || sig.reg_host != reg_before+1 ||
+       h.watch.host_count != 1 { return 4 }
+    if !ctl_register(obs,SVC_B,SVC_B) { return 5 }
+    let gen_b = wait_service_bound(h,SVC_B,2000)
+    if gen_b == 0u64 || !wait_ready(h,gen_b,2000) { return 6 }
+    let itb = tray_host_item(h,gen_b)
+    if itb == null { return 7 }
+    let rev_b = itb.revision
+    if count_fds() != base_fds+2 { return 8 }
+    if shutdown(h.watch.fd,2) != 0 { return 9 }
+    let end = now_ms()+1500
+    var down = false
+    loop {
+        host_step(h)
+        host_obs_pump(sig)
+        if !h.active && h.watch_connection == null && h.watch.connection == null {
+            down = true; break
+        }
+        if now_ms() >= end { break }
+        os_sleep_ms(2)
+    }
+    if !down { return 10 }
+    if !tray_host_failed(h) || h.slot_count != 0 || tray_host_timeout(h) != -1 ||
+       tray_host_item(h,gen_b) != null || tray_host_activate(h,gen_b,rev_b,1,1) { return 11 }
+    var fds: [HOST_MAX_FDS]TrayHostFd
+    if tray_host_fds(h,fds[..]) != 0 { return 12 }
+    if count_fds() != base_fds { return 13 }
+    if host_prop(h,obs,&on) { return 14 }
+    for i in 0..40 { host_step(h); host_obs_pump(sig); os_sleep_ms(2) }
+    if sig.reg_host != reg_before+1 { return 15 }
+
+    // Reattach the same struct after surfaced failure: fresh watcher
+    // connection, one host registration and usable fresh item generation.
+    let reg_before2 = sig.reg_host
+    if !tray_host_attach(h) || tray_host_failed(h) { return 16 }
+    if !wait_watch_owned(h,2000) { return 17 }
+    if !wait_host_registered(h,obs,sig,reg_before2+1,2000) { return 18 }
+    if sig.reg_host != reg_before2+1 || h.watch.host_count != 1 { return 19 }
+    if !ctl_register(obs,SVC_B,SVC_B) { return 20 }
+    let gen_b2 = wait_service_bound(h,SVC_B,2000)
+    if gen_b2 == 0u64 || gen_b2 <= gen_b || !wait_ready(h,gen_b2,2000) { return 21 }
+    let itb2 = tray_host_item(h,gen_b2)
+    if itb2 == null { return 22 }
+    var cnt: Counts
+    if !ctl_counts(obs,own_b,&cnt) { return 23 }
+    if !tray_host_activate(h,gen_b2,itb2.revision,71,72) { return 24 }
+    if !wait_idle(h,gen_b2,2000) { return 25 }
+    var rec: ActionRec
+    if !wait_action(obs,own_b,cnt.actions+1u64,&rec) ||
+       !str_equal(&rec.kind[0],"Activate") || rec.x != 71 || rec.y != 72 { return 26 }
+    settle_host_obs(h,sig,60)
+    if sig.reg_host != reg_before2+1 { return 27 }
+    tray_host_detach(h)
+    if count_fds() != base_fds || tray_host_failed(h) || h.active ||
+       h.watch_connection != null || h.slot_count != 0 { return 28 }
+    return 0
+}
+
 fn main() -> i64 {
     let obs = open_bus()
     if obs == null { return 1 }
     defer close_bus(obs)
+    let sig_conn = open_bus()
+    if sig_conn == null { return 12 }
+    defer close_bus(sig_conn)
+    var sig: HostObserver
+    host_obs_init(&sig,sig_conn)
     let a = spawn_fixture(SVC_A,PATH_MAIN)
     if a == null { return 2 }
     defer { proc_kill(a); proc_wait(a,null) }
@@ -821,8 +1093,12 @@ fn main() -> i64 {
     var d: *Process = spawn_fixture(SVC_D,PATH_CUSTOM)
     if d == null { return 5 }
     defer { if d != null { proc_kill(d); proc_wait(d,null) } }
+    let e = spawn_fixture(SVC_E,PATH_MAIN)
+    if e == null { return 13 }
+    defer { proc_kill(e); proc_wait(e,null) }
     if !wait_owner(obs,SVC_A) || !wait_owner(obs,SVC_B) ||
-       !wait_owner(obs,SVC_C) || !wait_owner(obs,SVC_D) { return 6 }
+       !wait_owner(obs,SVC_C) || !wait_owner(obs,SVC_D) ||
+       !wait_owner(obs,SVC_E) { return 6 }
 
     let base_fds = count_fds()
     let h = heap_alloc_zeroed(sizeof(TrayHostState)) as *TrayHostState
@@ -830,10 +1106,18 @@ fn main() -> i64 {
     defer { tray_host_detach(h); heap_free(h as *u8) }
     if !tray_host_attach(h) { return 8 }
     if !wait_watch_owned(h,2000) { return 9 }
+    if !wait_host_registered(h,obs,&sig,1,2000) { return 14 }
+    var host_on: bool
+    if !host_prop(h,obs,&host_on) || !host_on || h.watch.host_count != 1 ||
+       sig.reg_host != 1 { return 15 }
     if tray_host_timeout(h) != -1 { return 10 }
     if count_fds() != base_fds+1 { return 11 }
 
-    var result = ops_setup(h,obs,base_fds)
+    var result = ops_setup(h,obs,&sig,base_fds)
+    if result == 0 {
+        result = ops_blocked_sub(h,obs,&sig)
+        if result != 0 { result += 40 }
+    }
     if result == 0 { result = ops_path_identity(h,obs) }
     var own_a: BusName
     var own_b: BusName
@@ -857,7 +1141,7 @@ fn main() -> i64 {
         let end = now_ms()+2000
         var gone = false
         loop {
-            tray_host_pump(h)
+            host_step(h)
             var has_d = false
             for i in 0..HOST_MAX_ITEMS {
                 if h.slots[i].active && str_equal(&h.slots[i].item.path[0],PATH_CUSTOM) { has_d = true }
@@ -894,7 +1178,7 @@ fn main() -> i64 {
         if result != 0 { result += 500 }
     }
     if result == 0 {
-        result = ops_ownership_loss(h,obs,&own_b.value[0],&own_c.value[0])
+        result = ops_ownership_loss(h,obs,&sig,&own_b.value[0],&own_c.value[0])
         if result != 0 { result += 600 }
     }
     if result == 0 {
@@ -914,10 +1198,13 @@ fn main() -> i64 {
         var restart_actions: Counts
         if !ctl_counts(obs,SVC_B,&restart_actions) { result = 709 }
         let gen_before = h.watch.next_generation
+        let reg_before = sig.reg_host
         if result == 0 {
         if !tray_host_attach(h) || !wait_watch_owned(h,2000) ||
            h.slot_count != 0 { result = 710 } else {
-            if !ctl_register(obs,SVC_B,SVC_B) { result = 711 }
+            if !wait_host_registered(h,obs,&sig,reg_before+1,2000) ||
+               sig.reg_host != reg_before+1 || h.watch.host_count != 1 { result = 719 }
+            if result == 0 && !ctl_register(obs,SVC_B,SVC_B) { result = 711 }
             if result == 0 {
                 let gen_b2 = wait_service_bound(h,SVC_B,2000)
                 if gen_b2 == 0u64 || gen_b2 <= gen_before { result = 712 }
@@ -947,11 +1234,18 @@ fn main() -> i64 {
         }
     }
     if result == 0 {
+        result = ops_terminal_loss(h,obs,&sig,base_fds,&own_b.value[0])
+        if result != 0 { result += 750 }
+    }
+    if result == 0 {
         // Contention: a second host waits without timers or impact on owner.
         let h2 = heap_alloc_zeroed(sizeof(TrayHostState)) as *TrayHostState
         if h2 == null { result = 800 } else {
             defer { tray_host_detach(h2); heap_free(h2 as *u8) }
-            if !tray_host_attach(h) || !wait_watch_owned(h,2000) {
+            let reg_before = sig.reg_host
+            if !tray_host_attach(h) || !wait_watch_owned(h,2000) ||
+               !wait_host_registered(h,obs,&sig,reg_before+1,2000) ||
+               sig.reg_host != reg_before+1 || h.watch.host_count != 1 {
                 result = 801
             } else if !tray_host_attach(h2) {
                 result = 802
@@ -959,15 +1253,17 @@ fn main() -> i64 {
                 let end = now_ms()+2000
                 var contended = false
                 loop {
-                    tray_host_pump(h)
-                    tray_host_pump(h2)
+                    host_step(h)
+                    host_step(h2)
                     if !h2.watch.owned && h2.watch.phase == tw.WatchPhase.Contended &&
                        h2.watch.serial == 0 { contended = true; break }
                     if now_ms() >= end { break }
                     os_sleep_ms(2)
                 }
+                host_obs_pump(&sig)
                 if !contended || h2.watch.acquire_attempts != 1 ||
-                   h2.slot_count != 0 || tray_host_timeout(h2) != -1 {
+                   h2.slot_count != 0 || tray_host_timeout(h2) != -1 ||
+                   h2.watch.host_count != 0 || sig.reg_host != reg_before+1 {
                     result = 803
                 }
                 if result == 0 {
@@ -976,12 +1272,14 @@ fn main() -> i64 {
                     if tray_host_fds(h2,fds2[..]) != 1 { result = 804 }
                     let end2 = now_ms()+120
                     while now_ms() < end2 {
-                        tray_host_pump(h)
-                        tray_host_pump(h2)
+                        host_step(h)
+                        host_step(h2)
+                        host_obs_pump(&sig)
                         os_sleep_ms(2)
                     }
                     if result == 0 && (h2.watch.acquire_attempts != attempts ||
-                       h2.watch.owned || h2.slot_count != 0) { result = 805 }
+                       h2.watch.owned || h2.slot_count != 0 ||
+                       sig.reg_host != reg_before+1) { result = 805 }
                 }
                 var c2_counts: Counts
                 if result == 0 && !ctl_counts(obs,SVC_C,&c2_counts) { result = 819 }
@@ -1013,16 +1311,22 @@ fn main() -> i64 {
                     let end3 = now_ms()+2500
                     var acquired = false
                     loop {
-                        tray_host_pump(h2)
-                        if h2.watch.owned && h2.watch.phase == tw.WatchPhase.Owned {
+                        host_step(h2)
+                        host_obs_pump(&sig)
+                        var on2: bool
+                        if h2.watch.owned && h2.watch.phase == tw.WatchPhase.Owned &&
+                           h2.watch.host_count == 1 && sig.reg_host >= reg_before+2 &&
+                           host_prop(h2,obs,&on2) && on2 {
                             acquired = true
                             break
                         }
                         if now_ms() >= end3 { break }
                         os_sleep_ms(2)
                     }
+                    if acquired { settle_host_obs(h2,&sig,60) }
                     if !acquired || h2.slot_count != 0 || h2.watch.item_count != 0 ||
-                       tray_host_timeout(h2) != -1 { result = 812 }
+                       tray_host_timeout(h2) != -1 || sig.reg_host != reg_before+2 ||
+                       h2.watch.host_count != 1 { result = 812 }
                 }
                 if result == 0 {
                     if !ctl_register(obs,SVC_C,SVC_C) { result = 813 } else {

@@ -1,0 +1,940 @@
+import shell.tray_live
+import shell.tray_host
+import shell.tray_item
+import shell.tray_menu
+import shell.tray_view as tv
+import shell.tray_watch as tw
+import shared.bus
+import shared.notification_bus
+import std.io
+import std.mem
+import std.os
+import std.process
+import std.fs
+
+// Independent private-bus proof for the live tray adapter. All service,
+// watcher, item and DBusMenu traffic uses real fixture processes and the
+// Shell GLib main context with blocking iterations.
+
+const WATCHER_SERVICE = "org.kde.StatusNotifierWatcher"
+const WATCHER_PATH = "/StatusNotifierWatcher"
+const WATCHER_IFACE = "org.kde.StatusNotifierWatcher"
+const CONTROL_PATH = "/Control"
+const HOST_CONTROL = "org.lopix.TrayHostFixture"
+const MENU_CONTROL = "org.lopix.TrayMenuFixture"
+const SVC_A = "org.kde.StatusNotifierItem-9601-1"
+const SVC_B = "org.kde.StatusNotifierItem-9602-1"
+const SVC_C = "org.kde.StatusNotifierItem-9603-1"
+const PATH_MAIN = "/StatusNotifierItem"
+const MENU_MAIN = "/MenuBar"
+const MENU_ALT = "/AltMenu"
+
+extern "libglib-2.0.so.0" fn g_main_context_iteration(context: *void, block: i32) -> i32
+extern "libglib-2.0.so.0" fn g_timeout_add(ms: u32, cb: fn(*void) -> i32, data: *void) -> u32
+extern "libglib-2.0.so.0" fn g_source_remove(id: u32) -> i32
+
+struct Access {
+    name: [33]u8,
+    x: i32,
+    y: i32,
+    delta: i32,
+    orient: [17]u8,
+    count: u64,
+}
+struct HostCounts { getall: u64, held: u64, actions: u64 }
+struct MenuCounts { getlayout: u64, about: u64, event: u64, held: u64 }
+struct MenuEvent { name: [33]u8, id: i32, data: i32, timestamp: u32, count: u64 }
+struct MenuAbout { id: i32, need: u32, count: u64 }
+
+var live: TrayLive
+var guard_id: u32 = 0
+var guard_fired: bool = false
+
+fn fail(code: i64) -> i64 {
+    io_print("tray live test failed ")
+    io_print_i64(code)
+    io_println("")
+    return code
+}
+
+fn now_ms() -> i64 { return os_clock_ns()/1000000 }
+
+fn copy_text(out: []u8, s: *const u8) {
+    for i in 0..out.len {
+        if s[i] == 0 { mem_copy_bytes(out.ptr,s,i+1); return }
+        out[i] = s[i]
+    }
+    out[0] = 0
+}
+
+fn guard_due(data: *void) -> i32 {
+    guard_id = 0
+    guard_fired = true
+    return 0
+}
+
+fn live_step() {
+    if tray_live_ready(&live) {
+        tray_live_pump(&live)
+        return
+    }
+    if guard_id != 0 { g_source_remove(guard_id); guard_id = 0 }
+    guard_fired = false
+    guard_id = g_timeout_add(15,guard_due,null)
+    if guard_id != 0 {
+        g_main_context_iteration(null,1)
+        if guard_id != 0 { g_source_remove(guard_id); guard_id = 0 }
+    }
+}
+
+fn count_fds() -> i64 {
+    let d = fs_dir_open("/proc/self/fd")
+    if d == null { return -1 }
+    defer fs_dir_close(d)
+    var e: FsDirEntry
+    var n: i64 = 0
+    while fs_dir_next(d,&e) { n += 1 }
+    return n
+}
+
+fn count_sources() -> i64 {
+    var n: i64 = 0
+    for i in 0..live.fd_count {
+        if live.fds[i].source != 0 { n += 1 }
+    }
+    if live.timer != 0 { n += 1 }
+    return n
+}
+
+fn r_add[T](it: *Iter, kind: i32, x: T) -> bool {
+    return dbus_message_iter_append_basic(it,kind,&x as *const void) != 0
+}
+fn r_take[T](it: *Iter, x: *T) {
+    dbus_message_iter_get_basic(it,x as *void)
+    dbus_message_iter_next(it)
+}
+fn r_str(it: *Iter) -> *const u8 {
+    var s: *const u8
+    r_take(it,&s)
+    return s
+}
+
+fn ctl_call(c: *void, m: *void) -> bool {
+    defer dbus_message_unref(m)
+    let r = dbus_connection_send_with_reply_and_block(c,m,1500,null)
+    if r == null { return false }
+    defer dbus_message_unref(r)
+    return dbus_message_get_type(r) == 2
+}
+
+fn ctl0(c: *void, svc: *const u8, iface: *const u8, member: *const u8) -> bool {
+    let m = dbus_message_new_method_call(svc,CONTROL_PATH,iface,member)
+    if m == null { return false }
+    return ctl_call(c,m)
+}
+
+fn ctl_text(c: *void, svc: *const u8, iface: *const u8, member: *const u8,
+             value: *const u8) -> bool {
+    let m = dbus_message_new_method_call(svc,CONTROL_PATH,iface,member)
+    if m == null { return false }
+    var it: Iter
+    dbus_message_iter_init_append(m,&it)
+    if !r_add(&it,'s',value) { dbus_message_unref(m); return false }
+    return ctl_call(c,m)
+}
+
+fn ctl_bool(c: *void, svc: *const u8, iface: *const u8, member: *const u8,
+             flag: bool) -> bool {
+    let m = dbus_message_new_method_call(svc,CONTROL_PATH,iface,member)
+    if m == null { return false }
+    var it: Iter
+    dbus_message_iter_init_append(m,&it)
+    var v: u32 = 0
+    if flag { v = 1 }
+    if !r_add(&it,'b',v) { dbus_message_unref(m); return false }
+    return ctl_call(c,m)
+}
+
+fn ctl_i_s(c: *void, svc: *const u8, iface: *const u8, member: *const u8,
+           id: i32, value: *const u8) -> bool {
+    let m = dbus_message_new_method_call(svc,CONTROL_PATH,iface,member)
+    if m == null { return false }
+    var it: Iter
+    dbus_message_iter_init_append(m,&it)
+    if !r_add(&it,'i',id) || !r_add(&it,'s',value) {
+        dbus_message_unref(m)
+        return false
+    }
+    return ctl_call(c,m)
+}
+
+fn ctl_u_i(c: *void, svc: *const u8, iface: *const u8, member: *const u8,
+           rev: u32, id: i32) -> bool {
+    let m = dbus_message_new_method_call(svc,CONTROL_PATH,iface,member)
+    if m == null { return false }
+    var it: Iter
+    dbus_message_iter_init_append(m,&it)
+    if !r_add(&it,'u',rev) || !r_add(&it,'i',id) {
+        dbus_message_unref(m)
+        return false
+    }
+    return ctl_call(c,m)
+}
+
+fn h_register(c: *void, svc: *const u8, arg: *const u8) -> bool {
+    return ctl_text(c,svc,HOST_CONTROL,"RegisterItem",arg)
+}
+fn h_set_title(c: *void, svc: *const u8, value: *const u8) -> bool {
+    return ctl_text(c,svc,HOST_CONTROL,"SetTitle",value)
+}
+fn h_drop_name(c: *void, svc: *const u8, name: *const u8) -> bool {
+    return ctl_text(c,svc,HOST_CONTROL,"DropName",name)
+}
+fn h_signal(c: *void, svc: *const u8, member: *const u8) -> bool {
+    return ctl_text(c,svc,HOST_CONTROL,"Signal",member)
+}
+fn h_hold(c: *void, svc: *const u8, flag: bool) -> bool {
+    return ctl_bool(c,svc,HOST_CONTROL,"Hold",flag)
+}
+fn h_release(c: *void, svc: *const u8) -> bool {
+    return ctl0(c,svc,HOST_CONTROL,"Release")
+}
+fn h_reset(c: *void, svc: *const u8) -> bool {
+    return ctl0(c,svc,HOST_CONTROL,"Reset")
+}
+
+fn h_counts(c: *void, svc: *const u8, out: *HostCounts) -> bool {
+    let m = dbus_message_new_method_call(svc,CONTROL_PATH,HOST_CONTROL,"GetCounts")
+    if m == null { return false }
+    defer dbus_message_unref(m)
+    let r = dbus_connection_send_with_reply_and_block(c,m,1500,null)
+    if r == null { return false }
+    defer dbus_message_unref(r)
+    if dbus_message_has_signature(r,"ttt") == 0 { return false }
+    var it: Iter
+    if dbus_message_iter_init(r,&it) == 0 { return false }
+    r_take(&it,&out.getall)
+    r_take(&it,&out.held)
+    r_take(&it,&out.actions)
+    return true
+}
+
+fn h_action(c: *void, svc: *const u8, out: *Access) -> bool {
+    let m = dbus_message_new_method_call(svc,CONTROL_PATH,HOST_CONTROL,"GetAction")
+    if m == null { return false }
+    defer dbus_message_unref(m)
+    let r = dbus_connection_send_with_reply_and_block(c,m,1500,null)
+    if r == null { return false }
+    defer dbus_message_unref(r)
+    if dbus_message_has_signature(r,"siiist") == 0 { return false }
+    var it: Iter
+    if dbus_message_iter_init(r,&it) == 0 { return false }
+    copy_text(out.name[..],r_str(&it))
+    r_take(&it,&out.x)
+    r_take(&it,&out.y)
+    r_take(&it,&out.delta)
+    copy_text(out.orient[..],r_str(&it))
+    r_take(&it,&out.count)
+    return true
+}
+
+fn m_reset(c: *void, svc: *const u8) -> bool {
+    return ctl0(c,svc,MENU_CONTROL,"Reset")
+}
+fn m_release_name(c: *void, svc: *const u8) -> bool {
+    return ctl0(c,svc,MENU_CONTROL,"ReleaseName")
+}
+fn m_hold(c: *void, svc: *const u8, flag: bool) -> bool {
+    return ctl_bool(c,svc,MENU_CONTROL,"Hold",flag)
+}
+fn m_release(c: *void, svc: *const u8) -> bool {
+    return ctl0(c,svc,MENU_CONTROL,"Release")
+}
+fn m_set_label(c: *void, svc: *const u8, id: i32, label: *const u8) -> bool {
+    return ctl_i_s(c,svc,MENU_CONTROL,"SetLabel",id,label)
+}
+fn m_set_menu_path(c: *void, svc: *const u8, path: *const u8) -> bool {
+    return ctl_text(c,svc,MENU_CONTROL,"SetMenuPath",path)
+}
+fn m_signal_layout(c: *void, svc: *const u8, rev: u32, id: i32) -> bool {
+    return ctl_u_i(c,svc,MENU_CONTROL,"SignalLayout",rev,id)
+}
+
+fn m_counts(c: *void, svc: *const u8, out: *MenuCounts) -> bool {
+    let m = dbus_message_new_method_call(svc,CONTROL_PATH,MENU_CONTROL,"GetCounts")
+    if m == null { return false }
+    defer dbus_message_unref(m)
+    let r = dbus_connection_send_with_reply_and_block(c,m,1500,null)
+    if r == null { return false }
+    defer dbus_message_unref(r)
+    if dbus_message_has_signature(r,"tttt") == 0 { return false }
+    var it: Iter
+    if dbus_message_iter_init(r,&it) == 0 { return false }
+    r_take(&it,&out.getlayout)
+    r_take(&it,&out.about)
+    r_take(&it,&out.event)
+    r_take(&it,&out.held)
+    return true
+}
+
+fn m_event(c: *void, svc: *const u8, out: *MenuEvent) -> bool {
+    let m = dbus_message_new_method_call(svc,CONTROL_PATH,MENU_CONTROL,"GetEvent")
+    if m == null { return false }
+    defer dbus_message_unref(m)
+    let r = dbus_connection_send_with_reply_and_block(c,m,1500,null)
+    if r == null { return false }
+    defer dbus_message_unref(r)
+    if dbus_message_has_signature(r,"siiut") == 0 { return false }
+    var it: Iter
+    if dbus_message_iter_init(r,&it) == 0 { return false }
+    copy_text(out.name[..],r_str(&it))
+    r_take(&it,&out.id)
+    r_take(&it,&out.data)
+    r_take(&it,&out.timestamp)
+    r_take(&it,&out.count)
+    return true
+}
+
+fn m_about(c: *void, svc: *const u8, out: *MenuAbout) -> bool {
+    let m = dbus_message_new_method_call(svc,CONTROL_PATH,MENU_CONTROL,"GetAbout")
+    if m == null { return false }
+    defer dbus_message_unref(m)
+    let r = dbus_connection_send_with_reply_and_block(c,m,1500,null)
+    if r == null { return false }
+    defer dbus_message_unref(r)
+    if dbus_message_has_signature(r,"ibt") == 0 { return false }
+    var it: Iter
+    if dbus_message_iter_init(r,&it) == 0 { return false }
+    r_take(&it,&out.id)
+    r_take(&it,&out.need)
+    r_take(&it,&out.count)
+    return true
+}
+
+fn watcher_register(c: *void, arg: *const u8) -> bool {
+    let m = dbus_message_new_method_call(WATCHER_SERVICE,WATCHER_PATH,WATCHER_IFACE,
+        "RegisterStatusNotifierItem")
+    if m == null { return false }
+    var it: Iter
+    dbus_message_iter_init_append(m,&it)
+    if !r_add(&it,'s',arg) { dbus_message_unref(m); return false }
+    dbus_message_set_no_reply(m,1)
+    let ok = dbus_connection_send(c,m,null) != 0
+    dbus_message_unref(m)
+    dbus_connection_flush(c)
+    return ok
+}
+
+fn spawn_host(svc: *const u8, path: *const u8) -> *Process {
+    var args = ["/build/tray-live-host-fixture",svc,path]
+    return proc_spawn(args[..],null)
+}
+fn spawn_menu(svc: *const u8, path: *const u8, menu: *const u8) -> *Process {
+    var args = ["/build/tray-live-menu-fixture",svc,path,menu]
+    return proc_spawn(args[..],null)
+}
+
+fn wait_owner(c: *void, name: *const u8) -> bool {
+    for i in 0..400 {
+        if bus_pid(c,name) > 1 { return true }
+        os_sleep_ms(10)
+    }
+    return false
+}
+
+fn wait_owned(ms: i64) -> bool {
+    let end = now_ms()+ms
+    loop {
+        live_step()
+        if live.host.watch.owned && live.host.watch.phase == tw.WatchPhase.Owned &&
+           live.host.watch.host_count >= 1 { return true }
+        if now_ms() >= end { break }
+    }
+    return false
+}
+
+fn wait_watch_count(want: i64, ms: i64) -> bool {
+    let end = now_ms()+ms
+    loop {
+        live_step()
+        if live.host.watch.item_count >= want { return true }
+        if now_ms() >= end { break }
+    }
+    return false
+}
+
+fn catalog_gen(svc: *const u8, exclude: u64) -> u64 {
+    let cat = tray_live_catalog(&live)
+    if cat == null { return 0u64 }
+    for i in 0..cat.count {
+        let s = cat.snapshots[i]
+        if s != null && str_equal(&s.service[0],svc) && s.generation != exclude {
+            return s.generation
+        }
+    }
+    return 0u64
+}
+
+fn catalog_has(svc: *const u8) -> bool {
+    return catalog_gen(svc,0u64) != 0u64
+}
+
+fn wait_catalog_gen(svc: *const u8, exclude: u64, ms: i64) -> u64 {
+    let end = now_ms()+ms
+    loop {
+        live_step()
+        let g = catalog_gen(svc,exclude)
+        if g != 0u64 { return g }
+        if now_ms() >= end { break }
+    }
+    return 0u64
+}
+
+fn wait_catalog_gone(svc: *const u8, ms: i64) -> bool {
+    let end = now_ms()+ms
+    loop {
+        live_step()
+        if !catalog_has(svc) { return true }
+        if now_ms() >= end { break }
+    }
+    return false
+}
+
+fn wait_catalog_count(want: i64, ms: i64) -> bool {
+    let end = now_ms()+ms
+    loop {
+        live_step()
+        let cat = tray_live_catalog(&live)
+        if cat != null && cat.count == want { return true }
+        if now_ms() >= end { break }
+    }
+    return false
+}
+
+fn wait_catalog_title(gen: u64, title: *const u8, ms: i64) -> bool {
+    let end = now_ms()+ms
+    loop {
+        live_step()
+        let cat = tray_live_catalog(&live)
+        for i in 0..cat.count {
+            let s = cat.snapshots[i]
+            if s != null && s.generation == gen && str_equal(&s.title[0],title) {
+                return true
+            }
+        }
+        if now_ms() >= end { break }
+    }
+    return false
+}
+
+fn wait_catalog_menu(gen: u64, path: *const u8, ms: i64) -> bool {
+    let end = now_ms()+ms
+    loop {
+        live_step()
+        let cat = tray_live_catalog(&live)
+        for i in 0..cat.count {
+            let s = cat.snapshots[i]
+            if s != null && s.generation == gen && str_equal(&s.menu[0],path) {
+                return true
+            }
+        }
+        if now_ms() >= end { break }
+    }
+    return false
+}
+
+fn wait_item_idle(gen: u64, ms: i64) -> bool {
+    let end = now_ms()+ms
+    loop {
+        live_step()
+        let it = tray_live_item(&live,gen)
+        if it != null && it.available && it.phase == TrayPhase.Idle &&
+           it.serial == 0 && !it.dirty && !it.more && !it.owner_gone {
+            return true
+        }
+        if now_ms() >= end { break }
+    }
+    return false
+}
+
+fn wait_item_pending(gen: u64, ms: i64) -> bool {
+    let end = now_ms()+ms
+    loop {
+        live_step()
+        let it = tray_live_item(&live,gen)
+        if it != null && it.phase == TrayPhase.Fetch && it.serial != 0 { return true }
+        if now_ms() >= end { break }
+    }
+    return false
+}
+
+fn wait_item_revision(gen: u64, old_rev: u64, ms: i64) -> bool {
+    let end = now_ms()+ms
+    loop {
+        live_step()
+        let it = tray_live_item(&live,gen)
+        if it != null && it.revision != old_rev && it.available &&
+           it.phase == TrayPhase.Idle && it.serial == 0 && !it.dirty && !it.more {
+            return true
+        }
+        if now_ms() >= end { break }
+    }
+    return false
+}
+
+fn wait_item_unavailable(gen: u64, ms: i64) -> bool {
+    let end = now_ms()+ms
+    loop {
+        live_step()
+        let it = tray_live_item(&live,gen)
+        if it != null && !it.available && it.phase == TrayPhase.Idle &&
+           it.serial == 0 && !it.dirty { return true }
+        if now_ms() >= end { break }
+    }
+    return false
+}
+
+fn wait_registration(svc: *const u8, exclude: u64, ms: i64) -> u64 {
+    let end = now_ms()+ms
+    loop {
+        live_step()
+        for i in 0..live.host.watch.item_count {
+            let r = tw.watch_registration(&live.host.watch,i)
+            if r != null && str_equal(&r.service[0],svc) && r.generation != exclude {
+                return r.generation
+            }
+        }
+        if now_ms() >= end { break }
+    }
+    return 0u64
+}
+
+fn wait_menu_available(gen: u64, ms: i64) -> bool {
+    let end = now_ms()+ms
+    loop {
+        live_step()
+        let m = tray_live_menu(&live,gen)
+        if m != null && m.available && m.phase == TrayMenuPhase.Idle &&
+           m.serial == 0 && !m.dirty && !m.more && m.layout.count == 9 {
+            return true
+        }
+        if now_ms() >= end { break }
+    }
+    return false
+}
+
+fn wait_menu_idle(gen: u64, ms: i64) -> bool {
+    let end = now_ms()+ms
+    loop {
+        live_step()
+        let m = tray_live_menu(&live,gen)
+        if m != null && m.phase == TrayMenuPhase.Idle && m.serial == 0 &&
+           !m.dirty && !m.more && m.retry_at == 0 { return true }
+        if now_ms() >= end { break }
+    }
+    return false
+}
+
+fn wait_menu_label(gen: u64, id: i32, label: *const u8, ms: i64) -> bool {
+    let end = now_ms()+ms
+    loop {
+        live_step()
+        let m = tray_live_menu(&live,gen)
+        if m != null && m.available && m.phase == TrayMenuPhase.Idle &&
+           m.serial == 0 && !m.dirty && !m.more {
+            let idx = menu_find_id(m,id)
+            if idx >= 0 && str_equal(&m.layout.entries[idx].label[0],label) {
+                return true
+            }
+        }
+        if now_ms() >= end { break }
+    }
+    return false
+}
+
+fn wait_action(c: *void, svc: *const u8, want_count: u64, kind: *const u8,
+               x: i32, y: i32, delta: i32, orient: *const u8) -> bool {
+    let end = now_ms()+800
+    loop {
+        live_step()
+        var rec: Access
+        if h_action(c,svc,&rec) && rec.count >= want_count {
+            return str_equal(&rec.name[0],kind) && rec.x == x && rec.y == y &&
+                rec.delta == delta && str_equal(&rec.orient[0],orient)
+        }
+        if now_ms() >= end { break }
+    }
+    return false
+}
+
+fn snapshot_sources(ids: []u32) -> i64 {
+    for i in 0..ids.len { ids[i] = 0 }
+    var n: i64 = 0
+    for i in 0..live.fd_count {
+        if n < ids.len { ids[n] = live.fds[i].source }
+        n += 1
+    }
+    return n
+}
+
+fn same_sources(ids: []u32, n: i64) -> bool {
+    if live.fd_count != n { return false }
+    for i in 0..n {
+        if i >= ids.len || ids[i] != live.fds[i].source { return false }
+    }
+    return true
+}
+
+fn idle_block_probe(ms: u32) -> bool {
+    if tray_live_ready(&live) { return false }
+    let before = count_sources()
+    guard_fired = false
+    guard_id = g_timeout_add(ms,guard_due,null)
+    if guard_id == 0 { return false }
+    let start = now_ms()
+    loop {
+        g_main_context_iteration(null,1)
+        if guard_fired || tray_live_ready(&live) || now_ms()-start >= (ms as i64)+200 {
+            break
+        }
+    }
+    let elapsed = now_ms()-start
+    if guard_id != 0 { g_source_remove(guard_id); guard_id = 0 }
+    return guard_fired && elapsed >= (ms as i64) - 20 && !tray_live_ready(&live) &&
+        count_sources() == before
+}
+
+fn main() -> i64 {
+    let obs = open_bus()
+    if obs == null { return fail(1) }
+    defer close_bus(obs)
+    let p_a = spawn_host(SVC_A,PATH_MAIN)
+    if p_a == null { return fail(2) }
+    defer { proc_kill(p_a); proc_close(p_a) }
+    let p_b = spawn_menu(SVC_B,PATH_MAIN,MENU_MAIN)
+    if p_b == null { return fail(3) }
+    defer { proc_kill(p_b); proc_close(p_b) }
+    let p_c = spawn_host(SVC_C,PATH_MAIN)
+    if p_c == null { return fail(4) }
+    defer { proc_kill(p_c); proc_close(p_c) }
+    if !wait_owner(obs,SVC_A) || !wait_owner(obs,SVC_B) || !wait_owner(obs,SVC_C) {
+        return fail(5)
+    }
+    g_main_context_iteration(null,0)
+    let base_fds = count_fds()
+    if base_fds < 0 { return fail(6) }
+
+    // Explicit setup opens only the watcher connection and arms sources.
+    if !tray_live_setup(&live) { return fail(10) }
+    if !live.active || !tray_live_ready(&live) { return fail(11) }
+    if !tray_live_changed(&live) || tray_live_changed(&live) { return fail(12) }
+    if !wait_owned(3000) { return fail(13) }
+    if count_fds() != base_fds+1 { return fail(14) }
+    if !live.host.watch.owned || live.host.watch.host_count < 1 { return fail(15) }
+
+    // Real fixture A registers through its own control connection.
+    if !h_reset(obs,SVC_A) || !h_register(obs,SVC_A,SVC_A) { return fail(20) }
+    if !wait_watch_count(1,2000) { return fail(21) }
+    if tray_live_refill(&live,8) != 1 { return fail(22) }
+    let gen_a = wait_catalog_gen(SVC_A,0u64,2500)
+    if gen_a == 0u64 { return fail(23) }
+    if !wait_item_idle(gen_a,2000) { return fail(24) }
+    if !wait_catalog_title(gen_a,"Fixture Item",500) { return fail(25) }
+    if count_fds() != base_fds+2 { return fail(26) }
+    if !tray_live_changed(&live) { return fail(27) }
+
+    // Fixture B is registered with the watcher on its behalf and serves menu.
+    if !watcher_register(obs,SVC_B) { return fail(30) }
+    if !wait_watch_count(2,2000) { return fail(31) }
+    if tray_live_refill(&live,8) != 1 { return fail(32) }
+    let gen_b = wait_catalog_gen(SVC_B,0u64,2500)
+    if gen_b == 0u64 { return fail(33) }
+    if !wait_item_idle(gen_b,2000) { return fail(34) }
+    if !wait_catalog_menu(gen_b,MENU_MAIN,500) { return fail(35) }
+
+    // Fixture C registers itself as a sibling for unrelated events.
+    if !h_reset(obs,SVC_C) || !h_register(obs,SVC_C,SVC_C) { return fail(40) }
+    if !wait_watch_count(3,2000) { return fail(41) }
+    if tray_live_refill(&live,8) != 1 { return fail(42) }
+    let gen_c = wait_catalog_gen(SVC_C,0u64,2500)
+    if gen_c == 0u64 { return fail(43) }
+    if !wait_item_idle(gen_c,2000) { return fail(44) }
+    if !wait_catalog_count(3,1000) { return fail(45) }
+    if count_fds() != base_fds+4 { return fail(46) }
+    let cat = tray_live_catalog(&live)
+    if !tray_catalog_valid(cat) || cat.generation == 0u64 || cat.revision == 0u64 { return fail(47) }
+    if cat.count != 3 { return fail(48) }
+
+    // Idle: no timer, no source replacement, no busy wakeup.
+    if live.timer != 0 { return fail(50) }
+    if !tray_live_changed(&live) { return fail(51) }
+    var src_ids: [17]u32
+    let src_n = snapshot_sources(src_ids[..])
+    let cat_rev = live.catalog.revision
+    for i in 0..4 {
+        tray_live_pump(&live)
+    }
+    if !same_sources(src_ids[..],src_n) { return fail(52) }
+    if live.fd_count != 4 || count_sources() != 4 { return fail(53) }
+    if live.timer != 0 || tray_live_ready(&live) { return fail(54) }
+    if live.catalog.revision != cat_rev { return fail(55) }
+    if tray_live_changed(&live) { return fail(56) }
+    if !idle_block_probe(60) { return fail(57) }
+    if !same_sources(src_ids[..],src_n) { return fail(58) }
+    if count_fds() != base_fds+4 { return fail(59) }
+
+    // True GLib descriptor wakeup: a sibling signal wakes a blocking iteration.
+    if !h_set_title(obs,SVC_C,"Changed C") || !h_signal(obs,SVC_C,"NewTitle") {
+        return fail(60)
+    }
+    guard_fired = false
+    guard_id = g_timeout_add(1000,guard_due,null)
+    if guard_id == 0 { return fail(61) }
+    let wake_start = now_ms()
+    g_main_context_iteration(null,1)
+    let wake_elapsed = now_ms()-wake_start
+    if guard_id != 0 { g_source_remove(guard_id); guard_id = 0 }
+    if guard_fired || !tray_live_ready(&live) || wake_elapsed >= 800 { return fail(62) }
+    if !wait_catalog_title(gen_c,"Changed C",2000) { return fail(63) }
+    let c_item = tray_live_item(&live,gen_c)
+    if c_item == null { return fail(64) }
+    let rev_c = c_item.revision
+    if rev_c == 0u64 { return fail(65) }
+
+    // Typed actions reach the exact fixture and stale identities are refused.
+    if !tray_live_activate(&live,gen_c,rev_c,11,22) { return fail(70) }
+    if !wait_action(obs,SVC_C,1u64,"Activate",11,22,0,"") { return fail(71) }
+    if !wait_item_idle(gen_c,1500) { return fail(72) }
+    if !tray_live_secondary(&live,gen_c,rev_c,33,44) { return fail(73) }
+    if !wait_action(obs,SVC_C,2u64,"SecondaryActivate",33,44,0,"") { return fail(74) }
+    if !wait_item_idle(gen_c,1500) { return fail(75) }
+    if !tray_live_context(&live,gen_c,rev_c,-5,6) { return fail(76) }
+    if !wait_action(obs,SVC_C,3u64,"ContextMenu",-5,6,0,"") { return fail(77) }
+    if !wait_item_idle(gen_c,1500) { return fail(78) }
+    if !tray_live_scroll(&live,gen_c,rev_c,-3,TrayOrientation.Vertical) { return fail(79) }
+    if !wait_action(obs,SVC_C,4u64,"Scroll",0,0,-3,"vertical") { return fail(80) }
+    if !wait_item_idle(gen_c,1500) { return fail(81) }
+    if !tray_live_scroll(&live,gen_c,rev_c,2,TrayOrientation.Horizontal) { return fail(82) }
+    if !wait_action(obs,SVC_C,5u64,"Scroll",0,0,2,"horizontal") { return fail(83) }
+    if !wait_item_idle(gen_c,1500) { return fail(84) }
+    var act_rec: Access
+    if !h_action(obs,SVC_C,&act_rec) || act_rec.count != 5u64 { return fail(85) }
+    var raw = TrayAction { kind: TrayActionKind.ContextMenu, x: 7, y: 8 }
+    if !tray_live_action(&live,gen_c,rev_c,&raw) { return fail(86) }
+    if !wait_action(obs,SVC_C,6u64,"ContextMenu",7,8,0,"") { return fail(87) }
+    if !wait_item_idle(gen_c,1500) { return fail(88) }
+    if tray_live_activate(&live,gen_c,rev_c+1u64,1,2) { return fail(89) }
+    if tray_live_activate(&live,gen_c+9999u64,rev_c,1,2) { return fail(90) }
+    if tray_live_scroll(&live,gen_c,rev_c,1,7) { return fail(91) }
+    if tray_live_context(&live,0u64,rev_c,1,2) { return fail(92) }
+    if tray_live_activate(&live,gen_c,0u64,1,2) { return fail(93) }
+
+    // Stalled service A: hold its reply, keep sibling events usable.
+    let rev_a = tray_live_item(&live,gen_a).revision
+    if !h_hold(obs,SVC_A,true) { return fail(100) }
+    if !tray_live_refresh(&live,gen_a) { return fail(101) }
+    if !wait_item_pending(gen_a,1500) { return fail(102) }
+    if count_fds() != base_fds+4 { return fail(103) }
+    if !h_set_title(obs,SVC_C,"While A Held") || !h_signal(obs,SVC_C,"NewTitle") {
+        return fail(104)
+    }
+    if !wait_catalog_title(gen_c,"While A Held",2000) { return fail(105) }
+    let item_a_stalled = tray_live_item(&live,gen_a)
+    if item_a_stalled == null || item_a_stalled.serial == 0 ||
+       item_a_stalled.phase != TrayPhase.Fetch || !item_a_stalled.available {
+        return fail(106)
+    }
+    let rev_c2 = tray_live_item(&live,gen_c).revision
+    if !tray_live_activate(&live,gen_c,rev_c2,9,10) { return fail(107) }
+    if !wait_action(obs,SVC_C,7u64,"Activate",9,10,0,"") { return fail(108) }
+    if !wait_item_idle(gen_c,1500) { return fail(109) }
+    if tray_live_activate(&live,gen_c,rev_c,1,2) { return fail(110) }
+    if tray_live_activate(&live,gen_a,rev_a,1,2) { return fail(111) }
+    if tray_live_item(&live,gen_a).serial == 0 { return fail(112) }
+    if !h_release(obs,SVC_A) { return fail(113) }
+    if !wait_item_idle(gen_a,2000) { return fail(114) }
+    let item_a2 = tray_live_item(&live,gen_a)
+    if item_a2 == null || item_a2.revision <= rev_a { return fail(115) }
+    if !wait_catalog_count(3,1000) { return fail(116) }
+
+    // Hung item deadline: GLib deadline source wakes a real blocking iteration.
+    if !h_hold(obs,SVC_A,true) { return fail(120) }
+    if !tray_live_refresh(&live,gen_a) { return fail(121) }
+    if !wait_item_pending(gen_a,1500) { return fail(122) }
+    if live.timer == 0 { return fail(123) }
+    if tray_live_ready(&live) { return fail(124) }
+    guard_fired = false
+    guard_id = g_timeout_add(4000,guard_due,null)
+    if guard_id == 0 { return fail(125) }
+    let t0 = now_ms()
+    g_main_context_iteration(null,1)
+    let t1 = now_ms()
+    if guard_id != 0 { g_source_remove(guard_id); guard_id = 0 }
+    if guard_fired || !tray_live_ready(&live) || live.timer != 0 || (t1-t0) < 900 {
+        return fail(126)
+    }
+    if !wait_item_unavailable(gen_a,1000) { return fail(127) }
+    if !wait_catalog_gone(SVC_A,1000) { return fail(128) }
+    let hidden_rev = tray_live_item(&live,gen_a).revision
+    if tray_live_activate(&live,gen_a,hidden_rev,1,2) { return fail(129) }
+    if !h_release(obs,SVC_A) { return fail(130) }
+    let late_end = now_ms()+120
+    while now_ms() < late_end { live_step() }
+    if tray_live_item(&live,gen_a).available { return fail(131) }
+    if catalog_has(SVC_A) { return fail(132) }
+    if !tray_live_refresh(&live,gen_a) { return fail(133) }
+    if !wait_item_idle(gen_a,2000) { return fail(134) }
+    if !catalog_has(SVC_A) { return fail(135) }
+
+    // Owner replacement: old service releases its name, a new owner claims it.
+    var own_before: BusName
+    if !lookup(obs,SVC_C,&own_before,null) { return fail(140) }
+    var old_counts: HostCounts
+    if !h_counts(obs,SVC_C,&old_counts) { return fail(141) }
+    if !h_drop_name(obs,SVC_C,SVC_C) { return fail(142) }
+    if !wait_catalog_gone(SVC_C,2000) { return fail(143) }
+    if tray_live_item(&live,gen_c) != null { return fail(144) }
+    if tray_live_activate(&live,gen_c,rev_c2,1,2) { return fail(145) }
+    let p_c2 = spawn_host(SVC_C,PATH_MAIN)
+    if p_c2 == null { return fail(146) }
+    defer { proc_kill(p_c2); proc_close(p_c2) }
+    if !wait_owner(obs,SVC_C) { return fail(147) }
+    if !h_register(obs,SVC_C,SVC_C) { return fail(148) }
+    let watch_gen_c2 = wait_registration(SVC_C,gen_c,2500)
+    if watch_gen_c2 == 0u64 { return fail(149) }
+    if tray_live_refill(&live,8) < 1 { return fail(150) }
+    let gen_c2 = wait_catalog_gen(SVC_C,gen_c,3000)
+    if gen_c2 == 0u64 || gen_c2 == gen_c { return fail(151) }
+    if !wait_item_idle(gen_c2,2000) { return fail(152) }
+    if !wait_catalog_title(gen_c2,"Fixture Item",1000) { return fail(153) }
+    let rev_c2 = tray_live_item(&live,gen_c2).revision
+    if tray_live_activate(&live,gen_c,rev_c2,1,2) { return fail(154) }
+    if !tray_live_activate(&live,gen_c2,rev_c2,55,66) { return fail(155) }
+    if !wait_action(obs,SVC_C,1u64,"Activate",55,66,0,"") { return fail(155) }
+    var new_counts: HostCounts
+    if !h_counts(obs,SVC_C,&new_counts) || new_counts.actions == 0u64 { return fail(156) }
+    var old_after: Access
+    if !h_action(obs,&own_before.value[0],&old_after) || old_after.count != old_counts.actions {
+        return fail(157)
+    }
+    if !wait_item_idle(gen_c2,1500) { return fail(158) }
+
+    // On-demand DBusMenu binding, readiness, updates, checked clicks.
+    if tray_live_menu(&live,gen_b) != null || tray_live_menu_count(&live) != 0 {
+        return fail(160)
+    }
+    if count_fds() != base_fds+4 { return fail(161) }
+    let m_b = tray_live_menu_open(&live,gen_b)
+    if m_b == null || tray_live_menu_count(&live) != 1 { return fail(162) }
+    if !m_b.bound || m_b.generation != gen_b || m_b.connection == null { return fail(163) }
+    if count_fds() != base_fds+5 { return fail(164) }
+    if !wait_menu_available(gen_b,2500) { return fail(165) }
+    let mb = tray_live_menu(&live,gen_b)
+    let item_b = tray_live_item(&live,gen_b)
+    if mb == null || item_b == null || !menu_item_matches(mb,item_b) { return fail(166) }
+    if mb.layout.revision == 0u32 || mb.revision == 0u64 { return fail(167) }
+    if tray_live_menu_open(&live,gen_b) != mb { return fail(168) }
+    if live.timer != 0 || tray_live_ready(&live) { return fail(169) }
+    if !tray_live_changed(&live) { return fail(170) }
+    var m_src: [17]u32
+    let m_src_n = snapshot_sources(m_src[..])
+    for i in 0..3 { tray_live_pump(&live) }
+    if !same_sources(m_src[..],m_src_n) || live.timer != 0 { return fail(171) }
+    if live.fd_count != 5 || tray_live_changed(&live) { return fail(172) }
+    if !idle_block_probe(60) { return fail(173) }
+    if !same_sources(m_src[..],m_src_n) { return fail(174) }
+    if count_fds() != base_fds+5 { return fail(175) }
+
+    // Submenu about-to-show and checked propose/commit/click wrappers.
+    if tray_live_menu_about_to_show(&live,gen_b,mb.revision+9u64,2) { return fail(180) }
+    if !tray_live_menu_about_to_show(&live,gen_b,mb.revision,2) { return fail(181) }
+    if !wait_menu_idle(gen_b,1500) { return fail(182) }
+    var about: MenuAbout
+    if !m_about(obs,SVC_B,&about) || about.id != 2 || about.count == 0u64 { return fail(183) }
+    var prop: TrayMenuProposal
+    if tray_live_menu_propose_click(&live,gen_b,mb.revision+7u64,1,&prop) { return fail(184) }
+    if !tray_live_menu_propose_click(&live,gen_b,mb.revision,1,&prop) { return fail(185) }
+    if prop.token == 0u64 || prop.entry_id != 1 { return fail(186) }
+    if !tray_live_menu_commit_click(&live,gen_b,&prop,123u32) { return fail(187) }
+    if !wait_menu_idle(gen_b,1500) { return fail(188) }
+    if tray_live_menu_commit_click(&live,gen_b,&prop,124u32) { return fail(189) }
+    var ev: MenuEvent
+    if !m_event(obs,SVC_B,&ev) || ev.count != 1u64 || ev.id != 1 ||
+       ev.data != 0 || ev.timestamp != 123u32 || !str_equal(&ev.name[0],"clicked") {
+        return fail(190)
+    }
+    if !tray_live_menu_click(&live,gen_b,mb.revision,1,456u32) { return fail(191) }
+    if !wait_menu_idle(gen_b,1500) { return fail(192) }
+    if !m_event(obs,SVC_B,&ev) || ev.count != 2u64 || ev.timestamp != 456u32 {
+        return fail(193)
+    }
+
+    // Live layout update through the existing menu pumps and signals.
+    let m_rev_before = mb.revision
+    if !m_set_label(obs,SVC_B,1,"_Renamed") ||
+       !m_signal_layout(obs,SVC_B,90u32,0) { return fail(200) }
+    if !wait_menu_label(gen_b,1,"Renamed",2000) { return fail(201) }
+    let mb2 = tray_live_menu(&live,gen_b)
+    if mb2 == null || mb2.revision <= m_rev_before || !mb2.available { return fail(202) }
+    if tray_live_menu_click(&live,gen_b,mb2.revision+5u64,1,1u32) { return fail(203) }
+
+    // Item menu-path change retires the old menu observation and its source.
+    let item_b_rev = tray_live_item(&live,gen_b).revision
+    if !m_set_menu_path(obs,SVC_B,MENU_ALT) { return fail(210) }
+    if !wait_item_revision(gen_b,item_b_rev,2500) { return fail(211) }
+    if !wait_catalog_menu(gen_b,MENU_ALT,1000) { return fail(212) }
+    if tray_live_menu(&live,gen_b) != null || tray_live_menu_count(&live) != 0 {
+        return fail(213)
+    }
+    if count_fds() != base_fds+4 { return fail(214) }
+    if tray_live_menu_click(&live,gen_b,mb2.revision,1,1u32) { return fail(215) }
+    let m_alt = tray_live_menu_open(&live,gen_b)
+    if m_alt == null { return fail(216) }
+    if !wait_menu_available(gen_b,2500) { return fail(217) }
+    let mb3 = tray_live_menu(&live,gen_b)
+    if mb3 == null || !str_equal(&mb3.path[0],MENU_ALT) { return fail(218) }
+    if !tray_live_menu_release(&live,gen_b) { return fail(219) }
+    if tray_live_menu(&live,gen_b) != null || tray_live_menu_count(&live) != 0 {
+        return fail(220)
+    }
+    if count_fds() != base_fds+4 { return fail(221) }
+    if tray_live_menu_release(&live,gen_b) { return fail(222) }
+
+    // Service retirement while a menu is open closes it and hides the item.
+    let m_ret = tray_live_menu_open(&live,gen_b)
+    if m_ret == null || !wait_menu_available(gen_b,2500) { return fail(230) }
+    if !m_release_name(obs,SVC_B) { return fail(231) }
+    if !wait_catalog_gone(SVC_B,2500) { return fail(232) }
+    if tray_live_menu(&live,gen_b) != null || tray_live_menu_count(&live) != 0 {
+        return fail(233)
+    }
+    if tray_live_item(&live,gen_b) != null { return fail(234) }
+    if count_fds() != base_fds+3 { return fail(235) }
+    if tray_live_menu_open(&live,gen_b) != null { return fail(236) }
+    if tray_live_menu_click(&live,gen_b,mb3.revision,1,1u32) { return fail(237) }
+    if tray_live_activate(&live,gen_b,item_b.revision,1,2) { return fail(238) }
+
+    // Teardown removes all sources, closes all connections, restores baseline.
+    if count_sources() != 3 { return fail(240) }
+    tray_live_cleanup(&live)
+    if live.active || tray_live_ready(&live) { return fail(241) }
+    if live.fd_count != 0 || live.timer != 0 || count_sources() != 0 { return fail(242) }
+    if tray_live_catalog(&live).count != 0 || tray_live_menu_count(&live) != 0 { return fail(243) }
+    if count_fds() != base_fds { return fail(244) }
+    if !tray_live_changed(&live) { return fail(245) }
+    if tray_live_pump(&live) { return fail(246) }
+    if tray_live_refill(&live,4) != 0 { return fail(247) }
+    if tray_live_menu_open(&live,gen_a) != null { return fail(248) }
+    if tray_live_activate(&live,gen_c2,rev_c2,1,2) { return fail(249) }
+    if live.host.slot_count != 0 || live.host.watch_connection != null { return fail(250) }
+
+    // A clean second setup/teardown cycle restores the descriptor baseline.
+    if !tray_live_setup(&live) { return fail(251) }
+    if !wait_owned(3000) { return fail(252) }
+    if count_fds() != base_fds+1 { return fail(253) }
+    tray_live_cleanup(&live)
+    if count_fds() != base_fds || live.fd_count != 0 || live.timer != 0 { return fail(254) }
+
+    io_println("tray live result 0")
+    return 0
+}

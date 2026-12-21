@@ -1,0 +1,694 @@
+import shell.tray_host
+import shell.tray_item
+import shell.tray_menu
+import shell.tray_view as tv
+import shared.bus
+import std.mem
+import std.os
+
+//  live Shell service adapter. One TrayLive owns the single status host
+// and the on-demand DBusMenu consumers for that host, and exposes descriptor
+// and deadline readiness for the Shell GLib main context. It does not render a
+// tray, choose panel placement (shell.tray_space owns measured space), manage
+// XEmbed, or open public Shell state. Synchronous bus setup (host attach,
+// refill and on-demand menu acquisition) is explicit and belongs outside
+// interactive event dispatch.
+
+const LIVE_MAX_MENUS = 8
+const LIVE_MAX_FDS = 17
+const LIVE_FD_ERRORS = 56
+extern "libglib-2.0.so.0" fn g_unix_fd_add(fd: i32, events: i32,
+    cb: fn(i32,i32,*void) -> i32, data: *void) -> u32
+extern "libglib-2.0.so.0" fn g_timeout_add(ms: u32,
+    cb: fn(*void) -> i32, data: *void) -> u32
+extern "libglib-2.0.so.0" fn g_source_remove(id: u32) -> i32
+
+struct TrayLiveFdWatch {
+    fd: i32,
+    events: i16,
+    source: u32,
+}
+
+struct TrayLiveMenuSlot {
+    active: bool,
+    generation: u64,
+    connection: *void,
+    menu: TrayMenu,
+}
+
+struct TrayLiveSeen {
+    active: bool,
+    failed: bool,
+    host_revision: u64,
+    watch_revision: u64,
+    watch_owned: bool,
+    watch_phase: i64,
+    catalog_revision: u64,
+    catalog_count: i64,
+    menu_count: i64,
+    menu_generation: [LIVE_MAX_MENUS]u64,
+    menu_revision: [LIVE_MAX_MENUS]u64,
+    menu_layout_revision: [LIVE_MAX_MENUS]u32,
+    menu_available: [LIVE_MAX_MENUS]bool,
+    menu_bound: [LIVE_MAX_MENUS]bool,
+    menu_owner_gone: [LIVE_MAX_MENUS]bool,
+    menu_sub_blocked: [LIVE_MAX_MENUS]bool,
+}
+
+struct TrayLive {
+    active: bool,
+    busy: bool,
+    ready: bool,
+    revision: u64,
+    host: TrayHostState,
+    fds: [LIVE_MAX_FDS]TrayLiveFdWatch,
+    fd_count: i64,
+    timer: u32,
+    timer_due: i64,
+    catalog: tv.TrayCatalog,
+    catalog_clock: u64,
+    cat_count: i64,
+    cat_generation: [LIVE_MAX_MENUS]u64,
+    cat_revision: [LIVE_MAX_MENUS]u64,
+    menus: [LIVE_MAX_MENUS]TrayLiveMenuSlot,
+    seen: TrayLiveSeen,
+}
+
+fn live_now() -> i64 { return os_clock_ns()/1000000 }
+
+fn live_fd_ready(fd: i32, events: i32, data: *void) -> i32 {
+    if data != null {
+        let l = data as *TrayLive
+        l.ready = true
+    }
+    return 1
+}
+
+fn live_due(data: *void) -> i32 {
+    if data != null {
+        let l = data as *TrayLive
+        l.timer = 0
+        l.timer_due = 0
+        l.ready = true
+    }
+    return 0
+}
+
+fn live_min_timeout(current: i32, value: i32) -> i32 {
+    if value < 0 { return current }
+    if current < 0 { return value }
+    if value < current { return value }
+    return current
+}
+
+fn live_remove_sources(l: *TrayLive) {
+    var i: i64 = 0
+    while i < l.fd_count && i < LIVE_MAX_FDS {
+        if l.fds[i].source != 0 { g_source_remove(l.fds[i].source) }
+        l.fds[i] = TrayLiveFdWatch {}
+        i += 1
+    }
+    l.fd_count = 0
+    if l.timer != 0 {
+        g_source_remove(l.timer)
+        l.timer = 0
+    }
+    l.timer_due = 0
+}
+
+// Reconcile the persistent GLib descriptor watches and the single deadline
+// source with the host's and active menus' current fd and timeout contracts.
+// Unchanged sources keep their source id, so an idle turn does not churn.
+fn live_arm(l: *TrayLive) {
+    if l == null { return }
+    if !l.active {
+        live_remove_sources(l)
+        return
+    }
+    var desired: [LIVE_MAX_FDS]TrayLiveFdWatch
+    var want: i64 = 0
+    var hfds: [HOST_MAX_FDS]TrayHostFd
+    let hn = tray_host_fds(&l.host,hfds[..])
+    if hn > 0 {
+        for i in 0..hn {
+            if want < LIVE_MAX_FDS {
+                desired[want] = TrayLiveFdWatch { fd: hfds[i].fd, events: hfds[i].events, source: 0 }
+                want += 1
+            }
+        }
+    }
+    for mi in 0..LIVE_MAX_MENUS {
+        let ms = &l.menus[mi]
+        if ms.active && ms.menu.connection != null && ms.menu.fd >= 0 {
+            let ev = menu_events(&ms.menu)
+            if ev != 0 && want < LIVE_MAX_FDS {
+                desired[want] = TrayLiveFdWatch { fd: ms.menu.fd, events: ev, source: 0 }
+                want += 1
+            }
+        }
+    }
+    var i: i64 = 0
+    while i < l.fd_count {
+        var found = -1
+        for j in 0..want {
+            if desired[j].fd == l.fds[i].fd { found = j; break }
+        }
+        if found < 0 {
+            if l.fds[i].source != 0 { g_source_remove(l.fds[i].source) }
+            var k = i
+            while k + 1 < l.fd_count {
+                l.fds[k] = l.fds[k+1]
+                k += 1
+            }
+            l.fd_count -= 1
+            l.fds[l.fd_count] = TrayLiveFdWatch {}
+            continue
+        }
+        if l.fds[i].events != desired[found].events {
+            if l.fds[i].source != 0 { g_source_remove(l.fds[i].source) }
+            l.fds[i].events = desired[found].events
+            l.fds[i].source = g_unix_fd_add(l.fds[i].fd,
+                desired[found].events as i32 | LIVE_FD_ERRORS,live_fd_ready,l as *void)
+        }
+        i += 1
+    }
+    for j in 0..want {
+        var have = false
+        for k in 0..l.fd_count {
+            if l.fds[k].fd == desired[j].fd { have = true; break }
+        }
+        if !have && l.fd_count < LIVE_MAX_FDS {
+            let idx = l.fd_count
+            l.fds[idx] = TrayLiveFdWatch {
+                fd: desired[j].fd,
+                events: desired[j].events,
+                source: g_unix_fd_add(desired[j].fd,
+                    desired[j].events as i32 | LIVE_FD_ERRORS,live_fd_ready,l as *void),
+            }
+            l.fd_count = idx + 1
+        }
+    }
+    var timeout: i32 = -1
+    timeout = live_min_timeout(timeout,tray_host_timeout(&l.host))
+    for mi in 0..LIVE_MAX_MENUS {
+        let ms = &l.menus[mi]
+        if ms.active && ms.menu.connection != null {
+            timeout = live_min_timeout(timeout,menu_timeout(&ms.menu))
+        }
+    }
+    if timeout <= 0 {
+        if l.timer != 0 {
+            g_source_remove(l.timer)
+            l.timer = 0
+        }
+        l.timer_due = 0
+        if timeout == 0 { l.ready = true }
+    } else {
+        let due = live_now() + timeout as i64
+        if l.timer != 0 && due + 2 >= l.timer_due {
+            return
+        }
+        if l.timer != 0 {
+            g_source_remove(l.timer)
+            l.timer = 0
+        }
+        l.timer_due = due
+        l.timer = g_timeout_add(timeout as u32,live_due,l as *void)
+    }
+}
+
+fn live_menu_close_slot(l: *TrayLive, index: i64) {
+    if index < 0 || index >= LIVE_MAX_MENUS { return }
+    let ms = &l.menus[index]
+    if !ms.active && ms.connection == null && ms.menu.connection == null {
+        l.menus[index] = TrayLiveMenuSlot {}
+        return
+    }
+    if ms.menu.connection != null {
+        if ms.menu.bound && ms.menu.generation != 0 {
+            menu_retire(&ms.menu,ms.menu.generation)
+        }
+        menu_detach(&ms.menu)
+    }
+    if ms.connection != null { close_bus(ms.connection) }
+    l.menus[index] = TrayLiveMenuSlot {}
+}
+
+fn live_close_all_menus(l: *TrayLive) {
+    for i in 0..LIVE_MAX_MENUS { live_menu_close_slot(l,i) }
+}
+
+// A menu observation is retained only while it still describes the exact
+// current live item generation, revision, owner, path and availability.
+fn live_menu_current(l: *TrayLive, ms: *const TrayLiveMenuSlot) -> bool {
+    if !ms.active || ms.connection == null || ms.menu.connection == null ||
+       !ms.menu.bound || ms.menu.owner_gone || ms.menu.sub_blocked { return false }
+    let it = tray_host_item(&l.host,ms.generation)
+    if it == null { return false }
+    return menu_item_matches(&ms.menu,it)
+}
+
+fn live_reconcile_menus(l: *TrayLive) {
+    for i in 0..LIVE_MAX_MENUS {
+        let ms = &l.menus[i]
+        if ms.active && !live_menu_current(l,ms) {
+            live_menu_close_slot(l,i)
+        }
+    }
+}
+
+fn live_pump_menus(l: *TrayLive) {
+    for i in 0..LIVE_MAX_MENUS {
+        let ms = &l.menus[i]
+        if ms.active && ms.menu.connection != null {
+            menu_pump(&ms.menu)
+        }
+    }
+}
+
+fn live_snapshot_available(it: *const TrayItem) -> bool {
+    if it == null { return false }
+    if !it.available || it.owner_gone || it.sub_blocked || !it.bound ||
+       it.connection == null { return false }
+    if it.generation == 0 || it.revision == 0 ||
+       it.snapshot.generation != it.generation ||
+       it.snapshot.revision != it.revision { return false }
+    return tv.tv_snapshot_ok(&it.snapshot)
+}
+
+// Rebuild the borrowed catalog from the host slots. Snapshot pointers remain
+// owned by the host slots and are valid until the next pump, refill, menu
+// change or cleanup. Unavailable items are omitted from the catalog.
+fn live_rebuild_catalog(l: *TrayLive) -> bool {
+    var gens: [tv.TV_MAX_ITEMS]u64
+    var revs: [tv.TV_MAX_ITEMS]u64
+    var count: i64 = 0
+    for i in 0..HOST_MAX_ITEMS {
+        let it = tray_host_item_at(&l.host,i)
+        if live_snapshot_available(it) {
+            if count < tv.TV_MAX_ITEMS {
+                gens[count] = it.generation
+                revs[count] = it.revision
+                count += 1
+            }
+        }
+    }
+    var changed = count != l.cat_count
+    if !changed {
+        for i in 0..count {
+            if gens[i] != l.cat_generation[i] || revs[i] != l.cat_revision[i] {
+                changed = true
+                break
+            }
+        }
+    }
+    if !changed { return false }
+    l.catalog_clock += 1
+    if l.catalog_clock == 0 { l.catalog_clock = 1 }
+    tv.tray_catalog_begin(&l.catalog,1u64,l.catalog_clock)
+    for i in 0..LIVE_MAX_MENUS {
+        l.cat_generation[i] = 0u64
+        l.cat_revision[i] = 0u64
+    }
+    var added: i64 = 0
+    for i in 0..HOST_MAX_ITEMS {
+        let it = tray_host_item_at(&l.host,i)
+        if live_snapshot_available(it) {
+            if tv.tray_catalog_add(&l.catalog,&it.snapshot) {
+                if added < LIVE_MAX_MENUS {
+                    l.cat_generation[added] = it.generation
+                    l.cat_revision[added] = it.revision
+                }
+                added += 1
+            }
+        }
+    }
+    l.cat_count = added
+    return true
+}
+
+fn live_current_item(l: *TrayLive, generation: u64, revision: u64) -> *TrayItem {
+    if l == null || !l.active || l.busy || generation == 0 || revision == 0 { return null }
+    let it = tray_host_item(&l.host,generation)
+    if it == null || !it.available || it.owner_gone || it.sub_blocked ||
+       !it.bound || it.connection == null { return null }
+    if it.generation != generation || it.revision != revision ||
+       it.snapshot.generation != generation ||
+       it.snapshot.revision != revision { return null }
+    return it
+}
+
+fn live_menu_slot(l: *TrayLive, generation: u64) -> *TrayLiveMenuSlot {
+    if l == null || generation == 0 { return null }
+    for i in 0..LIVE_MAX_MENUS {
+        if l.menus[i].active && l.menus[i].generation == generation {
+            return &l.menus[i]
+        }
+    }
+    return null
+}
+
+// Explicit setup. Opens the single private watcher connection and attaches
+// the host; rejects reentrant calls. Safe to call outside dispatch only.
+fn tray_live_setup(l: *TrayLive) -> bool {
+    if l == null || l.busy { return false }
+    if l.active {
+        if !tray_host_failed(&l.host) { return true }
+        tray_live_cleanup(l)
+    }
+    live_remove_sources(l)
+    live_close_all_menus(l)
+    l.active = false
+    l.ready = false
+    l.cat_count = 0
+    for i in 0..LIVE_MAX_MENUS {
+        l.cat_generation[i] = 0u64
+        l.cat_revision[i] = 0u64
+    }
+    tv.tray_catalog_begin(&l.catalog,1u64,l.catalog_clock)
+    if !tray_host_attach(&l.host) {
+        l.ready = false
+        return false
+    }
+    l.active = true
+    l.ready = true
+    live_arm(l)
+    return true
+}
+
+// Tear down all menus and the host, close every private connection and remove
+// every GLib source. The watcher generation counters in the host are kept so a
+// later setup continues without reusing generations.
+fn tray_live_cleanup(l: *TrayLive) {
+    if l == null || l.busy { return }
+    live_remove_sources(l)
+    live_close_all_menus(l)
+    tray_host_detach(&l.host)
+    l.active = false
+    l.ready = false
+    l.cat_count = 0
+    for i in 0..LIVE_MAX_MENUS {
+        l.cat_generation[i] = 0u64
+        l.cat_revision[i] = 0u64
+    }
+    l.catalog_clock += 1
+    if l.catalog_clock == 0 { l.catalog_clock = 1 }
+    tv.tray_catalog_begin(&l.catalog,1u64,l.catalog_clock)
+}
+
+// Explicit bounded refill outside interactive dispatch. Opens at most
+// max_opens fresh per-item connections for confirmed registrations and
+// updates the descriptor/timer sources. Returns the host refill count.
+fn tray_live_refill(l: *TrayLive, max_opens: i64) -> i64 {
+    if l == null || !l.active || l.busy { return 0 }
+    if max_opens < 0 { return -1 }
+    l.busy = true
+    let bound = tray_host_refill(&l.host,max_opens)
+    l.busy = false
+    l.ready = true
+    live_arm(l)
+    return bound
+}
+
+// One bounded nonblocking turn: pump the host, retire menus whose item
+// identity is gone or unavailable, pump active menus, prune retired menus
+// and rebuild the available snapshot catalog. Returns true when the turn ran.
+fn tray_live_pump(l: *TrayLive) -> bool {
+    if l == null || !l.active || l.busy { return false }
+    l.busy = true
+    l.ready = false
+    tray_host_pump(&l.host)
+    live_reconcile_menus(l)
+    live_pump_menus(l)
+    live_reconcile_menus(l)
+    live_rebuild_catalog(l)
+    l.busy = false
+    live_arm(l)
+    return true
+}
+
+fn tray_live_ready(l: *TrayLive) -> bool {
+    if l == null || !l.active { return false }
+    return l.ready
+}
+
+fn tray_live_active(l: *const TrayLive) -> bool {
+    return l != null && l.active
+}
+
+fn tray_live_failed(l: *const TrayLive) -> bool {
+    if l == null { return false }
+    return tray_host_failed(&l.host)
+}
+
+fn tray_live_catalog(l: *TrayLive) -> *const tv.TrayCatalog {
+    if l == null { return null }
+    return &l.catalog
+}
+
+fn tray_live_item(l: *TrayLive, generation: u64) -> *TrayItem {
+    if l == null || !l.active || generation == 0 { return null }
+    return tray_host_item(&l.host,generation)
+}
+
+fn tray_live_host(l: *TrayLive) -> *TrayHostState {
+    if l == null { return null }
+    return &l.host
+}
+
+fn tray_live_menu(l: *TrayLive, generation: u64) -> *TrayMenu {
+    if l == null || !l.active { return null }
+    let ms = live_menu_slot(l,generation)
+    if ms == null || !ms.active { return null }
+    return &ms.menu
+}
+
+fn tray_live_menu_count(l: *const TrayLive) -> i64 {
+    if l == null { return 0 }
+    var n: i64 = 0
+    for i in 0..LIVE_MAX_MENUS {
+        if l.menus[i].active { n += 1 }
+    }
+    return n
+}
+
+// On-demand DBusMenu binding. Opens one dedicated private connection for the
+// exact current live item generation and binds the production TrayMenu to it.
+// Idempotent while that exact item revision is still live; a stale binding is
+// closed first. Call outside interactive dispatch because the private
+// connection handshake is synchronous.
+fn tray_live_menu_open(l: *TrayLive, generation: u64) -> *TrayMenu {
+    if l == null || !l.active || l.busy || generation == 0 { return null }
+    let it = tray_host_item(&l.host,generation)
+    if it == null { return null }
+    let existing = live_menu_slot(l,generation)
+    if existing != null {
+        if live_menu_current(l,existing) { return &existing.menu }
+        for i in 0..LIVE_MAX_MENUS {
+            if l.menus[i].active && l.menus[i].generation == generation {
+                live_menu_close_slot(l,i)
+                break
+            }
+        }
+    }
+    if !it.available || it.owner_gone || it.sub_blocked || !it.bound ||
+       it.connection == null || !it.snapshot.has_menu { return null }
+    var index: i64 = -1
+    for i in 0..LIVE_MAX_MENUS {
+        if !l.menus[i].active && l.menus[i].connection == null { index = i; break }
+    }
+    if index < 0 { return null }
+    let c = open_bus()
+    if c == null { return null }
+    let ms = &l.menus[index]
+    *ms = TrayLiveMenuSlot {}
+    if !menu_attach(&ms.menu,c) {
+        close_bus(c)
+        *ms = TrayLiveMenuSlot {}
+        return null
+    }
+    if !menu_bind(&ms.menu,it) {
+        menu_detach(&ms.menu)
+        close_bus(c)
+        *ms = TrayLiveMenuSlot {}
+        return null
+    }
+    ms.connection = c
+    ms.generation = generation
+    ms.active = true
+    l.ready = true
+    live_arm(l)
+    return &ms.menu
+}
+
+// Explicitly release the on-demand menu for one generation, closing its
+// private connection and removing its descriptor source immediately.
+fn tray_live_menu_release(l: *TrayLive, generation: u64) -> bool {
+    if l == null || generation == 0 || l.busy { return false }
+    for i in 0..LIVE_MAX_MENUS {
+        if l.menus[i].active && l.menus[i].generation == generation {
+            live_menu_close_slot(l,i)
+            if l.active { live_arm(l) }
+            return true
+        }
+    }
+    return false
+}
+
+fn tray_live_menu_refresh(l: *TrayLive, generation: u64) -> bool {
+    if l == null || !l.active || l.busy { return false }
+    let ms = live_menu_slot(l,generation)
+    if ms == null || !live_menu_current(l,ms) { return false }
+    if !menu_refresh(&ms.menu) { return false }
+    l.ready = true
+    return true
+}
+
+fn tray_live_menu_about_to_show(l: *TrayLive, generation: u64, menu_revision: u64, id: i32) -> bool {
+    if l == null || !l.active || l.busy { return false }
+    let ms = live_menu_slot(l,generation)
+    if ms == null || !live_menu_current(l,ms) { return false }
+    let it = tray_host_item(&l.host,generation)
+    if it == null { return false }
+    if !menu_about_to_show(&ms.menu,it,menu_revision,id) { return false }
+    l.ready = true
+    return true
+}
+
+fn tray_live_menu_propose_click(l: *TrayLive, generation: u64, menu_revision: u64,
+                                id: i32, out: *TrayMenuProposal) -> bool {
+    if l == null || !l.active || l.busy { return false }
+    let ms = live_menu_slot(l,generation)
+    if ms == null || !live_menu_current(l,ms) { return false }
+    let it = tray_host_item(&l.host,generation)
+    if it == null { return false }
+    return menu_propose_click(&ms.menu,it,menu_revision,id,out)
+}
+
+fn tray_live_menu_commit_click(l: *TrayLive, generation: u64,
+                               proposal: *TrayMenuProposal, timestamp: u32) -> bool {
+    if l == null || !l.active || l.busy { return false }
+    let ms = live_menu_slot(l,generation)
+    if ms == null || !live_menu_current(l,ms) { return false }
+    let it = tray_host_item(&l.host,generation)
+    if it == null { return false }
+    if !menu_commit_click(&ms.menu,it,proposal,timestamp) { return false }
+    l.ready = true
+    return true
+}
+
+fn tray_live_menu_click(l: *TrayLive, generation: u64, menu_revision: u64,
+                        id: i32, timestamp: u32) -> bool {
+    if l == null || !l.active || l.busy { return false }
+    let ms = live_menu_slot(l,generation)
+    if ms == null || !live_menu_current(l,ms) { return false }
+    let it = tray_host_item(&l.host,generation)
+    if it == null { return false }
+    if !menu_click(&ms.menu,it,menu_revision,id,timestamp) { return false }
+    l.ready = true
+    return true
+}
+
+fn tray_live_refresh(l: *TrayLive, generation: u64) -> bool {
+    if l == null || !l.active || l.busy || generation == 0 { return false }
+    if tray_host_item(&l.host,generation) == null { return false }
+    if !tray_host_refresh(&l.host,generation) { return false }
+    l.ready = true
+    return true
+}
+
+fn tray_live_action(l: *TrayLive, generation: u64, revision: u64,
+                    action: *const TrayAction) -> bool {
+    if live_current_item(l,generation,revision) == null || action == null { return false }
+    if !tray_host_action(&l.host,generation,revision,action) { return false }
+    l.ready = true
+    return true
+}
+
+fn tray_live_activate(l: *TrayLive, generation: u64, revision: u64, x: i32, y: i32) -> bool {
+    if live_current_item(l,generation,revision) == null { return false }
+    if !tray_host_activate(&l.host,generation,revision,x,y) { return false }
+    l.ready = true
+    return true
+}
+
+fn tray_live_secondary(l: *TrayLive, generation: u64, revision: u64, x: i32, y: i32) -> bool {
+    if live_current_item(l,generation,revision) == null { return false }
+    if !tray_host_secondary(&l.host,generation,revision,x,y) { return false }
+    l.ready = true
+    return true
+}
+
+fn tray_live_context(l: *TrayLive, generation: u64, revision: u64, x: i32, y: i32) -> bool {
+    if live_current_item(l,generation,revision) == null { return false }
+    if !tray_host_context(&l.host,generation,revision,x,y) { return false }
+    l.ready = true
+    return true
+}
+
+fn tray_live_scroll(l: *TrayLive, generation: u64, revision: u64, delta: i32, orientation: i64) -> bool {
+    if orientation != TrayOrientation.Vertical && orientation != TrayOrientation.Horizontal { return false }
+    if live_current_item(l,generation,revision) == null { return false }
+    if !tray_host_scroll(&l.host,generation,revision,delta,orientation) { return false }
+    l.ready = true
+    return true
+}
+
+fn live_capture_seen(l: *TrayLive, out: *TrayLiveSeen) {
+    var s = TrayLiveSeen {}
+    s.active = l.active
+    s.failed = l.host.failed
+    s.host_revision = l.host.revision
+    s.watch_revision = l.host.watch.revision
+    s.watch_owned = l.host.watch.owned
+    s.watch_phase = l.host.watch.phase
+    s.catalog_revision = l.catalog.revision
+    s.catalog_count = l.catalog.count
+    var mc: i64 = 0
+    for i in 0..LIVE_MAX_MENUS {
+        let ms = &l.menus[i]
+        if ms.active && mc < LIVE_MAX_MENUS {
+            s.menu_generation[mc] = ms.generation
+            s.menu_revision[mc] = ms.menu.revision
+            s.menu_layout_revision[mc] = ms.menu.layout.revision
+            s.menu_available[mc] = ms.menu.available
+            s.menu_bound[mc] = ms.menu.bound
+            s.menu_owner_gone[mc] = ms.menu.owner_gone
+            s.menu_sub_blocked[mc] = ms.menu.sub_blocked
+            mc += 1
+        }
+    }
+    s.menu_count = mc
+    out[0] = s
+}
+
+fn live_seen_equal(a: *const TrayLiveSeen, b: *const TrayLiveSeen) -> bool {
+    if a.active != b.active || a.failed != b.failed ||
+       a.host_revision != b.host_revision || a.watch_revision != b.watch_revision ||
+       a.watch_owned != b.watch_owned || a.watch_phase != b.watch_phase ||
+       a.catalog_revision != b.catalog_revision || a.catalog_count != b.catalog_count ||
+       a.menu_count != b.menu_count { return false }
+    for i in 0..LIVE_MAX_MENUS {
+        if a.menu_generation[i] != b.menu_generation[i] ||
+           a.menu_revision[i] != b.menu_revision[i] ||
+           a.menu_layout_revision[i] != b.menu_layout_revision[i] ||
+           a.menu_available[i] != b.menu_available[i] ||
+           a.menu_bound[i] != b.menu_bound[i] ||
+           a.menu_owner_gone[i] != b.menu_owner_gone[i] ||
+           a.menu_sub_blocked[i] != b.menu_sub_blocked[i] { return false }
+    }
+    return true
+}
+
+// True when observable adapter state (host, watcher, catalog or menus) changed
+// since the previous call. Updates the adapter revision counter on change.
+fn tray_live_changed(l: *TrayLive) -> bool {
+    if l == null { return false }
+    var cur: TrayLiveSeen
+    live_capture_seen(l,&cur)
+    if live_seen_equal(&cur,&l.seen) { return false }
+    l.seen = cur
+    l.revision += 1
+    if l.revision == 0 { l.revision = 1 }
+    return true
+}

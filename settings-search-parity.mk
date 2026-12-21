@@ -20,7 +20,7 @@ settings-search-native: $(SEARCH_SCENES) $(SEARCH_FLOWS)
 
 build/parity-session: tests/settings_filter/session.fsc $(wildcard src/session/*.fsc) $(SHARED_INPUTS) | build
 	$(COMPILE) $< -o $@
-build/search-parity: tests/settings_search_parity/run.fsc $(FLOW_INPUTS) $(wildcard tests/settings_collection_parity/ui.fsc tests/settings_search_parity/*.fsc) settings-search-parity.mk | build
+build/search-parity: tests/settings_search_parity/run.fsc $(FLOW_INPUTS) $(wildcard tests/settings_collection_parity/ui.fsc tests/settings_collection_parity/owned.fsc tests/settings_search_parity/*.fsc) settings-search-parity.mk | build
 	$(COMPILE) -I tests -I tests/shortcuts --check $<
 	$(COMPILE) -I tests -I tests/shortcuts $< -o $@
 

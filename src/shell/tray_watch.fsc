@@ -1,0 +1,1027 @@
+import shared.bus
+import notifications.wire
+import std.mem
+import std.os
+
+//  StatusNotifierWatcher service. One private connection owns
+// org.kde.StatusNotifierWatcher at /StatusNotifierWatcher. Registrations are
+// resolved asynchronously, deduplicated by visible registration string and
+// published with non-reused generations alongside the resolved unique owner.
+// Item integration consumes the TrayWatch fields directly.
+
+const WATCHER_SERVICE = "org.kde.StatusNotifierWatcher"
+const WATCHER_PATH = "/StatusNotifierWatcher"
+const WATCHER_IFACE = "org.kde.StatusNotifierWatcher"
+const PROPS_IFACE = "org.freedesktop.DBus.Properties"
+const INTROSPECT_IFACE = "org.freedesktop.DBus.Introspectable"
+const BUS_DAEMON = "org.freedesktop.DBus"
+const BUS_PATH = "/org/freedesktop/DBus"
+const DEFAULT_ITEM_PATH = "/StatusNotifierItem"
+const MATCH_OWNER_CHANGE = "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged'"
+const NAME_FLAG_DO_NOT_QUEUE = 4
+const CALL_TIMEOUT_MS = 1200
+const RETRY_DELAY_MS = 100
+const TURN_MESSAGES = 32
+const MAX_NAME = 256
+const MAX_PATH = 257
+const MAX_ENTRY = 512
+const MAX_ITEMS = 64
+const MAX_HOSTS = 16
+const MAX_PENDING = 32
+
+const INTROSPECT_XML = "<node><interface name=\"org.kde.StatusNotifierWatcher\"><method name=\"RegisterStatusNotifierItem\"><arg name=\"service\" type=\"s\" direction=\"in\"/></method><method name=\"RegisterStatusNotifierHost\"><arg name=\"service\" type=\"s\" direction=\"in\"/></method><property name=\"RegisteredStatusNotifierItems\" type=\"as\" access=\"read\"/><property name=\"IsStatusNotifierHostRegistered\" type=\"b\" access=\"read\"/><property name=\"ProtocolVersion\" type=\"i\" access=\"read\"/><signal name=\"StatusNotifierItemRegistered\"><arg type=\"s\"/></signal><signal name=\"StatusNotifierItemUnregistered\"><arg type=\"s\"/></signal><signal name=\"StatusNotifierHostRegistered\"/><signal name=\"StatusNotifierHostUnregistered\"/></interface><interface name=\"org.freedesktop.DBus.Properties\"><method name=\"Get\"><arg type=\"s\" direction=\"in\"/><arg type=\"s\" direction=\"in\"/><arg type=\"v\" direction=\"out\"/></method><method name=\"Set\"><arg type=\"s\" direction=\"in\"/><arg type=\"s\" direction=\"in\"/><arg type=\"v\" direction=\"in\"/></method><method name=\"GetAll\"><arg type=\"s\" direction=\"in\"/><arg type=\"a{sv}\" direction=\"out\"/></method><signal name=\"PropertiesChanged\"><arg type=\"s\"/><arg type=\"a{sv}\"/><arg type=\"as\"/></signal></interface><interface name=\"org.freedesktop.DBus.Introspectable\"><method name=\"Introspect\"><arg type=\"s\" direction=\"out\"/></method></interface></node>"
+
+extern "libdbus-1.so.3" fn dbus_message_get_reply_serial(m: *void) -> u32
+extern "libdbus-1.so.3" fn dbus_connection_get_is_connected(c: *void) -> i32
+extern "libdbus-1.so.3" fn dbus_connection_get_unix_fd(c: *void, fd: *i32) -> i32
+extern "libdbus-1.so.3" fn dbus_connection_has_messages_to_send(c: *void) -> i32
+extern "libdbus-1.so.3" fn dbus_bus_get_unique_name(c: *void) -> *const u8
+extern "libdbus-1.so.3" fn dbus_message_iter_open_container(it: *Iter, kind: i32, sig: *const u8, sub: *Iter) -> i32
+extern "libdbus-1.so.3" fn dbus_message_iter_close_container(it: *Iter, sub: *Iter) -> i32
+extern "libdbus-1.so.3" fn dbus_validate_path(path: *const u8, err: *void) -> i32
+
+enum WatchPhase { Dormant = 0, WatchMatch = 1, Acquire = 2, Owned = 3, Contended = 4 }
+enum CallKind { None = 0, AddMatch = 1, RequestName = 2, GetOwner = 3 }
+enum PendingKind { Item = 0, Host = 1 }
+
+struct TrayRegistration {
+    entry: [MAX_ENTRY]u8,
+    service: [MAX_NAME]u8,
+    owner: [MAX_NAME]u8,
+    path: [MAX_PATH]u8,
+    generation: u64,
+}
+
+struct TrayHost {
+    service: [MAX_NAME]u8,
+    owner: [MAX_NAME]u8,
+}
+
+struct TrayPending {
+    kind: i64,
+    entry: [MAX_ENTRY]u8,
+    service: [MAX_NAME]u8,
+    path: [MAX_PATH]u8,
+    deadline: i64,
+    epoch: u64,
+}
+
+struct TrayWatch {
+    connection: *void,
+    fd: i32,
+    phase: i64,
+    serial: u32,
+    call_kind: i64,
+    deadline: i64,
+    retry_at: i64,
+    failures: i64,
+    more: bool,
+    owned: bool,
+    unique: [MAX_NAME]u8,
+    revision: u64,
+    next_generation: u64,
+    active_epoch: u64,
+    items: [MAX_ITEMS]TrayRegistration,
+    item_count: i64,
+    hosts: [MAX_HOSTS]TrayHost,
+    host_count: i64,
+    pending: [MAX_PENDING]TrayPending,
+    pending_count: i64,
+}
+
+fn watch_now() -> i64 { return os_clock_ns()/1000000 }
+
+fn w_copy(out: []u8, s: *const u8) -> bool {
+    if s == null { return false }
+    for i in 0..out.len {
+        if s[i] == 0 {
+            mem_copy_bytes(out.ptr,s,i+1)
+            return true
+        }
+    }
+    return false
+}
+
+fn join_entry(out: []u8, a: *const u8, b: *const u8) -> bool {
+    let la = str_len(a)
+    let lb = str_len(b)
+    if la + lb + 1 > out.len { return false }
+    mem_copy_bytes(out.ptr,a,la)
+    mem_copy_bytes(out.ptr + la,b,lb+1)
+    return true
+}
+
+fn valid_bus_name(s: *const u8, out: []u8) -> bool {
+    if !w_copy(out,s) { return false }
+    if out[0] == 0 || dbus_validate_bus_name(&out[0],null) == 0 { return false }
+    if str_equal(&out[0],WATCHER_SERVICE) || str_equal(&out[0],BUS_DAEMON) { return false }
+    return true
+}
+
+fn find_item_entry(w: *const TrayWatch, entry: *const u8) -> i64 {
+    for i in 0..w.item_count {
+        if str_equal(&w.items[i].entry[0],entry) { return i }
+    }
+    return -1
+}
+
+fn find_host(w: *const TrayWatch, service: *const u8) -> i64 {
+    for i in 0..w.host_count {
+        if str_equal(&w.hosts[i].service[0],service) { return i }
+    }
+    return -1
+}
+
+fn find_pending(w: *const TrayWatch, kind: i64, entry: *const u8) -> i64 {
+    for i in 0..w.pending_count {
+        if w.pending[i].kind == kind && str_equal(&w.pending[i].entry[0],entry) { return i }
+    }
+    return -1
+}
+
+fn pending_kind_count(w: *const TrayWatch, kind: i64) -> i64 {
+    var n: i64 = 0
+    for i in 0..w.pending_count {
+        if w.pending[i].kind == kind { n += 1 }
+    }
+    return n
+}
+
+fn emit_item(w: *TrayWatch, member: *const u8, entry: *const u8) {
+    if w.connection == null { return }
+    let s = dbus_message_new_signal(WATCHER_PATH,WATCHER_IFACE,member)
+    if s == null { return }
+    defer dbus_message_unref(s)
+    var it: Iter
+    dbus_message_iter_init_append(s,&it)
+    if add(&it,'s',entry) { dbus_connection_send(w.connection,s,null) }
+}
+
+fn emit_host(w: *TrayWatch, member: *const u8) {
+    if w.connection == null { return }
+    let s = dbus_message_new_signal(WATCHER_PATH,WATCHER_IFACE,member)
+    if s == null { return }
+    dbus_connection_send(w.connection,s,null)
+    dbus_message_unref(s)
+}
+
+fn put_items(dict: *Iter, w: *const TrayWatch) -> bool {
+    var e: Iter; var v: Iter; var arr: Iter
+    if !begin(dict,'e',null,&e) || !add(&e,'s',"RegisteredStatusNotifierItems") ||
+       !begin(&e,'v',"as",&v) || !begin(&v,'a',"s",&arr) { return false }
+    for i in 0..w.item_count {
+        if !add(&arr,'s',&w.items[i].entry[0]) { return false }
+    }
+    return end(&v,&arr) && end(&e,&v) && end(dict,&e)
+}
+
+fn put_host_prop(dict: *Iter, w: *const TrayWatch) -> bool {
+    var e: Iter; var v: Iter
+    let flag: u32 = (w.host_count > 0) as u32
+    return begin(dict,'e',null,&e) && add(&e,'s',"IsStatusNotifierHostRegistered") &&
+        begin(&e,'v',"b",&v) && add(&v,'b',flag) && end(&e,&v) && end(dict,&e)
+}
+
+fn put_protocol(dict: *Iter) -> bool {
+    var e: Iter; var v: Iter
+    var version: i32 = 0
+    return begin(dict,'e',null,&e) && add(&e,'s',"ProtocolVersion") &&
+        begin(&e,'v',"i",&v) && add(&v,'i',version) && end(&e,&v) && end(dict,&e)
+}
+
+fn send_props_changed(w: *TrayWatch, mask: i64) {
+    if w.connection == null { return }
+    let s = dbus_message_new_signal(WATCHER_PATH,PROPS_IFACE,"PropertiesChanged")
+    if s == null { return }
+    defer dbus_message_unref(s)
+    var out: Iter; var dict: Iter; var inv: Iter
+    dbus_message_iter_init_append(s,&out)
+    var ok = add(&out,'s',WATCHER_IFACE) && begin(&out,'a',"{sv}",&dict)
+    if ok && (mask & 1) != 0 { ok = put_items(&dict,w) }
+    if ok && (mask & 2) != 0 { ok = put_host_prop(&dict,w) }
+    if ok { ok = end(&out,&dict) }
+    if ok { ok = begin(&out,'a',"s",&inv) && end(&out,&inv) }
+    if ok { dbus_connection_send(w.connection,s,null) }
+}
+
+fn publish_item(w: *TrayWatch, entry: *const u8, service: *const u8,
+                 owner: *const u8, path: *const u8) {
+    if find_item_entry(w,entry) >= 0 || w.item_count >= MAX_ITEMS { return }
+    var r = TrayRegistration {}
+    if !w_copy(r.entry[..],entry) || !w_copy(r.service[..],service) ||
+       !w_copy(r.owner[..],owner) || !w_copy(r.path[..],path) { return }
+    w.next_generation += 1
+    r.generation = w.next_generation
+    let idx = w.item_count
+    w.items[idx] = r
+    w.item_count = idx + 1
+    w.revision += 1
+    emit_item(w,"StatusNotifierItemRegistered",&w.items[idx].entry[0])
+    send_props_changed(w,1)
+}
+
+fn remove_item_at(w: *TrayWatch, idx: i64) {
+    if idx < 0 || idx >= w.item_count { return }
+    var entry: [MAX_ENTRY]u8
+    w_copy(entry[..],&w.items[idx].entry[0])
+    var i = idx
+    while i + 1 < w.item_count {
+        w.items[i] = w.items[i+1]
+        i += 1
+    }
+    w.item_count -= 1
+    w.items[w.item_count] = TrayRegistration {}
+    w.revision += 1
+    emit_item(w,"StatusNotifierItemUnregistered",&entry[0])
+    send_props_changed(w,1)
+}
+
+fn publish_host(w: *TrayWatch, service: *const u8, owner: *const u8) {
+    if find_host(w,service) >= 0 || w.host_count >= MAX_HOSTS { return }
+    var h = TrayHost {}
+    if !w_copy(h.service[..],service) || !w_copy(h.owner[..],owner) { return }
+    let was = w.host_count > 0
+    let idx = w.host_count
+    w.hosts[idx] = h
+    w.host_count = idx + 1
+    w.revision += 1
+    if !was {
+        emit_host(w,"StatusNotifierHostRegistered")
+        send_props_changed(w,2)
+    }
+}
+
+fn remove_host_at(w: *TrayWatch, idx: i64) {
+    if idx < 0 || idx >= w.host_count { return }
+    var i = idx
+    while i + 1 < w.host_count {
+        w.hosts[i] = w.hosts[i+1]
+        i += 1
+    }
+    w.host_count -= 1
+    w.hosts[w.host_count] = TrayHost {}
+    w.revision += 1
+    if w.host_count == 0 {
+        emit_host(w,"StatusNotifierHostUnregistered")
+        send_props_changed(w,2)
+    }
+}
+
+fn send_error(w: *TrayWatch, m: *void, name: *const u8, text: *const u8) {
+    if w.connection == null { return }
+    let e = dbus_message_new_error(m,name,text)
+    if e == null { return }
+    dbus_connection_send(w.connection,e,null)
+    dbus_message_unref(e)
+}
+
+fn send_reply(w: *TrayWatch, m: *void) {
+    if w.connection == null { return }
+    let r = dbus_message_new_method_return(m)
+    if r == null { return }
+    dbus_connection_send(w.connection,r,null)
+    dbus_message_unref(r)
+}
+
+fn send_built(w: *TrayWatch, m: *void) {
+    if m == null { return }
+    if w.connection != null { dbus_connection_send(w.connection,m,null) }
+    dbus_message_unref(m)
+}
+
+fn clear_all_no_emit(w: *TrayWatch) {
+    w.item_count = 0
+    w.host_count = 0
+    w.pending_count = 0
+}
+
+fn retire_all_emit(w: *TrayWatch) {
+    while w.item_count > 0 { remove_item_at(w,0) }
+    while w.host_count > 0 { remove_host_at(w,0) }
+    w.pending_count = 0
+}
+
+fn enqueue_pending(w: *TrayWatch, kind: i64, entry: *const u8,
+                   service: *const u8, path: *const u8) -> bool {
+    if w.pending_count >= MAX_PENDING { return false }
+    var p = TrayPending {}
+    p.kind = kind
+    p.deadline = watch_now() + CALL_TIMEOUT_MS
+    p.epoch = 1
+    if !w_copy(p.entry[..],entry) || !w_copy(p.service[..],service) { return false }
+    if path != null && !w_copy(p.path[..],path) { return false }
+    let idx = w.pending_count
+    w.pending[idx] = p
+    w.pending_count = idx + 1
+    return true
+}
+
+fn remove_pending_at(w: *TrayWatch, idx: i64) {
+    if idx < 0 || idx >= w.pending_count { return }
+    if idx == 0 && w.call_kind == CallKind.GetOwner {
+        w.serial = 0
+        w.call_kind = CallKind.None
+        w.deadline = 0
+        w.active_epoch = 0
+    }
+    var i = idx
+    while i + 1 < w.pending_count {
+        w.pending[i] = w.pending[i+1]
+        i += 1
+    }
+    w.pending_count -= 1
+    w.pending[w.pending_count] = TrayPending {}
+}
+
+fn expire_pending(w: *TrayWatch) {
+    let now = watch_now()
+    var i: i64 = 0
+    while i < w.pending_count {
+        if w.pending[i].deadline <= now {
+            remove_pending_at(w,i)
+            continue
+        }
+        i += 1
+    }
+}
+
+fn send_call_msg(w: *TrayWatch, m: *void, kind: i64) -> bool {
+    if m == null { return false }
+    if w.connection == null { dbus_message_unref(m); return false }
+    var serial: u32
+    if dbus_connection_send(w.connection,m,&serial) == 0 || serial == 0 {
+        dbus_message_unref(m)
+        return false
+    }
+    dbus_message_unref(m)
+    w.serial = serial
+    w.call_kind = kind
+    w.deadline = watch_now() + CALL_TIMEOUT_MS
+    return true
+}
+
+fn send_add_match_call(w: *TrayWatch) -> bool {
+    let m = dbus_message_new_method_call(BUS_DAEMON,BUS_PATH,BUS_DAEMON,"AddMatch")
+    if m == null { return false }
+    var it: Iter
+    dbus_message_iter_init_append(m,&it)
+    if !add(&it,'s',MATCH_OWNER_CHANGE) {
+        dbus_message_unref(m)
+        return false
+    }
+    return send_call_msg(w,m,CallKind.AddMatch)
+}
+
+fn send_request_name_call(w: *TrayWatch) -> bool {
+    let m = dbus_message_new_method_call(BUS_DAEMON,BUS_PATH,BUS_DAEMON,"RequestName")
+    if m == null { return false }
+    var it: Iter
+    dbus_message_iter_init_append(m,&it)
+    let flags: u32 = NAME_FLAG_DO_NOT_QUEUE as u32
+    if !add(&it,'s',WATCHER_SERVICE) || !add(&it,'u',flags) {
+        dbus_message_unref(m)
+        return false
+    }
+    return send_call_msg(w,m,CallKind.RequestName)
+}
+
+fn send_get_owner_call(w: *TrayWatch) -> bool {
+    if w.pending_count <= 0 { return false }
+    let m = dbus_message_new_method_call(BUS_DAEMON,BUS_PATH,BUS_DAEMON,"GetNameOwner")
+    if m == null { return false }
+    var it: Iter
+    dbus_message_iter_init_append(m,&it)
+    if !add(&it,'s',&w.pending[0].service[0]) {
+        dbus_message_unref(m)
+        return false
+    }
+    if !send_call_msg(w,m,CallKind.GetOwner) { return false }
+    w.active_epoch = w.pending[0].epoch
+    w.deadline = w.pending[0].deadline
+    return true
+}
+
+fn become_owned(w: *TrayWatch) {
+    w.owned = true
+    w.phase = WatchPhase.Owned
+    w.serial = 0
+    w.call_kind = CallKind.None
+    w.deadline = 0
+    w.retry_at = 0
+    w.failures = 0
+    w.active_epoch = 0
+    // Never carry registrations across an ownership transaction.
+    w.item_count = 0
+    w.host_count = 0
+    w.pending_count = 0
+    w.revision += 1
+}
+
+fn connection_lost(w: *TrayWatch) {
+    let touched = w.owned || w.item_count > 0 || w.host_count > 0
+    clear_all_no_emit(w)
+    w.connection = null
+    w.fd = -1
+    w.phase = WatchPhase.Dormant
+    w.owned = false
+    w.serial = 0
+    w.call_kind = CallKind.None
+    w.deadline = 0
+    w.retry_at = 0
+    w.failures = 0
+    w.more = false
+    w.active_epoch = 0
+    w.unique[0] = 0
+    if touched { w.revision += 1 }
+}
+
+fn lose_ownership(w: *TrayWatch) {
+    w.owned = false
+    w.phase = WatchPhase.Contended
+    w.serial = 0
+    w.call_kind = CallKind.None
+    w.deadline = 0
+    w.active_epoch = 0
+    w.retry_at = watch_now() + RETRY_DELAY_MS
+    w.pending_count = 0
+    retire_all_emit(w)
+}
+
+// Borrow a dedicated private connection. The caller still closes it after
+// watch_detach. Never share the connection queue or match rules.
+fn watch_attach(w: *TrayWatch, c: *void) -> bool {
+    if c == null || dbus_connection_get_is_connected(c) == 0 { return false }
+    var fd: i32
+    if dbus_connection_get_unix_fd(c,&fd) == 0 { return false }
+    let uniq = dbus_bus_get_unique_name(c)
+    if uniq == null || uniq[0] != ':' { return false }
+    var name: [MAX_NAME]u8
+    if !w_copy(name[..],uniq) { return false }
+    if w.connection != null { watch_detach(w) }
+    clear_all_no_emit(w)
+    w.connection = c
+    w.fd = fd
+    w.phase = WatchPhase.WatchMatch
+    w.owned = false
+    w.serial = 0
+    w.call_kind = CallKind.None
+    w.deadline = 0
+    w.retry_at = 0
+    w.failures = 0
+    w.more = false
+    w.active_epoch = 0
+    w.unique = name
+    return true
+}
+
+fn watch_detach(w: *TrayWatch) {
+    if w.connection != null && w.owned {
+        let m = dbus_message_new_method_call(BUS_DAEMON,BUS_PATH,BUS_DAEMON,"ReleaseName")
+        if m != null {
+            var it: Iter
+            dbus_message_iter_init_append(m,&it)
+            if add(&it,'s',WATCHER_SERVICE) {
+                dbus_connection_send(w.connection,m,null)
+                dbus_connection_flush(w.connection)
+            }
+            dbus_message_unref(m)
+        }
+    }
+    let touched = w.owned || w.item_count > 0 || w.host_count > 0
+    clear_all_no_emit(w)
+    w.connection = null
+    w.fd = -1
+    w.phase = WatchPhase.Dormant
+    w.owned = false
+    w.serial = 0
+    w.call_kind = CallKind.None
+    w.deadline = 0
+    w.retry_at = 0
+    w.failures = 0
+    w.more = false
+    w.active_epoch = 0
+    w.unique[0] = 0
+    if touched { w.revision += 1 }
+}
+
+fn watch_events(w: *const TrayWatch) -> i16 {
+    if w.connection == null { return 0 }
+    if dbus_connection_has_messages_to_send(w.connection) != 0 { return 5 }
+    return 1
+}
+
+fn watch_timeout(w: *const TrayWatch) -> i32 {
+    if w.connection == null { return -1 }
+    if w.more { return 0 }
+    if w.serial != 0 {
+        let left = w.deadline - watch_now()
+        if left <= 0 { return 0 }
+        return left as i32
+    }
+    if w.phase == WatchPhase.WatchMatch || w.phase == WatchPhase.Acquire ||
+       w.phase == WatchPhase.Contended {
+        let left = w.retry_at - watch_now()
+        if left <= 0 { return 0 }
+        return left as i32
+    }
+    if w.phase == WatchPhase.Owned {
+        if w.pending_count > 0 { return 0 }
+        return -1
+    }
+    return -1
+}
+
+fn issue(w: *TrayWatch) {
+    if w.connection == null || w.serial != 0 { return }
+    let now = watch_now()
+    if w.phase == WatchPhase.WatchMatch {
+        if now < w.retry_at { return }
+        if !send_add_match_call(w) {
+            w.failures += 1
+            if w.failures >= 4 { connection_lost(w); return }
+            w.retry_at = now + RETRY_DELAY_MS
+        }
+        return
+    }
+    if w.phase == WatchPhase.Acquire || w.phase == WatchPhase.Contended {
+        if now < w.retry_at { return }
+        if !send_request_name_call(w) {
+            w.retry_at = now + RETRY_DELAY_MS
+        }
+        return
+    }
+    if w.phase == WatchPhase.Owned && w.call_kind == CallKind.None && w.pending_count > 0 {
+        if w.pending[0].deadline <= now {
+            expire_pending(w)
+            return
+        }
+        if !send_get_owner_call(w) { remove_pending_at(w,0) }
+    }
+}
+
+fn retire_matching(w: *TrayWatch, name: *const u8, old: *const u8, new: *const u8) {
+    var i = w.item_count
+    while i > 0 {
+        i -= 1
+        if str_equal(name,&w.items[i].service[0]) && str_equal(old,&w.items[i].owner[0]) {
+            var entry: [MAX_ENTRY]u8
+            var service: [MAX_NAME]u8
+            var path: [MAX_PATH]u8
+            w_copy(entry[..],&w.items[i].entry[0])
+            w_copy(service[..],&w.items[i].service[0])
+            w_copy(path[..],&w.items[i].path[0])
+            remove_item_at(w,i)
+            if new[0] != 0 && service[0] != ':' &&
+               w.item_count + pending_kind_count(w,PendingKind.Item) < MAX_ITEMS &&
+               w.pending_count < MAX_PENDING &&
+               find_pending(w,PendingKind.Item,&entry[0]) < 0 {
+                enqueue_pending(w,PendingKind.Item,&entry[0],&service[0],&path[0])
+            }
+        }
+    }
+    var h = w.host_count
+    while h > 0 {
+        h -= 1
+        if str_equal(name,&w.hosts[h].service[0]) && str_equal(old,&w.hosts[h].owner[0]) {
+            var service: [MAX_NAME]u8
+            w_copy(service[..],&w.hosts[h].service[0])
+            remove_host_at(w,h)
+            if new[0] != 0 && service[0] != ':' &&
+               w.host_count + pending_kind_count(w,PendingKind.Host) < MAX_HOSTS &&
+               w.pending_count < MAX_PENDING &&
+               find_pending(w,PendingKind.Host,&service[0]) < 0 {
+                enqueue_pending(w,PendingKind.Host,&service[0],&service[0],null)
+            }
+        }
+    }
+    for i in 0..w.pending_count {
+        if str_equal(name,&w.pending[i].service[0]) { w.pending[i].epoch += 1 }
+    }
+}
+
+fn handle_owner_change(w: *TrayWatch, name: *const u8, old: *const u8, new: *const u8) {
+    if str_equal(name,WATCHER_SERVICE) {
+        if w.owned && str_equal(old,&w.unique[0]) && !str_equal(new,&w.unique[0]) {
+            lose_ownership(w)
+        }
+        return
+    }
+    if str_equal(old,new) { return }
+    retire_matching(w,name,old,new)
+}
+
+fn handle_add_match_reply(w: *TrayWatch, m: *void, ok: bool) {
+    w.serial = 0
+    w.call_kind = CallKind.None
+    w.deadline = 0
+    if ok && dbus_message_has_signature(m,"") != 0 {
+        w.phase = WatchPhase.Acquire
+        w.retry_at = 0
+        w.failures = 0
+        return
+    }
+    w.failures += 1
+    if w.failures >= 4 { connection_lost(w); return }
+    w.retry_at = watch_now() + RETRY_DELAY_MS
+}
+
+fn handle_request_reply(w: *TrayWatch, m: *void, ok: bool) {
+    w.serial = 0
+    w.call_kind = CallKind.None
+    w.deadline = 0
+    if ok && dbus_message_has_signature(m,"u") != 0 {
+        var it: Iter
+        if dbus_message_iter_init(m,&it) != 0 {
+            var code: u32
+            take(&it,&code)
+            if code == 1 || code == 4 {
+                become_owned(w)
+                return
+            }
+        }
+    }
+    // Existing owner, queued refusal, error or malformed reply: never take over.
+    w.owned = false
+    w.phase = WatchPhase.Contended
+    w.retry_at = watch_now() + RETRY_DELAY_MS
+}
+
+fn handle_get_owner_reply(w: *TrayWatch, m: *void, ok: bool) {
+    w.serial = 0
+    w.call_kind = CallKind.None
+    w.deadline = 0
+    if w.pending_count <= 0 { return }
+    if w.active_epoch != w.pending[0].epoch {
+        // The service owner changed while our query was in flight. Discard the
+        // stale answer; the pending entry will be queried again before expiry.
+        w.active_epoch = 0
+        return
+    }
+    w.active_epoch = 0
+    if !ok || dbus_message_has_signature(m,"s") == 0 {
+        remove_pending_at(w,0)
+        return
+    }
+    var it: Iter
+    if dbus_message_iter_init(m,&it) == 0 {
+        remove_pending_at(w,0)
+        return
+    }
+    let owner = string_arg(&it)
+    var own: [MAX_NAME]u8
+    if owner == null || owner[0] != ':' || !w_copy(own[..],owner) ||
+       dbus_validate_bus_name(&own[0],null) == 0 {
+        remove_pending_at(w,0)
+        return
+    }
+    var p = w.pending[0]
+    remove_pending_at(w,0)
+    if p.kind == PendingKind.Item {
+        publish_item(w,&p.entry[0],&p.service[0],&own[0],&p.path[0])
+    } else {
+        publish_host(w,&p.service[0],&own[0])
+    }
+}
+
+fn receive(w: *TrayWatch, m: *void) {
+    let sender = dbus_message_get_sender(m)
+    if sender == null { return }
+    let kind = dbus_message_get_type(m)
+    if kind == 4 {
+        if str_equal(sender,BUS_DAEMON) && dbus_message_has_path(m,BUS_PATH) != 0 &&
+           dbus_message_is_signal(m,BUS_DAEMON,"NameOwnerChanged") != 0 &&
+           dbus_message_has_signature(m,"sss") != 0 {
+            var it: Iter
+            if dbus_message_iter_init(m,&it) != 0 {
+                let name = string_arg(&it)
+                let old = string_arg(&it)
+                let new = string_arg(&it)
+                handle_owner_change(w,name,old,new)
+            }
+        }
+        return
+    }
+    if kind != 2 && kind != 3 { return }
+    if w.serial == 0 || dbus_message_get_reply_serial(m) != w.serial { return }
+    if !str_equal(sender,BUS_DAEMON) { return }
+    let ok = kind == 2
+    if w.call_kind == CallKind.AddMatch { handle_add_match_reply(w,m,ok); return }
+    if w.call_kind == CallKind.RequestName { handle_request_reply(w,m,ok); return }
+    if w.call_kind == CallKind.GetOwner { handle_get_owner_reply(w,m,ok); return }
+    w.serial = 0
+    w.call_kind = CallKind.None
+    w.deadline = 0
+}
+
+fn handle_register_item(w: *TrayWatch, m: *void) {
+    let sender = dbus_message_get_sender(m)
+    if sender == null || dbus_message_has_signature(m,"s") == 0 {
+        send_error(w,m,"org.freedesktop.DBus.Error.InvalidArgs","expected service string")
+        return
+    }
+    var it: Iter
+    if dbus_message_iter_init(m,&it) == 0 {
+        send_error(w,m,"org.freedesktop.DBus.Error.InvalidArgs","missing service string")
+        return
+    }
+    let arg = string_arg(&it)
+    var service: [MAX_NAME]u8
+    var path: [MAX_PATH]u8
+    var entry: [MAX_ENTRY]u8
+    if arg[0] == '/' {
+        if !w_copy(path[..],arg) || dbus_validate_path(&path[0],null) == 0 {
+            send_error(w,m,"org.freedesktop.DBus.Error.InvalidArgs","invalid object path")
+            return
+        }
+        if !w_copy(service[..],sender) || service[0] != ':' ||
+           dbus_validate_bus_name(&service[0],null) == 0 {
+            send_error(w,m,"org.freedesktop.DBus.Error.InvalidArgs","invalid sender")
+            return
+        }
+        if !join_entry(entry[..],&service[0],&path[0]) {
+            send_error(w,m,"org.freedesktop.DBus.Error.InvalidArgs","registration too long")
+            return
+        }
+    } else {
+        if !valid_bus_name(arg,service[..]) {
+            send_error(w,m,"org.freedesktop.DBus.Error.InvalidArgs","invalid service name")
+            return
+        }
+        if !w_copy(path[..],DEFAULT_ITEM_PATH) || !w_copy(entry[..],&service[0]) {
+            send_error(w,m,"org.freedesktop.DBus.Error.InvalidArgs","registration too long")
+            return
+        }
+    }
+    if find_item_entry(w,&entry[0]) >= 0 ||
+       find_pending(w,PendingKind.Item,&entry[0]) >= 0 {
+        send_reply(w,m)
+        return
+    }
+    if w.item_count + pending_kind_count(w,PendingKind.Item) >= MAX_ITEMS {
+        send_error(w,m,"org.freedesktop.DBus.Error.LimitsExceeded","item bound reached")
+        return
+    }
+    if service[0] == ':' {
+        send_reply(w,m)
+        publish_item(w,&entry[0],&service[0],&service[0],&path[0])
+        return
+    }
+    if w.pending_count >= MAX_PENDING {
+        send_error(w,m,"org.freedesktop.DBus.Error.LimitsExceeded","pending bound reached")
+        return
+    }
+    if !enqueue_pending(w,PendingKind.Item,&entry[0],&service[0],&path[0]) {
+        send_error(w,m,"org.freedesktop.DBus.Error.LimitsExceeded","pending bound reached")
+        return
+    }
+    send_reply(w,m)
+}
+
+fn handle_register_host(w: *TrayWatch, m: *void) {
+    if dbus_message_has_signature(m,"s") == 0 {
+        send_error(w,m,"org.freedesktop.DBus.Error.InvalidArgs","expected service string")
+        return
+    }
+    var it: Iter
+    if dbus_message_iter_init(m,&it) == 0 {
+        send_error(w,m,"org.freedesktop.DBus.Error.InvalidArgs","missing service string")
+        return
+    }
+    let arg = string_arg(&it)
+    var service: [MAX_NAME]u8
+    if !valid_bus_name(arg,service[..]) {
+        send_error(w,m,"org.freedesktop.DBus.Error.InvalidArgs","invalid service name")
+        return
+    }
+    if find_host(w,&service[0]) >= 0 ||
+       find_pending(w,PendingKind.Host,&service[0]) >= 0 {
+        send_reply(w,m)
+        return
+    }
+    if w.host_count + pending_kind_count(w,PendingKind.Host) >= MAX_HOSTS {
+        send_error(w,m,"org.freedesktop.DBus.Error.LimitsExceeded","host bound reached")
+        return
+    }
+    if service[0] == ':' {
+        send_reply(w,m)
+        publish_host(w,&service[0],&service[0])
+        return
+    }
+    if w.pending_count >= MAX_PENDING {
+        send_error(w,m,"org.freedesktop.DBus.Error.LimitsExceeded","pending bound reached")
+        return
+    }
+    if !enqueue_pending(w,PendingKind.Host,&service[0],&service[0],null) {
+        send_error(w,m,"org.freedesktop.DBus.Error.LimitsExceeded","pending bound reached")
+        return
+    }
+    send_reply(w,m)
+}
+
+fn text_arg(m: *void, out: []u8) -> bool {
+    if dbus_message_has_signature(m,"s") == 0 { return false }
+    var it: Iter
+    if dbus_message_iter_init(m,&it) == 0 { return false }
+    return w_copy(out,string_arg(&it))
+}
+
+fn handle_props_get(w: *TrayWatch, m: *void) {
+    if dbus_message_has_signature(m,"ss") == 0 {
+        send_error(w,m,"org.freedesktop.DBus.Error.InvalidArgs","expected interface and property")
+        return
+    }
+    var it: Iter
+    if dbus_message_iter_init(m,&it) == 0 {
+        send_error(w,m,"org.freedesktop.DBus.Error.InvalidArgs","missing arguments")
+        return
+    }
+    var iface: [MAX_NAME]u8
+    var prop: [MAX_NAME]u8
+    if !w_copy(iface[..],string_arg(&it)) || !w_copy(prop[..],string_arg(&it)) {
+        send_error(w,m,"org.freedesktop.DBus.Error.InvalidArgs","argument too long")
+        return
+    }
+    if !str_equal(&iface[0],WATCHER_IFACE) {
+        send_error(w,m,"org.freedesktop.DBus.Error.UnknownInterface","unknown interface")
+        return
+    }
+    let r = dbus_message_new_method_return(m)
+    if r == null { return }
+    var out: Iter; var v: Iter; var arr: Iter
+    dbus_message_iter_init_append(r,&out)
+    var ok = false
+    if str_equal(&prop[0],"RegisteredStatusNotifierItems") {
+        ok = begin(&out,'v',"as",&v) && begin(&v,'a',"s",&arr)
+        if ok {
+            for i in 0..w.item_count {
+                if !add(&arr,'s',&w.items[i].entry[0]) { ok = false; break }
+            }
+        }
+        if ok { ok = end(&v,&arr) && end(&out,&v) }
+    } else if str_equal(&prop[0],"IsStatusNotifierHostRegistered") {
+        let flag: u32 = (w.host_count > 0) as u32
+        ok = begin(&out,'v',"b",&v) && add(&v,'b',flag) && end(&out,&v)
+    } else if str_equal(&prop[0],"ProtocolVersion") {
+        var version: i32 = 0
+        ok = begin(&out,'v',"i",&v) && add(&v,'i',version) && end(&out,&v)
+    } else {
+        dbus_message_unref(r)
+        send_error(w,m,"org.freedesktop.DBus.Error.UnknownProperty","unknown property")
+        return
+    }
+    if !ok {
+        dbus_message_unref(r)
+        send_error(w,m,"org.freedesktop.DBus.Error.Failed","could not encode property")
+        return
+    }
+    send_built(w,r)
+}
+
+fn handle_props_getall(w: *TrayWatch, m: *void) {
+    var iface: [MAX_NAME]u8
+    if !text_arg(m,iface[..]) {
+        send_error(w,m,"org.freedesktop.DBus.Error.InvalidArgs","expected interface string")
+        return
+    }
+    if iface[0] != 0 && !str_equal(&iface[0],WATCHER_IFACE) {
+        send_error(w,m,"org.freedesktop.DBus.Error.UnknownInterface","unknown interface")
+        return
+    }
+    let r = dbus_message_new_method_return(m)
+    if r == null { return }
+    var out: Iter; var dict: Iter
+    dbus_message_iter_init_append(r,&out)
+    let ok = begin(&out,'a',"{sv}",&dict) &&
+        put_items(&dict,w) && put_host_prop(&dict,w) && put_protocol(&dict) &&
+        end(&out,&dict)
+    if !ok {
+        dbus_message_unref(r)
+        send_error(w,m,"org.freedesktop.DBus.Error.Failed","could not encode properties")
+        return
+    }
+    send_built(w,r)
+}
+
+fn handle_props_set(w: *TrayWatch, m: *void) {
+    if dbus_message_has_signature(m,"ssv") == 0 {
+        send_error(w,m,"org.freedesktop.DBus.Error.InvalidArgs","expected interface, property and value")
+        return
+    }
+    send_error(w,m,"org.freedesktop.DBus.Error.PropertyReadOnly","watcher properties are read-only")
+}
+
+fn handle_introspect(w: *TrayWatch, m: *void) {
+    if dbus_message_has_signature(m,"") == 0 {
+        send_error(w,m,"org.freedesktop.DBus.Error.InvalidArgs","unexpected arguments")
+        return
+    }
+    let r = dbus_message_new_method_return(m)
+    if r == null { return }
+    var out: Iter
+    dbus_message_iter_init_append(r,&out)
+    if !add(&out,'s',INTROSPECT_XML) {
+        dbus_message_unref(r)
+        send_error(w,m,"org.freedesktop.DBus.Error.Failed","could not encode introspection")
+        return
+    }
+    send_built(w,r)
+}
+
+fn handle_call(w: *TrayWatch, m: *void) {
+    if w.connection == null { return }
+    if !w.owned {
+        send_error(w,m,"org.freedesktop.DBus.Error.AccessDenied","watcher does not own its service")
+        return
+    }
+    if dbus_message_has_path(m,WATCHER_PATH) == 0 {
+        send_error(w,m,"org.freedesktop.DBus.Error.UnknownObject","unknown object")
+        return
+    }
+    if dbus_message_is_method_call(m,WATCHER_IFACE,"RegisterStatusNotifierItem") != 0 {
+        handle_register_item(w,m)
+        return
+    }
+    if dbus_message_is_method_call(m,WATCHER_IFACE,"RegisterStatusNotifierHost") != 0 {
+        handle_register_host(w,m)
+        return
+    }
+    if dbus_message_is_method_call(m,PROPS_IFACE,"Get") != 0 {
+        handle_props_get(w,m)
+        return
+    }
+    if dbus_message_is_method_call(m,PROPS_IFACE,"GetAll") != 0 {
+        handle_props_getall(w,m)
+        return
+    }
+    if dbus_message_is_method_call(m,PROPS_IFACE,"Set") != 0 {
+        handle_props_set(w,m)
+        return
+    }
+    if dbus_message_is_method_call(m,INTROSPECT_IFACE,"Introspect") != 0 {
+        handle_introspect(w,m)
+        return
+    }
+    send_error(w,m,"org.freedesktop.DBus.Error.UnknownMethod","unknown method")
+}
+
+// Run on readiness, hangup, writable state or timer expiry. Pops at most
+// TURN_MESSAGES messages, expires stale work and issues at most one call.
+fn watch_pump(w: *TrayWatch) {
+    if w.connection == null { return }
+    let now = watch_now()
+    if w.serial != 0 && now >= w.deadline {
+        let kind = w.call_kind
+        w.serial = 0
+        w.call_kind = CallKind.None
+        w.deadline = 0
+        if kind == CallKind.AddMatch {
+            w.failures += 1
+            if w.failures >= 4 { connection_lost(w); return }
+            w.retry_at = now + RETRY_DELAY_MS
+        } else if kind == CallKind.RequestName {
+            w.owned = false
+            w.phase = WatchPhase.Contended
+            w.retry_at = now + RETRY_DELAY_MS
+        } else if kind == CallKind.GetOwner {
+            w.active_epoch = 0
+            remove_pending_at(w,0)
+        }
+    }
+    expire_pending(w)
+    if dbus_connection_read_write(w.connection,0) == 0 ||
+       dbus_connection_get_is_connected(w.connection) == 0 {
+        connection_lost(w)
+        return
+    }
+    w.more = true
+    for i in 0..TURN_MESSAGES {
+        let m = dbus_connection_pop_message(w.connection)
+        if m == null { w.more = false; break }
+        if dbus_message_get_type(m) == 1 {
+            handle_call(w,m)
+        } else {
+            receive(w,m)
+        }
+        dbus_message_unref(m)
+        if w.connection == null { return }
+    }
+    expire_pending(w)
+    issue(w)
+    if w.connection != null && dbus_connection_has_messages_to_send(w.connection) != 0 {
+        dbus_connection_flush(w.connection)
+    }
+}
+
+fn watch_registration(w: *const TrayWatch, index: i64) -> *const TrayRegistration {
+    if index < 0 || index >= w.item_count { return null }
+    return &w.items[index]
+}
+
+fn watch_find(w: *const TrayWatch, generation: u64) -> i64 {
+    for i in 0..w.item_count {
+        if w.items[i].generation == generation { return i }
+    }
+    return -1
+}
+
+fn watch_host_registered(w: *const TrayWatch) -> bool { return w.host_count > 0 }

@@ -9,9 +9,9 @@
 // never joins a slow controller worker while dismissing the popover.
 //
 // Public entry point and Shell event-loop registration stay outside this file.
-// Callers keep Host in long-lived storage: asynchronous dismissal workers
-// finish in their own thread and are joined only by quick_host_reap or the
-// explicit shutdown helper quick_host_finish.
+// Callers keep Host in long-lived storage: dismissal retires the active slot
+// without joining workers, and abandoned slots are closed by explicit
+// reclamation, slot pressure on open, or shutdown.
 
 import shared.quick_preferences as qp
 import shared.catalog as catalog
@@ -33,7 +33,6 @@ import lopix.x11.keyboard as kb
 import lopix.x11.properties as xprop
 import std.mem
 import std.os
-import std.sync
 
 const QH_CMD_NONE = 0
 const QH_CMD_REDRAW = 1
@@ -69,14 +68,12 @@ const QH_SURFACE_PAD = 1
 
 const QH_SESSION_FREE = 0
 const QH_SESSION_ACTIVE = 1
-const QH_SESSION_CLOSING = 2
+const QH_SESSION_ABANDONED = 2
 
 struct QuickHostSession {
     order: qo.Controller,
     access: qa.Controller,
     state: i64,
-    done: AtomicBool,
-    thread: Thread,
 }
 
 struct QuickHostFd {
@@ -595,13 +592,6 @@ fn qh_close_inline(slot: *QuickHostSession) {
     slot[0] = QuickHostSession {}
 }
 
-fn qh_close_worker(ctx: *QuickHostSession) {
-    if ctx == null { return }
-    qo.close(&ctx.order)
-    qa.close(&ctx.access)
-    abool_store(&ctx.done, true)
-}
-
 fn quick_host_open(h: *QuickHost, room: Box, anchor: Box, edge: i64, scale: i64,
                    theme: *const th.Theme, compact: bool) -> bool {
     if h == null || h.st.active || theme == null { return false }
@@ -610,6 +600,14 @@ fn quick_host_open(h: *QuickHost, room: Box, anchor: Box, edge: i64, scale: i64,
     var slot_idx: i64 = -1
     for i in 0..QH_MAX_SESSIONS {
         if h.sessions[i].state == QH_SESSION_FREE { slot_idx = i; break }
+    }
+    if slot_idx < 0 {
+        // Every slot still holds a deferred dismissed session. Reclaim them
+        // now; this is the only open-time path that may wait on a slow worker.
+        let _ = quick_host_reclaim(h)
+        for i in 0..QH_MAX_SESSIONS {
+            if h.sessions[i].state == QH_SESSION_FREE { slot_idx = i; break }
+        }
     }
     if slot_idx < 0 { return false }
     let slot = &h.sessions[slot_idx]
@@ -1056,50 +1054,45 @@ fn quick_host_dismiss(h: *QuickHost) {
     if h.st.active && h.st.session >= 0 && h.st.session < QH_MAX_SESSIONS {
         let slot = &h.sessions[h.st.session]
         if slot.state == QH_SESSION_ACTIVE {
-            slot.state = QH_SESSION_CLOSING
-            abool_store(&slot.done, false)
-            slot.thread = thread_spawn(qh_close_worker, slot)
-            if !thread_valid(slot.thread) {
-                // Extremely rare fallback: close synchronously only if no
-                // worker thread could be created.
-                qh_close_inline(slot)
-            }
+            // Defer controller close: never join workers on dismissal. The
+            // session is reclaimed on explicit reclaim/finish or when a later
+            // open needs a slot and none is free.
+            slot.state = QH_SESSION_ABANDONED
         }
     }
     qh_reset_active(h)
 }
 
-fn quick_host_reap(h: *QuickHost) -> i64 {
+fn quick_host_reclaim(h: *QuickHost) -> i64 {
     if h == null { return 0 }
-    var pending: i64 = 0
+    var closed: i64 = 0
     for i in 0..QH_MAX_SESSIONS {
         let slot = &h.sessions[i]
-        if slot.state != QH_SESSION_CLOSING { continue }
-        if abool_load(&slot.done) {
-            let _ = thread_join(&slot.thread)
-            slot[0] = QuickHostSession {}
-        } else {
-            pending += 1
+        if slot.state == QH_SESSION_ABANDONED {
+            qh_close_inline(slot)
+            closed += 1
         }
     }
-    return pending
+    return closed
+}
+
+fn quick_host_reap(h: *QuickHost) -> i64 {
+    let _ = quick_host_reclaim(h)
+    return quick_host_pending(h)
 }
 
 fn quick_host_pending(h: *QuickHost) -> i64 {
     if h == null { return 0 }
     var pending: i64 = 0
     for i in 0..QH_MAX_SESSIONS {
-        if h.sessions[i].state == QH_SESSION_CLOSING { pending += 1 }
+        if h.sessions[i].state == QH_SESSION_ABANDONED { pending += 1 }
     }
     return pending
 }
 
 fn quick_host_finish(h: *QuickHost) {
     if h == null { return }
-    while quick_host_pending(h) > 0 {
-        let _ = quick_host_reap(h)
-        os_sleep_ms(2)
-    }
+    let _ = quick_host_reclaim(h)
 }
 
 fn quick_host_surface(h: *QuickHost) -> Box {

@@ -5,7 +5,7 @@ DISPLAY_EDITOR ?= $(NATIVE_SETTINGS)
 PARITY := tests/settings_display_parity
 NATIVE_SINGLE := native-editor native-saved
 NATIVE_DUAL := native-position native-scale native-rate
-SINGLE := $(NATIVE_SINGLE) $(addsuffix -scaled,$(NATIVE_SINGLE)) $(addsuffix -composite,$(NATIVE_SINGLE))
+SINGLE := $(NATIVE_SINGLE) $(addsuffix -scaled,$(NATIVE_SINGLE)) $(addsuffix -composite,$(NATIVE_SINGLE)) native-editor-conflict native-editor-conflict-composite
 DUAL := $(NATIVE_DUAL) $(addsuffix -composite,$(NATIVE_DUAL))
 .PHONY: settings-display-parity $(SINGLE) $(DUAL)
 settings-display-parity: $(SINGLE) $(DUAL)
@@ -27,7 +27,7 @@ $(SINGLE) $(DUAL): PRIVATE_EXTRA = --bind "$(CURDIR)/build/$@-shots" /gallery \
     $(if $(filter %-composite,$@),--ro-bind "$(abspath $(COMPOSITE))" /composite) $(DUMMY)
 $(SINGLE):
 	mkdir -p build/$@-shots
-	$(PRIVATE) timeout 90 dbus-run-session -- /$(filter build/native-%,$^) $(if $(filter %-scaled,$@),scaled)
+	$(PRIVATE) timeout 90 dbus-run-session -- /$(filter build/native-%,$^) $(if $(filter %-scaled,$@),scaled) $(if $(findstring conflict,$@),conflict)
 
 build/display-auth: $(PARITY)/auth.fsc $(SHARED_INPUTS) | build
 	$(COMPILE) $< -o $@

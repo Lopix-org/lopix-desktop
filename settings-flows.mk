@@ -8,7 +8,7 @@ build/flow-test: tests/settings_flows/run.fsc $(FLOW_INPUTS) | build
 	$(COMPILE) -I tests -I tests/shortcuts $< -o $@
 
 FLOW_SCENES := $(foreach scheme,graphite silver,$(foreach scale,100 125,$(addprefix flow-$(scheme)-$(scale)-,plain cm)))
-FLOW_PROBES := flow-routes flow-access flow-loss flow-late flow-compete flow-scroll flow-expiry
+FLOW_PROBES := flow-panel flow-routes flow-access flow-loss flow-late flow-compete flow-scroll flow-expiry
 .PHONY: flow-scrollwait flow-slowpng flow-stalled settings-flows settings-flows-stock $(FLOW_SCENES) $(FLOW_PROBES)
 settings-flows: $(FLOW_SCENES) $(FLOW_PROBES)
 ifeq ($(SETTINGS_HOST),legacy)

@@ -4,7 +4,7 @@ include tests/settings_display_parity/access.mk
 build/display-position: tests/display_position/run.fsc tests/workflows/driver.fsc \
 		tests/response/close.fsc $(wildcard tests/integration/*.fsc) $(SHARED_INPUTS) display-position.mk | build
 	$(DISPLAY_COMPILE) $< -o $@
-build/display-position: $(DISPLAY_INPUTS)
+build/display-position: $(DISPLAY_INPUTS) tests/settings_document_references/measure.fsc
 
 .PHONY: display-position display-position-composite display-rate display-rate-composite
 display-rate display-rate-composite: POSITION_CASE = --setenv DISPLAY_RATE 1

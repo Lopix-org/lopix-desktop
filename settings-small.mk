@@ -1,5 +1,6 @@
 include settings-candidate.mk
 
+build/small-observer: tests/settings_document_references/measure.fsc
 SMALL_INPUTS := $(wildcard tests/settings_small/*.fsc tests/settings_flows/*.fsc tests/arch_routes/*.fsc \
     tests/integration/*.fsc tests/response/*.fsc tests/settings_decision/reader.fsc tests/settings_frame_access/reader.fsc \
     tests/workflows/driver.fsc tests/shortcuts/product.fsc src/session/*.fsc)

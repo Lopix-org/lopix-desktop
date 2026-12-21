@@ -1,5 +1,6 @@
 include Makefile
 
+build/outputs-host-test: tests/settings_document_references/measure.fsc
 OUTPUT_CASES := outputs-host-plain outputs-host-composite
 OUTPUT_DUAL := outputs-loss-plain outputs-loss-composite
 .PHONY: settings-outputs-host $(OUTPUT_CASES) $(OUTPUT_DUAL)

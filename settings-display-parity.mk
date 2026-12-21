@@ -19,6 +19,7 @@ $(filter native-$(1) native-$(1)-%,$(SINGLE) $(DUAL)): build/native-$(1)
 endef
 $(foreach suite,editor saved position scale,$(eval $(call observer,$(suite))))
 build/native-editor: tests/settings_input/clipboard.fsc tests/settings_flows/native.fsc
+build/native-position: tests/settings_document_references/measure.fsc
 native-rate native-rate-composite: build/native-position
 native-rate native-rate-composite: RATE = --setenv DISPLAY_RATE 1
 $(SINGLE) $(DUAL): all $(DISPLAY_EDITOR)

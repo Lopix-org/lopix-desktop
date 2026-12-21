@@ -1,0 +1,682 @@
+// Private reusable X11 presenter for the  group picker. Owns one mapped
+// override-redirect picker surface, the real task_preview capture lifecycle
+// and rendering, bounded event/timer handling and typed proposals. The host
+// owns the shared event loop, model refresh, activation commit and public
+// wiring. Passive hover never grabs the keyboard or changes X input focus.
+import lopix.x11.core as x
+import lopix.x11.events as ev
+import lopix.x11.windows as win
+import lopix.x11.grabs
+import lopix.x11.keyboard as kb
+import lopix.draw.canvas
+import lopix.draw.xcb as render
+import lopix.theme.index
+import lopix.ui.state
+import lopix.ui.popup
+import shell.task_picker as pick
+import shell.task_picker_paint as paint
+import shell.task_preview as tp
+import shell.task_preview_x11 as px
+import shell.task_filter as tf
+import shared.task_groups as groups
+import std.mem
+
+const PV_EVENTS = ev.EXPOSURE | ev.STRUCTURE | ev.KEYBOARD | ev.POINTER
+
+struct PickerViewConfig {
+    display: *const Display,
+    owner_window: u32,
+    surface: i64,
+    generation: i64,
+    token: i64,
+    anchor: ControlKey,
+    measure: PopupMeasure,
+    theme: Theme,
+    percent: i64,
+    compact: bool,
+}
+
+struct PickerView {
+    display: *const Display,
+    config: PickerViewConfig,
+    picker: pick.Picker,
+    initialized: bool,
+    live: bool,
+    open: bool,
+    window: u32,
+    keys: kb.Keyboard,
+    keys_ready: bool,
+    grabs: ActiveGrabs,
+    capture: px.Capture,
+    preview: tp.Preview,
+    env: tp.Env,
+    title: px.Title,
+    dirty: bool,
+    damaged: bool,
+    paints: u64,
+    held: [256]bool,
+    last_release_code: u16,
+    last_release_time: u32,
+    proposal: pick.Proposal,
+}
+
+fn pv_viewable(d: *const Display, id: u32) -> bool {
+    if id == 0 { return false }
+    var a: win.Attributes
+    if win.attributes(d,id,&a) != 0 { return false }
+    return a.map_state == 2
+}
+
+fn task_picker_view_init(pv: *PickerView, display: *const Display) -> bool {
+    if pv == null || display == null || display.conn == null { return false }
+    *pv = PickerView {}
+    pv.display = display
+    pv.picker.row = -1
+    pv.picker.focus = -1
+    pv.picker.hover = -1
+    pv.picker.press = -1
+    if !px.init(display,&pv.capture) { return false }
+    pv.initialized = true
+    return true
+}
+
+fn pv_config_ok(cfg: *const PickerViewConfig) -> bool {
+    if cfg == null || cfg.display == null || cfg.display.conn == null { return false }
+    if cfg.surface <= 0 || cfg.generation <= 0 || cfg.token <= 0 { return false }
+    if !valid_key(cfg.anchor) || cfg.anchor.surface != cfg.surface { return false }
+    if cfg.percent < 75 || cfg.percent > 400 { return false }
+    if cfg.measure.monitor <= 0 || cfg.measure.topology <= 0 { return false }
+    if cfg.measure.edge < PopupEdge.Below || cfg.measure.edge > PopupEdge.Leading { return false }
+    return true
+}
+
+fn pv_layout_config(cfg: *const PickerViewConfig) -> pick.LayoutConfig {
+    return pick.LayoutConfig { measure: cfg.measure, percent: cfg.percent,
+        compact: cfg.compact }
+}
+
+fn pv_refresh_titles(pv: *PickerView, view: *const tf.View, model: *const groups.Model) -> bool {
+    if pv == null || !pv.initialized || pv.picker.phase == pick.Phase.Idle { return false }
+    if !pick.validate(&pv.picker,view,model) { return false }
+    var changed = false
+    for i in 0..pv.picker.count {
+        let t = pv.picker.targets[i]
+        px.read_title(pv.display,t.id,&pv.title)
+        var n = pv.title.length
+        if n < 0 { n = 0 }
+        if n > 256 { n = 256 }
+        if pick.set_title(&pv.picker,i,pv.title.bytes[..n]) { changed = true }
+    }
+    return changed
+}
+
+fn pv_paint(pv: *PickerView) -> bool {
+    if pv == null || pv.display == null || !pv.open || pv.window == 0 { return false }
+    let l = &pv.picker.layout
+    if !l.ok || l.bounds.w <= 0 || l.bounds.h <= 0 { return false }
+    var c: Canvas
+    if !render.target(pv.display,pv.window,l.bounds.w as i32,l.bounds.h as i32,
+        pv.config.theme.scale,&c) { return false }
+    defer finish(&c)
+    let usable = tp.has_image(&pv.preview) && pv.capture.valid && pv.capture.pixels != null
+    var pixels: *const u8 = null
+    var pw: i64 = 0
+    var ph: i64 = 0
+    if usable {
+        pixels = pv.capture.pixels
+        pw = pv.capture.width
+        ph = pv.capture.height
+    }
+    paint.paint_picker(&c,&pv.config.theme,&pv.picker,pixels,pw,ph,usable)
+    if !render.present(pv.display,&c) { return false }
+    pv.paints += 1
+    pv.dirty = false
+    return true
+}
+
+fn pv_clear_keys(pv: *PickerView) {
+    for i in 0..256 { pv.held[i] = false }
+    pv.last_release_code = 0
+    pv.last_release_time = 0
+}
+
+fn pv_abort(pv: *PickerView) {
+    if pv == null || pv.display == null { return }
+    pv_clear_keys(pv)
+    if pv.grabs.pointer || pv.grabs.keyboard {
+        release_grabs(pv.display,&pv.grabs)
+    }
+    if pv.window != 0 {
+        win.unmap(pv.display,pv.window)
+        x.destroy(pv.display,pv.window)
+        pv.window = 0
+    }
+    px.cancel(pv.display,&pv.capture,&pv.preview)
+    pv.open = false
+    pv.live = false
+    pv.dirty = false
+    pv.damaged = false
+    pv.proposal = pick.Proposal {}
+    pick.abort(&pv.picker)
+}
+
+fn pv_finish(pv: *PickerView) {
+    if pv == null || pv.display == null { return }
+    pv_clear_keys(pv)
+    pv.proposal = pv.picker.proposal
+    if pv.grabs.pointer || pv.grabs.keyboard {
+        release_grabs(pv.display,&pv.grabs)
+    }
+    if pv.window != 0 {
+        win.unmap(pv.display,pv.window)
+        x.destroy(pv.display,pv.window)
+        pv.window = 0
+    }
+    px.cancel(pv.display,&pv.capture,&pv.preview)
+    pv.open = false
+    pv.live = false
+    pv.dirty = false
+    pv.damaged = false
+}
+
+fn pv_open_window(pv: *PickerView) -> bool {
+    let l = &pv.picker.layout
+    if !l.ok { return false }
+    let b = l.bounds
+    if b.w <= 0 || b.h <= 0 || b.w > 32767 || b.h > 32767 ||
+       b.x < -32768 || b.y < -32768 || b.x > 32767 || b.y > 32767 { return false }
+    let id = x.window(pv.display,pv.display.screen.root,b.x as i16,b.y as i16,
+        b.w as u16,b.h as u16,pv.config.theme.face,PV_EVENTS,true)
+    if id == 0 { return false }
+    pv.window = id
+    pv.open = true
+    if !x.map_window(pv.display,id) {
+        x.destroy(pv.display,id)
+        pv.window = 0
+        pv.open = false
+        return false
+    }
+    if pv.picker.mode == pick.Mode.Keyboard {
+        if !pv.keys_ready {
+            pv.keys_ready = kb.open(pv.display,null,&pv.keys)
+        }
+        if !acquire_grabs(pv.display,&pv.grabs,id,0) {
+            win.unmap(pv.display,id)
+            x.destroy(pv.display,id)
+            pv.window = 0
+            pv.open = false
+            return false
+        }
+    }
+    pv.dirty = true
+    if !pv_paint(pv) { return false }
+    return true
+}
+
+fn pv_service_env(pv: *PickerView, env: *const tp.Env) -> tp.Env {
+    var e = *env
+    e.service = px.service(pv.display,&pv.capture)
+    return e
+}
+
+// Advance the selected preview through task_preview and task_preview_x11
+// only: delay, capture, damage renewal, compositor loss and retirement.
+fn pv_preview_advance(pv: *PickerView, view: *const tf.View, model: *const groups.Model,
+                      env: *const tp.Env, now_ms: i64) -> bool {
+    if !pv.open { return false }
+    if !pick.has_preview(&pv.picker) {
+        let had = pv.preview.phase != tp.Phase.Idle
+        if had { px.cancel(pv.display,&pv.capture,&pv.preview) }
+        pv.damaged = false
+        return had
+    }
+    let before_gen = pv.preview.generation
+    let before_phase = pv.preview.phase
+    let before_cause = pv.preview.cause
+    let before_w = pv.preview.width
+    let before_h = pv.preview.height
+    let target = pick.selected_target(&pv.picker)
+    var adjusted = pv_service_env(pv,env)
+    if target.id == 0 {
+        if pv.preview.phase != tp.Phase.Idle {
+            px.cancel(pv.display,&pv.capture,&pv.preview)
+        }
+    } else {
+        px.synchronize(pv.display,&pv.capture,&pv.preview,view,model,target,&adjusted)
+        let same = pv.preview.target.id == target.id &&
+            pv.preview.target.serial == target.serial
+        if !same || pv.preview.phase == tp.Phase.Idle {
+            px.begin(pv.display,&pv.capture,&pv.preview,view,model,target,&adjusted,now_ms)
+        }
+        if pv.damaged {
+            pv.damaged = false
+            tp.damage(&pv.preview,view,model,target,&adjusted,now_ms)
+            px.invalidate(pv.display,&pv.capture)
+        }
+        var out: tp.Decision
+        if tp.tick(&pv.preview,view,model,target,&adjusted,now_ms,&out) {
+            if out.action == tp.Action.RequestImage {
+                var res: px.CaptureResult
+                let ok = px.acquire(pv.display,&pv.capture,out.target,out.source,&res)
+                let accepted = tp.image_result(&pv.preview,out.generation,
+                    ok && res.ok,res.width,res.height,now_ms)
+                if !accepted && pv.capture.valid {
+                    px.discard(pv.display,&pv.capture)
+                }
+            }
+        }
+    }
+    if pv.preview.generation != before_gen || pv.preview.phase != before_phase ||
+       pv.preview.cause != before_cause || pv.preview.width != before_w ||
+       pv.preview.height != before_h { return true }
+    return pv.damaged
+}
+
+fn pv_start_common(pv: *PickerView, view: *const tf.View, model: *const groups.Model,
+                   row: i64, cfg: *const PickerViewConfig, keyboard: bool,
+                   now_ms: i64) -> bool {
+    if pv == null || !pv.initialized || pv.live || !pv_config_ok(cfg) { return false }
+    if cfg.display != pv.display { return false }
+    if pv.capture.pixels == null { return false }
+    px.cancel(pv.display,&pv.capture,&pv.preview)
+    pv.picker.phase = pick.Phase.Idle
+    pv.proposal = pick.Proposal {}
+    pv.dirty = false
+    pv.damaged = false
+    pv.window = 0
+    pv.open = false
+    pv_clear_keys(pv)
+    pv.config = *cfg
+    let lc = pv_layout_config(cfg)
+    var ok = false
+    if keyboard {
+        ok = pick.begin_keyboard(&pv.picker,view,model,row,&lc,cfg.token,cfg.surface,
+            cfg.generation,now_ms)
+    } else {
+        ok = pick.begin_hover(&pv.picker,view,model,row,&lc,cfg.token,cfg.surface,
+            cfg.generation,now_ms)
+    }
+    if !ok { pv.picker.phase = pick.Phase.Idle; return false }
+    pv.live = true
+    pv_refresh_titles(pv,view,model)
+    if keyboard {
+        if !pv_open_window(pv) {
+            pv_abort(pv)
+            return false
+        }
+        var e = tp.Env { allowed: true, service: false, privacy: false, needed: true }
+        pv_preview_advance(pv,view,model,&e,now_ms)
+        pv.dirty = true
+        if !pv_paint(pv) { pv_abort(pv); return false }
+    }
+    return true
+}
+
+fn task_picker_view_start_hover(pv: *PickerView, view: *const tf.View,
+        model: *const groups.Model, row: i64, cfg: *const PickerViewConfig,
+        now_ms: i64) -> bool {
+    return pv_start_common(pv,view,model,row,cfg,false,now_ms)
+}
+
+fn task_picker_view_start_keyboard(pv: *PickerView, view: *const tf.View,
+        model: *const groups.Model, row: i64, cfg: *const PickerViewConfig,
+        now_ms: i64) -> bool {
+    return pv_start_common(pv,view,model,row,cfg,true,now_ms)
+}
+
+fn task_picker_view_cancel_hover(pv: *PickerView) -> bool {
+    if pv == null || !pv.live || pv.picker.phase != pick.Phase.Waiting { return false }
+    pick.cancel_waiting(&pv.picker)
+    pv_abort(pv)
+    return true
+}
+
+fn task_picker_view_dismiss(pv: *PickerView) -> bool {
+    if pv == null || !pv.live { return false }
+    if pv.picker.phase == pick.Phase.Waiting {
+        pick.cancel_waiting(&pv.picker)
+        pv_abort(pv)
+        return true
+    }
+    if pv.picker.phase != pick.Phase.Idle {
+        pick.dismiss(&pv.picker,0)
+    }
+    pv_finish(pv)
+    return true
+}
+
+fn task_picker_view_sync(pv: *PickerView, view: *const tf.View,
+                          model: *const groups.Model) -> bool {
+    if pv == null || !pv.live { return false }
+    if pv.config.owner_window != 0 && !pv_viewable(pv.display,pv.config.owner_window) {
+        pv_abort(pv)
+        return false
+    }
+    if !pick.sync(&pv.picker,view,model) {
+        pv_abort(pv)
+        return false
+    }
+    return true
+}
+
+fn task_picker_view_timeout(pv: *const PickerView, now_ms: i64) -> i32 {
+    if pv == null || !pv.live { return -1 }
+    if pv.picker.phase == pick.Phase.Waiting {
+        return pick.timeout_ms(&pv.picker,now_ms)
+    }
+    if pv.damaged { return 0 }
+    if pv.picker.phase == pick.Phase.Open && pv.preview.phase == tp.Phase.Waiting &&
+       pv.preview.due_ms > 0 {
+        let left = pv.preview.due_ms - now_ms
+        if left <= 0 { return 0 }
+        if left > 2147483647 { return 2147483647 }
+        return left as i32
+    }
+    return -1
+}
+
+fn task_picker_view_tick(pv: *PickerView, view: *const tf.View,
+        model: *const groups.Model, env: *const tp.Env, now_ms: i64) -> bool {
+    if pv == null || !pv.live { return false }
+    if !pick.sync(&pv.picker,view,model) {
+        pv_abort(pv)
+        return true
+    }
+    if pv.config.owner_window != 0 && !pv_viewable(pv.display,pv.config.owner_window) {
+        pv_abort(pv)
+        return true
+    }
+    if pv.picker.phase == pick.Phase.Waiting {
+        if !pick.due(&pv.picker,now_ms) { return false }
+        if !pv_open_window(pv) {
+            pv_abort(pv)
+            return true
+        }
+        pv_preview_advance(pv,view,model,env,now_ms)
+        pv.dirty = true
+        if !pv_paint(pv) { pv_abort(pv) }
+        return true
+    }
+    if !pv.open || pv.picker.phase != pick.Phase.Open { return false }
+    let changed = pv_preview_advance(pv,view,model,env,now_ms)
+    if changed || pv.dirty {
+        pv.dirty = true
+        if !pv_paint(pv) { pv_abort(pv) }
+        return true
+    }
+    return false
+}
+
+fn pv_key_fallback(pv: *PickerView, e: *const ev.Event, out: *u32) -> bool {
+    var row: [255]u32
+    var stride: u8
+    if win.keyboard_mapping(pv.display,e.detail,1,row[..],&stride) != 0 { return false }
+    if stride == 0 { return false }
+    var index: i64 = 0
+    if (e.state & 1) != 0 && stride > 1 { index = 1 }
+    var sym = row[index]
+    if sym == 0 { sym = row[0] }
+    if sym == 0 { return false }
+    out[0] = sym
+    return true
+}
+
+// Forward one host-display event. Events on the picker window (or grabbed
+// pointer/keyboard events reported to it) are consumed; unrelated application
+// events return false unchanged. Preview damage/selection notices always
+// reach the capture object, so a shared dispatcher never loses input.
+fn task_picker_view_handle(pv: *PickerView, e: *const ev.Event,
+        view: *const tf.View, model: *const groups.Model,
+        env: *const tp.Env, now_ms: i64) -> bool {
+    if pv == null || !pv.initialized || e == null { return false }
+    if pv.keys_ready { kb.observe(&pv.keys,e) }
+    if px.on_event(&pv.capture,e) { pv.damaged = true }
+    if !pv.live { return false }
+    if !pv.open || pv.window == 0 { return false }
+    if !pick.sync(&pv.picker,view,model) {
+        pv_abort(pv)
+        return true
+    }
+    if e.kind == 8 {
+        if e.window == pv.window && pv.picker.mode == pick.Mode.Hover {
+            if pick.leave(&pv.picker) {
+                if pv_preview_advance(pv,view,model,env,now_ms) { pv.dirty = true }
+                pv.dirty = true
+                if !pv_paint(pv) { pv_abort(pv) }
+            }
+            return true
+        }
+        return false
+    }
+    if e.kind == 12 {
+        if e.window == pv.window { pv_paint(pv) }
+        return e.window == pv.window
+    }
+    if e.window != pv.window {
+        if pv.picker.mode == pick.Mode.Keyboard && pv.config.owner_window != 0 &&
+           e.window == pv.config.owner_window && (e.kind == 2 || e.kind == 3) {
+            // Keyboard grab reports to its grab window; accept either owner.
+        } else {
+            return false
+        }
+    }
+    let l = &pv.picker.layout
+    if !l.ok { return true }
+    if e.kind == 2 || e.kind == 3 {
+        if pv.picker.mode != pick.Mode.Keyboard { return true }
+        let code = e.detail as i64
+        if e.kind == 3 {
+            if code >= 0 && code < 256 { pv.held[code] = false }
+            pv.last_release_code = e.detail as u16
+            pv.last_release_time = e.time
+            if pv.keys_ready {
+                var up: kb.Key
+                kb.resolve(&pv.keys,e,&up)
+            }
+            return true
+        }
+        var repeat = false
+        if code >= 0 && code < 256 {
+            if pv.held[code] { repeat = true }
+            if e.time != 0 && pv.last_release_code == e.detail as u16 &&
+               pv.last_release_time == e.time { repeat = true }
+            pv.held[code] = true
+        }
+        var sym: u32 = 0
+        if pv.keys_ready {
+            var key: kb.Key
+            if kb.press(&pv.keys,e,&key) { sym = key.sym }
+        }
+        if sym == 0 {
+            if !pv_key_fallback(pv,e,&sym) { return true }
+        }
+        if !pick.key(&pv.picker,sym,true,repeat,e.time) { return true }
+        if pv.picker.phase == pick.Phase.Idle {
+            pv_finish(pv)
+            return true
+        }
+        if pv_preview_advance(pv,view,model,env,now_ms) { pv.dirty = true }
+        pv.dirty = true
+        if !pv_paint(pv) { pv_abort(pv) }
+        return true
+    }
+    if e.kind == 4 {
+        if e.detail == 4 || e.detail == 5 {
+            var steps: i64 = 3
+            if e.detail == 4 { steps = -3 }
+            if !pick.scroll_by(&pv.picker,steps) { return true }
+            if pv_preview_advance(pv,view,model,env,now_ms) { pv.dirty = true }
+            pv.dirty = true
+            if !pv_paint(pv) { pv_abort(pv) }
+            return true
+        }
+        if e.detail != 1 { return true }
+        let lx = (e.root_x as i64) - l.bounds.x
+        let ly = (e.root_y as i64) - l.bounds.y
+        if !pick.press(&pv.picker,lx,ly,e.detail as u8,e.time) { return true }
+        if pv.picker.phase == pick.Phase.Idle {
+            pv_finish(pv)
+            return true
+        }
+        if pv_preview_advance(pv,view,model,env,now_ms) { pv.dirty = true }
+        pv.dirty = true
+        if !pv_paint(pv) { pv_abort(pv) }
+        return true
+    }
+    if e.kind == 5 {
+        if e.detail != 1 { return true }
+        let lx = (e.root_x as i64) - l.bounds.x
+        let ly = (e.root_y as i64) - l.bounds.y
+        if !pick.release(&pv.picker,lx,ly,e.detail as u8,e.time) { return true }
+        if pv.picker.phase == pick.Phase.Idle {
+            pv_finish(pv)
+            return true
+        }
+        pv.dirty = true
+        if !pv_paint(pv) { pv_abort(pv) }
+        return true
+    }
+    if e.kind == 6 || e.kind == 7 {
+        let lx = (e.root_x as i64) - l.bounds.x
+        let ly = (e.root_y as i64) - l.bounds.y
+        let before = pick.selected(&pv.picker)
+        if !pick.move_pointer(&pv.picker,lx,ly) { return true }
+        if pick.selected(&pv.picker) != before {
+            if pv_preview_advance(pv,view,model,env,now_ms) { pv.dirty = true }
+            pv.dirty = true
+            if !pv_paint(pv) { pv_abort(pv) }
+        } else {
+            pv.dirty = true
+            if !pv_paint(pv) { pv_abort(pv) }
+        }
+        return true
+    }
+    return true
+}
+
+fn task_picker_view_refresh_titles(pv: *PickerView, view: *const tf.View,
+        model: *const groups.Model) -> bool {
+    if pv == null || !pv.live { return false }
+    if !pick.sync(&pv.picker,view,model) { pv_abort(pv); return false }
+    if !pv_refresh_titles(pv,view,model) { return false }
+    if pv.open {
+        pv.dirty = true
+        if !pv_paint(pv) { pv_abort(pv); return false }
+    }
+    return true
+}
+
+fn task_picker_view_dispose(pv: *PickerView) {
+    if pv == null { return }
+    if pv.live { task_picker_view_dismiss(pv) }
+    if pv.keys_ready {
+        kb.close(&pv.keys)
+        pv.keys_ready = false
+    }
+    if pv.initialized && pv.display != null {
+        px.shutdown(pv.display,&pv.capture)
+    }
+    pv.initialized = false
+    pv.live = false
+    pv.open = false
+    pv.window = 0
+}
+
+fn task_picker_view_live(pv: *const PickerView) -> bool {
+    return pv != null && pv.live && pv.picker.phase != pick.Phase.Idle
+}
+
+fn task_picker_view_open(pv: *const PickerView) -> bool {
+    return pv != null && pv.open && pv.window != 0
+}
+
+fn task_picker_view_window(pv: *const PickerView) -> u32 {
+    if pv == null { return 0 }
+    return pv.window
+}
+
+fn task_picker_view_bounds(pv: *const PickerView, out: *Box) -> bool {
+    if pv == null || out == null || !pv.open || !pv.picker.layout.ok { return false }
+    out[0] = pv.picker.layout.bounds
+    return true
+}
+
+fn task_picker_view_count(pv: *const PickerView) -> i64 {
+    if pv == null || !pv.open { return 0 }
+    return pv.picker.count
+}
+
+fn task_picker_view_selected(pv: *const PickerView) -> i64 {
+    if pv == null { return -1 }
+    return pick.selected(&pv.picker)
+}
+
+fn task_picker_view_focus(pv: *const PickerView) -> i64 {
+    if pv == null || !pv.open { return -1 }
+    return pv.picker.focus
+}
+
+fn task_picker_view_hover(pv: *const PickerView) -> i64 {
+    if pv == null || !pv.open { return -1 }
+    return pv.picker.hover
+}
+
+fn task_picker_view_mode(pv: *const PickerView) -> i64 {
+    if pv == null { return pick.Mode.None }
+    return pv.picker.mode
+}
+
+fn task_picker_view_phase(pv: *const PickerView) -> i64 {
+    if pv == null { return pick.Phase.Idle }
+    return pv.picker.phase
+}
+
+fn task_picker_view_grabbed(pv: *const PickerView) -> bool {
+    if pv == null { return false }
+    return pv.grabs.pointer || pv.grabs.keyboard
+}
+
+fn task_picker_view_paints(pv: *const PickerView) -> u64 {
+    if pv == null { return 0 }
+    return pv.paints
+}
+
+fn task_picker_view_describe(pv: *const PickerView, index: i64, out: *pick.RowDesc) -> bool {
+    if pv == null || out == null || !pv.open { return false }
+    return pick.describe(&pv.picker,index,out)
+}
+
+fn task_picker_view_proposal(pv: *const PickerView, out: *pick.Proposal) -> bool {
+    if pv == null || out == null { return false }
+    out[0] = pv.proposal
+    return pv.proposal.valid
+}
+
+fn task_picker_view_clear_proposal(pv: *PickerView) {
+    if pv != null { pv.proposal = pick.Proposal {} }
+}
+
+fn task_picker_view_preview_image(pv: *const PickerView) -> bool {
+    if pv == null { return false }
+    return tp.has_image(&pv.preview) && pv.capture.valid
+}
+
+fn task_picker_view_preview_phase(pv: *const PickerView) -> i64 {
+    if pv == null { return tp.Phase.Idle }
+    return pv.preview.phase
+}
+
+fn task_picker_view_preview_cause(pv: *const PickerView) -> i64 {
+    if pv == null { return tp.Cause.None }
+    return pv.preview.cause
+}
+
+fn task_picker_view_capture_clean(pv: *const PickerView) -> bool {
+    if pv == null { return false }
+    return !pv.capture.valid && pv.capture.pixmap == 0 && pv.capture.damage == 0 &&
+        pv.capture.width == 0 && pv.capture.height == 0
+}
+
+fn task_picker_view_initialized(pv: *const PickerView) -> bool {
+    return pv != null && pv.initialized
+}

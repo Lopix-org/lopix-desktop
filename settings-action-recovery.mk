@@ -16,7 +16,7 @@ $(filter-out %-off,$(RECOVERY_CASES)) $(ADDVOICE_CASES): PRIVATE_EXTRA += \
 	--setenv PYTHONPATH /reader/usr/lib/python3.14/site-packages --setenv GI_TYPELIB_PATH /reader/usr/lib/girepository-1.0 \
 	--setenv XDG_DATA_DIRS /reader/usr/share:/usr/share --setenv GSETTINGS_BACKEND memory \
 	--perms 0700 --dir /tmp/runtime --setenv XDG_RUNTIME_DIR /tmp/runtime
-$(filter recovery-keys-%,$(RECOVERY_CASES)) recovery-owner-keys: PRIVATE_EXTRA += $(NATIVE_BIND)
+$(filter recovery-keys-%,$(RECOVERY_CASES)): PRIVATE_EXTRA += $(NATIVE_BIND)
 $(RECOVERY_CASES) $(ADDVOICE_CASES): all build/lopix-settings-candidate build/lopix-shell build/action-recovery
 	mkdir -p build/$@
 	rm -f build/$@/orca.log
@@ -27,6 +27,7 @@ settings-action-recovery: recovery-owner-keys recovery-owner-removal recovery-ow
 build/recovery-owner: tests/settings_action_recovery/owner.fsc $(RECOVERY_SOURCES) settings-action-recovery.mk $(SHARED_INPUTS) | build
 	$(COMPILE) -I tests -I tests/shortcuts $< -o $@
 recovery-owner-keys recovery-owner-removal recovery-owner-name: PRIVATE_EXTRA = --setenv $(word 3,$(subst -, ,$@)) 1
+recovery-owner-keys: PRIVATE_EXTRA += $(NATIVE_BIND)
 recovery-owner-keys recovery-owner-removal recovery-owner-name: all build/lopix-settings-candidate build/lopix-shell build/recovery-owner
 	$(PRIVATE) timeout 45 dbus-run-session -- /build/recovery-owner
 

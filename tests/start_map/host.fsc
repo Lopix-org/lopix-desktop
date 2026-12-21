@@ -1,0 +1,610 @@
+// Thin independent test host for the production Start presentation model.
+// It owns the X window, private GIO catalog, native theme and the pinned
+// accessibility bridge. All geometry, hit testing, input interpretation and
+// descriptions come from shell.start_view; this host only adapts real X events,
+// configuration and accepted proposals.
+import shell.start_view as sv
+import shell.catalog as catalog
+import lopix.theme.index as th
+import lopix.theme.metrics
+import lopix.draw.canvas
+import lopix.draw.text
+import lopix.draw.xcb
+import lopix.ui.control
+import lopix.access.bridge as at
+import lopix.x11.core
+import lopix.x11.events as ev
+import lopix.x11.keyboard as kb
+import lopix.x11.properties
+import std.env
+import std.io
+import std.mem
+import std.os
+import std.fs
+
+extern "libglib-2.0.so.0" fn g_main_context_iteration(context: *void, block: i32) -> i32
+extern "libglib-2.0.so.0" fn g_file_get_contents(path: *const u8, contents: **u8, length: *i64, error: **void) -> i32
+extern "libglib-2.0.so.0" fn g_file_set_contents(path: *const u8, data: *const u8, size: i64, error: **void) -> i32
+extern "libglib-2.0.so.0" fn g_strdup(s: *const u8) -> *u8
+extern "libglib-2.0.so.0" fn g_free(p: *void)
+extern "libc.so.6" fn write(fd: i32, buf: *const u8, n: i64) -> i64
+extern "libc.so.6" fn open(path: *const u8, flags: i32, mode: i32) -> i32
+extern "libc.so.6" fn close(fd: i32) -> i32
+
+const WIN_X = 40
+const WIN_Y = 40
+const SLOT_LIMIT = 1024
+const BRIDGE_NAME = "Lopix Start Map"
+const CONTROL_PATH = "/tmp/start-map-control"
+const PINS_PATH = "/tmp/start-map-pins"
+const ACTIONS_PATH = "/tmp/start-map-actions"
+
+var d: Display
+var win: u32
+var root: u32
+var keys: kb.Keyboard
+var theme: th.Theme
+var nm: NativeMetrics
+var geo: sv.Geometry
+var state: sv.State
+var rows: sv.Rows
+var entries: [4096]sv.Entry
+var ecnt: i64
+var places: [16]sv.Place
+var pcnt: i64
+var pins: [512]i64
+var pin_cnt: i64
+var pins_spec: [8192]u8
+var pins_spec_len: i64
+var query: [512]u8
+var query_len: i64
+var panel_w: i64
+var panel_h: i64
+var scale: i64
+var layout_id: i64
+var light: bool
+var high_contrast: bool
+var compact_ui: bool
+var edit_mode: bool
+var bridge: at.Bridge
+var nodes: [SLOT_LIMIT + 4]at.Node
+var names: [SLOT_LIMIT + 4]*u8
+var published: [SLOT_LIMIT + 4]bool
+var last_seq: i64
+
+fn parse_i(text: *const u8, out: *i64) -> bool {
+    var n = str_len(text)
+    if n <= 0 { return false }
+    var i: i64 = 0
+    var neg = false
+    if text[0] == '-' as u8 { neg = true; i = 1; if n == 1 { return false } }
+    var value: i64 = 0
+    while i < n {
+        let c = text[i]
+        if c < '0' as u8 || c > '9' as u8 { return false }
+        value = value * 10 + (c - '0' as u8) as i64
+        i += 1
+    }
+    if neg { value = -value }
+    out[0] = value
+    return true
+}
+
+fn arg_is(text: *const u8, want: *const u8) -> bool {
+    return str_equal(text, want)
+}
+
+fn arg_copy(dst: *u8, cap: i64, src: *const u8) -> i64 {
+    var n = str_len(src)
+    if n > cap - 1 { n = cap - 1 }
+    mem_copy_bytes(dst, src, n)
+    dst[n] = 0
+    return n
+}
+
+fn query_ptr() -> *const u8 {
+    return &state.query[0]
+}
+
+fn sync_query_local() {
+    query_len = state.query_len
+    if query_len > 511 { query_len = 511 }
+    for i in 0..query_len { query[i] = state.query[i] }
+    query[query_len] = 0
+}
+
+// ---- private catalog and pins ----
+
+fn refresh_entries() {
+    ecnt = 0
+    for i in 0..catalog.installed {
+        if ecnt >= 4096 { break }
+        let a = &catalog.apps[i]
+        entries[ecnt] = sv.Entry { id: a.id, name: a.name, glyph: a.glyph }
+        ecnt += 1
+    }
+    pcnt = 0
+    for i in 0..catalog.locations {
+        if pcnt >= 16 { break }
+        let p = &catalog.places[i]
+        places[pcnt] = sv.Place { name: p.name, path: p.path }
+        pcnt += 1
+    }
+}
+
+fn find_app(id: *const u8, n: i64) -> i64 {
+    if id == null || n <= 0 { return -1 }
+    for i in 0..catalog.installed {
+        let a = &catalog.apps[i]
+        if a.id != null && str_len(a.id) == n && mem_cmp_bytes(a.id, id, n) == 0 { return i }
+    }
+    return -1
+}
+
+fn load_pins() {
+    pin_cnt = 0
+    var i: i64 = 0
+    while i <= pins_spec_len {
+        var j = i
+        while j < pins_spec_len && pins_spec[j] != ',' as u8 { j += 1 }
+        let n = j - i
+        if n > 0 && pin_cnt < 512 {
+            if n == 3 && pins_spec[i] == 'a' as u8 && pins_spec[i+1] == 'l' as u8 && pins_spec[i+2] == 'l' as u8 {
+                for k in 0..ecnt { if pin_cnt < 512 { pins[pin_cnt] = k; pin_cnt += 1 } }
+            } else if n == 1 && pins_spec[i] == '-' as u8 {
+                pins[pin_cnt] = -1; pin_cnt += 1
+            } else {
+                // App id: trim optional .desktop matching is literal.
+                let idx = find_app(&pins_spec[i], n)
+                pins[pin_cnt] = idx; pin_cnt += 1
+            }
+        }
+        i = j + 1
+    }
+}
+
+fn read_pins_file() -> bool {
+    var contents: *u8
+    var length: i64
+    if g_file_get_contents(PINS_PATH, &contents, &length, null) == 0 || contents == null { return false }
+    defer g_free(contents as *void)
+    var n = length
+    if n > 8192 { n = 8192 }
+    mem_copy_bytes(&pins_spec[0], contents, n)
+    pins_spec_len = n
+    while pins_spec_len > 0 && (pins_spec[pins_spec_len-1] == '\n' as u8 || pins_spec[pins_spec_len-1] == '\r' as u8) { pins_spec_len -= 1 }
+    load_pins()
+    return true
+}
+
+// ---- model adaptation ----
+
+fn counts() -> sv.Counts {
+    return sv.Counts { rows: rows.count, places: pcnt }
+}
+
+fn rebuild_rows() {
+    sv.rows(entries[..ecnt], pins[..pin_cnt], state.show_all, query_ptr(), &rows)
+}
+
+fn compute_geometry() -> sv.Geometry {
+    return sv.geometry(panel_w, panel_h, layout_id, &theme, &nm)
+}
+
+fn icon_painter(c: *const Canvas, t: *const th.Theme, b: Box, entry: i64) -> bool {
+    // catalog.app_icon centers the artwork on (x,y) and scales its longest
+    // side to size, so pass the center and the smaller box side.
+    var side = b.w
+    if b.h < side { side = b.h }
+    if side <= 0 { return false }
+    return catalog.app_icon(c, t.sub, entry, b.x + b.w / 2, b.y + b.h / 2, side)
+}
+
+fn device_w() -> i64 {
+    return (panel_w * scale + 50) / 100
+}
+
+fn device_h() -> i64 {
+    return (panel_h * scale + 50) / 100
+}
+
+fn paint() {
+    var c: Canvas
+    if !target(&d, win, device_w() as i32, device_h() as i32, scale as f64 / 100.0, &c) { return }
+    defer finish(&c)
+    sv.paint_view(&c, &theme, &nm, &geo, &state, entries[..ecnt], &rows, places[..pcnt], icon_painter)
+    present(&d, &c)
+}
+
+fn action_name(a: i64) -> *const u8 {
+    match a {
+        sv.Action.Activate => { return "Activate" }
+        sv.Action.OpenPlace => { return "OpenPlace" }
+        sv.Action.Settings => { return "Settings" }
+        sv.Action.EditPins => { return "EditPins" }
+        sv.Action.ClearSearch => { return "ClearSearch" }
+        sv.Action.Cancel => { return "Cancel" }
+        sv.Action.FocusSearch => { return "FocusSearch" }
+        sv.Action.PinToggle => { return "PinToggle" }
+        sv.Action.PinMove => { return "PinMove" }
+        sv.Action.ToggleView => { return "ToggleView" }
+        _ => { return "None" }
+    }
+}
+
+fn put_text(buf: *u8, pos: *i64, text: *const u8) {
+    let n = str_len(text)
+    for i in 0..n {
+        if pos[0] + i < 2047 { buf[pos[0] + i] = text[i] }
+    }
+    pos[0] += n
+}
+
+fn put_num(buf: *u8, pos: *i64, value: i64) {
+    var digits: [32]u8
+    var n: i64 = 0
+    var v = value
+    if v < 0 { put_text(buf, pos, "-"); v = -v }
+    if v == 0 { digits[0] = '0' as u8; n = 1 }
+    else {
+        while v > 0 && n < 32 {
+            digits[n] = ('0' as u8) + (v % 10) as u8
+            n += 1; v = v / 10
+        }
+    }
+    for i in 0..n {
+        if pos[0] < 2047 { buf[pos[0]] = digits[n - 1 - i] }
+        pos[0] += 1
+    }
+}
+
+fn record_proposal(p: *const sv.Proposal) {
+    var line: [2048]u8
+    var n: i64 = 0
+    put_text(&line[0], &n, "action=")
+    put_text(&line[0], &n, action_name(p.action))
+    put_text(&line[0], &n, " entry="); put_num(&line[0], &n, p.entry)
+    put_text(&line[0], &n, " pin="); put_num(&line[0], &n, p.pin)
+    put_text(&line[0], &n, " place="); put_num(&line[0], &n, p.place)
+    put_text(&line[0], &n, " direction="); put_num(&line[0], &n, p.direction)
+    var pinned_num: i64 = 0
+    if p.pinned { pinned_num = 1 }
+    put_text(&line[0], &n, " pinned="); put_num(&line[0], &n, pinned_num)
+    put_text(&line[0], &n, " generation="); put_num(&line[0], &n, p.generation)
+    put_text(&line[0], &n, " id=")
+    if p.action == sv.Action.Activate || p.action == sv.Action.PinToggle || p.action == sv.Action.PinMove {
+        if p.entry >= 0 && p.entry < ecnt && entries[p.entry].id != null { put_text(&line[0], &n, entries[p.entry].id) }
+        else { put_text(&line[0], &n, "invalid") }
+    } else if p.action == sv.Action.OpenPlace {
+        if p.place >= 0 && p.place < pcnt && places[p.place].name != null { put_text(&line[0], &n, places[p.place].name) }
+        else { put_text(&line[0], &n, "invalid") }
+    } else { put_text(&line[0], &n, "-") }
+    if n < 2047 { line[n] = '\n' as u8; n += 1 }
+    let fd = open(ACTIONS_PATH, 1089, 420)
+    if fd >= 0 {
+        write(fd, &line[0], n)
+        close(fd)
+    }
+}
+
+fn handle_proposal(p: *sv.Proposal) {
+    if !sv.accept(p, state.generation, state.revision) { return }
+    record_proposal(p)
+}
+
+// ---- accessibility publication via the pinned bridge ----
+
+fn dispatch(context: *void, id: i64, request: i64, value: i64) -> bool {
+    let slot = id - 1
+    if slot < 0 || slot >= SLOT_LIMIT { return false }
+    var desc: sv.Desc
+    if !sv.describe(&state, entries[..ecnt], &rows, places[..pcnt], &geo, slot, &desc) { return false }
+    if request == at.Request.Activate || request == at.Request.Select {
+        if !desc.actionable || !desc.enabled { return false }
+        let b = desc.bounds
+        if b.w <= 0 || b.h <= 0 { return false }
+        let cx = b.x + b.w / 2
+        let cy = b.y + b.h / 2
+        var c = counts()
+        var down = sv.pointer(&state, 1, cx, cy, &geo, &c, &rows)
+        handle_proposal(&down)
+        rebuild_rows()
+        geo = compute_geometry()
+        c = counts()
+        var up = sv.pointer(&state, 2, cx, cy, &geo, &c, &rows)
+        handle_proposal(&up)
+        rebuild_rows()
+        geo = compute_geometry()
+        publish_all()
+        paint()
+        return true
+    }
+    return false
+}
+
+fn publish_all() {
+    var seen: [SLOT_LIMIT + 4]bool
+    geo = compute_geometry()
+    if !at.frame(&bridge, BRIDGE_NAME, device_w(), device_h(), true, true) { return }
+    if !at.geometry(&bridge, WIN_X, WIN_Y, scale as f64 / 100.0) { return }
+    let n = sv.desc_count(&state, &rows, places[..pcnt], &geo)
+    var limit = n
+    if limit > SLOT_LIMIT { limit = SLOT_LIMIT }
+    for slot in 0..limit {
+        var desc: sv.Desc
+        if !sv.describe(&state, entries[..ecnt], &rows, places[..pcnt], &geo, slot, &desc) { continue }
+        var role = Role.Button
+        if desc.kind == sv.DescKind.Switch { role = Role.Toggle }
+        var control = Control { id: slot + 1, role: role, name: desc.name, bounds: desc.bounds,
+            disabled: !(desc.enabled && desc.actionable), selected: desc.selected, focused: desc.focused }
+        var name = names[slot + 1]
+        if name == null || !str_equal(name, control.name) {
+            let next = g_strdup(control.name)
+            if next == null { continue }
+            control.name = next
+            if at.publish(&bridge, &control) {
+                if name != null { g_free(name as *void) }
+                names[slot + 1] = next
+            } else { g_free(next as *void) }
+        } else {
+            at.publish(&bridge, &control)
+        }
+        seen[slot + 1] = true
+        published[slot + 1] = true
+    }
+    for id in 1..(SLOT_LIMIT + 1) {
+        if published[id] && !seen[id] {
+            at.remove(&bridge, id)
+            published[id] = false
+            if names[id] != null { g_free(names[id] as *void); names[id] = null }
+        }
+    }
+}
+
+fn refresh() {
+    rebuild_rows()
+    geo = compute_geometry()
+    publish_all()
+    paint()
+}
+
+// ---- X event adaptation ----
+
+fn text_append(text: []const u8) {
+    if text.len <= 0 || query_len + text.len >= 512 - 1 { return }
+    for b in text {
+        if b < 32 || b == 127 { return }
+        query[query_len] = b; query_len += 1
+    }
+    query[query_len] = 0
+    sv.set_query(&state, &query[0], &rows)
+    sync_query_local()
+}
+
+fn text_backspace() {
+    if query_len == 0 { return }
+    var n = query_len - 1
+    while n > 0 && (query[n] & 0xc0) == 0x80 { n -= 1 }
+    query_len = n
+    query[query_len] = 0
+    sv.set_query(&state, &query[0], &rows)
+    sync_query_local()
+}
+
+fn literal_text(key: *const kb.Key) -> bool {
+    return key.len > 0 && key.status == 0 && key.text[0] >= 32 && key.text[0] != 127
+}
+
+fn on_key(sym: u32, down: bool, mods: i64, key: *const kb.Key) {
+    var pmods: i64 = 0
+    if (mods & 1) != 0 { pmods = pmods | 1 }
+    if (mods & 4) != 0 { pmods = pmods | 2 }
+    if down && (mods & 4) == 0 && (mods & 8) == 0 {
+        if state.focus == -1 {
+            if sym == 0xff08 { text_backspace(); refresh(); return }
+            if literal_text(key) { text_append(key.text[..key.len]); refresh(); return }
+        } else if sym >= 0x21 && literal_text(key) {
+            // Typing with a row/control focused starts search; production
+            // set_query captures the focused row identity before moving focus.
+            text_append(key.text[..key.len])
+            refresh()
+            return
+        }
+    }
+    if down && sym == 0xff1b && state.query_len > 0 {
+        // clear_query resolves the saved entry against the unfiltered rows.
+        sv.rows(entries[..ecnt], pins[..pin_cnt], state.show_all, "", &rows)
+    }
+    var c = counts()
+    var p = sv.key(&state, sym, down, pmods, &geo, &c, &rows)
+    if p.action == sv.Action.ClearSearch { sync_query_local() }
+    handle_proposal(&p)
+    refresh()
+}
+
+fn on_pointer(action: i64, x: i64, y: i64) {
+    let lx = (x * 100) / scale
+    let ly = (y * 100) / scale
+    var c = counts()
+    var p = sv.pointer(&state, action, lx, ly, &geo, &c, &rows)
+    handle_proposal(&p)
+    refresh()
+}
+
+fn handle_command(text: *const u8, n: i64) -> bool {
+    var pos: i64 = 0
+    while pos < n && text[pos] == ' ' as u8 { pos += 1 }
+    var end = pos
+    while end < n && text[end] != ' ' as u8 && text[end] != '\n' as u8 { end += 1 }
+    var seq: i64 = 0
+    if end <= pos { return true }
+    var seqbuf: [32]u8
+    var m = end - pos
+    if m > 31 { m = 31 }
+    for i in 0..m { seqbuf[i] = text[pos+i] }
+    seqbuf[m] = 0
+    if !parse_i(&seqbuf[0], &seq) { return true }
+    if seq <= last_seq { return true }
+    last_seq = seq
+    var cmd_start = end
+    while cmd_start < n && text[cmd_start] == ' ' as u8 { cmd_start += 1 }
+    var cmd_end = cmd_start
+    while cmd_end < n && text[cmd_end] != ' ' as u8 && text[cmd_end] != '\n' as u8 { cmd_end += 1 }
+    var cmd: [64]u8
+    var cn = cmd_end - cmd_start
+    if cn > 63 { cn = 63 }
+    for i in 0..cn { cmd[i] = text[cmd_start+i] }
+    cmd[cn] = 0
+    if str_equal(&cmd[0], "quit") { return false }
+    if str_equal(&cmd[0], "reorder-pins") {
+        if read_pins_file() { refresh() }
+        return true
+    }
+    if str_equal(&cmd[0], "reload-catalog") {
+        for i in 0..8 { g_main_context_iteration(null, 0); os_sleep_ms(4) }
+        let previous = catalog.reload_catalog()
+        sv.bump_generation(&state)
+        refresh_entries()
+        load_pins()
+        rebuild_rows()
+        geo = compute_geometry()
+        // Rebuild rows after bump before publishing.
+        rebuild_rows()
+        catalog.release_list(previous)
+        publish_all(); paint()
+        return true
+    }
+    if str_equal(&cmd[0], "clear-query-local") {
+        sv.set_query(&state, "", &rows)
+        sync_query_local()
+        refresh()
+        return true
+    }
+    return true
+}
+
+fn poll_control() -> bool {
+    var contents: *u8
+    var length: i64
+    if g_file_get_contents(CONTROL_PATH, &contents, &length, null) == 0 || contents == null { return true }
+    defer g_free(contents as *void)
+    return handle_command(contents, length)
+}
+
+fn run_host() -> i64 {
+    for i in 0..8 { g_main_context_iteration(null, 0) }
+    refresh_entries()
+    load_pins()
+    rebuild_rows()
+    geo = compute_geometry()
+    publish_all()
+    paint()
+    // Clear stale last_seq baseline: commands start above zero.
+    var contents: *u8
+    var length: i64
+    if g_file_get_contents(CONTROL_PATH, &contents, &length, null) != 0 && contents != null {
+        g_free(contents as *void)
+    }
+    while true {
+        var e: ev.Event
+        let pending = ev.next(&d, false, &e)
+        if pending < 0 { return 3 }
+        if pending == 1 {
+            kb.observe(&keys, &e)
+            if e.kind == 2 || e.kind == 3 {
+                var key: kb.Key
+                if kb.resolve(&keys, &e, &key) {
+                    var sym = key.sym
+                    if sym == 0xfe20 { sym = 0xff09 }
+                    if e.kind == 2 {
+                        if kb.press(&keys, &e, &key) {
+                            on_key(sym, true, e.state as i64, &key)
+                        }
+                    } else {
+                        on_key(sym, false, e.state as i64, &key)
+                    }
+                }
+            } else if e.window == win && (e.kind == 4 || e.kind == 5) {
+                if e.detail == 1 {
+                    var action = 2
+                    if e.kind == 4 { action = 1 }
+                    on_pointer(action, e.x as i64, e.y as i64)
+                } else if e.kind == 4 && (e.detail == 4 || e.detail == 5) {
+                    var delta: i64 = 1
+                    if e.detail == 4 { delta = -1 }
+                    var wc = counts()
+                    sv.wheel(&state, &geo, &wc, delta)
+                    refresh()
+                }
+            } else if e.kind == 12 && e.window == win {
+                paint()
+            }
+        } else {
+            if !poll_control() { return 0 }
+            let rc = at.pump(&bridge)
+            if rc < 0 { return 4 }
+            g_main_context_iteration(null, 0)
+            os_sleep_ms(2)
+        }
+    }
+    return 0
+}
+
+fn main(argc: i64, argv: **u8) -> i64 {
+    if argc < 12 { io_println("usage: start-map-host x y w h layout light scale hc compact pins edit"); return 1 }
+    var v: i64 = 0
+    if !parse_i(argv[1], &v) { return 1 }; let win_x = v
+    if !parse_i(argv[2], &v) { return 1 }; let win_y = v
+    if !parse_i(argv[3], &panel_w) { return 1 }
+    if !parse_i(argv[4], &panel_h) { return 1 }
+    if arg_is(argv[5], "classic") { layout_id = sv.Layout.Classic }
+    else if arg_is(argv[5], "compact") { layout_id = sv.Layout.Compact }
+    else if arg_is(argv[5], "grid") { layout_id = sv.Layout.Grid }
+    else { return 1 }
+    if !parse_i(argv[6], &v) { return 1 }; light = v != 0
+    if !parse_i(argv[7], &scale) { return 1 }
+    if !parse_i(argv[8], &v) { return 1 }; high_contrast = v != 0
+    if !parse_i(argv[9], &v) { return 1 }; compact_ui = v != 0
+    pins_spec_len = arg_copy(&pins_spec[0], 8192, argv[10])
+    if !parse_i(argv[11], &v) { return 1 }; edit_mode = v != 0
+
+    var appearance = th.Appearance { light: light, compact: compact_ui, accent: 0, scale: scale,
+        reduced_motion: false, high_contrast: high_contrast, large_text: false }
+    if !th.resolve(appearance, &theme) { return 2 }
+    var scratch: Canvas
+    if !image(1, 1, 1.0, &scratch) { return 2 }
+    let measured = measure_text(&scratch, "Ag", text_style(&theme, 0), TextOptions {})
+    finish(&scratch)
+    var line = measured.logical.h
+    if line < 1 { line = 18 }
+    nm = native_metrics(&theme, line, compact_ui)
+    state = sv.new_state(layout_id)
+    state.edit_mode = edit_mode
+
+    if env_set("XDG_DATA_HOME", "/tmp/user-data") != 0 { return 2 }
+    if env_set("XDG_DATA_DIRS", "/tmp/catalog:/tmp/native-data") != 0 { return 2 }
+    if env_set("XDG_CONFIG_HOME", "/tmp/config") != 0 { return 2 }
+    catalog.load_catalog(true)
+    if !connect(null, &d) { return 3 }
+    root = d.screen.root
+    var events: u32 = 0x2800F
+    win = window(&d, root, win_x as i16, win_y as i16, device_w() as u16, device_h() as u16, 0, events, true)
+    if win == 0 { return 3 }
+    put8(&d, win, 39, 31, "Lopix Start Map"[..])
+    if !kb.open(&d, null, &keys) { return 3 }
+    if !map_window(&d, win) { return 3 }
+
+    var address: [4096]u8
+    let an = env_get("AT_SPI_BUS_ADDRESS", address[..])
+    if an <= 0 || an >= 4096 { return 5 }
+    if !at.open(&bridge, &address, BRIDGE_NAME, nodes[..], dispatch, null) { return 5 }
+
+    let rc = run_host()
+    at.close(&bridge)
+    kb.close(&keys)
+    destroy(&d, win)
+    disconnect(&d)
+    catalog.release_icons_and_places()
+    if catalog.catalog != null { catalog.release_list(catalog.catalog); catalog.catalog = null }
+    return rc
+}

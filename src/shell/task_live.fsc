@@ -1,0 +1,473 @@
+// Public  task strip host.
+//
+// Owns the live task-picker presenter for the real Shell. The presenter
+// borrows one projected task_filter.View over one groups.Model per task strip.
+// Previews are captured from the outer WM frame (the compositor's redirected
+// root child) while labels and activation remain addressed to the client;
+// the mapping is rebuilt in lockstep with the task strip model. The host
+// tracks the active hover gesture, turns a validated picker proposal into a
+// guarded task activation, and keeps title fallback working without a
+// compositor. Drawing and the legacy menus stay with their existing owners
+// until  adopts the complete task source for filtering and policy.
+import shell.tasks as tasks
+import shell.task_filter as tf
+import shell.task_picker as pick
+import shell.task_picker_x11 as pvx
+import shell.task_preview as tp
+import shell.task_preview_x11 as pxapi
+import shared.task_groups as groups
+import shared.workareas as wa
+import shared.workspaces as ws
+import lopix.x11.core
+import lopix.x11.events as ev
+import lopix.x11.windows as xwin
+import lopix.theme.index
+import lopix.draw.canvas
+import lopix.ui.state
+import lopix.ui.popup
+import std.os as os
+
+const MAX_STRIPS = 16
+const MAX_MEMBERS = 32
+
+struct Strip {
+    used: bool,
+    seen: bool,
+    key: i64,
+    panel: i64,
+    instance: bool,
+    options: groups.Options,
+    model: *groups.Model,
+    view: tf.View,
+    omodel: *groups.Model,
+    oview: tf.View,
+    previews: bool,
+    target: i64,
+}
+
+var strips: [MAX_STRIPS]Strip
+var picker: pvx.PickerView
+var picker_ready: bool
+var active_key: i64
+var active_row: i64
+var active_window: u32
+var anchor_box: Box
+var work_box: Box
+var active_edge: i64
+var token_seq: i64
+
+var outer_clients: [4096]groups.Client
+var outer_frames: [4096]u32
+var outer_ids: [4096]u32
+var outer_map_count: i64
+var outer_models: [2]groups.Model
+
+var none_out: [1]wa.Region
+var none_mem: [1]ws.Member
+var none_frames: [1]tf.Frame
+var title_tmp: pxapi.Title
+
+fn now_ms() -> i64 { return os.os_clock_ns()/1000000 }
+
+fn strip_index(key: i64) -> i64 {
+    if key <= 0 { return -1 }
+    for i in 0..MAX_STRIPS {
+        let s = &strips[i]
+        if s.used && s.key == key { return i }
+    }
+    return -1
+}
+
+fn find_slot() -> i64 {
+    for i in 0..MAX_STRIPS {
+        if !strips[i].used { return i }
+    }
+    return -1
+}
+
+fn frame_for(d: *const Display, client: u32) -> u32 {
+    if client == 0 { return 0 }
+    var tree: xwin.Tree
+    var child: [1]u32
+    let st = xwin.query_tree(d,client,child[..0],&tree)
+    if (st == 0 || st == -2) && tree.parent != 0 && tree.parent != d.screen.root {
+        return tree.parent
+    }
+    return client
+}
+
+fn client_for_frame(frame: u32) -> u32 {
+    if frame == 0 { return 0 }
+    for i in 0..outer_map_count {
+        if outer_frames[i] == frame { return outer_ids[i] }
+    }
+    return 0
+}
+
+fn build_outer(d: *const Display) -> bool {
+    let n = tasks.count
+    if n < 0 || n > 4096 { outer_map_count = 0; return false }
+    outer_map_count = 0
+    var active_frame: u32 = 0
+    let active_client = tasks.active
+    for i in 0..n {
+        let c = &tasks.inputs[i]
+        let frame = frame_for(d,c.id)
+        if frame == 0 { outer_map_count = 0; return false }
+        outer_clients[i] = groups.Client {
+            id: frame,
+            iconic: c.iconic,
+            desktop: c.desktop,
+            wm_class: c.wm_class,
+            ambiguous: c.ambiguous,
+        }
+        outer_frames[i] = frame
+        outer_ids[i] = c.id
+        if c.id == active_client { active_frame = frame }
+        outer_map_count += 1
+    }
+    for g in 0..2 {
+        var o = groups.Options { grouped: g == 1 }
+        if !groups.rebuild(&outer_models[g],outer_clients[..n],active_frame,o) {
+            outer_map_count = 0
+            return false
+        }
+    }
+    return true
+}
+
+fn project_view(view: *tf.View, model: *groups.Model, panel_key: i64,
+                 outer: bool) -> bool {
+    if model == null { return false }
+    let inp = tf.Input {
+        panel: panel_key,
+        policy: tf.Policy { monitors: tf.MonitorFilter.All,
+            workspaces: tf.WorkspaceFilter.Current },
+        output: wa.Bounds {},
+        outputs: none_out[..0],
+        spaces: null,
+        members: none_mem[..0],
+        frames: none_frames[..0],
+    }
+    if !tf.project(view,model,&inp) { return false }
+    if outer {
+        var active_frame: u32 = 0
+        for i in 0..outer_map_count {
+            if outer_ids[i] == tasks.active { active_frame = outer_frames[i]; break }
+        }
+        for r in 0..view.rows {
+            let row = &view.rows_data[r]
+            var chosen = row.first
+            for k in 0..row.count {
+                let idx = row.first + k
+                if idx >= 0 && idx < view.entries && active_frame != 0 &&
+                   view.entries_data[idx].target.id == active_frame {
+                    chosen = idx
+                    break
+                }
+            }
+            row.chosen = chosen
+        }
+    }
+    return true
+}
+
+fn sync_strip(d: *const Display, key: i64, panel: i64, instance: bool,
+              options: groups.Options, model: *groups.Model, previews: bool) -> bool {
+    if key <= 0 || model == null || panel < 0 || outer_map_count <= 0 { return false }
+    var i = strip_index(key)
+    if i < 0 {
+        i = find_slot()
+        if i < 0 { return false }
+        strips[i] = Strip { used: true, key: key }
+    }
+    let s = &strips[i]
+    s.used = true
+    s.seen = true
+    s.key = key
+    s.panel = panel
+    s.instance = instance
+    s.options = options
+    s.model = model
+    if options.grouped { s.omodel = &outer_models[1] } else { s.omodel = &outer_models[0] }
+    s.previews = previews
+    s.target = panel
+    if s.target < 1 || s.target > 4294967295 { s.target = 1 }
+    if !project_view(&s.view,model,s.target,false) { return false }
+    if !project_view(&s.oview,s.omodel,s.target,true) { return false }
+    return true
+}
+
+fn sync_panel(d: *const Display, panel: i64, options: groups.Options,
+              model: *groups.Model, previews: bool) -> bool {
+    return sync_strip(d,panel,panel,false,options,model,previews)
+}
+
+fn sync_instance(d: *const Display, instance: i64, panel: i64,
+                 options: groups.Options, model: *groups.Model,
+                 previews: bool) -> bool {
+    return sync_strip(d,instance,panel,true,options,model,previews)
+}
+
+fn begin_sync(d: *const Display) {
+    build_outer(d)
+    for i in 0..MAX_STRIPS { if strips[i].used { strips[i].seen = false } }
+}
+
+fn end_sync(d: *const Display) {
+    for i in 0..MAX_STRIPS {
+        let s = &strips[i]
+        if s.used && !s.seen {
+            if active_key == s.key { dismiss(d,true) }
+            tf.clear(&s.view)
+            tf.clear(&s.oview)
+            s.used = false
+            s.key = 0
+            s.model = null
+            s.omodel = null
+        }
+    }
+}
+
+fn start(d: *const Display) -> bool {
+    if d == null || d.conn == null { return false }
+    if picker_ready { return true }
+    picker_ready = pvx.task_picker_view_init(&picker,d)
+    return picker_ready
+}
+
+fn shutdown(d: *const Display) {
+    if picker_ready {
+        pvx.task_picker_view_dispose(&picker)
+        picker_ready = false
+    }
+    active_key = 0
+    active_row = -1
+    for i in 0..MAX_STRIPS {
+        tf.clear(&strips[i].view)
+        tf.clear(&strips[i].oview)
+        strips[i] = Strip {}
+    }
+}
+
+fn live() -> bool {
+    return picker_ready && pvx.task_picker_view_live(&picker)
+}
+
+fn open() -> bool {
+    return picker_ready && pvx.task_picker_view_open(&picker)
+}
+
+fn active_index() -> i64 {
+    return strip_index(active_key)
+}
+
+fn active_needed() -> bool {
+    let i = active_index()
+    if i < 0 { return false }
+    return strips[i].previews
+}
+
+fn service_env() -> tp.Env {
+    return tp.Env { allowed: true, service: false, privacy: false,
+        needed: active_needed() }
+}
+
+fn apply_titles(d: *const Display) {
+    if !picker_ready || !live() { return }
+    for k in 0..picker.picker.count {
+        let frame = picker.picker.targets[k].id
+        let client = client_for_frame(frame)
+        if client == 0 { continue }
+        if !pxapi.read_title(d,client,&title_tmp) { continue }
+        var n = title_tmp.length
+        if n < 0 { n = 0 }
+        if n > 256 { n = 256 }
+        if pick.set_title(&picker.picker,k,title_tmp.bytes[..n]) {
+            picker.dirty = true
+        }
+    }
+}
+
+fn harvest(d: *const Display) {
+    var prop: pick.Proposal
+    if pvx.task_picker_view_proposal(&picker,&prop) {
+        pvx.task_picker_view_clear_proposal(&picker)
+        let i = active_index()
+        if i >= 0 && prop.kind == pick.ProposalKind.Activate {
+            let s = &strips[i]
+            if pick.validate_proposal(&s.oview,s.omodel,&prop) {
+                let client = client_for_frame(prop.target.id)
+                if client != 0 {
+                    let mi = groups.locate(s.model,client)
+                    if mi >= 0 {
+                        let target = s.model.members[mi].target
+                        let source = s.model.members[mi].source
+                        if groups.resolve(s.model,target) == source &&
+                           tf.resolve_visible(&s.view,s.model,target) == source {
+                            select_task(d,client,prop.time,false)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if picker_ready && !pvx.task_picker_view_live(&picker) {
+        active_key = 0
+        active_row = -1
+        active_window = 0
+        anchor_box = Box {}
+        work_box = Box {}
+    }
+}
+
+fn cancel_waiting(d: *const Display) {
+    if !picker_ready { return }
+    if pvx.task_picker_view_cancel_hover(&picker) {
+        active_key = 0
+        active_row = -1
+        active_window = 0
+        anchor_box = Box {}
+        work_box = Box {}
+    }
+}
+
+fn dismiss(d: *const Display, keep_proposal: bool) {
+    if !picker_ready { return }
+    if pvx.task_picker_view_live(&picker) {
+        pvx.task_picker_view_dismiss(&picker)
+        if keep_proposal { pvx.task_picker_view_clear_proposal(&picker) }
+        harvest(d)
+    } else { pvx.task_picker_view_clear_proposal(&picker) }
+    active_key = 0
+    active_row = -1
+    active_window = 0
+    anchor_box = Box {}
+    work_box = Box {}
+}
+
+fn dismiss_for_strip(d: *const Display, key: i64) {
+    if active_key != key { return }
+    if !picker_ready { return }
+    if pvx.task_picker_view_live(&picker) { dismiss(d,true) }
+}
+
+fn boxes_ok(b: Box) -> bool {
+    return b.w > 0 && b.h > 0 && b.x >= -32768 && b.y >= -32768 &&
+        b.x <= 32767 && b.y <= 32767
+}
+
+fn inside(b: Box, x: i64, y: i64) -> bool {
+    return b.w > 0 && b.h > 0 && x >= b.x && y >= b.y && x < b.x+b.w && y < b.y+b.h
+}
+
+fn root_keep(x: i64, y: i64) -> bool {
+    if inside(anchor_box,x,y) { return true }
+    if open() {
+        var b: Box
+        if pvx.task_picker_view_bounds(&picker,&b) && inside(b,x,y) { return true }
+    }
+    return false
+}
+
+fn hover(d: *const Display, key: i64, row: i64, owner: u32,
+         anchor: Box, work: Box, edge: i64, percent: i64, compact: bool,
+         theme: Theme) -> bool {
+    if !picker_ready || owner == 0 || percent < 75 || percent > 400 { return false }
+    if !boxes_ok(work) || !boxes_ok(anchor) { return false }
+    if live() {
+        if active_key == key && active_row == row { return true }
+        dismiss(d,true)
+    }
+    let i = strip_index(key)
+    if i < 0 { return false }
+    let s = &strips[i]
+    if !s.oview.valid || row < 0 || row >= s.oview.rows ||
+       s.oview.rows_data[row].count < 2 || s.oview.rows_data[row].count > MAX_MEMBERS {
+        return false
+    }
+    if s.oview.generation == 0 || s.oview.generation > 9007199254740991u64 { return false }
+    token_seq += 1
+    if token_seq <= 0 { token_seq = 1 }
+    let gen = s.oview.generation as i64
+    let key_anchor = ControlKey { surface: key, page: 1, object: row+1,
+        generation: gen, name: 1, part: 0 }
+    let measure = PopupMeasure { monitor: 1, topology: 1, work: work,
+        anchor: anchor, width: 0, height: 0, edge: edge, rtl: false }
+    let cfg = pvx.PickerViewConfig { display: d, owner_window: owner,
+        surface: key, generation: gen, token: token_seq, anchor: key_anchor,
+        measure: measure, theme: theme, percent: percent, compact: compact }
+    if !pvx.task_picker_view_start_hover(&picker,&s.oview,s.omodel,row,&cfg,now_ms()) {
+        return false
+    }
+    active_key = key
+    active_row = row
+    active_window = owner
+    anchor_box = anchor
+    work_box = work
+    active_edge = edge
+    apply_titles(d)
+    return true
+}
+
+fn pointer_left(d: *const Display, x: i64, y: i64) {
+    if !live() { return }
+    if root_keep(x,y) { return }
+    if active_key >= 0 {
+        if pvx.task_picker_view_phase(&picker) == pick.Phase.Waiting {
+            cancel_waiting(d)
+        } else {
+            dismiss(d,true)
+        }
+    }
+}
+
+fn handle(d: *const Display, e: *const ev.Event, time_ms: i64) -> bool {
+    if !picker_ready { return false }
+    if !live() { return false }
+    if e.kind == 8 && pvx.task_picker_view_open(&picker) &&
+       e.window == pvx.task_picker_view_window(&picker) {
+        if !root_keep(e.root_x as i64,e.root_y as i64) {
+            if pvx.task_picker_view_phase(&picker) == pick.Phase.Waiting {
+                cancel_waiting(d)
+            } else if open() { dismiss(d,true) }
+            return true
+        }
+    }
+    let i = active_index()
+    if i < 0 {
+        dismiss(d,true)
+        return false
+    }
+    let s = &strips[i]
+    let env = service_env()
+    let was_available = picker.capture.available
+    let consumed = pvx.task_picker_view_handle(&picker,e,&s.oview,s.omodel,&env,time_ms)
+    if was_available && !picker.capture.available { dismiss(d,true); return true }
+    harvest(d)
+    return consumed
+}
+
+fn tick(d: *const Display, time_ms: i64) -> bool {
+    if !live() { return false }
+    let i = active_index()
+    if i < 0 { dismiss(d,true); return false }
+    let s = &strips[i]
+    apply_titles(d)
+    let env = service_env()
+    let was_available = picker.capture.available
+    let changed = pvx.task_picker_view_tick(&picker,&s.oview,s.omodel,&env,time_ms)
+    if was_available && !picker.capture.available { dismiss(d,true); return true }
+    harvest(d)
+    return changed
+}
+
+fn next_timeout(time_ms: i64) -> i32 {
+    if !live() { return -1 }
+    return pvx.task_picker_view_timeout(&picker,time_ms)
+}
+
+fn refresh_titles(d: *const Display, window: u32) {
+    if !live() || window == 0 { return }
+    apply_titles(d)
+}

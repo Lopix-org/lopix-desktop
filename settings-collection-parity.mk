@@ -6,7 +6,7 @@ COLLECTION_CASES := collection-workspaces collection-compact collection-shortcut
 settings-collection-parity: $(COLLECTION_CASES)
 
 # Keep both original entry points. Only the editor profile is overlaid.
-COLLECTION_INPUTS = $(wildcard tests/settings_collection_parity/*.fsc tests/shortcuts/product.fsc tests/shortcuts/editor_test.fsc tests/shortcuts/shortcut_profile.fsc \
+COLLECTION_INPUTS = $(wildcard tests/settings_collection_parity/*.fsc tests/settings_action_recovery/text.fsc tests/shortcuts/product.fsc tests/shortcuts/editor_test.fsc tests/shortcuts/shortcut_profile.fsc \
     tests/settings_frame_access/reader.fsc tests/integration/xlib.fsc src/settings/*.fsc src/session/*.fsc) \
     $(SHARED_INPUTS) settings-collection-parity.mk
 build/collection-workspaces: tests/workspace_editor/run.fsc tests/workspace_editor/workspace_profile.fsc

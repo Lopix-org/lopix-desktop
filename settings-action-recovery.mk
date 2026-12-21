@@ -5,7 +5,7 @@ ADDVOICE_CASES := recovery-addvoice-graphite recovery-addvoice-silver recovery-a
 .PHONY: settings-action-recovery recovery-addvoice $(ADDVOICE_CASES) $(RECOVERY_CASES)
 recovery-addvoice: $(ADDVOICE_CASES)
 settings-action-recovery: $(RECOVERY_CASES) recovery-addvoice
-RECOVERY_SOURCES := $(wildcard tests/settings_action_recovery/*.fsc tests/workspace_editor/*.fsc tests/shortcuts/*.fsc tests/settings_collection_parity/ui.fsc tests/settings_frame_access/reader.fsc)
+RECOVERY_SOURCES := $(wildcard tests/settings_action_recovery/*.fsc tests/workspace_editor/*.fsc tests/shortcuts/*.fsc tests/settings_collection_parity/ui.fsc tests/settings_collection_parity/owned.fsc tests/settings_frame_access/reader.fsc)
 build/action-recovery: tests/workspace_editor/run.fsc $(RECOVERY_SOURCES) settings-action-recovery.mk $(SHARED_INPUTS) | build
 	$(COMPILE) -I tests -I tests/shortcuts --overlay tests/workspace_editor/workspace_profile.fsc tests/settings_action_recovery/profile.fsc $< -o $@
 

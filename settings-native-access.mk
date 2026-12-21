@@ -1,6 +1,7 @@
 include Makefile
 
-ACCESS_RUNS := native-access-graphite native-access-silver-cm native-access-graphite-cm native-access-silver
+ACCESS_RUNS := native-access-graphite native-access-silver-cm native-access-graphite-cm native-access-silver \
+               native-access-309 native-access-320-silver-cm
 .PHONY: settings-native-access $(ACCESS_RUNS)
 settings-native-access: $(ACCESS_RUNS)
 
@@ -15,6 +16,7 @@ $(ACCESS_RUNS): PRIVATE_EXTRA = --bind "$(CURDIR)/build/$@" /gallery \
 	--perms 0700 --dir /tmp/runtime --setenv XDG_RUNTIME_DIR /tmp/runtime
 $(filter %-cm,$(ACCESS_RUNS)): PRIVATE_EXTRA += --ro-bind "$(abspath $(COMPOSITE))" /composite
 $(filter %silver %silver-cm,$(ACCESS_RUNS)): PRIVATE_EXTRA += --setenv SILVER 1
+native-access-309 native-access-320-silver-cm: PRIVATE_EXTRA += --setenv SHORT 1
 $(ACCESS_RUNS): build/native-access-test build/lopix-settings build/lopix-wm build/lopix-session build/lopix-shell
 	test -x "$(ORCA_ROOT)/usr/bin/orca"
 	mkdir -p build/$@

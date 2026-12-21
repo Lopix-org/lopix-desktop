@@ -9,26 +9,30 @@
 // observation, reads an immutable snapshot and polls one notification fd.
 //
 // Invariants:
-// - The owner watch is installed before any read. Every read is bracketed by
-//   watch drains; a real Session owner change during a read or save rejects
-//   the completion as stale.
+// - The owner watch is installed before any read. Every read and save is
+//   bracketed by watch drains; an owner change or lost watch rejects the
+//   completion as stale and invalidates edit authorization.
+// - Observation tokens come from a process-wide non-recycled sequence, so an
+//   old captured Apply is rejected even after a Controller is closed and
+//   reopened at the same address, or by a different Controller instance.
 // - Owner changes are reobserved with a fresh checked Get. A replacement
 //   Session at an identical revision and order advances the generation and
 //   issues a new token, so edits based on the old owner are rejected.
 // - Only an explicit Apply with the current token and a complete permutation
 //   different from the observed order queues one save. Open, close, refresh
-//   and duplicate/identical orders never write.
+//   and duplicate/identical orders never write. A save never reinstalls a
+//   lost watch and never rebinds authorization without a fresh checked read.
 // - One operation is current at a time. Any busy state rejects another
 //   refresh or apply without queueing. There is no replay of an uncertain
 //   save. A rejected/conflicting/failed save clears edit authorization and
-//   requires a fresh read; only read-only owner recovery is automatic.
+//   requires a fresh read; read-only owner/watch recovery is automatic.
 // - Host-side draft edits are cancelled by the host before Apply. Once an
 //   Apply is accepted and sent, it cannot be cancelled or undone here; a
 //   later checked reply or fresh read determines the resulting state.
 // - The worker blocks on poll(-1) with no idle timer or spin. Host calls do
 //   not perform bus I/O or service setup. close() joins the worker for
 //   teardown and is idempotent; it may wait for one bounded (1.5 s) in-flight
-//   bus call.
+//   bus call, and read retries check stop before issuing another read.
 
 import shared.bus as bus
 import shared.quick_preferences as qp
@@ -119,7 +123,7 @@ struct Worker {
     owner_name: [256]u8,
     owner_hash: u64,
     generation: u64,
-    token_seq: u64,
+    token: u64,
     observed: qp.QuickPreferences,
     has_observed: bool,
     need_read: bool,
@@ -133,6 +137,25 @@ fn qo_fnv(data: *const u8, len: i64) -> u64 {
     }
     if h == 0 { return 1 }
     return h
+}
+
+var qo_token_counter: AtomicU64 = AtomicU64 { val: 0 }
+
+// Process-wide non-recycled observation identity. Tokens are never reused
+// across reads, owner transitions, controller lifetimes, or separate
+// controllers, even when a Controller is closed and reopened at the same
+// address. A seeded first value also separates independent processes.
+fn qo_next_token() -> u64 {
+    if au64_load(&qo_token_counter) == 0 {
+        var seed = ((os_clock_ns() as u64) ^ (@rdtsc())) * 1099511628211u64
+        seed = seed ^ 0x9E3779B97F4A7C15u64
+        if seed == 0 { seed = 1 }
+        var expected: u64 = 0
+        au64_cas(&qo_token_counter,&expected,seed)
+    }
+    var value = au64_fetch_add(&qo_token_counter,1u64) + 1
+    if value == 0 { value = au64_fetch_add(&qo_token_counter,1u64) + 1 }
+    return value
 }
 
 fn qo_signal_wake(c: *Controller) {
@@ -161,15 +184,18 @@ fn qo_owner_signal(m: *void) -> bool {
     return str_equal(name,SESSION_NAME)
 }
 
-// Returns the number of Session owner-change signals consumed, or 0. A lost
-// watch connection is dropped; the next read re-installs it before reading.
+// Returns the number of Session owner-change signals consumed, 0 when the
+// watch is intact with no event, or -1 when the watch connection was lost and
+// dropped. A lost watch advances the watch epoch and invalidates authorization;
+// callers fail closed and must re-observe or report unavailable.
 fn qo_drain_watch(w: *Worker) -> i64 {
     if w.watch == null { return 0 }
     if dbus_connection_read_write(w.watch,0) == 0 {
         close_bus(w.watch)
         w.watch = null
         w.watch_fd = -1
-        return 0
+        w.watch_epoch += 1
+        return -1
     }
     var changed: i64 = 0
     for k in 0..MAX_WATCH_MESSAGES {
@@ -260,20 +286,21 @@ fn qo_queue_read_locked(c: *Controller, w: *Worker) {
     c.publish_count += 1
 }
 
-// Invalidate the current edit authorization after a real owner transition.
-// Must be called with the mutex held.
-fn qo_owner_lost_locked(c: *Controller, w: *Worker) {
-    w.owner_known = false
-    w.token_seq += 1
-    qo_fill_snapshot(&c.pub,w,Status.Reading,0,false,true,false)
-    c.publish_count += 1
+fn qo_stopping(c: *Controller) -> bool {
+    mutex_lock(&c.mutex)
+    let stopping = c.stopping
+    mutex_unlock(&c.mutex)
+    return stopping
 }
 
 fn qo_do_read(c: *Controller, w: *Worker) {
+    if qo_stopping(c) { return }
     if !qo_watch_install(w) {
+        if w.client.bus != null { qp.close_client(&w.client) }
         mutex_lock(&c.mutex)
         qo_clear_command(c)
         w.owner_known = false
+        w.token = 0
         qo_fill_snapshot(&c.pub,w,Status.Unavailable,0,false,false,true)
         c.publish_count += 1
         mutex_unlock(&c.mutex)
@@ -282,23 +309,24 @@ fn qo_do_read(c: *Controller, w: *Worker) {
     }
     var attempts: i64 = 0
     while attempts < MAX_READ_ATTEMPTS {
+        if qo_stopping(c) { return }
         attempts += 1
-        // Drain before the read so a queued owner transition cannot authorize
-        // an edit based on the replaced owner. A lost watch fails closed and
-        // is re-installed before any retry read.
-        if qo_drain_watch(w) != 0 { w.owner_known = false }
-        if w.watch == null && !qo_watch_install(w) {
+        // Drain before the read so a queued owner transition or lost watch
+        // cannot authorize an edit based on the replaced owner. A lost watch
+        // fails closed and is re-installed before any retry read.
+        let pre = qo_drain_watch(w)
+        if pre != 0 {
             w.owner_known = false
-            w.read_epoch = w.watch_epoch
-            continue
+            w.token = 0
         }
-        let epoch_before = w.watch_epoch
-        if w.client.bus == null {
-            if !qp.open_client(&w.client) {
-                // No transport: settle unavailable; a later owner signal or
-                // explicit refresh retries. No idle polling.
+        if w.watch == null {
+            if qo_stopping(c) { return }
+            if !qo_watch_install(w) {
+                if w.client.bus != null { qp.close_client(&w.client) }
                 mutex_lock(&c.mutex)
                 qo_clear_command(c)
+                w.owner_known = false
+                w.token = 0
                 qo_fill_snapshot(&c.pub,w,Status.Unavailable,0,false,false,true)
                 c.publish_count += 1
                 mutex_unlock(&c.mutex)
@@ -306,63 +334,91 @@ fn qo_do_read(c: *Controller, w: *Worker) {
                 return
             }
         }
-        var p: qp.QuickPreferences
-        let status = qp.fetch(&w.client,&p)
-        let during = qo_drain_watch(w)
-        if during != 0 || w.watch_epoch != epoch_before || w.watch == null {
-            // The owner may have changed during the read, or the watch was
-            // lost. The reply is not a stable observation; retry read-only,
-            // bounded, with the watch restored first.
-            w.owner_known = false
-            w.read_epoch = w.watch_epoch
-            continue
-        }
-        mutex_lock(&c.mutex)
-        qo_clear_command(c)
-        if status == qp.Status.Ok {
-            if !qo_owner_string_ok(&w.client.owner[0]) {
+        let epoch_before = w.watch_epoch
+        if w.client.bus == null {
+            if qo_stopping(c) { return }
+            if !qp.open_client(&w.client) {
+                // No transport: settle unavailable; a later owner signal or
+                // explicit refresh retries. No idle polling.
+                mutex_lock(&c.mutex)
+                qo_clear_command(c)
                 w.owner_known = false
-                qo_fill_snapshot(&c.pub,w,Status.Failed,0,false,false,true)
+                w.token = 0
+                qo_fill_snapshot(&c.pub,w,Status.Unavailable,0,false,false,true)
                 c.publish_count += 1
                 mutex_unlock(&c.mutex)
                 qo_notify_host(c)
                 return
             }
-            if !w.owner_known || !str_equal(&w.owner_name[0],&w.client.owner[0]) {
-                w.generation += 1
-                qo_copy_owner(&w.owner_name[0],&w.client.owner[0])
-                let n = str_len(&w.owner_name[0])
-                w.owner_hash = qo_fnv(&w.owner_name[0],n)
-            }
-            w.owner_known = true
-            w.token_seq += 1
-            if w.token_seq == 0 { w.token_seq = 1 }
-            w.observed = p
-            w.has_observed = true
+        }
+        if qo_stopping(c) { return }
+        var p: qp.QuickPreferences
+        let status = qp.fetch(&w.client,&p)
+        let during = qo_drain_watch(w)
+        if qo_stopping(c) { return }
+        if during != 0 || w.watch_epoch != epoch_before || w.watch == null {
+            // The owner may have changed during the read, or the watch was
+            // lost. The reply is not a stable observation; retry read-only,
+            // bounded, with the watch restored first.
+            w.owner_known = false
+            w.token = 0
             w.read_epoch = w.watch_epoch
-            qo_fill_snapshot(&c.pub,w,Status.Ready,w.token_seq,false,false,false)
+            continue
+        }
+        if status != qp.Status.Ok {
+            // A failed read always clears edit authorization. Service refusals
+            // and malformed documents are recoverable only through a fresh
+            // read; a missing Session owner or lost transport is unavailable.
+            let missing_owner = !qo_owner_exists(w)
+            if missing_owner { w.owner_known = false }
+            var mapped = Status.Failed
+            if missing_owner { mapped = Status.Unavailable }
+            if status == qp.Status.Unavailable && w.client.bus != null {
+                qp.close_client(&w.client)
+            }
+            mutex_lock(&c.mutex)
+            qo_clear_command(c)
+            w.token = 0
+            qo_fill_snapshot(&c.pub,w,mapped,0,false,false,true)
             c.publish_count += 1
             mutex_unlock(&c.mutex)
             qo_notify_host(c)
             return
         }
-        // A failed read always clears edit authorization. Service refusals and
-        // malformed documents are recoverable only through a fresh read; a
-        // missing Session owner is reported as unavailable.
-        let missing_owner = !qo_owner_exists(w)
-        if missing_owner { w.owner_known = false }
-        var mapped = Status.Failed
-        if missing_owner { mapped = Status.Unavailable }
-        qo_fill_snapshot(&c.pub,w,mapped,0,false,false,true)
+        mutex_lock(&c.mutex)
+        qo_clear_command(c)
+        if !qo_owner_string_ok(&w.client.owner[0]) {
+            w.owner_known = false
+            w.token = 0
+            qo_fill_snapshot(&c.pub,w,Status.Failed,0,false,false,true)
+            c.publish_count += 1
+            mutex_unlock(&c.mutex)
+            qo_notify_host(c)
+            return
+        }
+        if !w.owner_known || !str_equal(&w.owner_name[0],&w.client.owner[0]) {
+            w.generation += 1
+            qo_copy_owner(&w.owner_name[0],&w.client.owner[0])
+            let n = str_len(&w.owner_name[0])
+            w.owner_hash = qo_fnv(&w.owner_name[0],n)
+        }
+        w.owner_known = true
+        w.token = qo_next_token()
+        w.observed = p
+        w.has_observed = true
+        w.read_epoch = w.watch_epoch
+        qo_fill_snapshot(&c.pub,w,Status.Ready,w.token,false,false,false)
         c.publish_count += 1
         mutex_unlock(&c.mutex)
         qo_notify_host(c)
         return
     }
     // Persistent owner churn: fail closed and require a fresh explicit read.
+    if qo_stopping(c) { return }
     mutex_lock(&c.mutex)
     qo_clear_command(c)
     w.owner_known = false
+    w.token = 0
     qo_fill_snapshot(&c.pub,w,Status.Failed,0,false,false,true)
     c.publish_count += 1
     mutex_unlock(&c.mutex)
@@ -370,7 +426,7 @@ fn qo_do_read(c: *Controller, w: *Worker) {
 }
 
 fn qo_reject_save_locked(c: *Controller, w: *Worker, status: i64) {
-    w.token_seq += 1
+    w.token = 0
     qo_clear_command(c)
     qo_fill_snapshot(&c.pub,w,status,0,false,false,true)
     c.publish_count += 1
@@ -378,20 +434,23 @@ fn qo_reject_save_locked(c: *Controller, w: *Worker, status: i64) {
 
 fn qo_do_save(c: *Controller, w: *Worker, order: [ORDER_COUNT]u32,
               token: u64, generation: u64) {
-    if w.watch == null { qo_watch_install(w) }
-    // Drain before submission. An owner change, lost watch or any edit from a
-    // prior owner/document/generation is rejected without calling the service.
+    if qo_stopping(c) { return }
+    // Never reinstall a watch or rebind authorization here. A save requires
+    // the watch and edit authorization established by the last checked
+    // owner-bound read. A lost watch, owner change or prior-owner/document
+    // token is rejected without calling the service.
     let pre = qo_drain_watch(w)
-    var valid = token != 0 && token == w.token_seq && generation == w.generation &&
-        w.has_observed && w.owner_known && w.watch != null &&
+    let watch_ok = w.watch != null && w.watch_epoch == w.read_epoch
+    var valid = token != 0 && token == w.token && generation == w.generation &&
+        w.has_observed && w.owner_known && watch_ok &&
         qp.valid_values(&w.observed) &&
         qp.valid_order(order) && !qp.same_order(w.observed.order,order) &&
-        qp.next_revision(w.observed.revision) != 0 &&
-        pre == 0 && w.watch_epoch == w.read_epoch
+        qp.next_revision(w.observed.revision) != 0 && pre == 0
     if !valid {
         mutex_lock(&c.mutex)
-        if pre != 0 || w.watch_epoch != w.read_epoch {
+        if pre != 0 || !watch_ok {
             w.owner_known = false
+            w.token = 0
             w.need_read = true
         }
         qo_reject_save_locked(c,w,Status.Conflict)
@@ -403,20 +462,19 @@ fn qo_do_save(c: *Controller, w: *Worker, order: [ORDER_COUNT]u32,
     desired.order = order
     // Final shutdown check immediately before submission. An unsent save is
     // cancelled by close; once submitted it cannot be undone.
-    mutex_lock(&c.mutex)
-    let stopping = c.stopping
-    mutex_unlock(&c.mutex)
-    if stopping { return }
+    if qo_stopping(c) { return }
     let epoch_before = w.watch_epoch
     var saved: qp.QuickPreferences
     let status = qp.save(&w.client,&desired,&saved)
     let during = qo_drain_watch(w)
+    if qo_stopping(c) { return }
     if during != 0 || w.watch_epoch != epoch_before || w.watch == null {
-        // The owner changed while the save was in flight. The outcome is
-        // uncertain; discard any reply and never replay the write. A fresh
-        // read-only observation follows.
+        // The owner changed or the watch was lost while the save was in
+        // flight. The outcome is uncertain; discard any reply, invalidate edit
+        // authorization and never replay the write. A fresh read-only
+        // observation follows.
         mutex_lock(&c.mutex)
-        w.token_seq += 1
+        w.token = 0
         w.owner_known = false
         qo_clear_command(c)
         qo_fill_snapshot(&c.pub,w,Status.Failed,0,false,false,true)
@@ -428,13 +486,12 @@ fn qo_do_save(c: *Controller, w: *Worker, order: [ORDER_COUNT]u32,
     }
     mutex_lock(&c.mutex)
     if status == qp.Status.Ok {
-        w.token_seq += 1
-        if w.token_seq == 0 { w.token_seq = 1 }
+        w.token = qo_next_token()
         w.observed = saved
         w.has_observed = true
         w.read_epoch = w.watch_epoch
         qo_clear_command(c)
-        qo_fill_snapshot(&c.pub,w,Status.Ready,w.token_seq,false,false,false)
+        qo_fill_snapshot(&c.pub,w,Status.Ready,w.token,false,false,false)
         c.publish_count += 1
         mutex_unlock(&c.mutex)
         qo_notify_host(c)
@@ -454,6 +511,9 @@ fn qo_do_save(c: *Controller, w: *Worker, order: [ORDER_COUNT]u32,
         // requires a fresh read. The document is preserved by the service.
         mapped = Status.Conflict
     }
+    if status == qp.Status.Unavailable && w.client.bus != null {
+        qp.close_client(&w.client)
+    }
     qo_reject_save_locked(c,w,mapped)
     mutex_unlock(&c.mutex)
     qo_notify_host(c)
@@ -472,16 +532,17 @@ fn qo_worker(ctx: *Controller) {
         mutex_unlock(&c.mutex)
         if stop { break }
 
-        // Nonblocking owner-event drain. An owner transition always removes
-        // edit authorization for the old owner and queues read-only
-        // reobservation; an unsent save is cancelled before submission.
+        // Nonblocking owner-event drain. An owner transition or lost watch
+        // always removes edit authorization for the old observation and queues
+        // read-only reobservation; an unsent save is cancelled before
+        // submission and a sent save is never replayed.
         let changed = qo_drain_watch(&w)
         var wake_host = false
         if changed != 0 {
             mutex_lock(&c.mutex)
             let was_save = c.cmd_active && c.cmd_kind == CMD_SAVE
             w.owner_known = false
-            w.token_seq += 1
+            w.token = 0
             if was_save || !c.cmd_active {
                 if was_save { qo_clear_command(c) }
                 qo_queue_read_locked(c,&w)

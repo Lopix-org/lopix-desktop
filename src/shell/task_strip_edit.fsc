@@ -489,11 +489,14 @@ fn tse_reject_save_locked(c: *Controller, w: *Worker, status: i64, failure: i64)
 
 fn tse_do_save(c: *Controller, w: *Worker, policy: tpref.Policy,
                token: u64, generation: u64) {
-    if tse_stopping(c) { return }
-    // Never reinstall a watch or rebind authorization here. A save requires
-    // the watch and edit authorization established by the last checked
-    // owner-bound read. A lost watch, owner change or prior-owner/document
-    // token is rejected without calling the service.
+    // One save is queued only by a checked explicit Apply bound to the current
+    // Ready observation (target, fallback, layout revision, document revision,
+    // token, generation and owner). Immediate dismissal preserves that single
+    // accepted save, validated again against the original binding; no watch is
+    // reinstalled, no authorization is rebound and refused owners, layout or
+    // document changes never reach Session. A reply or failure after close is
+    // never published to a draining host and an uncertain write is never
+    // replayed.
     let pre = tse_drain_watch(w)
     let watch_ok = w.watch != null && w.watch_epoch == w.read_epoch
     var valid = token != 0 && token == w.token && generation == w.generation &&
@@ -502,26 +505,26 @@ fn tse_do_save(c: *Controller, w: *Worker, policy: tpref.Policy,
         !tpref.same_policy(&w.policy,&policy) &&
         tpref.next_revision(w.doc_revision) != 0 && pre == 0
     if !valid {
-        if tse_stopping(c) { return }
         mutex_lock(&c.mutex)
+        let stopping = c.stopping
         if pre != 0 || !watch_ok {
             w.owner_known = false
             w.token = 0
             w.need_read = true
         }
-        tse_reject_save_locked(c,w,Status.Conflict,Failure.Concurrent)
+        if stopping {
+            tse_clear_command(c)
+        } else {
+            tse_reject_save_locked(c,w,Status.Conflict,Failure.Concurrent)
+        }
         mutex_unlock(&c.mutex)
-        tse_notify_host(c)
+        if !stopping { tse_notify_host(c) }
         return
     }
-    // Final shutdown check immediately before submission. An unsent save is
-    // cancelled by close; once submitted it cannot be undone.
-    if tse_stopping(c) { return }
     let epoch_before = w.watch_epoch
     var saved: tpref.Document
     let st = tpref.commit(&w.client,&w.target,w.layout_revision,&policy,&saved)
     let during = tse_drain_watch(w)
-    if tse_stopping(c) { return }
     if during != 0 || w.watch_epoch != epoch_before || w.watch == null {
         // The owner changed or the watch was lost while the save was in
         // flight. The outcome is uncertain; discard any reply, invalidate edit
@@ -529,16 +532,24 @@ fn tse_do_save(c: *Controller, w: *Worker, policy: tpref.Policy,
         mutex_lock(&c.mutex)
         w.token = 0
         w.owner_known = false
-        tse_clear_command(c)
-        tse_fill_snapshot(&c.pub,w,Status.Failed,0,false,false,true,Failure.OwnerChanged)
-        c.publish_count += 1
         w.need_read = true
+        tse_clear_command(c)
+        let quiet = c.stopping
+        if !quiet {
+            tse_fill_snapshot(&c.pub,w,Status.Failed,0,false,false,true,Failure.OwnerChanged)
+            c.publish_count += 1
+        }
         mutex_unlock(&c.mutex)
-        tse_notify_host(c)
+        if !quiet { tse_notify_host(c) }
         return
     }
     if st == tpref.Status.Ok {
         mutex_lock(&c.mutex)
+        if c.stopping {
+            tse_clear_command(c)
+            mutex_unlock(&c.mutex)
+            return
+        }
         w.token = tse_next_token()
         var exact: tpref.Policy
         if tpref.lookup(&saved,&w.target,&exact) {
@@ -562,7 +573,13 @@ fn tse_do_save(c: *Controller, w: *Worker, policy: tpref.Policy,
     // replay. Preserve the last checked observation as stale/uneditable and
     // require a fresh read. Worker-only D-Bus I/O stays outside the shared
     // lock; the lock covers only publishing and clearing command state.
-    if tse_stopping(c) { return }
+    mutex_lock(&c.mutex)
+    if c.stopping {
+        tse_clear_command(c)
+        mutex_unlock(&c.mutex)
+        return
+    }
+    mutex_unlock(&c.mutex)
     var mapped = Status.Failed
     var why = Failure.Transport
     let owner_live = tse_owner_exists(w)
@@ -576,12 +593,16 @@ fn tse_do_save(c: *Controller, w: *Worker, policy: tpref.Policy,
     if st == tpref.Status.Unavailable && w.client.bus != null {
         tpref.close_client(&w.client)
     }
-    if tse_stopping(c) { return }
     mutex_lock(&c.mutex)
+    let late_stop = c.stopping
     if !owner_live { w.owner_known = false }
-    tse_reject_save_locked(c,w,mapped,why)
+    if late_stop {
+        tse_clear_command(c)
+    } else {
+        tse_reject_save_locked(c,w,mapped,why)
+    }
     mutex_unlock(&c.mutex)
-    tse_notify_host(c)
+    if !late_stop { tse_notify_host(c) }
 }
 
 fn tse_worker(ctx: *Controller) {
@@ -599,8 +620,22 @@ fn tse_worker(ctx: *Controller) {
     while running {
         mutex_lock(&c.mutex)
         let stop = c.stopping
+        let accepted = c.cmd_active && c.cmd_kind == CMD_SAVE
+        var accepted_policy: tpref.Policy
+        var accepted_token: u64 = 0
+        var accepted_generation: u64 = 0
+        if stop && accepted {
+            accepted_policy = c.cmd_policy
+            accepted_token = c.cmd_token
+            accepted_generation = c.cmd_generation
+        }
         mutex_unlock(&c.mutex)
-        if stop { break }
+        if stop {
+            if accepted {
+                tse_do_save(c,&w,accepted_policy,accepted_token,accepted_generation)
+            }
+            break
+        }
 
         let changed = tse_drain_watch(&w)
         var wake_host = false
@@ -722,14 +757,18 @@ fn open(c: *Controller, target: tpref.Target, fallback: tpref.Target,
 
 // Request worker shutdown without waiting for in-flight Session I/O. The
 // controller keeps its fds and storage valid until reap observes the worker's
-// completion notification and joins it. Closing clears queued commands and
-// stops all future publication, so late replies cannot affect another host.
+// completion notification and joins it. Closing clears queued reads/refreshes
+// and stops all future publication, so late replies cannot affect another
+// host. Exactly one checked Apply already queued as a save is preserved for
+// its original binding and runs once; no new command is accepted.
 fn close_begin(c: *Controller) -> bool {
     if c == null || !c.started { return false }
     mutex_lock(&c.mutex)
     if !c.stopping {
         c.stopping = true
-        tse_clear_command(c)
+        if !(c.cmd_active && c.cmd_kind == CMD_SAVE) {
+            tse_clear_command(c)
+        }
         mutex_unlock(&c.mutex)
         tse_signal_wake(c)
         return true
@@ -770,7 +809,9 @@ fn close(c: *Controller) {
     mutex_lock(&c.mutex)
     let was_stopping = c.stopping
     c.stopping = true
-    tse_clear_command(c)
+    if !(c.cmd_active && c.cmd_kind == CMD_SAVE) {
+        tse_clear_command(c)
+    }
     mutex_unlock(&c.mutex)
     if !was_stopping { tse_signal_wake(c) }
     if thread_valid(c.worker) { thread_join(&c.worker) }

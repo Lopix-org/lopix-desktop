@@ -12,8 +12,8 @@ settings-display-parity: $(SINGLE) $(DUAL)
 
 define observer
 build/native-$(1): tests/display_$(1)/run.fsc $$(wildcard $$(PARITY)/*.fsc tests/integration/*.fsc src/settings/*.fsc) tests/response/close.fsc tests/workflows/driver.fsc $$(SHARED_INPUTS) settings-display-parity.mk | build
-	$$(DISPLAY_COMPILE) --overlay $$(PARITY)/profile.fsc $$(PARITY)/native.fsc --check $$<
-	$$(DISPLAY_COMPILE) --overlay $$(PARITY)/profile.fsc $$(PARITY)/native.fsc $$< -o $$@
+	$$(DISPLAY_COMPILE) --overlay $$(PARITY)/legacy.fsc $$(PARITY)/native.fsc --check $$<
+	$$(DISPLAY_COMPILE) --overlay $$(PARITY)/legacy.fsc $$(PARITY)/native.fsc $$< -o $$@
 build/native-$(1): $$(DISPLAY_INPUTS)
 $(filter native-$(1) native-$(1)-%,$(SINGLE) $(DUAL)): build/native-$(1)
 endef

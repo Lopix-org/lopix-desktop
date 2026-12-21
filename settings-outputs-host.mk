@@ -12,7 +12,7 @@ build/outputs-host-test: tests/settings_outputs_host/run.fsc $(wildcard tests/in
 $(OUTPUT_CASES) $(OUTPUT_DUAL): PRIVATE_EXTRA = --bind "$(CURDIR)/build/$@" /gallery \
 	--perms 0700 --dir /tmp/runtime --setenv XDG_RUNTIME_DIR /tmp/runtime \
 	--setenv GSETTINGS_BACKEND memory
-outputs-host-composite outputs-loss-composite: PRIVATE_EXTRA += --ro-bind "$(abspath $(COMPOSITE))" /composite
+outputs-host-composite outputs-loss-composite: PRIVATE_EXTRA += --ro-bind "$(abspath $(COMPOSITE))" /composite --setenv SILVER 1
 $(OUTPUT_CASES) $(OUTPUT_DUAL): build/outputs-host-test build/lopix-settings build/lopix-session build/lopix-wm build/lopix-shell
 $(OUTPUT_CASES):
 	mkdir -p build/$@

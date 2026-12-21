@@ -30,7 +30,6 @@ const PREF_NAME = "task-preferences.conf"
 const EVENT_ERR = 0x08
 const EVENT_HUP = 0x10
 const EVENT_NVAL = 0x20
-const WATCH_BITS = 0x08 | 0x10 | 0x20
 const INOTIFY_BITS = 2 | 8 | 4 | 128 | 256 | 512
 
 var pm: Mutex
@@ -39,6 +38,7 @@ var p_wake: i32 = -1
 var p_worker: Thread
 var p_ctx: i64
 var p_started: bool
+var p_broken: bool
 
 var req_seq: i64
 var req_target: tpref.Target
@@ -121,11 +121,12 @@ fn contains_pref_name(buf: *const u8, n: i64) -> bool {
     return false
 }
 
-fn open_notify() -> i32 {
-    let fd = inotify_init1(0x80800)
-    if fd < 0 { return -1 }
+fn open_notify(out_parent: *bool) -> i32 {
+    if out_parent != null { out_parent[0] = false }
     let base = g_get_user_config_dir()
-    if base == null { close(fd); return -1 }
+    if base == null { return -1 }
+    var fd = inotify_init1(0x80800)
+    if fd < 0 { return -1 }
     var path: [4096]u8
     let blen = str_len(base)
     let suffix = "/lopix"
@@ -134,11 +135,16 @@ fn open_notify() -> i32 {
     mem_copy_bytes(&path[0],base,blen)
     mem_copy_bytes(&path[blen],suffix,slen)
     path[blen+slen] = 0
-    if inotify_add_watch(fd,&path[0],INOTIFY_BITS as u32) < 0 {
-        close(fd)
-        return -1
+    if inotify_add_watch(fd,&path[0],INOTIFY_BITS as u32) >= 0 { return fd }
+    // The config directory may not exist yet on a first run. Watch the
+    // parent so its creation wakes the worker, then install the inner watch.
+    path[blen] = 0
+    if inotify_add_watch(fd,&path[0],INOTIFY_BITS as u32) >= 0 {
+        if out_parent != null { out_parent[0] = true }
+        return fd
     }
-    return fd
+    close(fd)
+    return -1
 }
 
 fn read_notify(fd: i32) -> bool {
@@ -161,7 +167,8 @@ fn worker(ctx: *i64) {
         dbus_connection_flush(watch)
         if dbus_connection_get_unix_fd(watch,&watch_fd) == 0 { watch_fd = -1 }
     }
-    var notify_fd = open_notify()
+    var notify_parent = false
+    var notify_fd = open_notify(&notify_parent)
     last_processed = 0
     var running = true
     while running {
@@ -185,7 +192,10 @@ fn worker(ctx: *i64) {
             run_fetch(&c,seq,target,rev)
             continue
         }
-        if notify_fd < 0 { notify_fd = open_notify() }
+        if notify_fd < 0 {
+            notify_parent = false
+            notify_fd = open_notify(&notify_parent)
+        }
         var fds: [3]PollFd
         var n: i64 = 1
         fds[0] = PollFd { fd:wake_fd, events:1 }
@@ -199,7 +209,25 @@ fn worker(ctx: *i64) {
         }
         let rc = poll(&fds[0],n,-1)
         if rc < 0 { continue }
-        if ((fds[0].ready as i64) & WATCH_BITS) != 0 { drain_event(wake_fd) }
+        let wake_ready = fds[0].ready as i64
+        if (wake_ready & 1) != 0 { drain_event(wake_fd) }
+        if (wake_ready & (EVENT_ERR|EVENT_HUP|EVENT_NVAL)) != 0 {
+            // A broken command descriptor can no longer wake us: fail closed
+            // to defaults for the latest request and retire the worker.
+            var bseq: i64 = 0
+            var brev: i64 = 0
+            var bhas = false
+            mutex_lock(&pm)
+            p_broken = true
+            if req_has { bseq = req_seq; brev = req_rev; bhas = true }
+            mutex_unlock(&pm)
+            if bhas {
+                var doc = tpref.defaults()
+                publish(bseq,brev,tpref.Status.Unavailable,&doc)
+            }
+            running = false
+            break
+        }
         var owner_changed = false
         var prefs_changed = false
         var idx: i64 = 1
@@ -218,9 +246,14 @@ fn worker(ctx: *i64) {
         if notify_fd >= 0 {
             let ready = fds[idx].ready as i64
             if (ready & (EVENT_ERR|EVENT_HUP|EVENT_NVAL)) != 0 {
-                close(notify_fd); notify_fd = -1
+                close(notify_fd); notify_fd = -1; notify_parent = false
             } else if (ready & 1) != 0 {
-                prefs_changed = read_notify(notify_fd)
+                if notify_parent {
+                    close(notify_fd); notify_fd = -1; notify_parent = false
+                    prefs_changed = true
+                } else {
+                    prefs_changed = read_notify(notify_fd)
+                }
             }
         }
         if owner_changed {
@@ -281,6 +314,7 @@ fn start() -> bool {
     res_seq = 0
     res_has = false
     adopted_pub = 0
+    p_broken = false
     mutex_unlock(&pm)
     p_ctx = 0
     p_worker = thread_spawn(worker,&p_ctx)
@@ -312,6 +346,7 @@ fn shutdown() {
 fn request(target: *const tpref.Target, revision: i64) -> bool {
     if !p_started || target == null { return false }
     mutex_lock(&pm)
+    if p_broken { mutex_unlock(&pm); return false }
     req_seq += 1
     req_target = *target
     req_rev = revision

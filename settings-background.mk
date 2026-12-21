@@ -17,6 +17,6 @@ $(ARRIVAL): build/background-native build/reads-test build/lopix-settings-candid
 background-owner: build/background-owner
 	$(PRIVATE) timeout 20 dbus-run-session -- /build/background-owner
 
-build/background-%: tests/settings_background/%.fsc $(wildcard src/session/*.fsc src/settings/*.fsc tests/settings_collection_parity/ui.fsc tests/settings_frame_access/*.fsc tests/shortcuts/product.fsc tests/settings_flows/native.fsc tests/integration/*.fsc tests/response/*.fsc tests/workflows/driver.fsc) $(SHARED_INPUTS) settings-background.mk | build
+build/background-%: tests/settings_background/%.fsc $(wildcard src/session/*.fsc src/settings/*.fsc tests/settings_collection_parity/ui.fsc tests/settings_frame_access/*.fsc tests/shortcuts/product.fsc tests/settings_flows/native.fsc tests/settings_flows/frame.fsc tests/integration/*.fsc tests/response/*.fsc tests/workflows/driver.fsc) $(SHARED_INPUTS) settings-background.mk | build
 	$(COMPILE) -I tests -I tests/shortcuts --check $<
 	$(COMPILE) -I tests -I tests/shortcuts $< -o $@

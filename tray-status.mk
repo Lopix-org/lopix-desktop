@@ -6,7 +6,8 @@ TRAY_STATUS_DEPS = build/lopix-wm build/lopix-shell \
 	build/tray-status-sni-app build/tray-status-xembed-app \
 	build/tray-status-menu-app build/tray-status-overflow \
 	build/tray-status-mixed build/tray-status-geometry \
-	build/tray-status-realize build/tray-status-safety
+	build/tray-status-realize build/tray-status-safety \
+	build/tray-status-hold-menu-app
 
 build/tray-status-geometry: tests/tray_status/run.fsc $(TRAY_STATUS_SOURCES) \
 	$(wildcard src/shell/tray_status_layout.fsc src/shell/tray_space.fsc) \
@@ -23,6 +24,11 @@ build/tray-status-xembed-app: tests/tray_shell/xembed_app.fsc \
 	$(COMPILE) -I tests $< -o $@
 
 build/tray-status-menu-app: tests/tray_interact/menu_app.fsc \
+	tests/tray_interact/x11.fsc $(wildcard src/notifications/*.fsc) \
+	$(SHARED_INPUTS) | build
+	$(COMPILE) -I tests $< -o $@
+
+build/tray-status-hold-menu-app: tests/tray_status/hold_menu_app.fsc \
 	tests/tray_interact/x11.fsc $(wildcard src/notifications/*.fsc) \
 	$(SHARED_INPUTS) | build
 	$(COMPILE) -I tests $< -o $@

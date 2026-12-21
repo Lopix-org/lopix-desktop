@@ -1,0 +1,560 @@
+// Per-panel task filtering over the canonical shared.task_groups model.
+//
+// A View is owned by one stable panel ID. project() never writes the source
+// Model or the caller's workspace membership and geometry. The source stays
+// authoritative for Start, Show Desktop, targets and resolution.
+import shared.task_groups as groups
+import shared.workareas as wa
+import shared.workspaces as ws
+
+const LIMIT = 4096
+const MAX_PANELS = 4
+const TABLE = 8192
+
+// Zero-initialized Policy is the legacy Shell default: every output and the
+// current workspace (including windows shown on all desktops).
+enum MonitorFilter { All = 0, Output = 1 }
+enum WorkspaceFilter { Current = 0, All = 1 }
+
+struct Policy { monitors: i64, workspaces: i64 }
+
+// Window outer rectangles copied by the X11 adapter. Invalid bounds or a
+// missing row means unknown geometry, which is never used to hide a task.
+struct Frame { id: u32, bounds: wa.Bounds }
+
+struct Input {
+    panel: i64,
+    policy: Policy,
+    output: wa.Bounds,
+    outputs: []const wa.Region,
+    // Null or invalid means workspace topology is absent or unknown.
+    spaces: *const ws.Spaces,
+    members: []const ws.Member,
+    frames: []const Frame,
+}
+
+struct Entry {
+    target: groups.Target,
+    source: i64,
+    member: i64,
+    group: i64,
+    iconic: bool,
+}
+
+struct Row {
+    group: i64,
+    first: i64,
+    count: i64,
+    chosen: i64,
+    total: i64,
+}
+
+struct View {
+    valid: bool,
+    panel: i64,
+    policy: Policy,
+    generation: u64,
+    active: u32,
+    rows: i64,
+    entries: i64,
+    rows_data: [LIMIT]Row,
+    entries_data: [LIMIT]Entry,
+    signature_a: u64,
+    signature_b: u64,
+    source_a: u64,
+    source_b: u64,
+}
+
+struct Click {
+    valid: bool,
+    row: i64,
+    group: i64,
+    member: i64,
+    source: i64,
+    target: groups.Target,
+    xid: u32,
+    active: bool,
+    iconic: bool,
+}
+
+struct Pending {
+    armed: bool,
+    panel: i64,
+    generation: u64,
+    row: i64,
+    group: i64,
+    member: i64,
+    source: i64,
+    target: groups.Target,
+}
+
+fn mix_a(h: u64, v: u64) -> u64 {
+    return (h ^ v) * 1099511628211u64
+}
+
+fn mix_b(h: u64, v: u64) -> u64 {
+    var x = h ^ (v + 0x9e3779b97f4a7c15u64)
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9u64
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebu64
+    return x ^ (x >> 31)
+}
+
+fn seed_a() -> u64 { return 14695981039346656037u64 }
+fn seed_b() -> u64 { return 0x243f6a8885a308d3u64 }
+
+fn mix_i(a: *u64, b: *u64, v: i64) {
+    let u = v as u64
+    a[0] = mix_a(a[0],u)
+    b[0] = mix_b(b[0],u)
+}
+
+fn mix_bool(a: *u64, b: *u64, v: bool) {
+    var n: i64 = 0
+    if v { n = 1 }
+    mix_i(a,b,n)
+}
+
+fn mix_bounds(a: *u64, b: *u64, r: wa.Bounds) {
+    mix_i(a,b,r.x as i64)
+    mix_i(a,b,r.y as i64)
+    mix_i(a,b,r.w as i64)
+    mix_i(a,b,r.h as i64)
+}
+
+fn same_bounds(a: wa.Bounds, b: wa.Bounds) -> bool {
+    return a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h
+}
+
+fn usable_output(r: *const wa.Region) -> bool {
+    return wa.valid(r.screen) && wa.valid(r.work)
+}
+
+fn hash_slot(id: u32) -> i64 {
+    return ((id * 2654435761u32) >> 19) as i64
+}
+
+fn frame_slot(frames: []const Frame, table: []const i32, id: u32) -> i64 {
+    var p = hash_slot(id)
+    while table[p] != 0i32 && frames[(table[p] as i64)-1].id != id { p = (p+1) & 8191 }
+    return p
+}
+
+fn member_slot(members: []const ws.Member, table: []const i32, id: u32) -> i64 {
+    var p = hash_slot(id)
+    while table[p] != 0i32 && members[(table[p] as i64)-1].id != id { p = (p+1) & 8191 }
+    return p
+}
+
+fn build_frames(frames: []const Frame, table: []i32) -> bool {
+    for i in 0..frames.len {
+        let id = frames[i].id
+        if id == 0 { return false }
+        let p = frame_slot(frames,table,id)
+        if table[p] != 0i32 { return false }
+        table[p] = (i+1) as i32
+    }
+    return true
+}
+
+fn build_members(members: []const ws.Member, table: []i32) -> bool {
+    for i in 0..members.len {
+        let id = members[i].id
+        if id == 0 { return false }
+        let p = member_slot(members,table,id)
+        if table[p] != 0i32 { return false }
+        table[p] = (i+1) as i32
+    }
+    return true
+}
+
+fn find_frame(frames: []const Frame, table: []const i32, id: u32) -> i64 {
+    let p = frame_slot(frames,table,id)
+    if table[p] == 0i32 { return -1 }
+    return (table[p] as i64)-1
+}
+
+fn find_member(members: []const ws.Member, table: []const i32, id: u32) -> i64 {
+    let p = member_slot(members,table,id)
+    if table[p] == 0i32 { return -1 }
+    return (table[p] as i64)-1
+}
+
+// The canonical model must be a partition of its members into cyclic groups.
+fn valid_source(m: *const groups.Model) -> bool {
+    if m.size < 0 || m.size > LIMIT || m.count < 0 || m.count > LIMIT { return false }
+    if m.size == 0 { return m.count == 0 }
+    if m.count == 0 { return false }
+    var seen: [LIMIT]bool
+    var visited = 0
+    for g in 0..m.count {
+        let row = &m.groups[g]
+        if row.count < 1 || row.count > m.size { return false }
+        if row.first < 0 || row.first >= m.size || row.chosen < 0 || row.chosen >= m.size { return false }
+        var cur = row.first
+        var chosen_ok = false
+        for k in 0..row.count {
+            if cur < 0 || cur >= m.size { return false }
+            if seen[cur] { return false }
+            seen[cur] = true
+            let item = &m.members[cur]
+            if item.group != g || item.target.id == 0 { return false }
+            if item.next < 0 || item.next >= m.size { return false }
+            if cur == row.chosen { chosen_ok = true }
+            if k+1 < row.count {
+                if item.next == row.first { return false }
+            } else if item.next != row.first { return false }
+            cur = item.next
+            visited += 1
+        }
+        if !chosen_ok { return false }
+    }
+    return visited == m.size
+}
+
+fn valid_input(inp: *const Input) -> bool {
+    if inp.panel < 1 || inp.panel > 4294967295 { return false }
+    if inp.policy.monitors != MonitorFilter.All && inp.policy.monitors != MonitorFilter.Output { return false }
+    if inp.policy.workspaces != WorkspaceFilter.Current && inp.policy.workspaces != WorkspaceFilter.All { return false }
+    if inp.frames.len > LIMIT || inp.members.len > LIMIT { return false }
+    return true
+}
+
+fn source_digest(m: *const groups.Model, out_a: *u64, out_b: *u64) {
+    var a = seed_a()
+    var b = seed_b()
+    mix_i(&a,&b,m.size)
+    mix_i(&a,&b,m.count)
+    mix_i(&a,&b,m.active as i64)
+    mix_i(&a,&b,m.serial as i64)
+    mix_bool(&a,&b,m.options.grouped)
+    mix_bool(&a,&b,m.options.icons_only)
+    for i in 0..m.size {
+        let item = &m.members[i]
+        mix_i(&a,&b,item.target.id as i64)
+        mix_i(&a,&b,item.target.serial as i64)
+        mix_i(&a,&b,item.source)
+        mix_bool(&a,&b,item.iconic)
+        mix_i(&a,&b,item.group)
+        mix_i(&a,&b,item.next)
+        mix_i(&a,&b,item.previous)
+    }
+    for g in 0..m.count {
+        let row = &m.groups[g]
+        mix_i(&a,&b,row.first)
+        mix_i(&a,&b,row.chosen)
+        mix_i(&a,&b,row.count)
+    }
+    out_a[0] = a
+    out_b[0] = b
+}
+
+fn source_current(v: *const View, source: *const groups.Model) -> bool {
+    if !v.valid || !valid_source(source) { return false }
+    var a: u64
+    var b: u64
+    source_digest(source,&a,&b)
+    return a == v.source_a && b == v.source_b
+}
+
+fn workspace_known(inp: *const Input) -> bool {
+    if inp.spaces == null { return false }
+    return ws.valid(inp.spaces) && inp.spaces.count > 1
+}
+
+fn panel_output_index(inp: *const Input) -> i64 {
+    if !wa.valid(inp.output) || inp.outputs.len == 0 { return -1 }
+    for i in 0..inp.outputs.len {
+        let r = &inp.outputs[i]
+        if usable_output(r) && same_bounds(r.screen,inp.output) { return i }
+    }
+    return -1
+}
+
+fn member_visible(id: u32, inp: *const Input, ftable: []const i32,
+                  mtable: []const i32, ws_known: bool, panel_idx: i64) -> bool {
+    if inp.policy.workspaces == WorkspaceFilter.Current && ws_known {
+        let mi = find_member(inp.members,mtable,id)
+        if mi < 0 { return false }
+        let m = &inp.members[mi]
+        if !m.sticky {
+            if inp.spaces == null { return false }
+            if m.home != inp.spaces.current { return false }
+        }
+    }
+    if inp.policy.monitors == MonitorFilter.Output && panel_idx >= 0 && inp.outputs.len > 0 {
+        let fi = find_frame(inp.frames,ftable,id)
+        if fi >= 0 {
+            let bounds = inp.frames[fi].bounds
+            if wa.valid(bounds) {
+                let oi = wa.by_frame(inp.outputs,bounds)
+                if oi >= 0 { return oi == panel_idx }
+            }
+        }
+        // Missing/invalid window geometry or unresolved output stays visible.
+        return true
+    }
+    return true
+}
+
+fn hash_topology(a: *u64, b: *u64, inp: *const Input, ws_known: bool, panel_idx: i64) {
+    mix_i(a,b,inp.panel)
+    mix_i(a,b,inp.policy.monitors)
+    mix_i(a,b,inp.policy.workspaces)
+    mix_bounds(a,b,inp.output)
+    mix_i(a,b,inp.outputs.len)
+    for i in 0..inp.outputs.len {
+        let r = &inp.outputs[i]
+        mix_bounds(a,b,r.screen)
+        mix_bounds(a,b,r.work)
+        mix_bool(a,b,r.primary)
+        mix_i(a,b,i)
+    }
+    mix_i(a,b,panel_idx)
+    mix_bool(a,b,ws_known)
+    if ws_known {
+        let s = inp.spaces
+        mix_i(a,b,s.count)
+        mix_i(a,b,s.current as i64)
+        mix_i(a,b,s.issued as i64)
+        for i in 0..s.count {
+            mix_i(a,b,s.order[i].id as i64)
+            mix_i(a,b,s.order[i].length)
+        }
+    }
+}
+
+fn clear(v: *View) {
+    v.valid = false
+    v.panel = 0
+    v.policy = Policy {}
+    v.generation = 0
+    v.active = 0
+    v.rows = 0
+    v.entries = 0
+    v.signature_a = 0
+    v.signature_b = 0
+    v.source_a = 0
+    v.source_b = 0
+}
+
+// Reject invalid input before touching v. A rejected update keeps the last
+// accepted view, its generation and its pending-action safety.
+fn project(v: *View, source: *const groups.Model, inp: *const Input) -> bool {
+    if !valid_input(inp) || !valid_source(source) { return false }
+    var ftable: [TABLE]i32
+    var mtable: [TABLE]i32
+    if !build_frames(inp.frames,ftable[..]) || !build_members(inp.members,mtable[..]) { return false }
+    let known = workspace_known(inp)
+    let panel_idx = panel_output_index(inp)
+
+    var source_a: u64
+    var source_b: u64
+    source_digest(source,&source_a,&source_b)
+
+    var rows = 0
+    var entries = 0
+    var active: u32 = 0
+    for g in 0..source.count {
+        let grow = &source.groups[g]
+        let first = entries
+        var chosen_rel: i64 = -1
+        var active_rel: i64 = -1
+        var count = 0
+        var cur = grow.first
+        for k in 0..grow.count {
+            let item = &source.members[cur]
+            if member_visible(item.target.id,inp,ftable[..],mtable[..],known,panel_idx) {
+                v.entries_data[entries] = Entry { target:item.target, source:item.source,
+                                                  member:cur, group:g, iconic:item.iconic }
+                if cur == grow.chosen { chosen_rel = count }
+                if source.active != 0 && item.target.id == source.active {
+                    active_rel = count
+                    active = item.target.id
+                }
+                entries += 1
+                count += 1
+            }
+            cur = item.next
+        }
+        if count > 0 {
+            var chosen = first
+            if chosen_rel >= 0 { chosen = first+chosen_rel }
+            else if active_rel >= 0 { chosen = first+active_rel }
+            v.rows_data[rows] = Row { group:g, first:first, count:count,
+                                      chosen:chosen, total:grow.count }
+            rows += 1
+        }
+    }
+
+    var a = seed_a()
+    var b = seed_b()
+    hash_topology(&a,&b,inp,known,panel_idx)
+    mix_i(&a,&b,rows)
+    mix_i(&a,&b,entries)
+    mix_i(&a,&b,active as i64)
+    for r in 0..rows {
+        let row = &v.rows_data[r]
+        mix_i(&a,&b,row.group)
+        mix_i(&a,&b,row.first)
+        mix_i(&a,&b,row.count)
+        mix_i(&a,&b,row.chosen)
+        mix_i(&a,&b,row.total)
+    }
+    for i in 0..entries {
+        let item = &v.entries_data[i]
+        mix_i(&a,&b,item.target.id as i64)
+        mix_i(&a,&b,item.target.serial as i64)
+        mix_i(&a,&b,item.source)
+        mix_i(&a,&b,item.member)
+        mix_i(&a,&b,item.group)
+        mix_bool(&a,&b,item.iconic)
+        let mi = find_member(inp.members,mtable[..],item.target.id)
+        if mi >= 0 {
+            mix_i(&a,&b,1)
+            mix_i(&a,&b,inp.members[mi].home as i64)
+            mix_bool(&a,&b,inp.members[mi].sticky)
+        } else {
+            mix_i(&a,&b,0)
+        }
+        let fi = find_frame(inp.frames,ftable[..],item.target.id)
+        if fi >= 0 {
+            mix_i(&a,&b,1)
+            let bounds = inp.frames[fi].bounds
+            mix_bounds(&a,&b,bounds)
+            var assigned: i64 = -1
+            if wa.valid(bounds) { assigned = wa.by_frame(inp.outputs,bounds) }
+            mix_i(&a,&b,assigned)
+        } else {
+            mix_i(&a,&b,0)
+        }
+    }
+
+    var generation = v.generation
+    let changed = !v.valid || v.signature_a != a || v.signature_b != b
+    if changed { generation += 1 }
+    v.valid = true
+    v.panel = inp.panel
+    v.policy = inp.policy
+    v.generation = generation
+    v.active = active
+    v.rows = rows
+    v.entries = entries
+    v.signature_a = a
+    v.signature_b = b
+    v.source_a = source_a
+    v.source_b = source_b
+    return true
+}
+
+fn locate_target(v: *const View, target: groups.Target) -> i64 {
+    for i in 0..v.entries {
+        let item = &v.entries_data[i]
+        if item.target.id == target.id && item.target.serial == target.serial { return i }
+    }
+    return -1
+}
+
+fn locate(v: *const View, id: u32) -> i64 {
+    if !v.valid { return -1 }
+    for i in 0..v.entries {
+        if v.entries_data[i].target.id == id { return i }
+    }
+    return -1
+}
+
+fn entry_source(v: *const View, index: i64) -> i64 {
+    if !v.valid || index < 0 || index >= v.entries { return -1 }
+    return v.entries_data[index].source
+}
+
+fn active_member(v: *const View) -> i64 {
+    if !v.valid || v.active == 0 { return -1 }
+    let i = locate(v,v.active)
+    if i < 0 { return -1 }
+    return v.entries_data[i].member
+}
+
+fn active_source(v: *const View) -> i64 {
+    if !v.valid || v.active == 0 { return -1 }
+    let i = locate(v,v.active)
+    if i < 0 { return -1 }
+    return v.entries_data[i].source
+}
+
+fn row_source(v: *const View, row: i64, offset: i64) -> i64 {
+    if !v.valid || row < 0 || row >= v.rows { return -1 }
+    let r = &v.rows_data[row]
+    if offset < 0 || offset >= r.count { return -1 }
+    return v.entries_data[r.first+offset].source
+}
+
+fn row_target(v: *const View, row: i64, offset: i64) -> groups.Target {
+    if !v.valid || row < 0 || row >= v.rows { return groups.Target {} }
+    let r = &v.rows_data[row]
+    if offset < 0 || offset >= r.count { return groups.Target {} }
+    return v.entries_data[r.first+offset].target
+}
+
+fn row_chosen_source(v: *const View, row: i64) -> i64 {
+    if !v.valid || row < 0 || row >= v.rows { return -1 }
+    let r = &v.rows_data[row]
+    if r.chosen < r.first || r.chosen >= r.first+r.count || r.chosen >= v.entries { return -1 }
+    return v.entries_data[r.chosen].source
+}
+
+fn click(v: *const View, row: i64, out: *Click) -> bool {
+    if !v.valid || row < 0 || row >= v.rows { return false }
+    let r = &v.rows_data[row]
+    if r.count <= 0 || r.chosen < r.first || r.chosen >= r.first+r.count || r.chosen >= v.entries { return false }
+    let item = &v.entries_data[r.chosen]
+    out[0] = Click { valid:true, row:row, group:r.group, member:item.member, source:item.source,
+                     target:item.target, xid:item.target.id,
+                     active:v.active != 0 && item.target.id == v.active, iconic:item.iconic }
+    return true
+}
+
+// A visible target still resolving to the same current source index.
+fn resolve_visible(v: *const View, source: *const groups.Model, target: groups.Target) -> i64 {
+    if !source_current(v,source) { return -1 }
+    let index = locate_target(v,target)
+    if index < 0 { return -1 }
+    let current = groups.resolve(source,target)
+    if current < 0 || current != v.entries_data[index].source { return -1 }
+    return current
+}
+
+fn arm(v: *const View, row: i64, out: *Pending) -> bool {
+    var c: Click
+    if !click(v,row,&c) { return false }
+    out[0] = Pending { armed:true, panel:v.panel, generation:v.generation, row:row, group:c.group,
+                       member:c.member, source:c.source, target:c.target }
+    return true
+}
+
+fn cancel(p: *Pending) {
+    p.armed = false
+}
+
+// Release decision for a press armed against this panel's previous view.
+// Any policy, topology, membership, geometry, group or source change cancels.
+// A stale release never resolves to a replacement member or reused XID.
+fn decide(source: *const groups.Model, v: *const View, pending: *const Pending, out: *Click) -> bool {
+    if !pending.armed || !v.valid { return false }
+    if pending.panel != v.panel || pending.generation != v.generation { return false }
+    if !source_current(v,source) { return false }
+    if pending.row < 0 || pending.row >= v.rows { return false }
+    let r = &v.rows_data[pending.row]
+    if r.group != pending.group || r.count <= 0 || r.chosen < r.first ||
+       r.chosen >= r.first+r.count || r.chosen >= v.entries { return false }
+    let item = &v.entries_data[r.chosen]
+    if item.target.id != pending.target.id || item.target.serial != pending.target.serial { return false }
+    if item.member != pending.member || item.source != pending.source || item.group != pending.group { return false }
+    let current = groups.resolve(source,pending.target)
+    if current < 0 || current != pending.source { return false }
+    var c: Click
+    if !click(v,pending.row,&c) { return false }
+    if c.target.id != pending.target.id || c.target.serial != pending.target.serial ||
+       c.source != pending.source || c.member != pending.member || c.group != pending.group { return false }
+    out[0] = c
+    return true
+}

@@ -1,0 +1,325 @@
+import shell.tray_watch
+import shell.tray_item
+import shared.bus
+import std.mem
+import std.os
+
+//  integrated status host. One private watcher connection reconciles
+// confirmed registrations into a fixed pool of per-item consumers. Every
+// consumer owns one dedicated private connection and keeps its own stable
+// registration generation, item snapshot revision and typed action target.
+// The pump is bounded and never waits for a reply: a delayed read on one
+// item leaves sibling bindings, reads and actions usable.
+
+const HOST_MAX_ITEMS = 8
+const HOST_MAX_FDS = HOST_MAX_ITEMS + 1
+const HOST_MAX_ENTRY = 512
+
+struct TrayHostSlot {
+    active: bool,
+    connection: *void,
+    generation: u64,
+    entry: [HOST_MAX_ENTRY]u8,
+    item: TrayItem,
+}
+
+struct TrayHostFd {
+    fd: i32,
+    events: i16,
+}
+
+struct TrayHostState {
+    active: bool,
+    watch_connection: *void,
+    watch: TrayWatch,
+    slots: [HOST_MAX_ITEMS]TrayHostSlot,
+    slot_count: i64,
+    revision: u64,
+    item_clock: u64,
+}
+
+fn host_find_slot(h: *const TrayHostState, generation: u64) -> i64 {
+    if generation == 0 { return -1 }
+    for i in 0..HOST_MAX_ITEMS {
+        if h.slots[i].active && h.slots[i].generation == generation { return i }
+    }
+    return -1
+}
+
+fn host_clear_slot(h: *TrayHostState, index: i64) {
+    if index < 0 || index >= HOST_MAX_ITEMS { return }
+    let sp = &h.slots[index]
+    mem_set_bytes(sp as *u8,0,sizeof(TrayHostSlot))
+}
+
+fn host_copy(out: []u8, s: *const u8) -> bool {
+    if s == null { return false }
+    for i in 0..out.len {
+        if s[i] == 0 { mem_copy_bytes(out.ptr,s,i+1); return true }
+    }
+    return false
+}
+
+// Retire one slot, close its dedicated connection and clear its consumer.
+// The connection is owned by the slot, so it is unref'd exactly once here.
+fn host_release_slot(h: *TrayHostState, index: i64, retire_item: bool) {
+    if index < 0 || index >= HOST_MAX_ITEMS { return }
+    if !h.slots[index].active && h.slots[index].connection == null { return }
+    let was_active = h.slots[index].active
+    let slot_conn = h.slots[index].connection
+    if h.slots[index].item.revision > h.item_clock {
+        h.item_clock = h.slots[index].item.revision
+    }
+    if h.slots[index].item.connection != null {
+        if retire_item && h.slots[index].generation != 0 {
+            tray_retire(&h.slots[index].item,h.slots[index].generation)
+        }
+        tray_detach(&h.slots[index].item)
+    }
+    if slot_conn != null { close_bus(slot_conn) }
+    host_clear_slot(h,index)
+    if was_active && h.slot_count > 0 { h.slot_count -= 1 }
+    if was_active { h.revision += 1 }
+}
+
+// Bind one confirmed watcher registration to a free fixed slot. A fresh
+// private connection is required for each registration because the item
+// consumer installs fixed match rules for the lifetime of a connection.
+fn host_bind_registration(h: *TrayHostState, reg: *const TrayRegistration) -> bool {
+    if reg == null || reg.generation == 0 { return false }
+    if h.slot_count >= HOST_MAX_ITEMS { return false }
+    var index: i64 = -1
+    for i in 0..HOST_MAX_ITEMS {
+        if !h.slots[i].active && h.slots[i].connection == null { index = i; break }
+    }
+    if index < 0 { return false }
+    let c = open_bus()
+    if c == null { return false }
+    host_clear_slot(h,index)
+    let sp = &h.slots[index]
+    // Seed the new consumer above every earlier item revision so a revision
+    // from a withdrawn or replaced registration can never match a new one.
+    var base = h.item_clock
+    for i in 0..HOST_MAX_ITEMS {
+        if h.slots[i].active && h.slots[i].item.revision > base { base = h.slots[i].item.revision }
+    }
+    h.item_clock = base + 1u64
+    sp.item.revision = h.item_clock
+    if !tray_attach(&sp.item,c) { close_bus(c); return false }
+    if !tray_bind(&sp.item,&reg.service[0],&reg.owner[0],&reg.path[0],reg.generation) {
+        tray_detach(&sp.item)
+        close_bus(c)
+        return false
+    }
+    sp.connection = c
+    sp.generation = reg.generation
+    sp.active = true
+    host_copy(sp.entry[..],&reg.entry[0])
+    h.slot_count += 1
+    h.revision += 1
+    return true
+}
+
+// Retire any slot whose watcher generation disappeared or changed fields.
+// Slots are matched by generation, so watcher list reordering never moves
+// or replaces a surviving item's identity or revision.
+fn host_retire_missing(h: *TrayHostState) {
+    var i: i64 = 0
+    while i < HOST_MAX_ITEMS {
+        if h.slots[i].active {
+            let gen = h.slots[i].generation
+            var keep = h.watch.owned && gen != 0
+            if keep {
+                let wi = watch_find(&h.watch,gen)
+                let reg = watch_registration(&h.watch,wi)
+                keep = wi >= 0 && reg != null &&
+                    str_equal(&reg.entry[0],&h.slots[i].entry[0]) &&
+                    str_equal(&reg.service[0],&h.slots[i].item.service[0]) &&
+                    str_equal(&reg.owner[0],&h.slots[i].item.owner[0]) &&
+                    str_equal(&reg.path[0],&h.slots[i].item.path[0])
+            }
+            if !keep {
+                host_release_slot(h,i,true)
+                continue
+            }
+        }
+        i += 1
+    }
+}
+
+// Bind newly confirmed registrations into free slots. Capacity and failed
+// opens are bounded; unbound entries stay in the watcher and are considered
+// again on later pumps after a slot is released.
+fn host_bind_new(h: *TrayHostState) {
+    if !h.watch.owned { return }
+    for i in 0..h.watch.item_count {
+        if h.slot_count >= HOST_MAX_ITEMS { return }
+        let reg = watch_registration(&h.watch,i)
+        if reg == null { continue }
+        if host_find_slot(h,reg.generation) >= 0 { continue }
+        if !host_bind_registration(h,reg) { return }
+    }
+}
+
+// Borrow the private watcher connection and open the host for registrations.
+// Keep one zero-initialized TrayHostState in long-lived storage. A detached host
+// may be attached again; its watcher generation sequence is never reused.
+fn tray_host_attach(h: *TrayHostState) -> bool {
+    if h.active || h.watch_connection != null || h.watch.connection != null {
+        tray_host_detach(h)
+    }
+    let c = open_bus()
+    if c == null { return false }
+    if !watch_attach(&h.watch,c) {
+        close_bus(c)
+        return false
+    }
+    h.watch_connection = c
+    h.active = true
+    h.slot_count = 0
+    h.revision += 1
+    return true
+}
+
+// Tear down every item consumer and the watcher. All private connections are
+// closed, every slot is cleared and no timers or descriptors remain.
+fn tray_host_detach(h: *TrayHostState) {
+    let was = h.active || h.watch_connection != null
+    for i in 0..HOST_MAX_ITEMS {
+        if h.slots[i].active || h.slots[i].connection != null {
+            host_release_slot(h,i,true)
+        }
+    }
+    if h.watch_connection != null {
+        watch_detach(&h.watch)
+        close_bus(h.watch_connection)
+        h.watch_connection = null
+    }
+    h.active = false
+    h.slot_count = 0
+    if was { h.revision += 1 }
+}
+
+// One bounded nonblocking turn: advance the watcher, reconcile bindings,
+// pump each attached item at most once and fill slots freed by disconnects.
+// No pending read is waited for and no connection is opened beyond pool bound.
+fn tray_host_pump(h: *TrayHostState) {
+    if h.watch_connection != null { watch_pump(&h.watch) }
+    host_retire_missing(h)
+    host_bind_new(h)
+    for i in 0..HOST_MAX_ITEMS {
+        if h.slots[i].active && h.slots[i].connection != null {
+            tray_pump(&h.slots[i].item)
+            if h.slots[i].item.connection == null {
+                host_release_slot(h,i,false)
+            }
+        }
+    }
+    host_retire_missing(h)
+    host_bind_new(h)
+}
+
+// Fixed descriptor set for an external poll loop. Each returned entry pairs
+// the descriptor with POLLIN=1 and optional POLLOUT=4 (5 when data is queued).
+fn tray_host_fds(h: *TrayHostState, out: []TrayHostFd) -> i64 {
+    var n: i64 = 0
+    if h.watch_connection != null && h.watch.connection != null {
+        let ev = watch_events(&h.watch)
+        if ev != 0 && n < HOST_MAX_FDS {
+            out[n] = TrayHostFd { fd: h.watch.fd, events: ev }
+            n += 1
+        }
+    }
+    for i in 0..HOST_MAX_ITEMS {
+        if h.slots[i].active && h.slots[i].connection != null &&
+           h.slots[i].item.connection != null {
+            let ev = tray_events(&h.slots[i].item)
+            if ev != 0 && n < HOST_MAX_FDS {
+                out[n] = TrayHostFd { fd: h.slots[i].item.fd, events: ev }
+                n += 1
+            }
+        }
+    }
+    return n
+}
+
+fn host_min_timeout(current: i32, value: i32) -> i32 {
+    if value < 0 { return current }
+    if current < 0 { return value }
+    if value < current { return value }
+    return current
+}
+
+// Earliest pending deadline across the watcher and every item, 0 for queued
+// work and -1 when genuinely idle (no polling timer).
+fn tray_host_timeout(h: *TrayHostState) -> i32 {
+    var result: i32 = -1
+    if h.watch_connection != null && h.watch.connection != null {
+        result = host_min_timeout(result,watch_timeout(&h.watch))
+    }
+    for i in 0..HOST_MAX_ITEMS {
+        if h.slots[i].active && h.slots[i].connection != null &&
+           h.slots[i].item.connection != null {
+            result = host_min_timeout(result,tray_timeout(&h.slots[i].item))
+        }
+    }
+    return result
+}
+
+fn tray_host_count(h: *const TrayHostState) -> i64 { return h.slot_count }
+
+fn tray_host_slot_generation(h: *const TrayHostState, index: i64) -> u64 {
+    if index < 0 || index >= HOST_MAX_ITEMS || !h.slots[index].active { return 0u64 }
+    return h.slots[index].generation
+}
+
+fn tray_host_item_at(h: *TrayHostState, index: i64) -> *TrayItem {
+    if index < 0 || index >= HOST_MAX_ITEMS || !h.slots[index].active { return null }
+    return &h.slots[index].item
+}
+
+fn tray_host_item(h: *TrayHostState, generation: u64) -> *TrayItem {
+    let index = host_find_slot(h,generation)
+    if index < 0 { return null }
+    return &h.slots[index].item
+}
+
+// Request a coalesced refresh for the exact registration generation.
+fn tray_host_refresh(h: *TrayHostState, generation: u64) -> bool {
+    let index = host_find_slot(h,generation)
+    if index < 0 { return false }
+    return tray_refresh(&h.slots[index].item)
+}
+
+// Typed action routing by registration generation and exact item revision.
+// Stale generations and revisions are refused; the item consumer performs
+// the final owner, availability, busy and snapshot identity checks.
+fn tray_host_action(h: *TrayHostState, generation: u64, revision: u64, action: *const TrayAction) -> bool {
+    let index = host_find_slot(h,generation)
+    if index < 0 { return false }
+    return tray_action(&h.slots[index].item,revision,action)
+}
+
+fn tray_host_activate(h: *TrayHostState, generation: u64, revision: u64, x: i32, y: i32) -> bool {
+    let index = host_find_slot(h,generation)
+    if index < 0 { return false }
+    return tray_activate(&h.slots[index].item,revision,x,y)
+}
+
+fn tray_host_secondary(h: *TrayHostState, generation: u64, revision: u64, x: i32, y: i32) -> bool {
+    let index = host_find_slot(h,generation)
+    if index < 0 { return false }
+    return tray_secondary(&h.slots[index].item,revision,x,y)
+}
+
+fn tray_host_context(h: *TrayHostState, generation: u64, revision: u64, x: i32, y: i32) -> bool {
+    let index = host_find_slot(h,generation)
+    if index < 0 { return false }
+    return tray_context(&h.slots[index].item,revision,x,y)
+}
+
+fn tray_host_scroll(h: *TrayHostState, generation: u64, revision: u64, delta: i32, orientation: i64) -> bool {
+    let index = host_find_slot(h,generation)
+    if index < 0 { return false }
+    return tray_scroll(&h.slots[index].item,revision,delta,orientation)
+}

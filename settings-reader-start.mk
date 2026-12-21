@@ -3,7 +3,7 @@ include settings-candidate.mk
 build/reader-button: tests/settings_reopen/button.fsc settings-reader-start.mk | build
 	$(COMPILE) $< -o $@
 
-build/reader-start: tests/settings_reader_start/run.fsc $(wildcard tests/settings_journey/startup.fsc tests/settings_host/*.fsc tests/settings_frame_access/*.fsc tests/settings_route_access/trace.fsc tests/integration/*.fsc tests/workflows/*.fsc tests/settings_flows/*.fsc tests/response/*.fsc) $(SHARED_INPUTS) settings-reader-start.mk | build
+build/reader-start: tests/settings_reader_start/run.fsc tests/settings_reopen/start_row.fsc $(wildcard tests/settings_journey/startup.fsc tests/settings_host/*.fsc tests/settings_frame_access/*.fsc tests/settings_route_access/trace.fsc tests/integration/*.fsc tests/workflows/*.fsc tests/settings_flows/*.fsc tests/response/*.fsc) $(SHARED_INPUTS) settings-reader-start.mk | build
 	$(COMPILE) -I tests --check $<
 	$(COMPILE) -I tests $< -o $@
 

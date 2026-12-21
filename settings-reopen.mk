@@ -7,6 +7,7 @@ build/reopen: tests/settings_reopen/run.fsc tests/settings_route_access/trace.fs
 $(LIST_RELAUNCH): build/reopen
 $(LIST_RELAUNCH): PRIVATE_EXTRA += --ro-bind "$(CURDIR)/build/listkeys" /original --ro-bind "$(CURDIR)/build/reopen" /build/listkeys
 
+build/control: tests/settings_reopen/start_row.fsc
 build/button build/control build/publisher build/boundary: build/%: tests/settings_reopen/%.fsc tests/settings_reopen/tree.fsc tests/settings_collection_parity/ui.fsc tests/settings_route_access/trace.fsc $(FLOW_INPUTS) settings-reopen.mk | build
 	$(COMPILE) -I tests -I tests/shortcuts --check $<
 	$(COMPILE) -I tests -I tests/shortcuts $< -o $@

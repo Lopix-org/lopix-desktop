@@ -1,0 +1,962 @@
+//  reusable tray menu presenter. Adapts one live TrayMenu/TrayItem
+// observation to the pinned shared lopix.ui.menu and lopix.ui.popup controls:
+// measured placement, mapped override-redirect windows, shared theme painting,
+// keyboard and pointer routing, about-to-show and single-use click proposals.
+// The host owns the X11 connection, the live item/menu storage, the event loop
+// and the accessibility bridge; this module owns popup windows and grabs.
+import lopix.x11.core as x
+import lopix.x11.events as ev
+import lopix.x11.windows as win
+import lopix.x11.grabs
+import lopix.x11.keyboard as kb
+import lopix.draw.canvas
+import lopix.draw.xcb as render
+import lopix.theme.index
+import lopix.ui.layout
+import lopix.ui.state
+import lopix.ui.popup
+import lopix.ui.commands
+import lopix.ui.menu
+import shell.tray_item
+import shell.tray_menu
+import std.os
+
+const TP_LEVELS = 4
+const TP_MAX_NAME = 256
+const TP_MAX_REASON = 64
+const TP_NODES = 1 + TP_LEVELS * (COMMAND_LIMIT + 1)
+const TP_EVENTS = ev.EXPOSURE | ev.STRUCTURE | ev.KEYBOARD | ev.POINTER
+const TP_UNAVAILABLE = "Unavailable"
+const TP_MOD_SHIFT = 1u32
+const TP_MOD_CTRL = 4u32
+const TP_MOD_ALT = 8u32
+const TP_MODS = 13u32
+
+struct TrayPopupConfig {
+    display: *const Display,
+    owner_window: u32,
+    surface: i64,
+    generation: i64,
+    anchor: ControlKey,
+    token: i64,
+    theme: Theme,
+    percent: i64,
+    compact: bool,
+    measure: PopupMeasure,
+}
+
+struct TrayPopupRow {
+    key: ControlKey,
+    role: i64,
+    checked: bool,
+    enabled: bool,
+    focused: bool,
+    hovered: bool,
+    pressed: bool,
+    actionable: bool,
+    action: i64,
+    expanded: bool,
+    clipped: bool,
+    keyboard_focus: bool,
+    separator: bool,
+    bounds: Box,
+    name: *const u8,
+    reason: *const u8,
+    mnemonic: *const u8,
+    shortcut: *const u8,
+    description: *const u8,
+}
+
+struct TrayPaintStamp {
+    focus: ControlKey,
+    hover: ControlKey,
+    capture: ControlKey,
+    held: u32,
+    repeated: bool,
+    levels: i64,
+    offsets: [TP_LEVELS]i64,
+    scroll_on: [TP_LEVELS]bool,
+    dragging: [TP_LEVELS]bool,
+}
+
+struct TrayPopupLevel {
+    token: i64,
+    window: u32,
+    open: bool,
+    parent_key: ControlKey,
+    parent_id: i32,
+    parent_entry: i64,
+    item_count: i64,
+    names: [COMMAND_LIMIT][TP_MAX_NAME]u8,
+    reasons: [COMMAND_LIMIT][TP_MAX_REASON]u8,
+    mnemonics: [COMMAND_LIMIT][8]u8,
+    items: [COMMAND_LIMIT]MenuItem,
+}
+
+struct TrayPopup {
+    display: *const Display,
+    config: TrayPopupConfig,
+    keys: kb.Keyboard,
+    keys_ready: bool,
+    held: [256]bool,
+    stack: PopupStack,
+    input: InputState,
+    grabs: ActiveGrabs,
+    nodes: [TP_NODES]InputNode,
+    node_count: i64,
+    views: [TP_LEVELS]MenuView,
+    levels: [TP_LEVELS]TrayPopupLevel,
+    level_count: i64,
+    menu: *TrayMenu,
+    item: *const TrayItem,
+    live: bool,
+    menu_revision: u64,
+    item_revision: u64,
+    proposal: TrayMenuProposal,
+    proposal_armed: bool,
+    proposal_level: i64,
+    proposal_id: i32,
+    next_token: i64,
+    activations: u64,
+    last_id: i32,
+    last_timestamp: u32,
+    paints: u64,
+}
+
+fn tp_key(level: i64, token: i64, id: i32) -> ControlKey {
+    return ControlKey { surface: token, page: level+1, object: id as i64+1,
+        generation: token, name: level+1 }
+}
+
+fn tp_copy(out: []u8, src: *const u8) -> bool {
+    if src == null { out[0] = 0; return true }
+    for i in 0..out.len {
+        if src[i] == 0 {
+            if i+1 > out.len { return false }
+            for j in 0..i+1 { out[j] = src[j] }
+            return true
+        }
+    }
+    return false
+}
+
+fn tp_is_alnum(c: u8) -> bool {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+}
+
+fn tp_lower(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { return (c+32) as u8 }
+    return c
+}
+
+// Fill one level's immutable MenuItem records from visible children of the
+// parent DBusMenu entry. Hidden entries and their descendants are suppressed,
+// disabled entries stay visible with a nonempty reason, and every string
+// lives in this level's fixed storage for the lifetime of its MenuView.
+fn tp_fill(p: *TrayPopup, level: i64, lvl: *TrayPopupLevel) -> i64 {
+    let m = p.menu
+    let token = lvl.token
+    var count: i64 = 0
+    for idx in 0..m.layout.count {
+        if idx == 0 { continue }
+        let e = &m.layout.entries[idx]
+        if e.parent != lvl.parent_entry { continue }
+        if !menu_visible_in_tree(m,idx) { continue }
+        if count >= COMMAND_LIMIT { return -1 }
+        let slot = count
+        var role = MenuRole.Command
+        if e.kind == TrayMenuKind.Separator { role = MenuRole.Separator }
+        else if e.submenu { role = MenuRole.Submenu }
+        else if e.toggle == TrayMenuToggle.Check { role = MenuRole.Check }
+        else if e.toggle == TrayMenuToggle.Radio { role = MenuRole.Radio }
+        var name: *const u8 = null
+        var reason: *const u8 = null
+        var mnemonic: *const u8 = null
+        var sym: u32 = 0
+        var checked = false
+        if role != MenuRole.Separator {
+            if e.label[0] != 0 {
+                if !tp_copy(lvl.names[slot][..],&e.label[0]) { return -1 }
+            } else if e.accessible[0] != 0 {
+                if !tp_copy(lvl.names[slot][..],&e.accessible[0]) { return -1 }
+            } else {
+                if !tp_copy(lvl.names[slot][..],"Item") { return -1 }
+            }
+            name = &lvl.names[slot][0]
+            checked = (role == MenuRole.Check || role == MenuRole.Radio) && e.toggle_state == 1
+            if !menu_enabled_in_tree(m,idx) {
+                if !tp_copy(lvl.reasons[slot][..],TP_UNAVAILABLE) { return -1 }
+                reason = &lvl.reasons[slot][0]
+            }
+            if e.mnemonic >= 0 && e.mnemonic < TM_MAX_LABEL-1 {
+                let ch = e.label[e.mnemonic]
+                if ch != 0 && tp_is_alnum(ch) {
+                    lvl.mnemonics[slot][0] = ch
+                    lvl.mnemonics[slot][1] = 0
+                    mnemonic = &lvl.mnemonics[slot][0]
+                    sym = tp_lower(ch) as u32
+                }
+            }
+        }
+        lvl.items[slot] = MenuItem {
+            target: tp_key(level,token,e.id),
+            role: role,
+            name: name,
+            reason: reason,
+            mnemonic: mnemonic,
+            sym: sym,
+            shortcut: null,
+            icon: 0,
+            checked: checked,
+        }
+        count += 1
+    }
+    return count
+}
+
+fn tp_prepare(p: *TrayPopup, level: i64, token: i64, anchor: ControlKey,
+              measure_in: PopupMeasure, keyboard: bool) -> bool {
+    let lvl = &p.levels[level]
+    lvl.token = token
+    let count = tp_fill(p,level,lvl)
+    if count <= 0 { return false }
+    lvl.item_count = count
+    var c: Canvas
+    if !image(32,32,p.config.theme.scale,&c) { return false }
+    defer finish(&c)
+    var m = measure_in
+    m.width = 0
+    m.height = 0
+    let req = PopupRequest { token: token, policy: PopupPolicy.Cascade, anchor: anchor, measure: m }
+    if !arrange_menu(&c,&p.config.theme,p.config.percent,p.config.compact,req,
+        lvl.items[..count],keyboard,&p.views[level]) { return false }
+    let b = p.views[level].bounds
+    if b.x < -32768 || b.y < -32768 || b.x > 32767 || b.y > 32767 ||
+       b.w <= 0 || b.h <= 0 || b.w > 32767 || b.h > 32767 { return false }
+    return true
+}
+
+fn tp_rebuild_nodes(p: *TrayPopup) -> bool {
+    p.nodes[0] = InputNode { key: p.config.anchor, scope: p.config.surface, enter: true, space: true }
+    p.node_count = 1
+    for i in 0..p.level_count {
+        let v = &p.views[i]
+        if p.node_count + v.node_count > TP_NODES { return false }
+        for j in 0..v.node_count {
+            p.nodes[p.node_count] = v.nodes[j]
+            p.node_count += 1
+        }
+    }
+    return true
+}
+
+fn tp_stamp(p: *const TrayPopup) -> TrayPaintStamp {
+    var st = TrayPaintStamp { focus: p.input.focus, hover: p.input.hover,
+        capture: p.input.capture, held: p.input.held as u32,
+        repeated: p.input.repeated, levels: p.level_count }
+    for i in 0..TP_LEVELS {
+        if i < p.level_count {
+            st.offsets[i] = p.views[i].scroll.offset
+            st.scroll_on[i] = p.views[i].scroll.enabled
+            st.dragging[i] = p.views[i].drag.enabled
+        }
+    }
+    return st
+}
+
+fn tp_same_stamp(a: *const TrayPaintStamp, b: *const TrayPaintStamp) -> bool {
+    if !same_key(a.focus,b.focus) || !same_key(a.hover,b.hover) ||
+       !same_key(a.capture,b.capture) || a.held != b.held ||
+       a.repeated != b.repeated || a.levels != b.levels { return false }
+    for i in 0..TP_LEVELS {
+        if a.offsets[i] != b.offsets[i] || a.scroll_on[i] != b.scroll_on[i] ||
+           a.dragging[i] != b.dragging[i] { return false }
+    }
+    return true
+}
+
+fn tp_owner_viewable(p: *const TrayPopup) -> bool {
+    if p.display == null || p.config.owner_window == 0 { return false }
+    var a: win.Attributes
+    if win.attributes(p.display,p.config.owner_window,&a) != 0 { return false }
+    return a.map_state == 2
+}
+
+fn tp_child_key(p: *const TrayPopup, level: i64) -> ControlKey {
+    if level+1 < p.level_count { return p.levels[level+1].parent_key }
+    return ControlKey {}
+}
+
+fn tp_paint_level(p: *TrayPopup, level: i64) -> bool {
+    if level < 0 || level >= p.level_count { return false }
+    let v = &p.views[level]
+    let lvl = &p.levels[level]
+    if !lvl.open || lvl.window == 0 || v.bounds.w <= 0 || v.bounds.h <= 0 { return false }
+    var c: Canvas
+    if !render.target(p.display,lvl.window,v.bounds.w as i32,v.bounds.h as i32,p.config.theme.scale,&c) {
+        return false
+    }
+    defer finish(&c)
+    clear(&c,p.config.theme.face)
+    paint_menu(&c,&p.config.theme,v,&p.input,tp_child_key(p,level))
+    if !render.present(p.display,&c) { return false }
+    p.paints += 1
+    return true
+}
+
+fn tp_paint_all(p: *TrayPopup) -> bool {
+    var ok = true
+    for i in 0..p.level_count {
+        if !tp_paint_level(p,i) { ok = false }
+    }
+    return ok
+}
+
+fn tp_apply(p: *TrayPopup, change: PopupChange) -> bool {
+    var ok = true
+    for i in 0..change.count {
+        let token = change.closed[i]
+        for j in 0..TP_LEVELS {
+            if p.levels[j].token == token && p.levels[j].open {
+                let id = p.levels[j].window
+                p.levels[j].open = false
+                p.levels[j].window = 0
+                if id != 0 {
+                    win.unmap(p.display,id)
+                    if !x.destroy(p.display,id) { ok = false }
+                }
+            }
+        }
+    }
+    p.level_count = p.stack.count
+    if p.level_count <= 0 {
+        p.level_count = 0
+        p.proposal_armed = false
+        p.proposal = TrayMenuProposal {}
+    }
+    if p.level_count > 0 {
+        if !tp_rebuild_nodes(p) { ok = false }
+    } else {
+        p.nodes[0] = InputNode { key: p.config.anchor, scope: p.config.surface, enter: true, space: true }
+        p.node_count = 1
+    }
+    if change.release_keyboard && !release_keyboard(p.display,&p.grabs) { ok = false }
+    if change.release && !release_grabs(p.display,&p.grabs) { ok = false }
+    if p.stack.count == 0 && !p.stack.draining { p.live = false }
+    return ok
+}
+
+fn tp_abort(p: *TrayPopup) {
+    if p.display == null { p.live = false; return }
+    if p.node_count <= 0 {
+        p.nodes[0] = InputNode { key: p.config.anchor, scope: p.config.surface, enter: true, space: true }
+        p.node_count = 1
+    }
+    let change = reconcile_popups(&p.stack,&p.input,p.nodes[..p.node_count],
+        0,p.config.measure.monitor,p.config.measure.topology)
+    tp_apply(p,change)
+    // Owner loss ends any outstanding drain and releases both grabs.
+    p.level_count = 0
+    p.proposal_armed = false
+    p.proposal = TrayMenuProposal {}
+    p.input = InputState { scope: p.config.surface, focus: p.config.anchor }
+    if p.grabs.pointer || p.grabs.keyboard { release_grabs(p.display,&p.grabs) }
+    p.live = false
+}
+
+fn tp_root_measure(p: *const TrayPopup) -> PopupMeasure {
+    return p.config.measure
+}
+
+fn tp_close_family(p: *TrayPopup) -> bool {
+    if p.stack.count > 0 {
+        let token = p.stack.entries[0].request.token
+        let change = close_popup(&p.stack,&p.input,p.nodes[..p.node_count],token)
+        let ok = tp_apply(p,change)
+        return ok
+    }
+    if p.stack.draining {
+        let change = reconcile_popups(&p.stack,&p.input,p.nodes[..p.node_count],
+            0,p.config.measure.monitor,p.config.measure.topology)
+        return tp_apply(p,change)
+    }
+    p.level_count = 0
+    p.live = false
+    return true
+}
+
+fn tp_kb_open(p: *TrayPopup) {
+    if p.keys_ready { return }
+    p.keys_ready = kb.open(p.display,null,&p.keys)
+}
+
+fn tp_open_window(p: *TrayPopup, level: i64) -> bool {
+    let v = &p.views[level]
+    let lvl = &p.levels[level]
+    let b = v.bounds
+    lvl.window = x.window(p.display,p.display.screen.root,b.x as i16,b.y as i16,
+        b.w as u16,b.h as u16,p.config.theme.face,TP_EVENTS,true)
+    if lvl.window == 0 { return false }
+    lvl.open = true
+    if !x.map_window(p.display,lvl.window) { return false }
+    return tp_paint_level(p,level)
+}
+
+// Open the root menu for one live item and bound menu observation. The host
+// supplies the invoker box in root pixels, the current monitor work area,
+// theme and density, the X owner window used for grabs, and a fresh token.
+fn tray_popup_open(p: *TrayPopup, menu: *TrayMenu, item: *const TrayItem,
+                   cfg: *const TrayPopupConfig, keyboard: bool) -> bool {
+    if p.live || p.stack.count != 0 || p.stack.draining { return false }
+    if cfg == null || menu == null || item == null { return false }
+    if cfg.display == null || cfg.owner_window == 0 || cfg.surface <= 0 ||
+       cfg.generation <= 0 || cfg.token <= 0 || !valid_key(cfg.anchor) ||
+       cfg.anchor.surface != cfg.surface { return false }
+    if cfg.percent < 75 || cfg.percent > 400 ||
+       cfg.measure.monitor <= 0 || cfg.measure.topology <= 0 ||
+       !layout_box(cfg.measure.work) || cfg.measure.work.w <= 0 || cfg.measure.work.h <= 0 ||
+       !layout_box(cfg.measure.anchor) || cfg.measure.anchor.w <= 0 || cfg.measure.anchor.h <= 0 ||
+       cfg.measure.edge < PopupEdge.Below || cfg.measure.edge > PopupEdge.Leading { return false }
+    if !menu_item_matches(menu,item) || !menu.available || menu.layout.count <= 1 { return false }
+    p.display = cfg.display
+    p.config = *cfg
+    p.menu = menu
+    p.item = item
+    p.stack = PopupStack { owner: cfg.surface, generation: cfg.generation }
+    p.input = InputState { scope: cfg.surface, focus: cfg.anchor }
+    p.grabs = ActiveGrabs {}
+    p.level_count = 0
+    p.live = false
+    p.node_count = 0
+    p.proposal_armed = false
+    p.proposal = TrayMenuProposal {}
+    p.activations = 0
+    p.last_id = -1
+    p.last_timestamp = 0
+    p.paints = 0
+    p.next_token = cfg.token+1
+    for i in 0..256 { p.held[i] = false }
+    tp_kb_open(p)
+    p.levels[0] = TrayPopupLevel { token: cfg.token, parent_key: cfg.anchor,
+        parent_id: 0, parent_entry: 0 }
+    if !tp_prepare(p,0,cfg.token,cfg.anchor,tp_root_measure(p),keyboard) { p.level_count = 0; return false }
+    p.level_count = 1
+    if !tp_rebuild_nodes(p) { p.level_count = 0; return false }
+    let change = open_popup(&p.stack,&p.input,p.nodes[..p.node_count],cfg.generation,p.views[0].request)
+    if !change.opened { p.level_count = 0; return false }
+    if !tp_open_window(p,0) {
+        let closed = close_popup(&p.stack,&p.input,p.nodes[..p.node_count],cfg.token)
+        if !tp_apply(p,closed) { tp_abort(p) }
+        p.level_count = 0
+        p.live = false
+        return false
+    }
+    if change.acquire {
+        let ok = acquire_grabs(p.display,&p.grabs,cfg.owner_window,0)
+        let result = popup_acquired(&p.stack,&p.input,p.nodes[..p.node_count],cfg.token,ok)
+        if !tp_apply(p,result) || !ok {
+            tp_abort(p)
+            p.level_count = 0
+            p.live = false
+            return false
+        }
+    }
+    p.menu_revision = menu.revision
+    p.item_revision = item.revision
+    p.live = true
+    return true
+}
+
+// Open a child cascade at the trailing edge of the invoking row. The shared
+// menu already validated the current row and supplied its root-pixel anchor.
+fn tp_open_submenu(p: *TrayPopup, result: MenuResult, parent_level: i64) -> bool {
+    if parent_level < 0 || parent_level >= p.level_count { return false }
+    let key = result.intent.target
+    if !valid_key(key) { return false }
+    let id = (key.object-1) as i32
+    if id <= 0 || (key.object-1) != id as i64 { return false }
+    let parent_entry = menu_find_id(p.menu,id)
+    if parent_entry <= 0 { return false }
+    let e = menu_entry(p.menu,parent_entry)
+    if e == null || e.id != id || !e.submenu || e.kind != TrayMenuKind.Standard ||
+       !e.visible || !e.enabled || !menu_visible_in_tree(p.menu,parent_entry) ||
+       !menu_enabled_in_tree(p.menu,parent_entry) { return false }
+    if !menu_about_to_show(p.menu,p.item,p.menu_revision,id) { return false }
+    if !current_menu(&p.views[parent_level],&p.input,p.nodes[..p.node_count],result) { return false }
+    if p.level_count >= TP_LEVELS { return false }
+    let level = p.level_count
+    let token = p.next_token
+    p.next_token += 1
+    p.levels[level] = TrayPopupLevel { token: token, parent_key: key,
+        parent_id: id, parent_entry: parent_entry }
+    var m = p.config.measure
+    m.anchor = result.anchor
+    m.edge = PopupEdge.Trailing
+    m.width = 0
+    m.height = 0
+    if !tp_prepare(p,level,token,key,m,p.views[parent_level].keyboard) { return false }
+    p.level_count = level+1
+    if !tp_rebuild_nodes(p) { p.level_count = level; return false }
+    let change = open_popup(&p.stack,&p.input,p.nodes[..p.node_count],
+        p.config.generation,p.views[level].request)
+    if !change.opened { p.level_count = level; tp_rebuild_nodes(p); return false }
+    if !tp_open_window(p,level) {
+        let closed = close_popup(&p.stack,&p.input,p.nodes[..p.node_count],token)
+        if !tp_apply(p,closed) { tp_abort(p) }
+        return false
+    }
+    tp_paint_level(p,parent_level)
+    return true
+}
+
+// Rebuild open levels in place when the layout revision changes. Identity
+// and tokens stay stable, capture and any armed proposal are cancelled, and
+// a submenu whose parent vanished or became unavailable is closed with its
+// descendants. Returns false when the family no longer has a live root.
+fn tp_refresh(p: *TrayPopup) -> bool {
+    let old_count = p.level_count
+    cancel_input(&p.input)
+    p.proposal_armed = false
+    p.proposal = TrayMenuProposal {}
+    var close_from = old_count
+    var kept: i64 = 0
+    for i in 0..old_count {
+        let lvl = &p.levels[i]
+        var anchor: ControlKey
+        var m = p.config.measure
+        if i == 0 {
+            lvl.parent_entry = 0
+            lvl.parent_id = 0
+            anchor = p.config.anchor
+            m.edge = p.config.measure.edge
+        } else {
+            let parent = &p.views[i-1]
+            var found: i64 = -1
+            for j in 0..parent.count {
+                if same_key(parent.nodes[j].key,lvl.parent_key) { found = j; break }
+            }
+            if found < 0 { close_from = i; break }
+            let pe = lvl.parent_entry
+            if pe <= 0 || pe >= p.menu.layout.count { close_from = i; break }
+            let e = &p.menu.layout.entries[pe]
+            if e.id != lvl.parent_id || !e.submenu || e.kind != TrayMenuKind.Standard ||
+               !menu_visible_in_tree(p.menu,pe) || !menu_enabled_in_tree(p.menu,pe) {
+                close_from = i
+                break
+            }
+            anchor = lvl.parent_key
+            var b = menu_box(parent,found).device
+            b.x += parent.bounds.x
+            b.y += parent.bounds.y
+            m.anchor = b
+            m.edge = PopupEdge.Trailing
+        }
+        let token = p.views[i].request.token
+        let kb_mode = p.views[i].keyboard
+        if !tp_prepare(p,i,token,anchor,m,kb_mode) { close_from = i; break }
+        p.stack.entries[i].request = p.views[i].request
+        p.stack.entries[i].placement = place_popup(p.views[i].request.measure)
+        let b = p.views[i].bounds
+        let lvl2 = &p.levels[i]
+        if lvl2.window != 0 && lvl2.open {
+            let status = win.configure(p.display,lvl2.window,win.POSITION|win.SIZE,
+                win.Changes { x: b.x as i16, y: b.y as i16, width: b.w as u16, height: b.h as u16 })
+            if status != 0 { close_from = i; break }
+        }
+        kept = i+1
+    }
+    if kept == 0 {
+        tp_abort(p)
+        return false
+    }
+    if close_from < old_count {
+        p.level_count = kept
+        if !tp_rebuild_nodes(p) { tp_abort(p); return false }
+        let token = p.views[close_from].request.token
+        let change = close_popup(&p.stack,&p.input,p.nodes[..p.node_count],token)
+        if !tp_apply(p,change) { tp_abort(p); return false }
+        if p.level_count <= 0 || !p.live { return false }
+    } else {
+        p.level_count = old_count
+    }
+    if !tp_rebuild_nodes(p) { tp_abort(p); return false }
+    reconcile_input(&p.input,p.nodes[..p.node_count])
+    let top = p.level_count-1
+    if !valid_key(p.input.focus) && p.views[top].keyboard {
+        let initial = p.views[top].request.initial
+        if valid_key(initial) {
+            focus_input(&p.input,p.nodes[..p.node_count],initial)
+            menu_reveal(&p.views[top],initial)
+        }
+    }
+    let change = reconcile_popups(&p.stack,&p.input,p.nodes[..p.node_count],
+        p.config.generation,p.config.measure.monitor,p.config.measure.topology)
+    if change.count != 0 || change.release || change.release_keyboard {
+        if !tp_apply(p,change) { tp_abort(p); return false }
+        if p.level_count <= 0 || !p.live { return false }
+    }
+    p.menu_revision = p.menu.revision
+    p.item_revision = p.item.revision
+    tp_paint_all(p)
+    return true
+}
+
+// Call after pumping the menu and item on the host event loop. Dismisses on
+// identity, availability or layout invalidation and safely refreshes an open
+// cascade when only a new layout revision was published.
+fn tray_popup_sync(p: *TrayPopup) -> bool {
+    if p.display == null || !p.live { return false }
+    if p.stack.count == 0 && !p.stack.draining { p.live = false; return false }
+    if !tp_owner_viewable(p) {
+        tp_abort(p)
+        return false
+    }
+    if p.stack.count == 0 { return true }
+    if p.menu == null || p.item == null { tp_abort(p); return false }
+    if !menu_item_matches(p.menu,p.item) || !p.menu.available {
+        tp_abort(p)
+        return false
+    }
+    if p.menu.revision != p.menu_revision { return tp_refresh(p) }
+    return true
+}
+
+fn tray_popup_dismiss(p: *TrayPopup) {
+    if p.display != null { tp_abort(p) }
+    p.live = false
+}
+
+fn tp_key_fallback(p: *TrayPopup, e: *const ev.Event, out: *u32) -> bool {
+    var row: [255]u32
+    var stride: u8
+    if win.keyboard_mapping(p.display,e.detail,1,row[..],&stride) != 0 { return false }
+    if stride == 0 { return false }
+    var index: i64 = 0
+    if (e.state & 1) != 0 && stride > 1 { index = 1 }
+    var sym = row[index]
+    if sym == 0 { sym = row[0] }
+    if sym == 0 { return false }
+    *out = sym
+    return true
+}
+
+fn tp_arm_proposal(p: *TrayPopup) {
+    p.proposal_armed = false
+    p.proposal = TrayMenuProposal {}
+    if p.stack.count <= 0 { return }
+    let key = p.input.capture
+    if !valid_key(key) { return }
+    let top = p.stack.count-1
+    if top >= p.level_count { return }
+    let v = &p.views[top]
+    var found: i64 = -1
+    for i in 0..v.count {
+        if same_key(v.nodes[i].key,key) { found = i; break }
+    }
+    if found < 0 { return }
+    let item = v.rows[found].item
+    if item.role == MenuRole.Separator || item.role == MenuRole.Submenu || !v.nodes[found].enter { return }
+    if item.target.object <= 1 { return }
+    let id = (item.target.object-1) as i32
+    var prop: TrayMenuProposal
+    if !menu_propose_click(p.menu,p.item,p.menu_revision,id,&prop) { return }
+    p.proposal = prop
+    p.proposal_armed = true
+    p.proposal_level = top
+    p.proposal_id = id
+}
+
+fn tp_commit(p: *TrayPopup, result: *const MenuResult, timestamp: u32) -> bool {
+    if result.action != MenuAction.Invoke || result.target.object <= 1 { return false }
+    let id = (result.target.object-1) as i32
+    if p.proposal_armed && p.proposal_id == id && p.proposal_level == p.stack.count-1 {
+        let ok = menu_commit_click(p.menu,p.item,&p.proposal,timestamp)
+        p.proposal_armed = false
+        p.proposal = TrayMenuProposal {}
+        if !ok { return false }
+        p.last_id = id
+        p.last_timestamp = timestamp
+        p.activations += 1
+        return true
+    }
+    // Direct keyboard mnemonic or release without a prior press capture: use
+    // the checked single-use proposal against the current live item.
+    if p.proposal_armed { return false }
+    var prop: TrayMenuProposal
+    if !menu_propose_click(p.menu,p.item,p.menu_revision,id,&prop) { return false }
+    if !menu_commit_click(p.menu,p.item,&prop,timestamp) { return false }
+    p.last_id = id
+    p.last_timestamp = timestamp
+    p.activations += 1
+    return true
+}
+
+fn tp_finish_activation(p: *TrayPopup) -> bool {
+    if p.stack.count == 0 { return true }
+    let change = close_popup(&p.stack,&p.input,p.nodes[..p.node_count],p.stack.family)
+    let ok = tp_apply(p,change)
+    if !ok { tp_abort(p); return false }
+    if p.stack.count == 0 && !p.stack.draining { p.live = false }
+    return ok
+}
+
+// Add one input transition or exposure event received on the host display
+// connection. Events for the owner window and mapped popup windows are
+// consumed while the family is live; other events return false unchanged.
+fn tray_popup_handle(p: *TrayPopup, e: *const ev.Event, now: i64) -> bool {
+    if p.display == null || !p.live || e == null { return false }
+    if p.keys_ready { kb.observe(&p.keys,e) }
+    if !tp_owner_viewable(p) {
+        tp_abort(p)
+        return true
+    }
+    var mine = e.window == p.config.owner_window
+    for i in 0..p.level_count {
+        if p.levels[i].open && p.levels[i].window == e.window { mine = true }
+    }
+    if e.kind == 12 {
+        if !mine { return false }
+        for i in 0..p.level_count {
+            if p.levels[i].open && p.levels[i].window == e.window { tp_paint_level(p,i) }
+        }
+        return true
+    }
+    if !mine { return false }
+    if e.kind != 2 && e.kind != 3 && e.kind != 4 && e.kind != 5 && e.kind != 6 { return true }
+    if !tray_popup_sync(p) { return true }
+    if !p.live { return true }
+    let before_paint = tp_stamp(p)
+    var kind: i64
+    var sym: u32 = 0
+    var mods: u32 = 0
+    var button: u8 = 0
+    var x: i64 = 0
+    var y: i64 = 0
+    var repeat = false
+    match e.kind {
+        2,3 => {
+            var key: kb.Key
+            var resolved = false
+            if p.keys_ready {
+                if e.kind == 2 { resolved = kb.press(&p.keys,e,&key) }
+                else { resolved = kb.resolve(&p.keys,e,&key) }
+            }
+            if !resolved {
+                var raw: u32
+                if tp_key_fallback(p,e,&raw) { sym = raw } else { return true }
+            } else { sym = key.sym }
+            if e.kind == 2 {
+                kind = InputKind.KeyDown
+                repeat = p.held[e.detail]
+            } else { kind = InputKind.KeyUp }
+            p.held[e.detail] = e.kind == 2
+            mods = e.state as u32 & TP_MODS
+        }
+        4 => {
+            kind = InputKind.Down
+            button = e.detail
+            x = e.root_x as i64
+            y = e.root_y as i64
+        }
+        5 => {
+            kind = InputKind.Up
+            button = e.detail
+            x = e.root_x as i64
+            y = e.root_y as i64
+        }
+        _ => {
+            kind = InputKind.Move
+            button = 0
+            x = e.root_x as i64
+            y = e.root_y as i64
+        }
+    }
+    if e.kind == 4 && button != 1 && button != 4 && button != 5 && button != 3 { return true }
+    let before = p.input.capture
+    let event = InputEvent { kind: kind, sym: sym, repeat: repeat, backwards: (e.state & 1) != 0 }
+    let result = dispatch_menu(&p.stack,&p.input,p.nodes[..p.node_count],
+        p.views[..p.level_count],event,mods,x,y,button,now)
+    if p.live && valid_key(p.input.capture) && !same_key(before,p.input.capture) {
+        tp_arm_proposal(p)
+    }
+    if !tp_apply(p,result.change) {
+        tp_abort(p)
+        return true
+    }
+    if result.action == MenuAction.Invoke {
+        let committed = tp_commit(p,&result,e.time)
+        p.proposal_armed = false
+        p.proposal = TrayMenuProposal {}
+        if committed {
+            if !tp_finish_activation(p) {
+                tp_abort(p)
+                return true
+            }
+        }
+    } else if result.action == MenuAction.Expand {
+        let parent = p.stack.count-1
+        p.proposal_armed = false
+        p.proposal = TrayMenuProposal {}
+        if !tp_open_submenu(p,result,parent) { /* refused child keeps parent open */ }
+    } else {
+        if !valid_key(p.input.capture) {
+            p.proposal_armed = false
+            p.proposal = TrayMenuProposal {}
+        }
+    }
+    if p.live && p.level_count > 0 {
+        let after_paint = tp_stamp(p)
+        if !tp_same_stamp(&before_paint,&after_paint) {
+            if !tp_paint_all(p) {
+                tp_abort(p)
+                return true
+            }
+        }
+    }
+    if p.stack.count == 0 && !p.stack.draining { p.live = false }
+    return true
+}
+
+// One hover deadline expiry for the top open menu. Returns true when a
+// transition fired (currently only opening a submenu).
+fn tray_popup_due(p: *TrayPopup, now: i64) -> bool {
+    if p.display == null || !p.live || p.stack.count == 0 { return false }
+    if !tray_popup_sync(p) { return false }
+    if p.stack.count == 0 || p.level_count == 0 { return false }
+    let top = p.stack.count-1
+    let before_paint = tp_stamp(p)
+    let result = menu_due(&p.views[top],&p.input,p.nodes[..p.node_count],now)
+    if result.action == MenuAction.Expand {
+        let ok = tp_open_submenu(p,result,top)
+        return ok
+    }
+    if result.action == MenuAction.Invoke {
+        let ok = tp_commit(p,&result,0)
+        if ok {
+            if !tp_finish_activation(p) { tp_abort(p); return false }
+        }
+        return ok
+    }
+    if p.live && p.level_count > 0 {
+        let after_paint = tp_stamp(p)
+        if !tp_same_stamp(&before_paint,&after_paint) {
+            if !tp_paint_all(p) { tp_abort(p); return false }
+            return true
+        }
+    }
+    return false
+}
+
+fn tray_popup_timeout(p: *const TrayPopup, now: i64) -> i32 {
+    if p.display == null || !p.live || p.stack.count == 0 || p.stack.count > p.level_count { return -1 }
+    let v = p.views[p.stack.count-1]
+    if v.deadline == 0 { return -1 }
+    let left = v.deadline-now
+    if left <= 0 { return 0 }
+    return left as i32
+}
+
+fn tray_popup_dispose(p: *TrayPopup) {
+    if p.display != null { tp_abort(p) }
+    if p.keys_ready {
+        kb.close(&p.keys)
+        p.keys_ready = false
+    }
+    p.live = false
+}
+
+fn tray_popup_live(p: *const TrayPopup) -> bool {
+    return p.live && (p.stack.count > 0 || p.stack.draining)
+}
+
+fn tray_popup_levels(p: *const TrayPopup) -> i64 {
+    return p.level_count
+}
+
+fn tray_popup_activations(p: *const TrayPopup) -> u64 { return p.activations }
+
+fn tray_popup_paints(p: *const TrayPopup) -> u64 { return p.paints }
+
+fn tray_popup_last_id(p: *const TrayPopup) -> i32 { return p.last_id }
+
+fn tray_popup_last_timestamp(p: *const TrayPopup) -> u32 { return p.last_timestamp }
+
+fn tray_popup_grabbed(p: *const TrayPopup) -> bool {
+    return p.grabs.pointer || p.grabs.keyboard
+}
+
+fn tray_popup_return_key(p: *const TrayPopup) -> ControlKey {
+    return p.config.anchor
+}
+
+fn tray_popup_bounds(p: *const TrayPopup, level: i64, out: *Box) -> bool {
+    if out == null || level < 0 || level >= p.level_count { return false }
+    *out = p.views[level].bounds
+    return true
+}
+
+fn tray_popup_window(p: *const TrayPopup, level: i64) -> u32 {
+    if level < 0 || level >= p.level_count { return 0 }
+    if !p.levels[level].open { return 0 }
+    return p.levels[level].window
+}
+
+fn tray_popup_scroll_offset(p: *const TrayPopup, level: i64) -> i64 {
+    if level < 0 || level >= p.level_count { return -1 }
+    return p.views[level].scroll.offset
+}
+
+fn tray_popup_scroll_enabled(p: *const TrayPopup, level: i64) -> bool {
+    if level < 0 || level >= p.level_count { return false }
+    return p.views[level].scroll.enabled
+}
+
+fn tray_popup_row_count(p: *const TrayPopup, level: i64) -> i64 {
+    if level < 0 || level >= p.level_count { return 0 }
+    return p.views[level].count
+}
+
+// One row descriptor built from describe_menu. Bounds are in root device
+// pixels with the popup origin applied. The host publishes these shared
+// descriptors through lopix.access.bridge without duplicating menu state.
+fn tray_popup_row(p: *const TrayPopup, level: i64, index: i64, out: *TrayPopupRow) -> bool {
+    if out == null || level < 0 || level >= p.level_count { return false }
+    let v = &p.views[level]
+    if index < 0 || index >= v.count { return false }
+    let key = v.nodes[index].key
+    let info = describe_menu(v,&p.input,key,ControlKey {})
+    var b = info.bounds
+    b.x += v.bounds.x
+    b.y += v.bounds.y
+    var desc: *const u8 = null
+    let id = (key.object-1) as i32
+    if id > 0 {
+        let ei = menu_find_id(p.menu,id)
+        if ei >= 0 {
+            let e = menu_entry(p.menu,ei)
+            if e != null { desc = &e.accessible[0] }
+        }
+    }
+    *out = TrayPopupRow {
+        key: key,
+        role: info.item.role,
+        checked: info.state.checked,
+        enabled: info.state.enabled,
+        focused: info.state.focused,
+        hovered: info.state.hovered,
+        pressed: info.state.pressed,
+        actionable: info.state.actionable,
+        action: info.action,
+        expanded: info.expanded,
+        clipped: info.clipped,
+        keyboard_focus: info.keyboard_focus,
+        separator: info.item.role == MenuRole.Separator,
+        bounds: b,
+        name: info.item.name,
+        reason: info.item.reason,
+        mnemonic: info.item.mnemonic,
+        shortcut: info.item.shortcut,
+        description: desc,
+    }
+    return true
+}

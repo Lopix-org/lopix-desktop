@@ -1,0 +1,255 @@
+// Brightness controller driver. Prints ABSENT, READY, ERROR, CONFIRMED
+// and CMD results. Commands: SELECT, BEGIN, PREVIEW, SET, QUEUE, REFRESH,
+// CANCEL, SAVE, USE, CONFIRMED. SET/BEGIN obtain a fresh edit token;
+// QUEUE uses the stored token while a write is pending (coalescing);
+// PREVIEW never writes; CONFIRMED reports only the confirmed snapshot.
+import shared.brightness as br
+import shared.backlight as bl
+import lopix.service.client as svc
+import std.env
+import std.io
+import std.mem
+import std.os
+
+struct WaitFd { fd: i32, events: i16, ready: i16 }
+extern "libc.so.6" fn poll(fds: *WaitFd, n: i64, timeout: i32) -> i32
+
+var last_kind: i64 = -1
+var last_ready: bl.Snapshot
+var have_last_ready: bool = false
+var edit_tok: br.EditToken
+var have_tok: bool = false
+var saved_tok: br.EditToken
+var have_saved: bool = false
+
+fn err_kind(c: *br.Controller) -> *const u8 {
+    if c.error == br.Err.Denied { return "denied" }
+    if c.error == br.Err.Timeout { return "timeout" }
+    if c.error == br.Err.Protocol { return "protocol" }
+    if c.error == br.Err.Remote { return "remote" }
+    if c.error == br.Err.Transport { return "transport" }
+    if c.error == br.Err.Unavailable { return "unavailable" }
+    if c.error == br.Err.Busy { return "busy" }
+    if c.error == br.Err.Invalid { return "invalid" }
+    if c.error == br.Err.Cancelled { return "cancelled" }
+    if c.error == br.Err.Stale { return "stale" }
+    if c.error == br.Err.Uncertain { return "uncertain" }
+    return "other"
+}
+
+fn report(c: *br.Controller) {
+    if br.status(c) == br.Status.Absent && last_kind != 0 {
+        have_last_ready = false
+        last_kind = 0
+        io_println("ABSENT")
+    }
+    if br.status(c) == br.Status.Failed {
+        var key: i64 = 100
+        if c.error == br.Err.Denied { key = 101 }
+        if c.error == br.Err.Timeout { key = 102 }
+        if c.error == br.Err.Protocol { key = 103 }
+        if c.error == br.Err.Remote { key = 104 }
+        if c.error == br.Err.Transport { key = 105 }
+        if c.error == br.Err.Unavailable { key = 106 }
+        if c.error == br.Err.Invalid { key = 107 }
+        if c.error == br.Err.Stale { key = 108 }
+        if c.error == br.Err.Uncertain { key = 109 }
+        if last_kind != key {
+            last_kind = key
+            io_print("ERROR ")
+            io_println(err_kind(c))
+        }
+    }
+    var snap: bl.Snapshot
+    if br.devices(c, &snap) {
+        var changed = !have_last_ready || last_ready.authority != snap.authority ||
+            last_ready.generation != snap.generation || last_ready.count != snap.count ||
+            !str_equal(&last_ready.session_id, &snap.session_id)
+        if !changed {
+            var i: i64 = 0
+            while i < snap.count {
+                if last_ready.devices[i].current != snap.devices[i].current ||
+                    last_ready.devices[i].maximum != snap.devices[i].maximum ||
+                    !str_equal(&last_ready.devices[i].name, &snap.devices[i].name) { changed = true; break }
+                i += 1
+            }
+        }
+        if changed {
+            last_ready = snap
+            have_last_ready = true
+            last_kind = 1
+            io_print("READY ")
+            io_print_i64(snap.count)
+            io_print(" ")
+            io_print(&snap.session_id)
+            var i: i64 = 0
+            while i < snap.count {
+                io_print(" ")
+                io_print(&snap.devices[i].name)
+                io_print(":")
+                io_print_i64(snap.devices[i].current as i64)
+                io_print(":")
+                io_print_i64(snap.devices[i].maximum as i64)
+                i += 1
+            }
+            io_println("")
+        }
+    }
+}
+
+fn read_line_stdin(buf: *u8, cap: i64) -> i64 {
+    var n: i64 = 0
+    while n < cap - 1 {
+        var byte: u8
+        if os_read(OS_STDIN, &byte, 1) != 1 { return -1 }
+        if byte == 10 { buf[n] = 0; return n }
+        buf[n] = byte
+        n += 1
+    }
+    buf[n] = 0
+    return n
+}
+fn parse_u32(s: *const u8, out: *u32) -> bool {
+    var v: u64 = 0
+    var digits: i64 = 0
+    var i: i64 = 0
+    while s[i] != 0 {
+        if s[i] < 48 || s[i] > 57 { return false }
+        v = v * 10 + (s[i] - 48) as u64
+        if v > 4294967295u64 { return false }
+        digits += 1
+        i += 1
+    }
+    if digits == 0 { return false }
+    *out = v as u32
+    return true
+}
+fn parse_name_level(line: *u8, start: i64, name: *u8, level: *u32) -> bool {
+    var i: i64 = start
+    var ni: i64 = 0
+    while line[i] != 0 && line[i] != ' ' && ni < 127 { name[ni] = line[i]; ni += 1; i += 1 }
+    name[ni] = 0
+    if ni == 0 || line[i] != ' ' { return false }
+    i += 1
+    return parse_u32(&line[i], level)
+}
+fn parse_name(line: *u8, start: i64, name: *u8) -> bool {
+    var i: i64 = start
+    var ni: i64 = 0
+    while line[i] != 0 && line[i] != ' ' && ni < 127 { name[ni] = line[i]; ni += 1; i += 1 }
+    name[ni] = 0
+    return ni > 0
+}
+
+fn handle_command(c: *br.Controller, line: *u8) -> bool {
+    if str_equal(line, "QUIT") { return false }
+    if str_equal(line, "REFRESH") {
+        if br.refresh(c) { io_println("CMD-OK") } else { io_print("CMD-REJECT "); io_println(err_kind(c)) }
+        return true
+    }
+    if str_equal(line, "CANCEL") {
+        if !br.cancel(c) { io_println("nothing to cancel"); return true }
+        io_println("cancelled")
+        return true
+    }
+    if line[0] == 'C' && line[1] == 'O' && line[2] == 'N' && line[3] == 'F' && line[4] == 'I' && line[5] == 'R' && line[6] == 'M' && line[7] == 'E' && line[8] == 'D' && line[9] == ' ' {
+        var name: [128]u8
+        if !parse_name(line, 10, &name) { io_println("CONFIRMED none"); return true }
+        var live: br.Live
+        if !br.confirmed(c, &name, &live) { io_println("CONFIRMED none"); return true }
+        io_print("CONFIRMED ")
+        io_print(&live.name)
+        io_print(":")
+        io_print_i64(live.current as i64)
+        io_print(":")
+        io_print_i64(live.maximum as i64)
+        io_print(":")
+        io_print_i64(live.normalized_permille as i64)
+        io_println("")
+        return true
+    }
+    if line[0] == 'P' && line[1] == 'R' && line[2] == 'E' && line[3] == 'V' && line[4] == 'I' && line[5] == 'E' && line[6] == 'W' && line[7] == ' ' {
+        var level: u32
+        if !parse_u32(&line[8], &level) || !have_tok { io_println("CMD-REJECT invalid"); return true }
+        if br.preview(c, &edit_tok, level) { io_println("CMD-OK") } else { io_print("CMD-REJECT "); io_println(err_kind(c)) }
+        return true
+    }
+    if line[0] == 'Q' && line[1] == 'U' && line[2] == 'E' && line[3] == 'U' && line[4] == 'E' && line[5] == ' ' {
+        var level: u32
+        if !parse_u32(&line[6], &level) || !have_tok { io_println("CMD-REJECT invalid"); return true }
+        if br.request(c, &edit_tok, level) { io_println("CMD-OK") } else { io_print("CMD-REJECT "); io_println(err_kind(c)) }
+        return true
+    }
+    if line[0] == 'S' && line[1] == 'E' && line[2] == 'T' && line[3] == ' ' {
+        var name: [128]u8
+        var level: u32
+        if !parse_name_level(line, 4, &name, &level) { io_println("CMD-REJECT invalid"); return true }
+        var tok: br.EditToken
+        if !br.begin_edit(c, &name, &tok) { io_print("CMD-REJECT "); io_println(err_kind(c)); return true }
+        edit_tok = tok; have_tok = true
+        if br.request(c, &edit_tok, level) { io_println("CMD-OK") } else { io_print("CMD-REJECT "); io_println(err_kind(c)) }
+        return true
+    }
+    if line[0] == 'S' && line[1] == 'E' && line[2] == 'L' && line[3] == 'E' && line[4] == 'C' && line[5] == 'T' && line[6] == ' ' {
+        var name: [128]u8
+        if !parse_name(line, 7, &name) { io_println("CMD-REJECT invalid"); return true }
+        var tok: br.EditToken
+        if br.begin_edit(c, &name, &tok) { edit_tok = tok; have_tok = true; io_println("CMD-OK") } else { io_print("CMD-REJECT "); io_println(err_kind(c)) }
+        return true
+    }
+    if line[0] == 'S' && line[1] == 'A' && line[2] == 'V' && line[3] == 'E' && line[4] == ' ' {
+        var name: [128]u8
+        if !parse_name(line, 5, &name) { io_println("CMD-REJECT invalid"); return true }
+        var tok: br.EditToken
+        if br.begin_edit(c, &name, &tok) { saved_tok = tok; have_saved = true; edit_tok = tok; have_tok = true; io_println("CMD-OK") } else { io_print("CMD-REJECT "); io_println(err_kind(c)) }
+        return true
+    }
+    if line[0] == 'U' && line[1] == 'S' && line[2] == 'E' && line[3] == ' ' {
+        var name: [128]u8
+        var level: u32
+        if !parse_name_level(line, 4, &name, &level) || !have_saved || !str_equal(&name, &saved_tok.obs.name) { io_println("CMD-REJECT invalid"); return true }
+        if br.request(c, &saved_tok, level) { io_println("CMD-OK") } else { io_print("CMD-REJECT "); io_println(err_kind(c)) }
+        return true
+    }
+    io_println("CMD-REJECT invalid")
+    return true
+}
+
+fn main() -> i64 {
+    if !env_has("LOPIX_PRIVATE_FIXTURE") || !env_has("DBUS_SYSTEM_BUS_ADDRESS") ||
+        !env_has("LOPIX_PRIVATE_BACKLIGHT_ROOT") { return 1 }
+    var root: [256]u8
+    if env_get("LOPIX_PRIVATE_BACKLIGHT_ROOT", root[..]) < 0 { return 2 }
+    var c: br.Controller
+    if !br.open(&c, &root) { return 3 }
+    defer br.close(&c)
+    loop {
+        let rc = br.dispatch(&c)
+        report(&c)
+        if rc < 0 { os_sleep_ms(10); continue }
+        var watch: svc.Interest
+        var have_watch = br.interest(&c, &watch)
+        var fds: [2]WaitFd
+        fds[0] = WaitFd { fd: 0, events: 1 }
+        var nfds: i64 = 1
+        var timeout: i32 = 10
+        if have_watch {
+            fds[1] = WaitFd { fd: watch.fd, events: watch.events }
+            nfds = 2
+            if watch.deadline_us != 0xffffffffffffffffu64 {
+                let now = (os_clock_ns() / 1000) as u64
+                if watch.deadline_us <= now { timeout = 0 }
+                else if watch.deadline_us - now > 2147483647000u64 { timeout = 2147483647 }
+                else { timeout = ((watch.deadline_us - now + 999) / 1000) as i32 }
+            } else { timeout = -1 }
+        }
+        if poll(&fds, nfds, timeout) <= 0 { continue }
+        if fds[0].ready != 0 {
+            var line: [256]u8
+            if read_line_stdin(&line, 256) < 0 { return 0 }
+            if !handle_command(&c, &line) { return 0 }
+            report(&c)
+        }
+    }
+    return 0
+}

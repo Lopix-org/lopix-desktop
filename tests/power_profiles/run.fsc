@@ -21,7 +21,7 @@ const CONTROL = "org.lopix.PowerProfilesFixture"
 const FIXTURE = "/build/power-profiles-fixture"
 
 struct Poll { fd: i32, events: i16, returned: i16 }
-struct Counts { sets: i64, gets: i64 }
+struct Counts { sets: i64, gets: i64, holding_set: bool }
 
 fn set_name(dst: *u8, src: *const u8) -> bool {
     mem_set_bytes(dst, 0, 256)
@@ -56,13 +56,30 @@ fn directed(bus: *void, destination: *const u8, member: *const u8) -> bool {
 
 fn alive(p: *Process) -> bool { return proc_try_wait(p, null) == 0 }
 
+// proc_wait consumes the handle. Disarm cleanup on a normal handover.
+fn stopped(slot: **Process) -> bool {
+    let p = *slot
+    *slot = null
+    var status: ProcStatus
+    return proc_wait(p, &status) == 0 && status.exited && status.exit_code == 0
+}
+
+fn cleanup_fixture(slot: **Process) {
+    let p = *slot
+    if p == null { return }
+    if alive(p) { proc_kill(p) }
+    proc_wait(p, null)
+}
+
 fn ctrl_active(bus: *void, value: *const u8) -> bool {
     var m: *void
     if sd_bus_message_new_method_call(bus, &m, SERVICE, PATH, CONTROL, "ChangeActive") < 0 { return false }
     defer sd_bus_message_unref(m)
     if sd_bus_message_append_basic(m, 's', value) < 0 { return false }
     var reply: *void
-    return sd_bus_call(bus, m, 2000000, null, &reply) >= 0 && reply != null
+    if sd_bus_call(bus, m, 2000000, null, &reply) < 0 || reply == null { return false }
+    sd_bus_message_unref(reply)
+    return true
 }
 
 fn ctrl_profiles(bus: *void, values: [3][256]u8, n: i64) -> bool {
@@ -89,10 +106,23 @@ fn ctrl_counts(bus: *void, out: *Counts) -> bool {
     defer sd_bus_message_unref(reply)
     var sets = 0u32
     var gets = 0u32
+    var holding: i32
     if sd_bus_message_read_basic(reply, 'u', &sets) <= 0 ||
-        sd_bus_message_read_basic(reply, 'u', &gets) <= 0 { return false }
-    *out = Counts { sets: sets as i64, gets: gets as i64 }
+        sd_bus_message_read_basic(reply, 'u', &gets) <= 0 ||
+        sd_bus_message_read_basic(reply, 'b', &holding) <= 0 { return false }
+    *out = Counts { sets: sets as i64, gets: gets as i64, holding_set: holding != 0 }
     return true
+}
+
+fn wait_held_set(bus: *void) -> bool {
+    let end = os_clock_ns() + 500000000
+    while os_clock_ns() < end {
+        var counts: Counts
+        if !ctrl_counts(bus, &counts) { return false }
+        if counts.holding_set { return true }
+        os_sleep_ms(2)
+    }
+    return fail("service did not receive the pending Set")
 }
 
 // Draft-signature negative: SetActiveProfile is not part of the published
@@ -220,12 +250,26 @@ fn main() -> i64 {
     if !check(pp.refresh(&a) == false, "refresh while absent") { return 5 }
 
     // First owner.
-    let peer = spawn_fixture(false)
+    var peer = spawn_fixture(false)
     if peer == null { return 6 }
+    defer cleanup_fixture(&peer)
     if !wait_state(&a, 5000, true) { return 7 }
     if !check(pp.refresh(&a), "initial refresh") { return 8 }
     if !settle(&a, 3000) || !expect_snapshot(&a, "balanced") ||
         !check(a.snapshot.count == 3, "initial profile count") { return 9 }
+    // Both dictionary levels must reject duplicate keys, even when the
+    // final occurrence would produce a valid snapshot.
+    let cases = ["DuplicateActive", "DuplicateProfile", "DuplicateDriver"]
+    for i in 0..3 {
+        let prior = a.snapshot
+        if !ctrl(bus, cases[i]) || !pp.refresh(&a) || !settle(&a, 3000) { return 141 }
+        if !check(a.error == pp.Err.Malformed && !pp.current(&a, &prior) &&
+            !pp.current(&a, &a.snapshot) && !pp.set_active(&a, &prior, "performance"), cases[i]) { return 142 }
+        var rejected: Counts
+        if !ctrl_counts(bus, &rejected) || rejected.sets != 0 || rejected.holding_set { return 143 }
+        if !pp.refresh(&a) || !settle(&a, 3000) || !pp.current(&a, &a.snapshot) ||
+            !expect_snapshot(&a, "balanced") { return 144 }
+    }
     var obs1 = a.snapshot
     var gen1 = a.client.generation
 
@@ -310,7 +354,7 @@ fn main() -> i64 {
     // recovery only through an explicit reread.
     if !ctrl(bus, "HoldSet") { return 32 }
     if !check(pp.set_active(&a, &obs3, "performance"), "held set issued") { return 33 }
-    if !check(pp.pending(&a), "set pending") { return 34 }
+    if !check(pp.pending(&a), "set pending") || !wait_held_set(bus) { return 34 }
     if !check(pp.cancel(&a) && a.error == pp.Err.Cancelled, "set cancelled") { return 35 }
     if !ctrl(bus, "ReleaseHeldSet") { return 36 }
     if !settle(&a, 3000) || !check(!pp.pending(&a), "late reply not pending") ||
@@ -362,7 +406,7 @@ fn main() -> i64 {
     if !check(pp.set_active(&a, &obs4, "performance"), "held set for timeout") { return 89 }
     if !settle(&a, 3000) || !check(a.error == pp.Err.Timeout, "held set timed out") ||
         !expect_snapshot(&a, "balanced") { return 90 }
-    if !ctrl_counts(bus, &removed_counts) || !check(removed_counts.sets == 2, "held set not applied") { return 91 }
+    if !ctrl_counts(bus, &removed_counts) || !check(removed_counts.holding_set && removed_counts.sets == 2, "held set not applied") { return 91 }
     if !ctrl(bus, "ReleaseHeldSet") { return 92 }
     if !settle(&a, 1000) || !expect_snapshot(&a, "balanced") { return 93 }
     if !ctrl_counts(bus, &removed_counts) || !check(removed_counts.sets == 3, "late set applied once") { return 94 }
@@ -400,16 +444,16 @@ fn main() -> i64 {
     // Owner loss during a pending write is a recovery, never a success.
     if !ctrl(bus, "HoldSet") { return 56 }
     if !check(pp.set_active(&a, &obs4, "power-saver"), "set before loss") { return 57 }
-    if !ctrl(bus, "Stop") { return 58 }
+    if !wait_held_set(bus) || !ctrl(bus, "Stop") { return 58 }
     if !settle(&a, 3000) || !check(!pp.pending(&a) && a.error == pp.Err.Recovery, "loss during set") { return 59 }
-    var status: ProcStatus
-    if proc_wait(peer, &status) != 0 || !status.exited { return 60 }
+    if !stopped(&peer) { return 60 }
 
     // True A-to-B replacement during a held Set: B replaces A directly
     // (ALLOW_REPLACEMENT on A, REPLACE_EXISTING on B) while A stays
     // alive. The held Set is released late to A only; B sees no set.
-    let peer2 = spawn_fixture(true)
+    var peer2 = spawn_fixture(true)
     if peer2 == null { return 61 }
+    defer cleanup_fixture(&peer2)
     if !wait_state(&a, 5000, true) ||
         !check(a.client.generation > gen1, "replacement generation") { return 62 }
     if !check(!pp.set_active(&a, &obs4, "performance") && a.error == pp.Err.Stale, "pre-replacement stale") { return 63 }
@@ -420,9 +464,10 @@ fn main() -> i64 {
     let genB = a.client.generation
     if !ctrl(bus, "HoldSet") { return 109 }
     if !check(pp.set_active(&a, &obsB, "power-saver"), "held set before replacement") { return 110 }
-    if !check(pp.pending(&a), "held set pending") { return 111 }
-    let peer3 = spawn_fixture(true)
+    if !check(pp.pending(&a), "held set pending") || !wait_held_set(bus) { return 111 }
+    var peer3 = spawn_fixture(true)
     if peer3 == null { return 112 }
+    defer cleanup_fixture(&peer3)
     var replaced = false
     for _ in 0..250 {
         if pp.dispatch(&a) < 0 { return 113 }
@@ -442,7 +487,7 @@ fn main() -> i64 {
         !check(a.error == pp.Err.None, "B recovered") { return 118 }
     if !ctrl_counts(bus, &b_counts) || !check(b_counts.sets == 0, "no replay to B") { return 119 }
     if !directed(bus, &ownerB, "Stop") { return 120 }
-    if proc_wait(peer2, &status) != 0 || !status.exited { return 121 }
+    if !stopped(&peer2) { return 121 }
 
     // Confirmation handover: B holds confirmation after one applied
     // write, C replaces B directly, B delivers late. No replay.
@@ -463,8 +508,9 @@ fn main() -> i64 {
         os_sleep_ms(2)
     }
     if !confirming { return 127 }
-    let peer4 = spawn_fixture(true)
+    var peer4 = spawn_fixture(true)
     if peer4 == null { return 128 }
+    defer cleanup_fixture(&peer4)
     var handed = false
     for _ in 0..250 {
         if pp.dispatch(&a) < 0 { return 129 }
@@ -483,7 +529,7 @@ fn main() -> i64 {
     var c_counts = Counts {}
     if !ctrl_counts(bus, &c_counts) || !check(c_counts.sets == 0, "no replay to C") { return 134 }
     if !directed(bus, &ownerC, "Stop") { return 135 }
-    if proc_wait(peer3, &status) != 0 || !status.exited { return 136 }
+    if !stopped(&peer3) { return 136 }
 
     // Failed transport retires the observation: current() must be false.
     let healthy = a.snapshot
@@ -491,7 +537,7 @@ fn main() -> i64 {
     if pp.dispatch(&a) >= 0 || pp.available(&a) { return 137 }
     if pp.current(&a, &healthy) { return 138 }
     if !ctrl(bus, "Stop") { return 139 }
-    if proc_wait(peer4, &status) != 0 || !status.exited { return 140 }
+    if !stopped(&peer4) { return 140 }
     io_println("power-profiles passed")
     return 0
 }

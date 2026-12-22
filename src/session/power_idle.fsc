@@ -12,9 +12,14 @@
 // block-weak inhibitor blocks its action; a sleep delay does not
 // permanently block system sleep and is reported as delay_present,
 // never bypassing logind. Activity and cancel remain usable when the
-// inhibitor service fails. After a consume, no automatic replay is
-// offered until activity or resume. next_deadline exposes the next
-// future deadline without polling.
+// inhibitor service fails. A consumed display sleep suppresses only
+// display sleep; the later system deadline stays exposed and system
+// sleep may be offered once if still eligible. A consumed system
+// sleep suppresses both actions. No automatic replay is offered
+// until activity or resume. Each proposal carries a process-wide
+// atomic issuance identity, never reused across cancel/reissue,
+// reset or another tracker, and consume checks it. next_deadline
+// exposes the next future deadline without polling.
 import shared.power_inhibitors as pi
 
 const NO_DEADLINE = 0xffffffffffffffffu64
@@ -32,18 +37,20 @@ struct Inputs {
     active: bool, display_capable: bool, system_capable: bool, lock_ready: bool,
 }
 
+var issuance_counter: u64
+
 struct Proposal {
     kind: Kind, issued_ms: u64, deadline_ms: u64,
     policy_generation: u64, activity_generation: u64,
     inhibitor_authority: u64, inhibitor_generation: u64,
     block_mask: u32, block_weak_mask: u32, delay_mask: u32,
-    delay_present: bool,
+    delay_present: bool, issuance: u64,
 }
 
 struct Tracker {
     policy: Policy, policy_generation: u64, activity_generation: u64,
     last_activity_ms: u64, has_activity: bool, last_seen_ms: u64, seen: bool,
-    pending: Proposal, has_pending: bool, suppressed: bool, sleep_pending: bool,
+    pending: Proposal, has_pending: bool, display_consumed: bool, system_consumed: bool, sleep_pending: bool,
     error: Err,
 }
 
@@ -82,7 +89,8 @@ fn reset(t: *Tracker) {
     t.seen = false
     t.pending = Proposal {}
     t.has_pending = false
-    t.suppressed = false
+    t.display_consumed = false
+    t.system_consumed = false
     t.sleep_pending = false
     t.error = Err.None
 }
@@ -106,7 +114,8 @@ fn activity(t: *Tracker, now: u64) -> bool {
     t.has_activity = true
     t.activity_generation += 1
     t.has_pending = false
-    t.suppressed = false
+    t.display_consumed = false
+    t.system_consumed = false
     t.sleep_pending = false
     t.error = Err.None
     return true
@@ -118,7 +127,8 @@ fn resume(t: *Tracker, now: u64) -> bool {
     t.has_activity = true
     t.activity_generation += 1
     t.has_pending = false
-    t.suppressed = false
+    t.display_consumed = false
+    t.system_consumed = false
     t.sleep_pending = false
     t.error = Err.None
     return true
@@ -146,14 +156,14 @@ fn idle_ms(t: *const Tracker, now: u64) -> i64 {
 }
 
 fn next_deadline(t: *const Tracker, now: u64) -> u64 {
-    if !t.has_activity || !t.seen || now < t.last_seen_ms || t.has_pending || t.suppressed { return NO_DEADLINE }
+    if !t.has_activity || !t.seen || now < t.last_seen_ms || t.has_pending || t.system_consumed { return NO_DEADLINE }
     if !valid_policy(&t.policy) { return NO_DEADLINE }
     var best: u64 = NO_DEADLINE
-    if t.policy.display_enabled {
+    if t.policy.display_enabled && !t.display_consumed {
         let d = deadline_from(t.last_activity_ms, t.policy.display_ms)
         if d != NO_DEADLINE && d > now && d < best { best = d }
     }
-    if t.policy.system_enabled {
+    if t.policy.system_enabled && !t.system_consumed {
         let d = deadline_from(t.last_activity_ms, t.policy.system_ms)
         if d != NO_DEADLINE && d > now && d < best { best = d }
     }
@@ -172,7 +182,8 @@ fn same_proposal(a: *const Proposal, b: *const Proposal) -> bool {
         a.policy_generation == b.policy_generation && a.activity_generation == b.activity_generation &&
         a.inhibitor_authority == b.inhibitor_authority && a.inhibitor_generation == b.inhibitor_generation &&
         a.block_mask == b.block_mask && a.block_weak_mask == b.block_weak_mask &&
-        a.delay_mask == b.delay_mask && a.delay_present == b.delay_present
+        a.delay_mask == b.delay_mask && a.delay_present == b.delay_present &&
+        a.issuance == b.issuance && a.issuance != 0
 }
 
 fn propose(t: *Tracker, now: u64, inputs: *const Inputs, adapter: *pi.Adapter, snapshot: *const pi.Snapshot, out: *Proposal) -> bool {
@@ -181,7 +192,7 @@ fn propose(t: *Tracker, now: u64, inputs: *const Inputs, adapter: *pi.Adapter, s
         t.error = Err.AlreadyPending
         return false
     }
-    if t.suppressed {
+    if t.system_consumed {
         t.error = Err.Suppressed
         return false
     }
@@ -206,18 +217,22 @@ fn propose(t: *Tracker, now: u64, inputs: *const Inputs, adapter: *pi.Adapter, s
     var found: bool = false
     var chosen: Kind = Kind.DisplaySleep
     var chosen_timeout: u64 = 0
-    if t.policy.display_enabled && idle >= t.policy.display_ms {
+    if t.policy.display_enabled && !t.display_consumed && idle >= t.policy.display_ms {
         if !inputs.display_capable { first_err = Err.CapabilityMissing }
         else if !allowed(Kind.DisplaySleep, snapshot) { first_err = Err.Blocked }
         else { found = true; chosen = Kind.DisplaySleep; chosen_timeout = t.policy.display_ms }
     }
-    if !found && t.policy.system_enabled && idle >= t.policy.system_ms {
+    if !found && t.policy.system_enabled && !t.system_consumed && idle >= t.policy.system_ms {
         if !inputs.system_capable { first_err = Err.CapabilityMissing }
         else if !inputs.lock_ready { first_err = Err.LockNotReady }
         else if !allowed(Kind.SystemSleep, snapshot) { first_err = Err.Blocked }
         else { found = true; chosen = Kind.SystemSleep; chosen_timeout = t.policy.system_ms }
     }
     if !found {
+        if t.display_consumed && (!t.policy.system_enabled || idle < t.policy.system_ms) {
+            t.error = Err.Suppressed
+            return false
+        }
         t.error = first_err
         return false
     }
@@ -229,6 +244,7 @@ fn propose(t: *Tracker, now: u64, inputs: *const Inputs, adapter: *pi.Adapter, s
         block_mask: snapshot.block_mask, block_weak_mask: snapshot.block_weak_mask,
         delay_mask: snapshot.delay_mask,
         delay_present: chosen == Kind.SystemSleep && pi.sleep_delay(snapshot),
+        issuance: @atomic_fetch_add(&issuance_counter, 1u64, seq_cst) + 1,
     }
     t.pending = p
     t.has_pending = true
@@ -296,7 +312,7 @@ fn consume(t: *Tracker, p: *const Proposal, now: u64, inputs: *const Inputs, ada
         return false
     }
     t.has_pending = false
-    t.suppressed = true
+    if p.kind == Kind.DisplaySleep { t.display_consumed = true } else { t.system_consumed = true }
     t.sleep_pending = true
     t.error = Err.None
     return true

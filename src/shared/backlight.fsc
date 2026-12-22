@@ -1,0 +1,583 @@
+import lopix.service.client as svc
+import lopix.service.bus as sd
+import std.mem
+import std.os
+import std.fs
+
+// Backlight adapter. Read-only sysfs discovery plus one checked
+// org.freedesktop.login1.Session.SetBrightness per explicit request.
+// One event-thread Adapter owns one svc.Client on the system bus.
+// All bus calls are nonblocking; dispatch() advances one sd-bus step.
+// The caller session is resolved from logind for the calling process
+// (GetSessionByPID) and every session property is validated before
+// any mutation is accepted: Active, graphical Type, Class "user",
+// not Remote, and User UID equal to getuid(). A snapshot is published
+// only after resolution completes for the current owner generation
+// and a fresh sysfs scan succeeds. SetBrightness is sent only to the
+// resolved session object, with subsystem "backlight", the exact
+// device name from the current snapshot and an absolute level within
+// that device's maximum. The reply is confirmed by a fresh sysfs
+// readback; a mismatch, denial, owner loss or stale generation never
+// publishes a new snapshot and never replays the request. The adapter
+// never writes sysfs itself; logind performs the privileged write.
+// Sysfs entries that are symlinks are followed with fs_stat; dangling
+// links, malformed values, zero maxima and current > maximum are
+// skipped. Device order is sorted by name so snapshots are
+// deterministic regardless of directory order.
+
+const SERVICE = "org.freedesktop.login1"
+const MANAGER_PATH = "/org/freedesktop/login1"
+const MANAGER_IFACE = "org.freedesktop.login1.Manager"
+const SESSION_IFACE = "org.freedesktop.login1.Session"
+const PROPS = "org.freedesktop.DBus.Properties"
+const DEFAULT_ROOT = "/sys/class/backlight"
+const REQUEST_TIMEOUT_MS = 1200i64
+const MAX_ATTEMPTS = 3i64
+const MAX_DEVICES = 16
+const MAX_COLLECT = 64
+const AUTO_REFRESH_US = 2000000u64
+const NO_DEADLINE = 0xffffffffffffffffu64
+
+enum Status { Closed, Discovering, Absent, Ready, Refreshing, Applying, Failed }
+enum Err { None, Unavailable, Denied, Timeout, Cancelled, Remote, Protocol, Transport, Busy, Invalid }
+enum Step { Idle, SessionByPid, PropId, PropActive, PropType, PropClass, PropRemote, PropUser, Done }
+
+struct Device {
+    name: [128]u8, current: u32, maximum: u32,
+}
+struct Snapshot {
+    generation: u64, session_path: [256]u8, session_id: [64]u8,
+    count: i64, devices: [16]Device,
+}
+struct GetArgs { iface: *const u8, name: *const u8 }
+struct PidArgs { pid: u32 }
+struct SetArgs { subsystem: *const u8, name: *const u8, level: u32 }
+struct Adapter {
+    client: svc.Client, status: Status, error: Err, snapshot: Snapshot, has: bool,
+    root: [256]u8, seen_gen: u64, step: Step, call_gen: u64,
+    session_path: [256]u8, session_id: [64]u8,
+    type_buf: [32]u8, class_buf: [32]u8,
+    attempts: i64, retry_us: u64, waiting_retry: bool, in_refresh: bool,
+    complete_handled: bool, last_refresh_us: u64,
+    applying: bool, pending_name: [128]u8, pending_level: u32, pending_gen: u64,
+    get_args: GetArgs, pid_args: PidArgs, set_args: SetArgs,
+}
+
+extern "libc.so.6" fn getuid() -> u32
+extern "libc.so.6" fn getpid() -> i32
+
+fn now_us() -> u64 { return (os_clock_ns() / 1000) as u64 }
+
+fn map_err(e: svc.Error) -> Err {
+    if e == svc.Error.None { return Err.None }
+    if e == svc.Error.Unavailable { return Err.Unavailable }
+    if e == svc.Error.Denied { return Err.Denied }
+    if e == svc.Error.Timeout { return Err.Timeout }
+    if e == svc.Error.Cancelled { return Err.Cancelled }
+    if e == svc.Error.Remote { return Err.Remote }
+    if e == svc.Error.Protocol { return Err.Protocol }
+    if e == svc.Error.Transport { return Err.Transport }
+    if e == svc.Error.Busy { return Err.Busy }
+    return Err.Invalid
+}
+
+fn copy_cstr(dst: *u8, cap: i64, src: *const u8) -> bool {
+    if src == null { return false }
+    var n: i64 = 0
+    while n < cap - 1 && src[n] != 0 { dst[n] = src[n]; n += 1 }
+    if src[n] != 0 { return false }
+    dst[n] = 0
+    return true
+}
+
+fn append_cstr(dst: *u8, cap: i64, pos: *i64, src: *const u8) -> bool {
+    if src == null { return false }
+    var n: i64 = 0
+    while src[n] != 0 {
+        if *pos >= cap - 1 { return false }
+        dst[*pos] = src[n]
+        *pos += 1
+        n += 1
+    }
+    return true
+}
+
+fn join_path(dst: *u8, cap: i64, a: *const u8, b: *const u8) -> bool {
+    var pos: i64 = 0
+    if !append_cstr(dst, cap, &pos, a) { return false }
+    if pos > 0 && dst[pos - 1] != '/' {
+        if pos >= cap - 1 { return false }
+        dst[pos] = '/'
+        pos += 1
+    }
+    if !append_cstr(dst, cap, &pos, b) { return false }
+    dst[pos] = 0
+    return true
+}
+
+fn read_u32_file(path: *const u8, out: *u32) -> bool {
+    var fd = os_open(path, OS_O_RDONLY, 0)
+    if fd < 0 { return false }
+    defer os_close(fd)
+    var buf: [32]u8
+    var total: i64 = 0
+    loop {
+        if total >= 31 { return false }
+        let n = os_read(fd, &buf[total], 31 - total)
+        if n < 0 { return false }
+        if n == 0 { break }
+        total += n
+    }
+    var value: u64 = 0
+    var digits: i64 = 0
+    var i: i64 = 0
+    while i < total {
+        let c = buf[i]
+        if c >= 48 && c <= 57 {
+            value = value * 10 + (c - 48) as u64
+            if value > 4294967295u64 { return false }
+            digits += 1
+        } else if c == 10 || c == 32 || c == 9 || c == 13 {
+            // trailing whitespace only after digits
+            if digits == 0 { return false }
+        } else { return false }
+        i += 1
+    }
+    if digits == 0 { return false }
+    *out = value as u32
+    return true
+}
+
+fn discover(root: *const u8, out: *Device, out_count: *i64) -> bool {
+    var tmp: [64]Device
+    var n: i64 = 0
+    var dir = fs_dir_open(root)
+    if dir == null { return false }
+    defer fs_dir_close(dir)
+    var entry: FsDirEntry
+    while fs_dir_next(dir, &entry) {
+        if entry.name_len < 1 || entry.name_len >= 128 { continue }
+        if entry.kind != FS_KIND_DIR && entry.kind != FS_KIND_SYMLINK { continue }
+        var devpath: [384]u8
+        var namebuf: [128]u8
+        mem_copy_bytes(&namebuf, &entry.name, entry.name_len)
+        namebuf[entry.name_len] = 0
+        if !join_path(&devpath, 384, root, &namebuf) { continue }
+        var st: FsStat
+        if fs_stat(&devpath, &st) < 0 { continue }
+        if st.kind != FS_KIND_DIR { continue }
+        var curpath: [512]u8
+        var maxpath: [512]u8
+        if !join_path(&curpath, 512, &devpath, "brightness") { continue }
+        if !join_path(&maxpath, 512, &devpath, "max_brightness") { continue }
+        var cur: u32
+        var maxv: u32
+        if !read_u32_file(&curpath, &cur) { continue }
+        if !read_u32_file(&maxpath, &maxv) { continue }
+        if maxv == 0 || cur > maxv { continue }
+        if n >= MAX_COLLECT { continue }
+        mem_copy_bytes(&tmp[n].name, &namebuf, entry.name_len + 1)
+        tmp[n].current = cur
+        tmp[n].maximum = maxv
+        n += 1
+    }
+    var i: i64 = 1
+    while i < n {
+        var j: i64 = i
+        while j > 0 && str_cmp(&tmp[j - 1].name, &tmp[j].name) > 0 {
+            let t = tmp[j - 1]
+            tmp[j - 1] = tmp[j]
+            tmp[j] = t
+            j -= 1
+        }
+        i += 1
+    }
+    var kept: i64 = n
+    if kept > MAX_DEVICES { kept = MAX_DEVICES }
+    var k: i64 = 0
+    while k < kept {
+        out[k] = tmp[k]
+        k += 1
+    }
+    *out_count = kept
+    return true
+}
+
+fn str_cmp(a: *const u8, b: *const u8) -> i64 {
+    var i: i64 = 0
+    loop {
+        let x = a[i]
+        let y = b[i]
+        if x != y { return x as i64 - y as i64 }
+        if x == 0 { return 0 }
+        i += 1
+    }
+}
+
+fn encode_pid(m: *void, data: *void) -> bool {
+    let p = data as *PidArgs
+    return sd_bus_message_append_basic(m, 'u', &p.pid as *const void) >= 0
+}
+fn encode_get(m: *void, data: *void) -> bool {
+    let g = data as *GetArgs
+    return sd_bus_message_append_basic(m, 's', g.iface as *const void) >= 0 &&
+        sd_bus_message_append_basic(m, 's', g.name as *const void) >= 0
+}
+fn encode_set(m: *void, data: *void) -> bool {
+    let s = data as *SetArgs
+    return sd_bus_message_append_basic(m, 's', s.subsystem as *const void) >= 0 &&
+        sd_bus_message_append_basic(m, 's', s.name as *const void) >= 0 &&
+        sd_bus_message_append_basic(m, 'u', &s.level as *const void) >= 0
+}
+
+fn read_variant_bool(m: *void, out: *bool) -> bool {
+    var v: i32
+    if sd_bus_message_enter_container(m, 'v', "b") <= 0 { return false }
+    if sd_bus_message_read_basic(m, 'b', &v) <= 0 { return false }
+    if sd_bus_message_exit_container(m) < 0 { return false }
+    *out = v != 0
+    return true
+}
+fn read_variant_string(m: *void, dst: *u8, cap: i64) -> bool {
+    if sd_bus_message_enter_container(m, 'v', "s") <= 0 { return false }
+    var s: *const u8
+    if sd_bus_message_read_basic(m, 's', &s) <= 0 { return false }
+    if sd_bus_message_exit_container(m) < 0 { return false }
+    return copy_cstr(dst, cap, s)
+}
+fn read_variant_user(m: *void, uid: *u32, path_dst: *u8, cap: i64) -> bool {
+    if sd_bus_message_enter_container(m, 'v', "(uo)") <= 0 { return false }
+    if sd_bus_message_enter_container(m, 'r', "uo") <= 0 { return false }
+    if sd_bus_message_read_basic(m, 'u', uid) <= 0 { return false }
+    var p: *const u8
+    if sd_bus_message_read_basic(m, 'o', &p) <= 0 { return false }
+    if sd_bus_message_exit_container(m) < 0 { return false }
+    if sd_bus_message_exit_container(m) < 0 { return false }
+    return copy_cstr(path_dst, cap, p)
+}
+
+fn open_root(a: *Adapter, root: *const u8) -> bool {
+    *a = Adapter {}
+    if root == null || !copy_cstr(&a.root, 256, root) { return false }
+    if svc.open(&a.client, SERVICE, true) != svc.Error.None { return false }
+    a.status = Status.Discovering
+    a.seen_gen = 0xffffffffffffffffu64
+    return true
+}
+fn open(a: *Adapter) -> bool { return open_root(a, DEFAULT_ROOT) }
+
+fn close(a: *Adapter) {
+    svc.close(&a.client)
+    *a = Adapter {}
+}
+
+fn fail(a: *Adapter, e: Err) {
+    a.has = false
+    a.in_refresh = false
+    a.waiting_retry = false
+    a.complete_handled = false
+    a.applying = false
+    a.step = Step.Idle
+    a.error = e
+    a.status = Status.Failed
+}
+
+fn absent(a: *Adapter) {
+    a.has = false
+    a.in_refresh = false
+    a.waiting_retry = false
+    a.complete_handled = false
+    a.applying = false
+    a.step = Step.Idle
+    a.error = Err.Unavailable
+    a.status = Status.Absent
+}
+
+fn step_error(a: *Adapter, e: Err) {
+    if e == Err.Unavailable { absent(a); return }
+    if (e == Err.Timeout || e == Err.Transport || e == Err.Remote) && a.attempts + 1 < MAX_ATTEMPTS {
+        a.attempts += 1
+        a.retry_us = now_us() + ((a.attempts * 100) * 1000) as u64
+        a.waiting_retry = true
+        a.error = e
+        return
+    }
+    fail(a, e)
+}
+
+fn issue(a: *Adapter) -> bool {
+    var method: svc.Method
+    if a.step == Step.SessionByPid {
+        a.pid_args = PidArgs { pid: getpid() as u32 }
+        method = svc.Method { path: MANAGER_PATH, interface: MANAGER_IFACE, member: "GetSessionByPID", signature: "o", encode: encode_pid, data: &a.pid_args }
+    } else if a.step == Step.PropId {
+        a.get_args = GetArgs { iface: SESSION_IFACE, name: "Id" }
+        method = svc.Method { path: &a.session_path, interface: PROPS, member: "Get", signature: "v", encode: encode_get, data: &a.get_args }
+    } else if a.step == Step.PropActive {
+        a.get_args = GetArgs { iface: SESSION_IFACE, name: "Active" }
+        method = svc.Method { path: &a.session_path, interface: PROPS, member: "Get", signature: "v", encode: encode_get, data: &a.get_args }
+    } else if a.step == Step.PropType {
+        a.get_args = GetArgs { iface: SESSION_IFACE, name: "Type" }
+        method = svc.Method { path: &a.session_path, interface: PROPS, member: "Get", signature: "v", encode: encode_get, data: &a.get_args }
+    } else if a.step == Step.PropClass {
+        a.get_args = GetArgs { iface: SESSION_IFACE, name: "Class" }
+        method = svc.Method { path: &a.session_path, interface: PROPS, member: "Get", signature: "v", encode: encode_get, data: &a.get_args }
+    } else if a.step == Step.PropRemote {
+        a.get_args = GetArgs { iface: SESSION_IFACE, name: "Remote" }
+        method = svc.Method { path: &a.session_path, interface: PROPS, member: "Get", signature: "v", encode: encode_get, data: &a.get_args }
+    } else if a.step == Step.PropUser {
+        a.get_args = GetArgs { iface: SESSION_IFACE, name: "User" }
+        method = svc.Method { path: &a.session_path, interface: PROPS, member: "Get", signature: "v", encode: encode_get, data: &a.get_args }
+    } else { return false }
+    a.call_gen = a.client.generation
+    a.complete_handled = false
+    let rc = svc.request(&a.client, method, REQUEST_TIMEOUT_MS)
+    if rc != svc.Error.None { step_error(a, map_err(rc)); return false }
+    return true
+}
+
+fn finish_refresh(a: *Adapter) {
+    var devices: [16]Device
+    var count: i64 = 0
+    var ok = discover(&a.root, &devices, &count)
+    if !ok { count = 0 }
+    a.snapshot = Snapshot { generation: a.client.generation, session_path: a.session_path, session_id: a.session_id, count: count, devices: devices }
+    a.has = true
+    a.in_refresh = false
+    a.waiting_retry = false
+    a.complete_handled = false
+    a.step = Step.Done
+    a.error = Err.None
+    a.status = Status.Ready
+    a.last_refresh_us = now_us()
+}
+
+fn complete(a: *Adapter) {
+    a.complete_handled = true
+    if a.client.generation != a.call_gen { return }
+    if a.client.error != svc.Error.None { step_error(a, map_err(a.client.error)); return }
+    var ok = false
+    if a.step == Step.SessionByPid {
+        var path: *const u8
+        if sd_bus_message_read_basic(a.client.reply, 'o', &path) > 0 && path != null && path[0] == '/' &&
+            copy_cstr(&a.session_path, 256, path) {
+            a.step = Step.PropId
+            ok = true
+        }
+    } else if a.step == Step.PropId {
+        ok = read_variant_string(a.client.reply, &a.session_id, 64)
+        if ok && a.session_id[0] == 0 { ok = false }
+        if ok { a.step = Step.PropActive }
+    } else if a.step == Step.PropActive {
+        var v: bool
+        if read_variant_bool(a.client.reply, &v) {
+            if !v { absent(a); return }
+            a.step = Step.PropType
+            ok = true
+        }
+    } else if a.step == Step.PropType {
+        ok = read_variant_string(a.client.reply, &a.type_buf, 32)
+        if ok && !(str_equal(&a.type_buf, "x11") || str_equal(&a.type_buf, "wayland")) { absent(a); return }
+        if ok { a.step = Step.PropClass }
+    } else if a.step == Step.PropClass {
+        ok = read_variant_string(a.client.reply, &a.class_buf, 32)
+        if ok && !str_equal(&a.class_buf, "user") { absent(a); return }
+        if ok { a.step = Step.PropRemote }
+    } else if a.step == Step.PropRemote {
+        var v: bool
+        if read_variant_bool(a.client.reply, &v) {
+            if v { absent(a); return }
+            a.step = Step.PropUser
+            ok = true
+        }
+    } else if a.step == Step.PropUser {
+        var uid: u32
+        var pathbuf: [256]u8
+        if read_variant_user(a.client.reply, &uid, &pathbuf, 256) {
+            if uid != getuid() { absent(a); return }
+            finish_refresh(a)
+            return
+        }
+    }
+    if !ok { fail(a, Err.Protocol); return }
+    a.attempts = 0
+    issue(a)
+}
+
+fn start_refresh(a: *Adapter) -> bool {
+    if a.in_refresh || a.applying || !svc.available(&a.client) { return false }
+    a.attempts = 0
+    a.has = false
+    a.in_refresh = true
+    a.waiting_retry = false
+    a.complete_handled = false
+    a.error = Err.None
+    a.status = Status.Refreshing
+    a.step = Step.SessionByPid
+    a.session_path[0] = 0
+    a.session_id[0] = 0
+    return issue(a) || a.waiting_retry
+}
+
+fn refresh(a: *Adapter) -> bool { return start_refresh(a) }
+
+fn dispatch(a: *Adapter) -> i32 {
+    let rc = svc.dispatch(&a.client)
+    if rc < 0 {
+        a.in_refresh = false
+        a.waiting_retry = false
+        a.complete_handled = false
+        a.applying = false
+        a.has = false
+        if a.status != Status.Absent { a.status = Status.Failed; a.error = map_err(a.client.error) }
+        return -1
+    }
+    if a.client.generation != a.seen_gen {
+        a.seen_gen = a.client.generation
+        a.in_refresh = false
+        a.waiting_retry = false
+        a.complete_handled = false
+        a.applying = false
+        a.has = false
+        a.step = Step.Idle
+        a.attempts = 0
+        if !svc.available(&a.client) {
+            a.status = Status.Absent
+            a.error = Err.Unavailable
+            return rc
+        }
+        start_refresh(a)
+        return rc
+    }
+    if a.in_refresh && a.waiting_retry && now_us() >= a.retry_us {
+        a.waiting_retry = false
+        issue(a)
+    }
+    if a.applying && !a.complete_handled && a.client.state == svc.State.Complete { complete_action(a) }
+    if a.in_refresh && !a.waiting_retry && !a.complete_handled && a.client.state == svc.State.Complete { complete(a) }
+    if a.has && a.status == Status.Ready && !a.applying && now_us() - a.last_refresh_us >= AUTO_REFRESH_US { start_refresh(a) }
+    return rc
+}
+
+fn adapter_deadline(a: *const Adapter) -> u64 {
+    if a.waiting_retry { return a.retry_us }
+    if a.has && a.status == Status.Ready { return a.last_refresh_us + AUTO_REFRESH_US }
+    return NO_DEADLINE
+}
+
+fn interest(a: *Adapter, out: *svc.Interest) -> bool {
+    if a.client.bus == null || a.status == Status.Closed { return false }
+    if !svc.interest(&a.client, out) { return false }
+    let own = adapter_deadline(a)
+    if own < out.deadline_us { out.deadline_us = own }
+    return true
+}
+
+fn deadline_us(a: *Adapter) -> u64 {
+    let own = adapter_deadline(a)
+    var watch: svc.Interest
+    if a.client.bus != null && a.status != Status.Closed && svc.interest(&a.client, &watch) &&
+        watch.deadline_us < own { return watch.deadline_us }
+    return own
+}
+
+fn snapshot(a: *const Adapter, out: *Snapshot) -> bool {
+    if !a.has || a.status != Status.Ready || !svc.available(&a.client) ||
+        a.client.generation != a.snapshot.generation { return false }
+    *out = a.snapshot
+    return true
+}
+
+fn cancel(a: *Adapter) -> bool {
+    if a.applying {
+        svc.cancel(&a.client)
+        a.applying = false
+        a.complete_handled = false
+        a.error = Err.Cancelled
+        if a.has { a.status = Status.Ready } else { a.status = Status.Discovering }
+        return true
+    }
+    if !a.in_refresh { return false }
+    svc.cancel(&a.client)
+    a.in_refresh = false
+    a.waiting_retry = false
+    a.complete_handled = false
+    a.step = Step.Idle
+    a.error = Err.Cancelled
+    if svc.available(&a.client) { a.status = Status.Discovering } else { a.status = Status.Absent }
+    return true
+}
+
+fn available(a: *const Adapter) -> bool { return svc.available(&a.client) }
+fn needs_refresh(a: *const Adapter) -> bool { return !a.has && !a.in_refresh && !a.applying && svc.available(&a.client) }
+
+fn set_brightness(a: *Adapter, name: *const u8, level: u32) -> bool {
+    if a.applying || a.in_refresh {
+        a.error = Err.Busy
+        return false
+    }
+    if !a.has || a.status != Status.Ready || !svc.available(&a.client) ||
+        a.client.generation != a.snapshot.generation {
+        a.error = Err.Invalid
+        return false
+    }
+    var found: bool = false
+    var maximum: u32 = 0
+    var i: i64 = 0
+    while i < a.snapshot.count {
+        if str_equal(name, &a.snapshot.devices[i].name) {
+            found = true
+            maximum = a.snapshot.devices[i].maximum
+            break
+        }
+        i += 1
+    }
+    if !found || level > maximum {
+        a.error = Err.Invalid
+        return false
+    }
+    if !copy_cstr(&a.pending_name, 128, name) {
+        a.error = Err.Invalid
+        return false
+    }
+    a.pending_level = level
+    a.pending_gen = a.client.generation
+    a.set_args = SetArgs { subsystem: "backlight", name: &a.pending_name, level: level }
+    let method = svc.Method { path: &a.session_path, interface: SESSION_IFACE, member: "SetBrightness", signature: "", encode: encode_set, data: &a.set_args }
+    a.call_gen = a.client.generation
+    a.complete_handled = false
+    let rc = svc.request(&a.client, method, REQUEST_TIMEOUT_MS)
+    if rc != svc.Error.None {
+        a.error = map_err(rc)
+        return false
+    }
+    a.applying = true
+    a.status = Status.Applying
+    return true
+}
+
+fn complete_action(a: *Adapter) {
+    a.complete_handled = true
+    if a.client.generation != a.call_gen || a.client.generation != a.pending_gen {
+        a.applying = false
+        return
+    }
+    if a.client.error != svc.Error.None { fail(a, map_err(a.client.error)); return }
+    var devices: [16]Device
+    var count: i64 = 0
+    if !discover(&a.root, &devices, &count) { fail(a, Err.Remote); return }
+    var found: bool = false
+    var i: i64 = 0
+    while i < count {
+        if str_equal(&a.pending_name, &devices[i].name) && devices[i].current == a.pending_level { found = true; break }
+        i += 1
+    }
+    if !found { fail(a, Err.Remote); return }
+    a.snapshot = Snapshot { generation: a.client.generation, session_path: a.session_path, session_id: a.session_id, count: count, devices: devices }
+    a.has = true
+    a.applying = false
+    a.step = Step.Done
+    a.error = Err.None
+    a.status = Status.Ready
+    a.last_refresh_us = now_us()
+}

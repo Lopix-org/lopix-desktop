@@ -1,0 +1,664 @@
+// Public Quick Settings power observer for .
+//
+// Black-box only: public Shell, real WM, real Session --preferences-only,
+// independent Xlib/XTEST, public libatspi, and the unmodified UPower mock
+// and PowerProfiles fixture. The fixtures are started on a second private
+// dbus-daemon whose address is exported as DBUS_SYSTEM_BUS_ADDRESS to the
+// Shell, while the fixtures themselves see that address as
+// DBUS_SESSION_BUS_ADDRESS (their only bus input). The test driver keeps
+// the original session address for Session and AT-SPI. No host display,
+// home, bus, hardware or production code is used.
+//
+// Modes: controls (must pass while Power is unwired) and positive
+// (fails honestly with code 71 at missing Power until the Shell wires the
+// provider; after wiring it asserts live state, one explicit switch,
+// no implicit writes, replacement freshness and battery-only recovery).
+import std.io
+import std.os
+import std.fs
+import std.mem
+import std.env
+import std.process
+import integration.xlib
+import integration.process as proc
+import shared.bus as bus
+import lopix.config.file as config
+import lopix.service.bus as sd
+
+extern "libX11.so.6" fn XFetchName(d: *void, id: i64, name: **u8) -> i32
+extern "libX11.so.6" fn XChangeKeyboardMapping(d: *void, first: i32, width: i32, rows: *const i64, count: i32) -> i32
+extern "libdbus-1.so.3" fn dbus_bus_name_has_owner(c: *void, name: *const u8, err: *void) -> i32
+extern "libc.so.6" fn kill(pid: i32, sig: i32) -> i32
+extern "libatspi.so.0" fn atspi_init() -> i32
+extern "libatspi.so.0" fn atspi_exit() -> i32
+extern "libatspi.so.0" fn atspi_get_desktop(i: i32) -> *void
+extern "libatspi.so.0" fn atspi_accessible_get_child_count(o: *void, e: *void) -> i32
+extern "libatspi.so.0" fn atspi_accessible_get_child_at_index(o: *void, i: i32, e: *void) -> *void
+extern "libatspi.so.0" fn atspi_accessible_get_name(o: *void, e: *void) -> *u8
+extern "libatspi.so.0" fn atspi_accessible_get_description(o: *void, e: *void) -> *u8
+extern "libatspi.so.0" fn atspi_accessible_get_role(o: *void, e: *void) -> i32
+extern "libatspi.so.0" fn atspi_accessible_get_state_set(o: *void) -> *void
+extern "libatspi.so.0" fn atspi_state_set_contains(o: *void, state: i32) -> i32
+extern "libatspi.so.0" fn atspi_accessible_get_component_iface(o: *void) -> *void
+extern "libatspi.so.0" fn atspi_component_get_extents(o: *void, coords: i32, e: *void) -> *RawBounds
+extern "libgobject-2.0.so.0" fn g_object_unref(o: *void)
+extern "libglib-2.0.so.0" fn g_free(p: *void)
+extern "libglib-2.0.so.0" fn g_main_context_iteration(c: *void, block: i32) -> i32
+extern "libsystemd.so.0" fn sd_bus_new(out: **void) -> i32
+extern "libsystemd.so.0" fn sd_bus_set_address(b: *void, address: *const u8) -> i32
+extern "libsystemd.so.0" fn sd_bus_set_bus_client(b: *void, yes: i32) -> i32
+extern "libsystemd.so.0" fn sd_bus_start(b: *void) -> i32
+extern "libsystemd.so.0" fn sd_bus_close_unref(b: *void) -> *void
+extern "libsystemd.so.0" fn sd_bus_get_name_creds(bus: *void, name: *const u8, mask: u64, out: **void) -> i32
+extern "libsystemd.so.0" fn sd_bus_creds_unref(c: *void) -> *void
+extern "libsystemd.so.0" fn sd_bus_call(bus: *void, m: *void, us: u64, error: *void, reply: **void) -> i32
+extern "libsystemd.so.0" fn sd_bus_close(bus: *void) -> *void
+
+struct RawBounds { x: i32, y: i32, width: i32, height: i32 }
+struct Bounds { x: i64, y: i64, w: i64, h: i64 }
+struct Counts { sets: i64, gets: i64, holding: bool }
+
+const CFGDIR = "/tmp/home/.config/lopix"
+const PINSFILE = "/tmp/home/.config/lopix/pins.conf"
+const STARTFILE = "/tmp/home/.config/lopix/start-preferences.conf"
+const PINS_DOC = "version=1\nfiles.desktop\nend\n"
+const START_DOC = "version=1\nrevision=1\nlayout=0\nrecent_enabled=0\nclear_cutoff=0\nend\n"
+const SYSTEM_ADDR = "unix:path=/tmp/home/power-system"
+const PP_SERVICE = "org.freedesktop.UPower.PowerProfiles"
+const PP_PATH = "/org/freedesktop/UPower/PowerProfiles"
+const PP_CONTROL = "org.lopix.PowerProfilesFixture"
+const BATT_SERVICE = "org.freedesktop.UPower"
+const BATT_PATH = "/org/freedesktop/UPower"
+const BATT_CONTROL = "org.lopix.BatteryMock"
+
+const APP_ROLE = 75i32
+const SHOWING = 25i32
+const BUTTON = 43i32
+const ENABLED = 8i32
+const SELECTED = 23i32
+const SYM_ESC: i64 = 0xff1b
+
+var server_pid: i32
+var wm_pid: i32
+var session_pid: i32
+var shell_pid: i32
+var registry_pid: i32
+var composite_pid: i32
+var session_proc: *Process = null
+var shell_proc: *Process = null
+var a11y_bus: *Process = null
+var system_bus_proc: *Process = null
+var battery_proc: *Process = null
+var pp_proc: *Process = null
+var pp_replace_proc: *Process = null
+var xtest: *void = null
+var bus_probe: *void = null
+var sys_bus: *void = null
+var session_addr: [512]u8
+var cm_mode: bool = false
+var cm_owner: i64 = 0
+var cm_owner_atom: i64 = 0
+var capture_failed: bool = false
+
+fn now_ms() -> i64 { return os_clock_ns() / 1000000 }
+fn tick() { while g_main_context_iteration(null, 0) != 0 {} os_sleep_ms(4) }
+fn check(ok: bool, msg: *const u8) -> bool { if !ok { io_print("CHECK FAIL "); io_println(msg) } return ok }
+fn write_text(path: *const u8, text: *const u8) -> bool { return config.atomic_write(path, text[0..str_len(text)]) }
+fn put_dec(dst: *u8, value: i64) {
+    var digits: [24]u8; var n: i64 = 0; var v = value
+    if v == 0 { dst[0] = '0' as u8; dst[1] = 0; return }
+    while v > 0 { digits[n] = (48 + (v % 10)) as u8; n += 1; v /= 10 }
+    var i = n; var p: i64 = 0
+    while i > 0 { i -= 1; dst[p] = digits[i]; p += 1 }
+    dst[p] = 0
+}
+
+// ---- AT-SPI ----------------------------------------------------------------
+fn has_state(o: *void, flag: i32) -> bool {
+    let set = atspi_accessible_get_state_set(o)
+    if set == null { return false }
+    defer g_object_unref(set)
+    return atspi_state_set_contains(set, flag) != 0
+}
+fn accessible_named(o: *void, want: *const u8) -> bool {
+    let name = atspi_accessible_get_name(o, null)
+    if name == null { return false }
+    defer g_free(name as *void)
+    return str_equal(name, want)
+}
+fn accessible_desc_is(o: *void, want: *const u8) -> bool {
+    let desc = atspi_accessible_get_description(o, null)
+    if desc == null { return false }
+    defer g_free(desc as *void)
+    return str_equal(desc, want)
+}
+fn bounds_of(o: *void) -> Bounds {
+    let c = atspi_accessible_get_component_iface(o)
+    if c == null { return Bounds {} }
+    defer g_object_unref(c)
+    let b = atspi_component_get_extents(c, 0, null)
+    if b == null { return Bounds {} }
+    defer g_free(b as *void)
+    return Bounds { x: b.x as i64, y: b.y as i64, w: b.width as i64, h: b.height as i64 }
+}
+fn on_screen(b: Bounds) -> bool { return b.w > 0 && b.h > 0 && b.x >= 0 && b.y >= 0 && b.x + b.w <= 1024 && b.y + b.h <= 768 }
+fn find_app(name: *const u8) -> *void {
+    let desktop = atspi_get_desktop(0)
+    if desktop == null { return null }
+    defer g_object_unref(desktop)
+    let n = atspi_accessible_get_child_count(desktop, null)
+    for i in 0..(n as i64) {
+        let a = atspi_accessible_get_child_at_index(desktop, i as i32, null)
+        if a == null { continue }
+        if atspi_accessible_get_role(a, null) == APP_ROLE && accessible_named(a, name) && has_state(a, SHOWING) { return a }
+        g_object_unref(a)
+    }
+    return null
+}
+fn find_in(node: *void, want: *const u8, role: i32, depth: i64) -> *void {
+    if node == null || depth < 0 { return null }
+    let n = atspi_accessible_get_child_count(node, null)
+    for i in 0..(n as i64) {
+        let child = atspi_accessible_get_child_at_index(node, i as i32, null)
+        if child == null { continue }
+        var ok = true
+        if role >= 0 && atspi_accessible_get_role(child, null) != role { ok = false }
+        if ok && !accessible_named(child, want) { ok = false }
+        if ok && !has_state(child, SHOWING) { ok = false }
+        if ok { return child }
+        let deeper = find_in(child, want, role, depth - 1)
+        g_object_unref(child)
+        if deeper != null { return deeper }
+    }
+    return null
+}
+fn find_shell(want: *const u8, role: i32) -> *void {
+    let app = find_app("Lopix Shell")
+    if app == null { return null }
+    let item = find_in(app, want, role, 6)
+    g_object_unref(app)
+    return item
+}
+fn wait_named(want: *const u8, role: i32, ms: i64) -> *void {
+    let end = now_ms() + ms
+    loop { tick(); let o = find_shell(want, role); if o != null { return o } if now_ms() >= end { return null } }
+}
+fn wait_power_button(name: *const u8, desc: *const u8, ms: i64) -> bool {
+    let end = now_ms() + ms
+    loop {
+        tick()
+        let o = find_shell(name, BUTTON)
+        if o != null {
+            let ok = has_state(o, ENABLED) && accessible_desc_is(o, desc) && on_screen(bounds_of(o))
+            g_object_unref(o)
+            if ok { return true }
+        }
+        if now_ms() >= end { return false }
+    }
+}
+fn quick_open_present() -> bool {
+    let names: [2]*const u8 = ["Edit order", "Accessibility settings"]
+    for i in 0..2 { let o = find_shell(names[i], BUTTON); if o != null { g_object_unref(o); return true } }
+    let a = find_shell("Switch to power-saver", BUTTON)
+    if a != null { g_object_unref(a); return true }
+    let r = find_shell("Retry Power", BUTTON)
+    if r != null { g_object_unref(r); return true }
+    return false
+}
+fn wait_quick_open(ms: i64) -> bool {
+    let end = now_ms() + ms
+    loop { tick(); if quick_open_present() { return true } if now_ms() >= end { return false } }
+}
+fn wait_quick_closed(ms: i64) -> bool {
+    let end = now_ms() + ms
+    loop { tick(); if !quick_open_present() { return true } if now_ms() >= end { return false } }
+}
+fn wait_shell_accessible() -> bool {
+    let end = now_ms() + 3000
+    loop { tick(); let o = find_shell("Start", -1); if o != null { g_object_unref(o); return true } if now_ms() >= end { return false } }
+}
+
+// ---- X11 input / capture ----------------------------------------------------
+fn click_at(x: i64, y: i64, button: i32) -> bool {
+    if XTestFakeMotionEvent(xtest, 0, x as i32, y as i32, 0) == 0 { return false }
+    XSync(xtest, 0); os_sleep_ms(30)
+    if XTestFakeButtonEvent(xtest, button, 1, 0) == 0 { return false }
+    os_sleep_ms(20)
+    if XTestFakeButtonEvent(xtest, button, 0, 0) == 0 { return false }
+    XSync(xtest, 0); os_sleep_ms(30)
+    return true
+}
+fn click_bounds(b: Bounds, button: i32) -> bool { return click_at(b.x + b.w / 2, b.y + b.h / 2, button) }
+fn key_edge(sym: i64, down: bool) -> bool {
+    var code = XKeysymToKeycode(xtest, sym) as i32
+    if code == 0 {
+        let rows: [1]i64 = [sym]
+        XChangeKeyboardMapping(xtest, 70, 1, &rows[0], 1); XSync(xtest, 0); os_sleep_ms(25); code = 70
+    }
+    let ok = XTestFakeKeyEvent(xtest, code, down as i32, 0) != 0
+    XSync(xtest, 0); return ok
+}
+fn tap_key(sym: i64) -> bool { let d = key_edge(sym, true); let u = key_edge(sym, false); os_sleep_ms(45); return d && u }
+fn open_quick_pointer() -> bool {
+    let q = wait_named("Quick Settings", BUTTON, 1800)
+    if q == null { return check(false, "Quick Settings button") }
+    let b = bounds_of(q); g_object_unref(q)
+    if !check(on_screen(b), "Quick Settings bounds") { return false }
+    if !check(click_bounds(b, 1), "XTEST Quick Settings click") { return false }
+    return check(wait_quick_open(2000), "Quick Settings opens by pointer")
+}
+fn click_named_control(name: *const u8, ms: i64) -> bool {
+    let o = wait_named(name, BUTTON, ms)
+    if o == null { return check(false, "control for pointer click") }
+    let b = bounds_of(o)
+    let ok = on_screen(b) && has_state(o, ENABLED)
+    g_object_unref(o)
+    if !ok { return check(false, "control clickable bounds/enabled") }
+    return check(click_bounds(b, 1), "XTEST pointer click on control")
+}
+fn capture(path: *const u8) -> bool {
+    if cm_mode {
+        if XGetSelectionOwner(display, cm_owner_atom) == 0 || XGetSelectionOwner(display, cm_owner_atom) != cm_owner {
+            io_println("CAPTURE FAIL CM owner changed"); capture_failed = true; return false
+        }
+    } else if cm_owner_atom != 0 && XGetSelectionOwner(display, cm_owner_atom) != 0 {
+        io_println("CAPTURE FAIL plain CM owner present"); capture_failed = true; return false
+    }
+    let args = ["magick", "import", "-window", "root", path]
+    if !proc.run(args[..], 0) || !fs_exists(path) { io_print("CAPTURE FAIL "); io_println(path); capture_failed = true; return false }
+    return true
+}
+fn registry_ready(address: *const u8) -> bool {
+    var b: *void
+    if sd_bus_new(&b) < 0 { return false }
+    defer sd_bus_close_unref(b)
+    if sd_bus_set_address(b, address) < 0 || sd_bus_set_bus_client(b, 1) < 0 || sd_bus_start(b) < 0 { return false }
+    for i in 0..200 {
+        var owner: *void
+        if sd_bus_get_name_creds(b, "org.a11y.atspi.Registry", 0, &owner) >= 0 { sd_bus_creds_unref(owner); return true }
+        os_sleep_ms(5)
+    }
+    return false
+}
+
+// ---- System-bus fixture control ---------------------------------------------
+fn call_ctrl(bus: *void, destination: *const u8, path: *const u8, iface: *const u8, member: *const u8) -> bool {
+    var m: *void
+    if sd_bus_message_new_method_call(bus, &m, destination, path, iface, member) < 0 { return false }
+    defer sd_bus_message_unref(m)
+    var reply: *void
+    if sd_bus_call(bus, m, 2000000, null, &reply) < 0 || reply == null { return false }
+    sd_bus_message_unref(reply)
+    return true
+}
+fn pp_ctrl(member: *const u8) -> bool { return call_ctrl(sys_bus, PP_SERVICE, PP_PATH, PP_CONTROL, member) }
+fn pp_counts(out: *Counts) -> bool {
+    var m: *void
+    if sd_bus_message_new_method_call(sys_bus, &m, PP_SERVICE, PP_PATH, PP_CONTROL, "Counts") < 0 { return false }
+    defer sd_bus_message_unref(m)
+    var reply: *void
+    if sd_bus_call(sys_bus, m, 2000000, null, &reply) < 0 || reply == null { return false }
+    defer sd_bus_message_unref(reply)
+    var sets = 0u32; var gets = 0u32; var holding: i32
+    if sd_bus_message_read_basic(reply, 'u', &sets) <= 0 || sd_bus_message_read_basic(reply, 'u', &gets) <= 0 ||
+        sd_bus_message_read_basic(reply, 'b', &holding) <= 0 { return false }
+    *out = Counts { sets: sets as i64, gets: gets as i64, holding: holding != 0 }
+    return true
+}
+fn batt_set(pct: f64, tte: i64, ttf: i64, state: u32, present: i32, onbat: i32) -> bool {
+    var m: *void
+    if sd_bus_message_new_method_call(sys_bus, &m, BATT_SERVICE, BATT_PATH, BATT_CONTROL, "Set") < 0 { return false }
+    defer sd_bus_message_unref(m)
+    if sd_bus_message_append_basic(m, 'd', &pct as *const void) < 0 ||
+        sd_bus_message_append_basic(m, 'x', &tte as *const void) < 0 ||
+        sd_bus_message_append_basic(m, 'x', &ttf as *const void) < 0 ||
+        sd_bus_message_append_basic(m, 'u', &state as *const void) < 0 ||
+        sd_bus_message_append_basic(m, 'b', &present as *const void) < 0 ||
+        sd_bus_message_append_basic(m, 'b', &onbat as *const void) < 0 { return false }
+    var reply: *void
+    if sd_bus_call(sys_bus, m, 2000000, null, &reply) < 0 || reply == null { return false }
+    sd_bus_message_unref(reply)
+    return true
+}
+fn name_owner_on(bus: *void, name: *const u8) -> bool {
+    var m: *void
+    if sd_bus_message_new_method_call(bus, &m, "org.freedesktop.DBus", "/", "org.freedesktop.DBus", "GetNameOwner") < 0 { return false }
+    defer sd_bus_message_unref(m)
+    if sd_bus_message_append_basic(m, 's', name) < 0 { return false }
+    var reply: *void
+    if sd_bus_call(bus, m, 2000000, null, &reply) < 0 || reply == null { return false }
+    sd_bus_message_unref(reply)
+    return true
+}
+fn open_sys_bus() -> bool {
+    var b: *void
+    if sd_bus_new(&b) < 0 { return false }
+    if sd_bus_set_address(b, SYSTEM_ADDR) < 0 || sd_bus_set_bus_client(b, 1) < 0 || sd_bus_start(b) < 0 { sd_bus_close_unref(b); return false }
+    sys_bus = b
+    return true
+}
+fn open_session_bus_probe() -> bool {
+    if env_get("DBUS_SESSION_BUS_ADDRESS", session_addr[..]) < 0 { return false }
+    var b: *void
+    if sd_bus_new(&b) < 0 { return false }
+    if sd_bus_set_address(b, &session_addr[0]) < 0 || sd_bus_set_bus_client(b, 1) < 0 || sd_bus_start(b) < 0 { sd_bus_close_unref(b); return false }
+    let ok = name_owner_on(b, "org.freedesktop.DBus")
+    sd_bus_close_unref(b)
+    return ok
+}
+fn read_line(p: *Process, buf: *u8, cap: i64) -> i64 {
+    var n: i64 = 0
+    while n < cap - 1 {
+        var byte: u8
+        if proc_read_stdout(p, &byte, 1) != 1 { return -1 }
+        if byte == 10 { buf[n] = 0; return n }
+        buf[n] = byte; n += 1
+    }
+    buf[n] = 0; return n
+}
+fn start_system_bus() -> bool {
+    let args = ["/usr/bin/dbus-daemon", "--session", "--nofork", "--address=unix:path=/tmp/home/power-system", "--print-address=1"]
+    var opts = ProcOpts { stdout_mode: PROC_STDIO_PIPE }
+    system_bus_proc = proc_spawn(args[..], &opts)
+    if system_bus_proc == null { return false }
+    var line: [256]u8
+    if read_line(system_bus_proc, &line[0], 256) < 0 { return false }
+    var n = str_len(SYSTEM_ADDR)
+    if mem_cmp_bytes(&line[0], SYSTEM_ADDR, n) != 0 || (line[n] != 0 && line[n] != ',') { io_print("system bus address mismatch: "); io_println(&line[0]); return false }
+    return true
+}
+fn spawn_battery() -> bool {
+    var envs = [ProcEnvPair { key: "DBUS_SESSION_BUS_ADDRESS", val: SYSTEM_ADDR },
+        ProcEnvPair { key: "LOPIX_PRIVATE_FIXTURE", val: "1" }]
+    var opts = ProcOpts { stdout_mode: PROC_STDIO_PIPE, env_overrides: envs[..] }
+    battery_proc = proc_spawn(["/build/battery-mock"][..], &opts)
+    if battery_proc == null { return false }
+    var line: [256]u8
+    return read_line(battery_proc, &line[0], 256) >= 0 && str_equal(&line[0], "MOCK READY")
+}
+fn spawn_profiles(replace: bool) -> bool {
+    var envs: [2]ProcEnvPair = [ProcEnvPair { key: "DBUS_SESSION_BUS_ADDRESS", val: SYSTEM_ADDR }, ProcEnvPair { key: "PP_FIXTURE_REPLACE", val: "1" }]
+    var opts = ProcOpts { env_overrides: envs[..] }
+    if replace {
+        var single = [ProcEnvPair { key: "DBUS_SESSION_BUS_ADDRESS", val: SYSTEM_ADDR }, ProcEnvPair { key: "PP_FIXTURE_REPLACE", val: "1" }]
+        opts.env_overrides = single[..]
+        pp_replace_proc = proc_spawn(["/build/power-profiles-fixture"][..], &opts)
+        return pp_replace_proc != null
+    }
+    opts.env_overrides = envs[..]
+    pp_proc = proc_spawn(["/build/power-profiles-fixture"][..], &opts)
+    return pp_proc != null
+}
+fn fixtures_ready() -> bool {
+    let end = now_ms() + 3000
+    loop {
+        var c: Counts
+        if name_owner_on(sys_bus, BATT_SERVICE) && name_owner_on(sys_bus, PP_SERVICE) && pp_counts(&c) { return true }
+        if now_ms() >= end { return false }
+        os_sleep_ms(10)
+    }
+}
+
+// ---- Boot ------------------------------------------------------------------
+fn session_owner_present() -> bool { return bus_probe != null && dbus_bus_name_has_owner(bus_probe, "org.lopix.Session1", null) != 0 }
+fn wait_session_owner(want: bool, ms: i64) -> bool {
+    let end = now_ms() + ms
+    loop { if session_owner_present() == want { return true } if now_ms() >= end { return false } os_sleep_ms(10) }
+}
+fn start_session() -> bool {
+    if session_proc != null { return true }
+    session_proc = proc_spawn(["/build/lopix-session", "--preferences-only"][..], null)
+    if session_proc == null { return false }
+    session_pid = proc_pid(session_proc) as i32
+    return wait_session_owner(true, 3500)
+}
+fn stop_session() -> bool {
+    if session_proc == null { return wait_session_owner(false, 200) }
+    let pid = proc_pid(session_proc) as i32
+    if pid > 0 {
+        let _ = kill(pid, 15)
+        for i in 0..300 {
+            var st: ProcStatus
+            if proc_try_wait(session_proc, &st) != 0 { proc_close(session_proc); session_proc = null; session_pid = 0; return wait_session_owner(false, 2500) }
+            os_sleep_ms(10)
+        }
+        proc_kill(session_proc); proc_wait(session_proc, null)
+    } else { proc_close(session_proc) }
+    session_proc = null; session_pid = 0
+    return wait_session_owner(false, 2000)
+}
+fn start_shell() -> bool {
+    if shell_proc != null { proc_kill(shell_proc); proc_wait(shell_proc, null); shell_proc = null }
+    var envs = [ProcEnvPair { key: "DBUS_SYSTEM_BUS_ADDRESS", val: SYSTEM_ADDR },
+        ProcEnvPair { key: "DBUS_SESSION_BUS_ADDRESS", val: &session_addr[0] }]
+    var opts = ProcOpts { env_overrides: envs[..] }
+    shell_proc = proc_spawn(["/build/lopix-shell"][..], &opts)
+    if shell_proc == null { return false }
+    shell_pid = proc_pid(shell_proc) as i32
+    let end = now_ms() + 3000
+    loop {
+        if dock_present() { return true }
+        if now_ms() >= end { return false }
+        os_sleep_ms(10)
+    }
+}
+fn dock_present() -> bool {
+    var top: i64; var parent: i64; var children: *i64; var n: i32
+    if XQueryTree(display, root, &top, &parent, &children, &n) == 0 || children == null { return false }
+    defer XFree(children)
+    for i in 0..(n as i64) {
+        let id = children[i]
+        var a: Attributes
+        if XGetWindowAttributes(display, id, &a) == 0 || a.mapped != 2 || a.override_redirect != 0 { continue }
+        var nm: *u8
+        if XFetchName(display, id, &nm) == 0 || nm == null { continue }
+        let ok = str_equal(nm, "Lopix Panel")
+        XFree(nm)
+        if ok { return true }
+    }
+    return false
+}
+fn boot() -> i64 {
+    if fs_mkdir_p(CFGDIR, 448) != 0 { return 1 }
+    if !write_text(PINSFILE, PINS_DOC) || !write_text(STARTFILE, START_DOC) { return 2 }
+    var sw: [16]u8; var sh: [16]u8
+    put_dec(&sw[0], 1024); put_dec(&sh[0], 768)
+    let srv = ["/server", ":91", "--headless", "--width", &sw[0] as *const u8, "--height", &sh[0] as *const u8, "--auth-out", "/tmp/auth"]
+    server_pid = proc.start(srv[..])
+    if server_pid <= 0 { return 3 }
+    var connected = false
+    for i in 0..300 { if fs_exists("/tmp/auth") && connect() { connected = true; break } os_sleep_ms(10) }
+    if !connected { return 4 }
+    init_atoms()
+    xtest = XOpenDisplay(null)
+    if xtest == null { return 5 }
+    wm_pid = proc.start(["/build/lopix-wm"][..])
+    if wm_pid <= 0 { return 6 }
+    let xr = ["xrandr", "--setmonitor", "left", "1024/270x768/203+0+0", "Lopix-0"]
+    if !proc.run(xr[..], 0) { return 7 }
+    if fs_exists("/composite") {
+        cm_owner_atom = atom("_NET_WM_CM_S0")
+        composite_pid = proc.start(["/composite", "-n"][..])
+        if composite_pid <= 0 { return 8 }
+        var owned = false
+        for i in 0..300 { if XGetSelectionOwner(display, cm_owner_atom) != 0 { cm_owner = XGetSelectionOwner(display, cm_owner_atom); owned = true; break } os_sleep_ms(10) }
+        if !owned { return 9 }
+        cm_mode = true
+    } else {
+        cm_owner_atom = atom("_NET_WM_CM_S0")
+        if XGetSelectionOwner(display, cm_owner_atom) != 0 { return 10 }
+    }
+    bus_probe = bus.open_bus()
+    if bus_probe == null { return 11 }
+    if !start_session() { return 12 }
+    let address_text = "unix:path=/tmp/home/accessible"
+    var address: [128]u8; var pos: i64 = 0
+    while address_text[pos] != 0 && pos < 120 { address[pos] = address_text[pos]; pos += 1 }
+    address[pos] = 0
+    let dbus_args = ["/usr/bin/dbus-daemon", "--session", "--nofork", "--address=unix:path=/tmp/home/accessible", "--print-address=1"]
+    var popts = ProcOpts { stdout_mode: PROC_STDIO_PIPE }
+    a11y_bus = proc_spawn(dbus_args[..], &popts)
+    if a11y_bus == null { return 13 }
+    var mark: u8
+    if proc_read_stdout(a11y_bus, &mark, 1) != 1 { return 14 }
+    if env_set("AT_SPI_BUS_ADDRESS", &address[0]) != 0 { return 15 }
+    registry_pid = proc.start(["/usr/lib/at-spi2-registryd"][..])
+    if registry_pid <= 0 || !registry_ready(&address[0]) { return 16 }
+    if !start_shell() { return 17 }
+    if atspi_init() != 0 { return 18 }
+    if !wait_shell_accessible() { return 19 }
+    return 0
+}
+fn boot_with_fixtures() -> i64 {
+    if env_get("DBUS_SESSION_BUS_ADDRESS", session_addr[..]) < 0 { return 90 }
+    if !start_system_bus() { return 91 }
+    if !open_sys_bus() { return 92 }
+    if !spawn_battery() { return 93 }
+    if !spawn_profiles(false) { return 94 }
+    if !fixtures_ready() { return 95 }
+    let b = boot()
+    if b != 0 { return b }
+    return 0
+}
+fn cleanup() {
+    if shell_proc != null { proc_kill(shell_proc); proc_wait(shell_proc, null); shell_proc = null }
+    if pp_replace_proc != null { proc_kill(pp_replace_proc); proc_close(pp_replace_proc); pp_replace_proc = null }
+    if pp_proc != null { proc_kill(pp_proc); proc_close(pp_proc); pp_proc = null }
+    if battery_proc != null { proc_kill(battery_proc); proc_close(battery_proc); battery_proc = null }
+    if system_bus_proc != null { proc_kill(system_bus_proc); proc_close(system_bus_proc); system_bus_proc = null }
+    if sys_bus != null { sd_bus_close_unref(sys_bus); sys_bus = null }
+    if registry_pid > 0 { let _ = proc.stop(registry_pid, 15); registry_pid = 0 }
+    if session_proc != null { let _ = stop_session() }
+    if wm_pid > 0 { let _ = proc.stop(wm_pid, 15); wm_pid = 0 }
+    if a11y_bus != null { proc_kill(a11y_bus); proc_close(a11y_bus); a11y_bus = null }
+    if composite_pid > 0 { let _ = proc.stop(composite_pid, 15); composite_pid = 0 }
+    if xtest != null { XCloseDisplay(xtest); xtest = null }
+    if display != null { XCloseDisplay(display); display = null }
+    if bus_probe != null { bus.close_bus(bus_probe); bus_probe = null }
+    if server_pid > 0 { let _ = proc.stop(server_pid, 15); server_pid = 0 }
+}
+
+// ---- Controls (passing while Power is unwired) ------------------------------
+fn controls_phase() -> i64 {
+    if !check(open_session_bus_probe(), "session bus probe opens") { return 1 }
+    let b = boot_with_fixtures()
+    if b != 0 { io_print("BOOTFAIL "); io_print_i64(b); io_println(""); return 1 }
+    if !check(str_equal(&session_addr[0], SYSTEM_ADDR) == false, "system bus separate from session bus") { return 2 }
+    var c: Counts
+    if !check(pp_counts(&c), "profiles fixture counts on system bus") { return 3 }
+    if !check(c.sets == 0, "no profile writes before Shell") { return 4 }
+    if !check(name_owner_on(sys_bus, BATT_SERVICE) && name_owner_on(sys_bus, PP_SERVICE), "fixtures own names on system bus") { return 5 }
+    if !check(!name_owner_on(bus_probe, PP_SERVICE), "profiles fixture absent from session bus") { return 6 }
+    if !check(dock_present(), "public panel dock mapped") { return 7 }
+    let q = wait_named("Quick Settings", BUTTON, 2000)
+    if !check(q != null, "public Quick Settings button") { if q != null { g_object_unref(q) }; return 8 }
+    g_object_unref(q)
+    if !check(open_quick_pointer(), "real Quick open by pointer") { return 9 }
+    // Pre-mount Power expectation: unwired providers stay absent, other
+    // controls are present. This is the explicit missing-Power failure
+    // boundary, not a positive Power assertion.
+    let edit = wait_named("Edit order", BUTTON, 1800)
+    if !check(edit != null, "Edit order present") { if edit != null { g_object_unref(edit) }; return 10 }
+    g_object_unref(edit)
+    let acc = wait_named("Accessibility settings", BUTTON, 1800)
+    if !check(acc != null, "Accessibility settings present") { if acc != null { g_object_unref(acc) }; return 10 }
+    g_object_unref(acc)
+    let power = find_shell("Switch to power-saver", BUTTON)
+    if !check(power == null, "Power missing before wiring (explicit pre-mount)") { if power != null { g_object_unref(power) }; return 71 }
+    if !check(capture("/gallery/controls-quick.png"), "checked capture with Quick open") { return 11 }
+    if !check(tap_key(SYM_ESC), "XTEST Escape injected") { return 12 }
+    if !check(wait_quick_closed(1800), "Escape closes Quick") { return 12 }
+    if !check(pp_counts(&c) && c.sets == 0, "opening/closing Quick made no profile writes") { return 13 }
+    if !check(capture("/gallery/controls-final.png"), "checked final capture") { return 14 }
+    return 0
+}
+
+// ---- Positive (honest failure until Power is wired) -------------------------
+fn positive_phase() -> i64 {
+    if !check(open_session_bus_probe(), "session bus probe opens") { return 1 }
+    let b = boot_with_fixtures()
+    if b != 0 { io_print("BOOTFAIL "); io_print_i64(b); io_println(""); return 1 }
+    var base: Counts
+    if !check(pp_counts(&base) && base.sets == 0, "baseline zero profile writes") { return 2 }
+    if !check(open_quick_pointer(), "real Quick open by pointer") { return 3 }
+    // Missing Power is an honest failure, not a pass.
+    if !wait_power_button("Switch to power-saver", "Balanced · 42% discharging, on battery", 3000) {
+        io_println("FAIL positive: Power missing (unwired) at 093b91e")
+        let _ = capture("/gallery/fail.png")
+        return 71
+    }
+    if !check(pp_counts(&base) && base.sets == 0, "opening Quick made no implicit profile write") { return 4 }
+    if !check(capture("/gallery/positive-initial.png"), "checked initial capture") { return 5 }
+    // One explicit switch to power-saver.
+    if !click_named_control("Switch to power-saver", 2000) { return 6 }
+    if !wait_power_button("Switch to performance", "Power saver · 42% discharging, on battery", 3000) { return 7 }
+    var after: Counts
+    if !check(pp_counts(&after) && after.sets == base.sets + 1, "exactly one explicit profile write") { return 8 }
+    if !check(capture("/gallery/positive-switched.png"), "checked switched capture") { return 9 }
+    // Live battery state, still no implicit writes.
+    if !check(batt_set(55.0, 1800i64, 0i64, 2u32, 1, 0), "battery fixture update") { return 10 }
+    if !wait_power_button("Switch to performance", "Power saver · 55% discharging, on AC", 3000) { return 11 }
+    if !check(pp_counts(&after) && after.sets == base.sets + 1, "battery change made no profile write") { return 12 }
+    // Replacement: new owner starts balanced, old writes must not leak.
+    if !spawn_profiles(true) { return 13 }
+    let end = now_ms() + 3000
+    var fresh = false
+    loop {
+        if wait_power_button("Switch to power-saver", "Balanced · 55% discharging, on AC", 200) { fresh = true; break }
+        if now_ms() >= end { break }
+        os_sleep_ms(10)
+    }
+    if !check(fresh, "replacement owner refreshes live state") { return 14 }
+    var fresh_counts: Counts
+    if !check(pp_counts(&fresh_counts) && fresh_counts.sets == 0, "replacement owner has zero writes") { return 15 }
+    if !click_named_control("Switch to power-saver", 2000) { return 16 }
+    if !wait_power_button("Switch to performance", "Power saver · 55% discharging, on AC", 3000) { return 17 }
+    if !check(pp_counts(&fresh_counts) && fresh_counts.sets == 1, "replacement switch writes exactly once") { return 18 }
+    if !check(capture("/gallery/positive-replaced.png"), "checked replaced capture") { return 19 }
+    // Provider loss: battery-only recovery state, no profile action.
+    if !pp_ctrl("Stop") { return 20 }
+    let end2 = now_ms() + 3000
+    var lost = false
+    loop {
+        if wait_power_button("Retry Power", "55% discharging, on AC", 200) { lost = true; break }
+        if now_ms() >= end2 { break }
+        os_sleep_ms(10)
+    }
+    if !check(lost, "battery-only state after profile loss") { return 21 }
+    let stale = find_shell("Switch to performance", BUTTON)
+    if !check(stale == null, "no stale profile action after loss") { if stale != null { g_object_unref(stale) }; return 22 }
+    if !check(capture("/gallery/positive-loss.png"), "checked loss capture") { return 23 }
+    if !check(tap_key(SYM_ESC), "XTEST Escape injected") { return 24 }
+    if !check(wait_quick_closed(1800), "Escape closes Quick after loss") { return 24 }
+    return 0
+}
+
+fn report(name: *const u8, code: i64) -> i64 {
+    if code == 0 { io_print("PHASE "); io_print(name); io_println(": PASS"); return 0 }
+    io_print("FAIL phase="); io_print(name); io_print(" code="); io_print_i64(code); io_println("")
+    return 1
+}
+fn main(argc: i64, argv: **u8) -> i64 {
+    if argc != 2 { io_println("usage: quick-power-qa <controls|positive>"); return 2 }
+    let mode = argv[1]
+    if !fs_exists("/server") || !fs_exists("/gallery") || !fs_exists("/build/lopix-shell") ||
+       !fs_exists("/build/lopix-session") || !fs_exists("/build/battery-mock") || !fs_exists("/build/power-profiles-fixture") {
+        io_println("requires private isolated fixture"); return 2
+    }
+    var code: i64 = 0
+    if str_equal(mode, "controls") { code = controls_phase(); let _ = report("controls-public-power", code) }
+    else if str_equal(mode, "positive") { code = positive_phase(); let _ = report("positive-public-power", code) }
+    else { io_println("unknown mode"); code = 2 }
+    if code != 0 && code != 71 { let _ = capture("/gallery/fail.png") }
+    if cm_mode && XGetSelectionOwner(display, cm_owner_atom) != cm_owner {
+        io_println("FAIL composited owner did not stay stable"); capture_failed = true
+    } else if !cm_mode && cm_owner_atom != 0 && XGetSelectionOwner(display, cm_owner_atom) != 0 {
+        io_println("FAIL plain CM owner present at end"); capture_failed = true
+    }
+    if capture_failed && code == 0 { code = 79 }
+    io_print("quick power QA "); io_print(mode); io_print(" result "); io_print_i64(code); io_println("")
+    cleanup()
+    let _ = atspi_exit()
+    if code > 255 { return 1 }
+    return code
+}

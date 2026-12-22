@@ -3,7 +3,7 @@ include Makefile
 QUICK_SHELL_INPUTS = src/shell/quick_shell.fsc src/shell/quick_host.fsc \
 	src/shell/quick_entry.fsc src/shell/quick_entry_view.fsc \
 	src/shell/quick_order.fsc src/shell/quick_accessibility.fsc \
-	src/shell/quick_view.fsc $(SHARED_INPUTS) quick-shell.mk
+	src/shell/quick_power.fsc src/shell/quick_view.fsc $(SHARED_INPUTS) quick-shell.mk
 
 .PHONY: quick-shell-check quick-shell-test
 quick-shell-check: $(LIB_INPUTS)

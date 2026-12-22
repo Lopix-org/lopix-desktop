@@ -1,7 +1,7 @@
 include Makefile
 
 QUICK_HOST_INPUTS = $(wildcard src/shell/quick_host*.fsc) \
-	src/shell/quick_view.fsc src/shell/quick_order.fsc src/shell/quick_accessibility.fsc \
+	src/shell/quick_view.fsc src/shell/quick_order.fsc src/shell/quick_accessibility.fsc src/shell/quick_power.fsc \
 	$(SHARED_INPUTS) quick-host.mk
 QUICK_HOST_TEST_INPUTS = $(wildcard tests/quick_host/*.fsc) $(QUICK_HOST_INPUTS)
 

@@ -1,0 +1,314 @@
+// Private driver for shell.quick_power. Runs inside dbus-run-session in
+// Bubblewrap. Spawns the existing battery mock and power-profiles fixture
+// on the private bus, then drives the controller API end to end.
+import shell.quick_power as qpw
+import shell.quick_view as qv
+import shared.quick_preferences as qp
+import lopix.service.bus as sd
+import std.env
+import std.io
+import std.os
+import std.mem
+import std.process
+
+extern "libsystemd.so.0" fn sd_bus_call(bus: *void, m: *void, us: u64, error: *void, reply: **void) -> i32
+extern "libsystemd.so.0" fn sd_bus_close(bus: *void) -> *void
+extern "libc.so.6" fn poll(fds: *Poll, n: u64, ms: i32) -> i32
+
+struct Poll { fd: i32, events: i16, returned: i16 }
+struct Counts { sets: i64, gets: i64, holding: bool }
+
+const PP_SERVICE = "org.freedesktop.UPower.PowerProfiles"
+const PP_PATH = "/org/freedesktop/UPower/PowerProfiles"
+const PP_CONTROL = "org.lopix.PowerProfilesFixture"
+const BATT_SERVICE = "org.freedesktop.UPower"
+const BATT_PATH = "/org/freedesktop/UPower"
+const BATT_CONTROL = "org.lopix.BatteryMock"
+
+fn fail(name: *const u8) -> bool {
+    io_print("quick-power: FAIL ")
+    io_println(name)
+    return false
+}
+
+fn check(cond: bool, name: *const u8) -> bool {
+    if !cond { return fail(name) }
+    return true
+}
+
+fn now_ms() -> i64 { return os.os_clock_ns() / 1000000 }
+
+fn call_ctrl(bus: *void, destination: *const u8, path: *const u8, iface: *const u8, member: *const u8) -> bool {
+    var m: *void
+    if sd_bus_message_new_method_call(bus, &m, destination, path, iface, member) < 0 { return false }
+    defer sd_bus_message_unref(m)
+    var reply: *void
+    if sd_bus_call(bus, m, 2000000, null, &reply) < 0 || reply == null { return false }
+    sd_bus_message_unref(reply)
+    return true
+}
+
+fn pp_ctrl(bus: *void, member: *const u8) -> bool {
+    return call_ctrl(bus, PP_SERVICE, PP_PATH, PP_CONTROL, member)
+}
+
+fn pp_change_active(bus: *void, value: *const u8) -> bool {
+    var m: *void
+    if sd_bus_message_new_method_call(bus, &m, PP_SERVICE, PP_PATH, PP_CONTROL, "ChangeActive") < 0 { return false }
+    defer sd_bus_message_unref(m)
+    if sd_bus_message_append_basic(m, 's', value) < 0 { return false }
+    var reply: *void
+    if sd_bus_call(bus, m, 2000000, null, &reply) < 0 || reply == null { return false }
+    sd_bus_message_unref(reply)
+    return true
+}
+
+fn pp_counts(bus: *void, out: *Counts) -> bool {
+    var m: *void
+    if sd_bus_message_new_method_call(bus, &m, PP_SERVICE, PP_PATH, PP_CONTROL, "Counts") < 0 { return false }
+    defer sd_bus_message_unref(m)
+    var reply: *void
+    if sd_bus_call(bus, m, 2000000, null, &reply) < 0 || reply == null { return false }
+    defer sd_bus_message_unref(reply)
+    var sets = 0u32
+    var gets = 0u32
+    var holding: i32
+    if sd_bus_message_read_basic(reply, 'u', &sets) <= 0 ||
+        sd_bus_message_read_basic(reply, 'u', &gets) <= 0 ||
+        sd_bus_message_read_basic(reply, 'b', &holding) <= 0 { return false }
+    *out = Counts { sets: sets as i64, gets: gets as i64, holding: holding != 0 }
+    return true
+}
+
+fn batt_set(bus: *void, pct: f64, tte: i64, ttf: i64, state: u32, present: i32, onbat: i32) -> bool {
+    var m: *void
+    if sd_bus_message_new_method_call(bus, &m, BATT_SERVICE, BATT_PATH, BATT_CONTROL, "Set") < 0 { return false }
+    defer sd_bus_message_unref(m)
+    if sd_bus_message_append_basic(m, 'd', &pct as *const void) < 0 ||
+        sd_bus_message_append_basic(m, 'x', &tte as *const void) < 0 ||
+        sd_bus_message_append_basic(m, 'x', &ttf as *const void) < 0 ||
+        sd_bus_message_append_basic(m, 'u', &state as *const void) < 0 ||
+        sd_bus_message_append_basic(m, 'b', &present as *const void) < 0 ||
+        sd_bus_message_append_basic(m, 'b', &onbat as *const void) < 0 { return false }
+    var reply: *void
+    if sd_bus_call(bus, m, 2000000, null, &reply) < 0 || reply == null { return false }
+    sd_bus_message_unref(reply)
+    return true
+}
+
+fn batt_set_type(bus: *void, value: u32) -> bool {
+    var m: *void
+    if sd_bus_message_new_method_call(bus, &m, BATT_SERVICE, BATT_PATH, BATT_CONTROL, "SetType") < 0 { return false }
+    defer sd_bus_message_unref(m)
+    if sd_bus_message_append_basic(m, 'u', &value as *const void) < 0 { return false }
+    var reply: *void
+    if sd_bus_call(bus, m, 2000000, null, &reply) < 0 || reply == null { return false }
+    sd_bus_message_unref(reply)
+    return true
+}
+
+fn read_line(p: *Process, buf: *u8, cap: i64) -> i64 {
+    var n: i64 = 0
+    while n < cap - 1 {
+        var byte: u8
+        if proc_read_stdout(p, &byte, 1) != 1 { return -1 }
+        if byte == 10 { buf[n] = 0; return n }
+        buf[n] = byte
+        n += 1
+    }
+    buf[n] = 0
+    return n
+}
+
+fn wait_ready(c: *qpw.Controller, ms: i64) -> bool {
+    let end = now_ms() + ms
+    loop {
+        var s: qpw.Snapshot
+        if qpw.snapshot(c, &s) && s.status == qpw.Status.Ready && s.token != 0 &&
+            s.has_battery && s.has_profile { return true }
+        if now_ms() >= end { return false }
+        let fd = qpw.event_fd(c)
+        if fd >= 0 {
+            var fds = [Poll { fd: fd, events: 1, returned: 0 }]
+            poll(&fds, 1, 50)
+            qpw.take_event(c)
+        } else { os_sleep_ms(10) }
+    }
+}
+
+fn wait_status(c: *qpw.Controller, want: i64, ms: i64) -> bool {
+    let end = now_ms() + ms
+    loop {
+        var s: qpw.Snapshot
+        if qpw.snapshot(c, &s) && s.status == want { return true }
+        if now_ms() >= end { return false }
+        let fd = qpw.event_fd(c)
+        if fd >= 0 {
+            var fds = [Poll { fd: fd, events: 1, returned: 0 }]
+            poll(&fds, 1, 50)
+            qpw.take_event(c)
+        } else { os_sleep_ms(10) }
+    }
+}
+
+fn wait_active(c: *qpw.Controller, want: *const u8, ms: i64) -> bool {
+    let end = now_ms() + ms
+    loop {
+        var s: qpw.Snapshot
+        if qpw.snapshot(c, &s) && s.has_profile && s.status == qpw.Status.Ready &&
+            str_equal(&s.profiles.active[0], want) { return true }
+        if now_ms() >= end { return false }
+        let fd = qpw.event_fd(c)
+        if fd >= 0 {
+            var fds = [Poll { fd: fd, events: 1, returned: 0 }]
+            poll(&fds, 1, 50)
+            qpw.take_event(c)
+        } else { os_sleep_ms(10) }
+    }
+}
+
+fn wait_battery(c: *qpw.Controller, pct: f64, on_battery: bool, ms: i64) -> bool {
+    let end = now_ms() + ms
+    loop {
+        var s: qpw.Snapshot
+        if qpw.snapshot(c, &s) && s.has_battery && s.battery.percentage == pct &&
+            s.battery.on_battery == on_battery { return true }
+        if now_ms() >= end { return false }
+        let fd = qpw.event_fd(c)
+        if fd >= 0 {
+            var fds = [Poll { fd: fd, events: 1, returned: 0 }]
+            poll(&fds, 1, 50)
+            qpw.take_event(c)
+        } else { os_sleep_ms(10) }
+    }
+}
+
+fn main() -> i64 {
+    if !env_has("DBUS_SESSION_BUS_ADDRESS") { return 1 }
+    var addr: [512]u8
+    if env_get("DBUS_SESSION_BUS_ADDRESS", addr[..]) < 0 { return 2 }
+    env_set("LOPIX_PRIVATE_FIXTURE", "1")
+    env_set("DBUS_SYSTEM_BUS_ADDRESS", &addr)
+    var bus: *void
+    if sd_bus_open_user(&bus) < 0 { return 3 }
+    defer sd_bus_close_unref(bus)
+
+    var mock_opts = ProcOpts { stdout_mode: PROC_STDIO_PIPE }
+    let mock = proc_spawn(["/build/battery-mock"][..], &mock_opts)
+    if mock == null { return 4 }
+    defer proc_close(mock)
+    defer proc_kill(mock)
+    var line: [256]u8
+    if read_line(mock, &line, 256) < 0 || !str_equal(&line, "MOCK READY") { return 5 }
+
+    var pp_opts = ProcOpts { stdout_mode: PROC_STDIO_NULL, stderr_mode: PROC_STDIO_NULL }
+    let fixture = proc_spawn(["/build/power-profiles-fixture"][..], &pp_opts)
+    if fixture == null { return 6 }
+    defer proc_close(fixture)
+    defer proc_kill(fixture)
+
+    var c: qpw.Controller
+    if !qpw.open(&c) { return 7 }
+    defer qpw.close(&c)
+
+    if !wait_ready(&c, 5000) { return 8 }
+    var s: qpw.Snapshot
+    if !qpw.snapshot(&c, &s) { return 9 }
+    if !check(s.battery.percentage == 42.0 && s.battery.on_battery && s.battery.device_type == 2,
+        "initial battery") { return 10 }
+    if !check(str_equal(&s.profiles.active[0], "balanced") && s.profiles.count == 3,
+        "initial profile") { return 11 }
+    if !check(str_equal(&s.next_profile[0], "power-saver"), "initial next profile") { return 12 }
+
+    var obs: qv.QuickObservation
+    if !qpw.observe(&c, &obs) { return 13 }
+    if !check(obs.control == qp.POWER && obs.availability == qv.QuickAvailability.Available &&
+        (obs.enabled_actions & qv.QA_TOGGLE) != 0, "observe ready") { return 14 }
+    if !check(str_equal(&obs.action_label[0], "Switch to power-saver"), "observe label") { return 15 }
+    if !check(obs.owner_revision == s.token, "observe token") { return 16 }
+
+    // Stale proposal after an external profile change must not write.
+    var stale_token = s.token
+    if !pp_change_active(bus, "performance") { return 17 }
+    if !wait_active(&c, "performance", 3000) { return 18 }
+    var before: Counts
+    if !pp_counts(bus, &before) { return 19 }
+    var stale: qv.QuickProposal
+    stale.control = qp.POWER
+    stale.action = qv.QuickViewAction.Primary
+    stale.owner_generation = s.generation
+    stale.owner_revision = stale_token
+    stale.token = stale_token
+    if qpw.apply_proposal(&c, &stale) { return 20 }
+    var after: Counts
+    if !pp_counts(bus, &after) || after.sets != before.sets { return 21 }
+
+    // Explicit current proposal applies the labeled next profile.
+    if !wait_ready(&c, 3000) { return 22 }
+    if !qpw.snapshot(&c, &s) { return 23 }
+    if !check(str_equal(&s.next_profile[0], "balanced"), "next after performance") { return 24 }
+    var p: qv.QuickProposal
+    p.control = qp.POWER
+    p.action = qv.QuickViewAction.Primary
+    p.owner_generation = s.generation
+    p.owner_revision = s.token
+    p.token = s.token
+    if !qpw.apply_proposal(&c, &p) { return 25 }
+    if !wait_active(&c, "balanced", 3000) { return 26 }
+    if !pp_counts(bus, &after) || after.sets != before.sets + 1 { return 27 }
+
+    // Denial leaves the profile unchanged and reports a conflict.
+    if !pp_ctrl(bus, "DenyNext") { return 28 }
+    if !qpw.snapshot(&c, &s) { return 29 }
+    p.owner_generation = s.generation
+    p.owner_revision = s.token
+    p.token = s.token
+    if !qpw.apply_proposal(&c, &p) { return 30 }
+    if !wait_status(&c, qpw.Status.Conflict, 3000) { return 31 }
+    if !qpw.snapshot(&c, &s) || !str_equal(&s.profiles.active[0], "balanced") { return 32 }
+    if !pp_counts(bus, &after) || after.sets != before.sets + 1 { return 33 }
+    if !qpw.refresh(&c) || !wait_ready(&c, 3000) { return 34 }
+
+    // Battery change alone does not invalidate the profile token.
+    if !qpw.snapshot(&c, &s) { return 35 }
+    let profile_token = s.token
+    if !batt_set(bus, 55.0, 1800i64, 0i64, 2u32, 1, 0) { return 36 }
+    if !wait_battery(&c, 55.0, false, 3000) { return 37 }
+    if !qpw.snapshot(&c, &s) || s.token != profile_token { return 38 }
+
+    // UPS type is preserved.
+    if !batt_set_type(bus, 3u32) { return 39 }
+    let end = now_ms() + 3000
+    var ups = false
+    loop {
+        if qpw.snapshot(&c, &s) && s.has_battery && s.battery.device_type == 3 { ups = true; break }
+        if now_ms() >= end { break }
+        os_sleep_ms(10)
+    }
+    if !ups { return 40 }
+
+    // Profile owner loss leaves battery data visible at snapshot level.
+    if !pp_ctrl(bus, "Stop") { return 41 }
+    let end2 = now_ms() + 3000
+    var lost = false
+    loop {
+        if qpw.snapshot(&c, &s) && s.has_battery && !s.has_profile { lost = true; break }
+        if now_ms() >= end2 { break }
+        os_sleep_ms(10)
+    }
+    if !lost { return 42 }
+    if !check(s.status == qpw.Status.Unavailable, "profile loss status") { return 43 }
+
+    // Reopening the controller at the same address issues fresh tokens.
+    let first_token = profile_token
+    let fixture2 = proc_spawn(["/build/power-profiles-fixture"][..], &pp_opts)
+    if fixture2 == null { return 44 }
+    defer proc_close(fixture2)
+    defer proc_kill(fixture2)
+    qpw.close(&c)
+    if !qpw.open(&c) { return 46 }
+    if !wait_ready(&c, 5000) { return 47 }
+    if !qpw.snapshot(&c, &s) || s.token == first_token { return 48 }
+    io_println("quick-power passed")
+    return 0
+}

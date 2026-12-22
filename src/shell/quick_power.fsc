@@ -1,0 +1,685 @@
+import shared.battery as batt
+import shared.power_profiles as pp
+import shared.quick_preferences as qp
+import shell.quick_view as qv
+import lopix.service.client as svc
+import std.os as os
+import std.sync
+import std.mem
+
+extern "libc.so.6" fn eventfd(initial: u32, flags: i32) -> i32
+@link_name("close")
+extern "libc.so.6" fn fd_close(fd: i32) -> i32
+extern "libc.so.6" fn poll(fds: *PollFd, n: i64, timeout: i32) -> i32
+
+struct PollFd { fd: i32, events: i16, ready: i16 }
+
+const CMD_NONE = 0
+const CMD_REFRESH = 1
+const CMD_APPLY = 2
+
+enum Status {
+    Idle = 0,
+    Reading = 1,
+    Ready = 2,
+    Applying = 3,
+    Conflict = 4,
+    Failed = 5,
+    Unavailable = 6,
+    Uncertain = 7,
+}
+
+struct Snapshot {
+    generation: u64,
+    token: u64,
+    has_battery: bool,
+    battery: batt.Snapshot,
+    has_profile: bool,
+    profiles: pp.Snapshot,
+    next_profile: [256]u8,
+    status: i64,
+    pending: bool,
+    reading: bool,
+    recoverable: bool,
+}
+
+struct Controller {
+    mutex: Mutex,
+    wake: i32,
+    notify: i32,
+    worker: Thread,
+    started: bool,
+    stopping: bool,
+    done: bool,
+    cmd_active: bool,
+    cmd_kind: i64,
+    cmd_token: u64,
+    cmd_target: [256]u8,
+    pub: Snapshot,
+    publish_count: u64,
+}
+
+struct Worker {
+    batt: batt.Adapter,
+    pp: pp.Adapter,
+    batt_dead: bool,
+    pp_dead: bool,
+    has_batt: bool,
+    batt_snap: batt.Snapshot,
+    has_pp: bool,
+    pp_snap: pp.Snapshot,
+    token: u64,
+    token_authority: u64,
+    generation: u64,
+    prev_batt_gen: u64,
+    prev_pp_gen: u64,
+    applying: bool,
+    bad_status: i64,
+}
+
+var qp_token_counter: AtomicU64 = AtomicU64 { val: 0 }
+
+fn qp_next_token() -> u64 {
+    if au64_load(&qp_token_counter) == 0 {
+        var seed = ((os.os_clock_ns() as u64) ^ (@rdtsc())) * 1099511628211u64
+        seed = seed ^ 0x9E3779B97F4A7C15u64
+        if seed == 0 { seed = 1 }
+        var expected: u64 = 0
+        au64_cas(&qp_token_counter, &expected, seed)
+    }
+    var value = au64_fetch_add(&qp_token_counter, 1u64) + 1
+    if value == 0 { value = au64_fetch_add(&qp_token_counter, 1u64) + 1 }
+    return value
+}
+
+fn qp_signal_wake(c: *Controller) {
+    let one = 1i64
+    if c.wake >= 0 { os.os_write(c.wake as i64, &one as *const u8, 8) }
+}
+
+fn qp_notify_host(c: *Controller) {
+    let one = 1i64
+    if c.notify >= 0 { os.os_write(c.notify as i64, &one as *const u8, 8) }
+}
+
+fn qp_drain_fd(fd: i32) {
+    var value: i64 = 0
+    if fd >= 0 { os.os_read(fd as i64, &value as *u8, 8) }
+}
+
+fn qp_clear_command(c: *Controller) {
+    c.cmd_active = false
+    c.cmd_kind = CMD_NONE
+    c.cmd_token = 0
+    c.cmd_target[0] = 0
+}
+
+fn qp_set_text(dst: *u8, cap: i64, s: *const u8) {
+    if dst == null || cap <= 0 { return }
+    if s == null { dst[0] = 0; return }
+    var n = str_len(s)
+    if n > cap - 1 { n = cap - 1 }
+    if n > 0 { mem_copy_bytes(dst, s, n) }
+    dst[n] = 0
+}
+
+fn qp_append(dst: *u8, cap: i64, pos: *i64, s: *const u8) {
+    if s == null { return }
+    var n = str_len(s)
+    if *pos + n > cap - 1 { n = cap - 1 - *pos }
+    if n > 0 { mem_copy_bytes(dst + *pos, s, n); *pos += n }
+}
+
+fn qp_append_i64(dst: *u8, cap: i64, pos: *i64, value: i64) {
+    var digits: [32]u8
+    var n: i64 = 0
+    var x = value
+    if x < 0 { qp_append(dst, cap, pos, "-"); x = -x }
+    if x == 0 { digits[0] = 48; n = 1 }
+    else { while x > 0 { digits[n] = ((x % 10) + 48) as u8; n += 1; x /= 10 } }
+    var i = n
+    while i > 0 {
+        i -= 1
+        if *pos < cap - 1 { dst[*pos] = digits[i]; *pos += 1 }
+    }
+}
+
+fn qp_display_name(name: *const u8, out: *u8, cap: i64) {
+    if str_equal(name, "power-saver") { qp_set_text(out, cap, "Power saver") }
+    else if str_equal(name, "balanced") { qp_set_text(out, cap, "Balanced") }
+    else if str_equal(name, "performance") { qp_set_text(out, cap, "Performance") }
+    else { qp_set_text(out, cap, name) }
+}
+
+fn qp_next_target(s: *const pp.Snapshot, out: *u8) -> bool {
+    if s.count <= 1 { return false }
+    var idx: i64 = -1
+    for i in 0..s.count {
+        if str_equal(&s.profiles[i][0], &s.active[0]) { idx = i; break }
+    }
+    if idx < 0 { return false }
+    let next = s.profiles[(idx + 1) % s.count]
+    mem_set_bytes(out, 0, 256)
+    mem_copy_bytes(out, &next, 256)
+    return true
+}
+
+fn qp_batt_ok(w: *Worker) -> bool {
+    var tmp: batt.Snapshot
+    if batt.snapshot(&w.batt, &tmp) {
+        if !w.has_batt || w.batt_snap.generation != tmp.generation ||
+            w.batt_snap.percentage != tmp.percentage || w.batt_snap.state != tmp.state ||
+            w.batt_snap.present != tmp.present || w.batt_snap.on_battery != tmp.on_battery ||
+            w.batt_snap.device_type != tmp.device_type ||
+            w.batt_snap.time_to_empty_s != tmp.time_to_empty_s ||
+            w.batt_snap.time_to_full_s != tmp.time_to_full_s {
+            w.batt_snap = tmp
+        }
+        w.has_batt = true
+        return true
+    }
+    if w.batt.status == batt.Status.Failed || w.batt.status == batt.Status.Absent {
+        w.has_batt = false
+    }
+    return w.has_batt
+}
+
+fn qp_pp_ok(w: *Worker) -> bool {
+    if w.pp.has_snapshot {
+        if !w.has_pp || w.pp_snap.authority != w.pp.snapshot.authority {
+            w.pp_snap = w.pp.snapshot
+        }
+        w.has_pp = true
+        return true
+    }
+    w.has_pp = false
+    return false
+}
+
+fn qp_pub_eq(a: *const Snapshot, b: *const Snapshot) -> bool {
+    if a.status != b.status || a.token != b.token || a.generation != b.generation ||
+        a.has_battery != b.has_battery || a.has_profile != b.has_profile ||
+        a.pending != b.pending || a.reading != b.reading || a.recoverable != b.recoverable {
+        return false
+    }
+    if a.has_battery {
+        if a.battery.generation != b.battery.generation ||
+            mem_cmp_bytes(&a.battery.device_path, &b.battery.device_path, 256) != 0 ||
+            a.battery.on_battery != b.battery.on_battery || a.battery.present != b.battery.present ||
+            a.battery.percentage != b.battery.percentage || a.battery.state != b.battery.state ||
+            a.battery.time_to_empty_s != b.battery.time_to_empty_s ||
+            a.battery.time_to_full_s != b.battery.time_to_full_s ||
+            a.battery.device_type != b.battery.device_type { return false }
+    }
+    if a.has_profile {
+        if a.profiles.generation != b.profiles.generation ||
+            a.profiles.authority != b.profiles.authority ||
+            mem_cmp_bytes(&a.profiles.owner, &b.profiles.owner, 256) != 0 ||
+            mem_cmp_bytes(&a.profiles.active, &b.profiles.active, 256) != 0 ||
+            a.profiles.count != b.profiles.count { return false }
+        for i in 0..a.profiles.count {
+            if mem_cmp_bytes(&a.profiles.profiles[i], &b.profiles.profiles[i], 256) != 0 ||
+                mem_cmp_bytes(&a.profiles.drivers[i], &b.profiles.drivers[i], 256) != 0 { return false }
+        }
+    }
+    return mem_cmp_bytes(&a.next_profile, &b.next_profile, 256) == 0
+}
+
+fn qp_publish(c: *Controller, w: *Worker) {
+    let batt_ok = qp_batt_ok(w)
+    let pp_ok = qp_pp_ok(w)
+    let pp_current = pp_ok && pp.current(&w.pp, &w.pp_snap)
+    if pp_current {
+        if w.token == 0 || w.token_authority != w.pp_snap.authority {
+            w.token = qp_next_token()
+            w.token_authority = w.pp_snap.authority
+        }
+    } else {
+        w.token = 0
+        w.token_authority = 0
+    }
+    if !pp.pending(&w.pp) { w.applying = false }
+    let inflight = w.batt.in_refresh || pp.pending(&w.pp)
+    let good = batt_ok || pp_current
+    var next: Snapshot
+    next.generation = w.generation
+    next.token = 0
+    if pp_current && !pp.pending(&w.pp) && w.bad_status < 0 { next.token = w.token }
+    next.has_battery = batt_ok
+    if batt_ok { next.battery = w.batt_snap }
+    next.has_profile = pp_ok
+    if pp_ok { next.profiles = w.pp_snap }
+    next.next_profile[0] = 0
+    if pp_current && w.bad_status < 0 && !pp.pending(&w.pp) {
+        var target: [256]u8
+        if qp_next_target(&w.pp_snap, &target[0]) { mem_copy_bytes(&next.next_profile, &target, 256) }
+    }
+    next.pending = w.applying || pp.pending(&w.pp)
+    next.reading = false
+    next.recoverable = false
+    if w.bad_status >= 0 {
+        next.status = w.bad_status
+        next.recoverable = true
+        next.pending = false
+        next.reading = false
+    } else if pp.pending(&w.pp) && w.applying {
+        next.status = Status.Applying
+    } else if w.pp.error != pp.Err.None && !pp.pending(&w.pp) {
+        if w.pp.error == pp.Err.Denied { next.status = Status.Conflict }
+        else if w.pp.error == pp.Err.Recovery { next.status = Status.Uncertain }
+        else if w.pp.error == pp.Err.Absent { next.status = Status.Unavailable }
+        else { next.status = Status.Failed }
+        next.recoverable = true
+    } else if w.batt.status == batt.Status.Failed {
+        next.status = Status.Failed
+        next.recoverable = true
+    } else if good {
+        next.status = Status.Ready
+    } else if inflight {
+        next.status = Status.Reading
+        next.reading = true
+    } else if w.batt.status == batt.Status.Absent || w.pp.error == pp.Err.Absent {
+        next.status = Status.Unavailable
+        next.recoverable = true
+    } else {
+        next.status = Status.Reading
+        next.reading = true
+    }
+    mutex_lock(&c.mutex)
+    if c.stopping { mutex_unlock(&c.mutex); return }
+    let changed = !qp_pub_eq(&c.pub, &next)
+    c.pub = next
+    if changed { c.publish_count += 1 }
+    mutex_unlock(&c.mutex)
+    if changed { qp_notify_host(c) }
+}
+
+fn qp_do_refresh(w: *Worker) {
+    w.bad_status = -1
+    w.token_authority = 0
+    if !w.batt.in_refresh { batt.refresh(&w.batt) }
+    if !pp.pending(&w.pp) { pp.refresh(&w.pp) }
+}
+
+fn qp_do_apply(c: *Controller, w: *Worker, token: u64, target: [256]u8) {
+    var valid = token != 0 && token == w.token && w.bad_status < 0 &&
+        pp.current(&w.pp, &w.pp_snap)
+    if valid {
+        var idx: i64 = -1
+        for i in 0..w.pp_snap.count {
+            if str_equal(&w.pp_snap.profiles[i][0], &target[0]) { idx = i; break }
+        }
+        valid = idx >= 0 && !str_equal(&target[0], &w.pp_snap.active[0])
+    }
+    if !valid {
+        if w.pp.error == pp.Err.Denied { w.bad_status = Status.Conflict }
+        else if w.pp.error == pp.Err.Recovery { w.bad_status = Status.Uncertain }
+        else { w.bad_status = Status.Conflict }
+        qp_publish(c, w)
+        return
+    }
+    if pp.set_active(&w.pp, &w.pp_snap, &target[0]) {
+        w.applying = true
+        w.bad_status = -1
+    } else {
+        if w.pp.error == pp.Err.Denied { w.bad_status = Status.Conflict }
+        else if w.pp.error == pp.Err.Recovery { w.bad_status = Status.Uncertain }
+        else if w.pp.error == pp.Err.Absent { w.bad_status = Status.Unavailable }
+        else { w.bad_status = Status.Failed }
+    }
+    qp_publish(c, w)
+}
+
+fn qp_worker(ctx: *Controller) {
+    let c = ctx
+    var w: Worker
+    w.bad_status = -1
+    w.prev_batt_gen = 0
+    w.prev_pp_gen = 0
+    if !batt.open(&w.batt) { w.batt_dead = true }
+    if !pp.open(&w.pp, false) { w.pp_dead = true }
+    var running = true
+    while running {
+        mutex_lock(&c.mutex)
+        let stop = c.stopping
+        var have = false
+        var kind: i64 = CMD_NONE
+        var token: u64 = 0
+        var target: [256]u8
+        if stop && c.cmd_active && c.cmd_kind == CMD_APPLY {
+            have = true
+            kind = CMD_APPLY
+            token = c.cmd_token
+            target = c.cmd_target
+        }
+        mutex_unlock(&c.mutex)
+        if stop {
+            if have { qp_do_apply(c, &w, token, target) }
+            break
+        }
+        mutex_lock(&c.mutex)
+        if c.cmd_active {
+            have = true
+            kind = c.cmd_kind
+            token = c.cmd_token
+            target = c.cmd_target
+            qp_clear_command(c)
+        }
+        mutex_unlock(&c.mutex)
+        if have {
+            if kind == CMD_REFRESH { qp_do_refresh(&w) }
+            else if kind == CMD_APPLY { qp_do_apply(c, &w, token, target) }
+            qp_publish(c, &w)
+            continue
+        }
+        if !w.batt_dead { batt.dispatch(&w.batt) }
+        if !w.pp_dead {
+            pp.dispatch(&w.pp)
+            while pp.pending(&w.pp) && w.pp.client.state == svc.State.Complete {
+                pp.complete(&w.pp)
+            }
+        }
+        if w.batt.client.generation != w.prev_batt_gen {
+            w.prev_batt_gen = w.batt.client.generation
+            w.generation += 1
+        }
+        if w.pp.client.generation != w.prev_pp_gen {
+            w.prev_pp_gen = w.pp.client.generation
+            if w.has_pp { w.has_pp = false; w.token_authority = 0 }
+            w.generation += 1
+        }
+        if !w.batt_dead && !w.has_batt && !w.batt.in_refresh && w.batt.error == batt.Err.None &&
+            batt.needs_refresh(&w.batt) {
+            batt.refresh(&w.batt)
+        }
+        if !w.pp_dead && !pp.pending(&w.pp) && w.pp.error == pp.Err.None &&
+            (w.pp.need_refresh || !w.has_pp) && pp.available(&w.pp) {
+            pp.refresh(&w.pp)
+        }
+        qp_publish(c, &w)
+        var fds: [3]PollFd
+        var n: i64 = 1
+        fds[0] = PollFd { fd: c.wake, events: 1 }
+        var timeout: i32 = 10
+        var batt_int: svc.Interest
+        var pp_int: svc.Interest
+        var have_batt = !w.batt_dead && batt.interest(&w.batt, &batt_int)
+        var have_pp = !w.pp_dead && pp.interest(&w.pp, &pp_int)
+        if have_batt { fds[n] = PollFd { fd: batt_int.fd, events: batt_int.events }; n += 1 }
+        if have_pp { fds[n] = PollFd { fd: pp_int.fd, events: pp_int.events }; n += 1 }
+        if have_batt && have_pp {
+            var earliest = batt_int.deadline_us
+            if pp_int.deadline_us < earliest { earliest = pp_int.deadline_us }
+            if earliest != 0xffffffffffffffffu64 {
+                let now = (os.os_clock_ns() / 1000) as u64
+                if earliest <= now { timeout = 0 }
+                else { timeout = ((earliest - now + 999) / 1000) as i32; if timeout > 1000 { timeout = 1000 } }
+            } else { timeout = 10 }
+        } else if have_batt {
+            if batt_int.deadline_us != 0xffffffffffffffffu64 {
+                let now = (os.os_clock_ns() / 1000) as u64
+                if batt_int.deadline_us <= now { timeout = 0 }
+                else { timeout = ((batt_int.deadline_us - now + 999) / 1000) as i32; if timeout > 1000 { timeout = 1000 } }
+            }
+        } else if have_pp {
+            if pp_int.deadline_us != 0xffffffffffffffffu64 {
+                let now = (os.os_clock_ns() / 1000) as u64
+                if pp_int.deadline_us <= now { timeout = 0 }
+                else { timeout = ((pp_int.deadline_us - now + 999) / 1000) as i32; if timeout > 1000 { timeout = 1000 } }
+            }
+        }
+        let rc = poll(&fds[0], n, timeout)
+        if rc < 0 { continue }
+        if (fds[0].ready & 1) != 0 { qp_drain_fd(c.wake) }
+    }
+    if !w.batt_dead { batt.close(&w.batt) }
+    if !w.pp_dead { pp.close(&w.pp) }
+    mutex_lock(&c.mutex)
+    c.done = true
+    mutex_unlock(&c.mutex)
+}
+
+fn open(c: *Controller) -> bool {
+    if c == null { return false }
+    if c.started { return true }
+    *c = Controller {}
+    c.wake = -1
+    c.notify = -1
+    c.wake = eventfd(0, 0x80800)
+    if c.wake < 0 { c.wake = -1; *c = Controller {}; return false }
+    c.notify = eventfd(0, 0x80800)
+    if c.notify < 0 { fd_close(c.wake); *c = Controller {}; return false }
+    c.cmd_active = true
+    c.cmd_kind = CMD_REFRESH
+    c.pub = Snapshot { status: Status.Reading, reading: true }
+    c.worker = thread_spawn(qp_worker, c)
+    if !thread_valid(c.worker) {
+        fd_close(c.wake)
+        fd_close(c.notify)
+        *c = Controller {}
+        return false
+    }
+    c.started = true
+    return true
+}
+
+fn request_stop(c: *Controller) {
+    if c == null || !c.started { return }
+    var signal_wake = false
+    mutex_lock(&c.mutex)
+    if !c.stopping {
+        c.stopping = true
+        if !(c.cmd_active && c.cmd_kind == CMD_APPLY) { qp_clear_command(c) }
+        signal_wake = true
+    }
+    mutex_unlock(&c.mutex)
+    if signal_wake { qp_signal_wake(c) }
+}
+
+fn finished(c: *Controller) -> bool {
+    if c == null || !c.started { return true }
+    mutex_lock(&c.mutex)
+    let done = c.done
+    mutex_unlock(&c.mutex)
+    return done
+}
+
+fn close(c: *Controller) {
+    if c == null || !c.started { return }
+    request_stop(c)
+    if thread_valid(c.worker) { thread_join(&c.worker) }
+    if c.wake >= 0 { fd_close(c.wake) }
+    if c.notify >= 0 { fd_close(c.notify) }
+    *c = Controller {}
+}
+
+fn refresh(c: *Controller) -> bool {
+    if c == null || !c.started { return false }
+    mutex_lock(&c.mutex)
+    if c.stopping || c.cmd_active || c.pub.pending { mutex_unlock(&c.mutex); return false }
+    c.cmd_active = true
+    c.cmd_kind = CMD_REFRESH
+    c.pub.status = Status.Reading
+    c.pub.reading = true
+    c.pub.pending = false
+    c.pub.recoverable = false
+    c.publish_count += 1
+    mutex_unlock(&c.mutex)
+    qp_signal_wake(c)
+    qp_notify_host(c)
+    return true
+}
+
+fn snapshot(c: *Controller, out: *Snapshot) -> bool {
+    if c == null || out == null || !c.started { return false }
+    mutex_lock(&c.mutex)
+    *out = c.pub
+    mutex_unlock(&c.mutex)
+    return true
+}
+
+fn event_fd(c: *Controller) -> i32 {
+    if c == null || !c.started { return -1 }
+    return c.notify
+}
+
+fn take_event(c: *Controller) {
+    if c == null || !c.started { return }
+    qp_drain_fd(c.notify)
+}
+
+fn qp_battery_text(s: *Snapshot, dst: *u8, cap: i64) {
+    var pos: i64 = 0
+    if !s.has_battery {
+        qp_append(dst, cap, &pos, "Battery unknown")
+        dst[pos] = 0
+        return
+    }
+    let b = s.battery
+    if !b.present {
+        qp_append(dst, cap, &pos, "No battery")
+    } else {
+        qp_append_i64(dst, cap, &pos, b.percentage as i64)
+        qp_append(dst, cap, &pos, "%")
+        if b.state == 1 { qp_append(dst, cap, &pos, " charging") }
+        else if b.state == 2 { qp_append(dst, cap, &pos, " discharging") }
+        else if b.state == 4 { qp_append(dst, cap, &pos, " fully charged") }
+        else if b.state == 3 { qp_append(dst, cap, &pos, " empty") }
+        if b.on_battery { qp_append(dst, cap, &pos, ", on battery") }
+        else { qp_append(dst, cap, &pos, ", on AC") }
+    }
+    dst[pos] = 0
+}
+
+fn qp_state_text(s: *Snapshot, dst: *u8, cap: i64) {
+    var pos: i64 = 0
+    var buf: [160]u8
+    if s.has_profile {
+        var name: [48]u8
+        qp_display_name(&s.profiles.active[0], &name[0], 48)
+        qp_append(dst, cap, &pos, &name[0])
+        qp_append(dst, cap, &pos, " · ")
+    }
+    qp_battery_text(s, &buf[0], 160)
+    qp_append(dst, cap, &pos, &buf[0])
+    dst[pos] = 0
+}
+
+fn observe(c: *Controller, out: *qv.QuickObservation) -> bool {
+    if c == null || out == null || !c.started { return false }
+    mutex_lock(&c.mutex)
+    if c.stopping { mutex_unlock(&c.mutex); return false }
+    var s = c.pub
+    mutex_unlock(&c.mutex)
+    *out = qv.QuickObservation {}
+    out.control = qp.POWER
+    out.owner_generation = s.generation
+    out.owner_revision = s.token
+    if s.status == Status.Applying {
+        out.availability = qv.QuickAvailability.Unavailable
+        out.enabled_actions = 0
+        qp_set_text(&out.state[0], qv.QV_TEXT_MAX, "Updating power profile")
+        return true
+    }
+    if s.status == Status.Ready {
+        out.availability = qv.QuickAvailability.Available
+        out.enabled_actions = 0
+        qp_state_text(&s, &out.state[0], qv.QV_TEXT_MAX)
+        if s.has_profile && s.token != 0 && s.next_profile[0] != 0 {
+            out.enabled_actions = qv.QA_TOGGLE
+            var label: [48]u8
+            var pos: i64 = 0
+            qp_append(&label[0], 48, &pos, "Switch to ")
+            qp_append(&label[0], 48, &pos, &s.next_profile[0])
+            label[pos] = 0
+            qp_set_text(&out.action_label[0], qv.QV_LABEL_MAX, &label[0])
+        } else if s.has_profile {
+            var name: [48]u8
+            qp_display_name(&s.profiles.active[0], &name[0], 48)
+            qp_set_text(&out.action_label[0], qv.QV_LABEL_MAX, &name[0])
+        }
+        return true
+    }
+    if s.status == Status.Reading || s.status == Status.Idle {
+        out.availability = qv.QuickAvailability.Unavailable
+        out.enabled_actions = 0
+        if s.has_profile || s.has_battery {
+            qp_state_text(&s, &out.state[0], qv.QV_TEXT_MAX)
+        } else {
+            qp_set_text(&out.state[0], qv.QV_TEXT_MAX, "Checking power")
+        }
+        return true
+    }
+    out.availability = qv.QuickAvailability.Error
+    out.enabled_actions = 0
+    if s.recoverable { out.enabled_actions = qv.QA_RECOVER }
+    if s.has_profile || s.has_battery {
+        qp_state_text(&s, &out.state[0], qv.QV_TEXT_MAX)
+    } else {
+        qp_set_text(&out.state[0], qv.QV_TEXT_MAX, "Power")
+    }
+    if s.status == Status.Conflict {
+        qp_set_text(&out.error[0], qv.QV_TEXT_MAX, "Power profile was not changed. Retry.")
+    } else if s.status == Status.Uncertain {
+        qp_set_text(&out.error[0], qv.QV_TEXT_MAX, "Power profile update is unconfirmed. Retry.")
+    } else if s.status == Status.Unavailable {
+        qp_set_text(&out.error[0], qv.QV_TEXT_MAX, "Power service unavailable. Retry.")
+    } else {
+        qp_set_text(&out.error[0], qv.QV_TEXT_MAX, "Power update failed. Retry.")
+    }
+    return true
+}
+
+fn apply_proposal(c: *Controller, p: *const qv.QuickProposal) -> bool {
+    if c == null || p == null || !c.started { return false }
+    if p.control != qp.POWER || p.token == 0 { return false }
+    mutex_lock(&c.mutex)
+    if c.stopping || c.cmd_active || c.pub.pending || c.pub.token == 0 ||
+        p.owner_generation != c.pub.generation || p.owner_revision != c.pub.token {
+        mutex_unlock(&c.mutex)
+        return false
+    }
+    if p.action == qv.QuickViewAction.Primary {
+        if c.pub.status != Status.Ready || c.pub.token == 0 || c.pub.next_profile[0] == 0 {
+            mutex_unlock(&c.mutex)
+            return false
+        }
+        c.cmd_active = true
+        c.cmd_kind = CMD_APPLY
+        c.cmd_token = c.pub.token
+        c.cmd_target = c.pub.next_profile
+        c.pub.status = Status.Applying
+        c.pub.pending = true
+        c.pub.reading = false
+        c.pub.recoverable = false
+        c.pub.token = qp_next_token()
+        c.publish_count += 1
+        mutex_unlock(&c.mutex)
+        qp_signal_wake(c)
+        qp_notify_host(c)
+        return true
+    }
+    if p.action == qv.QuickViewAction.Recover {
+        if c.pub.status == Status.Ready || c.pub.status == Status.Reading ||
+            c.pub.status == Status.Applying || !c.pub.recoverable {
+            mutex_unlock(&c.mutex)
+            return false
+        }
+        c.cmd_active = true
+        c.cmd_kind = CMD_REFRESH
+        c.cmd_token = 0
+        c.cmd_target[0] = 0
+        c.pub.status = Status.Reading
+        c.pub.reading = true
+        c.pub.pending = false
+        c.pub.recoverable = false
+        c.pub.token = qp_next_token()
+        c.publish_count += 1
+        mutex_unlock(&c.mutex)
+        qp_signal_wake(c)
+        qp_notify_host(c)
+        return true
+    }
+    mutex_unlock(&c.mutex)
+    return false
+}

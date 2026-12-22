@@ -1,6 +1,8 @@
 import lopix.service.client as svc
 import lopix.service.bus as sd
 import std.mem
+import std.os as os
+import std.sync
 
 // Reusable typed adapter for the power-profiles-daemon D-Bus service.
 // Published endpoint: bus name and interface org.freedesktop.UPower.PowerProfiles
@@ -41,7 +43,25 @@ struct Adapter {
     phase: Phase, pending_generation: u64,
     error: Err, need_refresh: bool, dirty: bool, dirty_during: bool,
     set_target: [256]u8, set_observation: Snapshot,
-    authority_seq: u64, current_authority: u64,
+    current_authority: u64,
+}
+
+var pp_authority_counter: AtomicU64 = AtomicU64 { val: 0 }
+
+// Process-wide non-recycled authority, as in shell/quick_order.fsc. A
+// closed Adapter and a fresh Adapter in the same process never reuse an
+// authority, so a retained observation cannot become current again.
+fn next_authority() -> u64 {
+    if au64_load(&pp_authority_counter) == 0 {
+        var seed = ((os.os_clock_ns() as u64) ^ (@rdtsc())) * 1099511628211u64
+        seed = seed ^ 0x9E3779B97F4A7C15u64
+        if seed == 0 { seed = 1 }
+        var expected: u64 = 0
+        au64_cas(&pp_authority_counter, &expected, seed)
+    }
+    var value = au64_fetch_add(&pp_authority_counter, 1u64) + 1
+    if value == 0 { value = au64_fetch_add(&pp_authority_counter, 1u64) + 1 }
+    return value
 }
 
 fn map_err(e: svc.Error) -> Err {
@@ -100,6 +120,24 @@ fn same_snapshot(a: *const Snapshot, b: *const Snapshot) -> bool {
 
 fn invalidate(a: *Adapter) {
     a.current_authority = 0
+}
+
+fn retire(a: *Adapter, err: Err) {
+    a.current_authority = 0
+    a.phase = Phase.Idle
+    a.pending_generation = 0
+    a.dirty = false
+    a.dirty_during = false
+    a.error = err
+    a.need_refresh = false
+}
+
+fn retire_transport(a: *Adapter) {
+    if a.phase == Phase.Setting || a.phase == Phase.Confirming {
+        retire(a, Err.Recovery)
+    } else {
+        retire(a, Err.Transport)
+    }
 }
 
 // Only flag state is touched here. The message is never retained and no
@@ -168,10 +206,10 @@ fn close(a: *Adapter) {
 
 fn dispatch(a: *Adapter) -> i32 {
     let rc = svc.dispatch(&a.client)
-    if rc < 0 { return -1 }
+    if rc < 0 { retire_transport(a); return -1 }
     if a.match_failed {
         svc.fail(&a.client, svc.Error.Transport)
-        a.error = Err.Transport
+        retire(a, Err.Transport)
         return -1
     }
     if a.client.generation != a.observed_generation {
@@ -184,7 +222,7 @@ fn dispatch(a: *Adapter) -> i32 {
         a.dirty = false
         a.dirty_during = false
         a.current_authority = 0
-        if was == Phase.Setting { a.error = Err.Recovery }
+        if was != Phase.Idle { a.error = Err.Recovery }
         else if !svc.available(&a.client) { a.error = Err.Absent }
         else { a.error = Err.None }
         a.need_refresh = svc.available(&a.client)
@@ -197,8 +235,9 @@ fn dispatch(a: *Adapter) -> i32 {
 }
 
 fn interest(a: *Adapter, out: *svc.Interest) -> bool {
-    if a.match_failed { return false }
-    return svc.interest(&a.client, out)
+    if a.match_failed { retire(a, Err.Transport); return false }
+    if !svc.interest(&a.client, out) { retire_transport(a); return false }
+    return true
 }
 
 fn available(a: *const Adapter) -> bool { return svc.available(&a.client) }
@@ -206,6 +245,7 @@ fn available(a: *const Adapter) -> bool { return svc.available(&a.client) }
 fn pending(a: *const Adapter) -> bool { return a.phase != Phase.Idle }
 
 fn current(a: *const Adapter, obs: *const Snapshot) -> bool {
+    if !svc.available(&a.client) { return false }
     if a.phase != Phase.Idle || a.need_refresh || a.dirty || a.dirty_during { return false }
     if !a.has_snapshot || obs == null || a.current_authority == 0 { return false }
     if obs.authority != a.current_authority || obs.authority == 0 { return false }
@@ -239,27 +279,36 @@ fn refresh(a: *Adapter) -> bool {
     return start_getall(a, Phase.Refreshing)
 }
 
+fn is_known_profile(name: *const u8) -> bool {
+    return str_equal(name, "power-saver") || str_equal(name, "balanced") ||
+        str_equal(name, "performance")
+}
+
 // Decode exactly one key-value pair of a profile dictionary. Returns 0 at
 // end of dictionary, 1 for a "Profile" value, 2 for a "Driver" value, 3
-// for an unrelated key, -1 on malformation.
-fn decode_entry(m: *void, name: *u8, driver: *u8) -> i32 {
+// for an unrelated key, -1 on malformation or a duplicate recognized key.
+fn decode_entry(m: *void, name: *u8, driver: *u8, has_name: *bool, has_driver: *bool) -> i32 {
     if sd.sd_bus_message_enter_container(m, 'e', "sv") <= 0 { return 0 }
     var key: *const u8
     if sd.sd_bus_message_read_basic(m, 's', &key) <= 0 || key == null { return -1 }
     var result: i32
     if str_equal(key, "Profile") {
+        if *has_name { return -1 }
         var value: *const u8
         if sd.sd_bus_message_enter_container(m, 'v', "s") <= 0 ||
             sd.sd_bus_message_read_basic(m, 's', &value) <= 0 ||
             !copy_name(name, value) ||
             sd.sd_bus_message_exit_container(m) < 0 { return -1 }
+        *has_name = true
         result = 1
     } else if str_equal(key, "Driver") {
+        if *has_driver { return -1 }
         var value: *const u8
         if sd.sd_bus_message_enter_container(m, 'v', "s") <= 0 ||
             sd.sd_bus_message_read_basic(m, 's', &value) <= 0 ||
             !copy_name(driver, value) ||
             sd.sd_bus_message_exit_container(m) < 0 { return -1 }
+        *has_driver = true
         result = 2
     } else if sd_bus_message_skip(m, "v") < 0 { return -1 } else {
         result = 3
@@ -271,64 +320,66 @@ fn decode_entry(m: *void, name: *u8, driver: *u8) -> i32 {
 fn decode_profiles(m: *void, out: *Snapshot) -> bool {
     if sd.sd_bus_message_enter_container(m, 'v', "aa{sv}") <= 0 { return false }
     if sd.sd_bus_message_enter_container(m, 'a', "a{sv}") <= 0 { return false }
-    var ok = true
-    loop {
-        if sd.sd_bus_message_enter_container(m, 'a', "{sv}") <= 0 { break }
+    var ended = false
+    for _ in 0..(MAX_PROFILES + 1) {
+        if sd.sd_bus_message_enter_container(m, 'a', "{sv}") <= 0 { ended = true; break }
         var name: [256]u8
         var driver: [256]u8
         var has_name = false
         var has_driver = false
-        loop {
-            let rc = decode_entry(m, &name[0], &driver[0])
-            if rc == 0 { break }
-            if rc < 0 { ok = false; break }
-            if rc == 1 { has_name = true }
-            if rc == 2 { has_driver = true }
+        var dict_ended = false
+        for _ in 0..65 {
+            let rc = decode_entry(m, &name[0], &driver[0], &has_name, &has_driver)
+            if rc == 0 { dict_ended = true; break }
+            if rc < 0 { return false }
         }
-        if !ok { break }
-        if sd.sd_bus_message_exit_container(m) < 0 { ok = false; break }
-        if !has_name || !has_driver || out.count >= MAX_PROFILES ||
-            profile_index(out, &name[0]) >= 0 { ok = false; break }
+        if !dict_ended { return false }
+        if sd.sd_bus_message_exit_container(m) < 0 { return false }
+        if !has_name || !has_driver || !is_known_profile(&name[0]) ||
+            out.count >= MAX_PROFILES || profile_index(out, &name[0]) >= 0 { return false }
         mem_copy_bytes(&out.profiles[out.count], &name, 256)
         mem_copy_bytes(&out.drivers[out.count], &driver, 256)
         out.count += 1
     }
+    if !ended { return false }
     if sd.sd_bus_message_exit_container(m) < 0 || sd.sd_bus_message_exit_container(m) < 0 { return false }
-    return ok && out.count > 0
+    return out.count > 0
 }
 
 fn decode_getall(m: *void, out: *Snapshot) -> bool {
     if m == null || sd.sd_bus_message_enter_container(m, 'a', "{sv}") <= 0 { return false }
     var seen_active = false
     var seen_profiles = false
-    var ok = true
-    for _ in 0..64 {
-        if sd.sd_bus_message_enter_container(m, 'e', "sv") <= 0 { break }
+    var ended = false
+    for _ in 0..65 {
+        if sd.sd_bus_message_enter_container(m, 'e', "sv") <= 0 { ended = true; break }
         var key: *const u8
-        if sd.sd_bus_message_read_basic(m, 's', &key) <= 0 || key == null { ok = false; break }
+        if sd.sd_bus_message_read_basic(m, 's', &key) <= 0 || key == null { return false }
         if str_equal(key, "ActiveProfile") {
+            if seen_active { return false }
             var value: *const u8
             if sd.sd_bus_message_enter_container(m, 'v', "s") <= 0 ||
                 sd.sd_bus_message_read_basic(m, 's', &value) <= 0 ||
                 !copy_name(&out.active[0], value) ||
-                sd.sd_bus_message_exit_container(m) < 0 { ok = false; break }
+                sd.sd_bus_message_exit_container(m) < 0 { return false }
             seen_active = true
         } else if str_equal(key, "Profiles") {
-            if !decode_profiles(m, out) { ok = false; break }
+            if seen_profiles { return false }
+            if !decode_profiles(m, out) { return false }
             seen_profiles = true
-        } else if sd_bus_message_skip(m, "v") < 0 { ok = false; break }
-        if sd.sd_bus_message_exit_container(m) < 0 { ok = false; break }
+        } else if sd_bus_message_skip(m, "v") < 0 { return false }
+        if sd.sd_bus_message_exit_container(m) < 0 { return false }
     }
+    if !ended { return false }
     if sd.sd_bus_message_exit_container(m) < 0 { return false }
-    if !ok || !seen_active || !seen_profiles || out.count <= 0 { return false }
+    if !seen_active || !seen_profiles || out.count <= 0 { return false }
     return profile_index(out, &out.active[0]) >= 0
 }
 
 fn publish(a: *Adapter, next: Snapshot) {
     next.generation = a.client.generation
     mem_copy_bytes(&next.owner, &a.client.owner, 256)
-    a.authority_seq += 1
-    next.authority = a.authority_seq
+    next.authority = next_authority()
     a.snapshot = next
     a.has_snapshot = true
     a.current_authority = next.authority
@@ -347,7 +398,8 @@ fn complete(a: *Adapter) -> bool {
     a.phase = Phase.Idle
     a.pending_generation = 0
     if gen != a.client.generation || a.client.generation != a.observed_generation {
-        a.error = Err.Stale
+        if phase == Phase.Setting || phase == Phase.Confirming { a.error = Err.Recovery }
+        else { a.error = Err.Stale }
         a.need_refresh = svc.available(&a.client)
         invalidate(a)
         return true
@@ -365,7 +417,8 @@ fn complete(a: *Adapter) -> bool {
     }
     var next: Snapshot
     if !decode_getall(a.client.reply, &next) {
-        a.error = Err.Malformed
+        if phase == Phase.Confirming { a.error = Err.Recovery }
+        else { a.error = Err.Malformed }
         a.need_refresh = true
         invalidate(a)
         return true
@@ -375,7 +428,6 @@ fn complete(a: *Adapter) -> bool {
         a.dirty_during = false
         if !start_getall(a, phase) {
             if phase == Phase.Confirming { a.error = Err.Recovery }
-            else { a.error = Err.Malformed }
             invalidate(a)
             return true
         }
@@ -384,6 +436,7 @@ fn complete(a: *Adapter) -> bool {
     publish(a, next)
     if phase == Phase.Confirming && !str_equal(&a.snapshot.active, &a.set_target[0]) {
         a.error = Err.Recovery
+        a.need_refresh = true
         invalidate(a)
     }
     return true

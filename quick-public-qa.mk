@@ -11,7 +11,10 @@ QUICK_PUBLIC_QA_BINS = build/quick-public-qa-test build/lopix-shell build/lopix-
 
 .PHONY: quick-public-qa-check quick-public-qa-controls quick-public-qa-ordinary-plain \
 	quick-public-qa-ordinary-cm quick-public-qa-compact-plain quick-public-qa-compact-cm \
-	quick-public-qa-plain quick-public-qa-composite quick-public-qa quick-public-qa-test
+	quick-public-qa-plain quick-public-qa-composite quick-public-qa quick-public-qa-test \
+	quick-input-check quick-input-ordinary-plain quick-input-ordinary-cm \
+	quick-input-compact-plain quick-input-compact-cm quick-input-plain \
+	quick-input-composite quick-input quick-input-test
 
 quick-public-qa-check: $(LIB_INPUTS)
 	$(COMPILE) -I tests --check tests/quick_public_qa/run.fsc
@@ -47,3 +50,33 @@ quick-public-qa-plain: quick-public-qa-controls quick-public-qa-ordinary-plain q
 quick-public-qa-composite: quick-public-qa-ordinary-cm quick-public-qa-compact-cm
 quick-public-qa: quick-public-qa-check quick-public-qa-plain quick-public-qa-composite
 quick-public-qa-test: quick-public-qa
+
+quick-input-check: $(LIB_INPUTS)
+	$(COMPILE) -I tests --check tests/quick_public_qa/run.fsc
+
+quick-input-ordinary-plain: PRIVATE_EXTRA = --bind "$(CURDIR)/build/quick-public-qa-gallery/quick-input-ordinary-plain" /gallery
+quick-input-ordinary-plain: $(QUICK_PUBLIC_QA_BINS)
+	mkdir -p build/quick-public-qa-gallery/quick-input-ordinary-plain
+	$(PRIVATE) timeout 180 dbus-run-session -- /build/quick-public-qa-test input
+
+quick-input-ordinary-cm: PRIVATE_EXTRA = --bind "$(CURDIR)/build/quick-public-qa-gallery/quick-input-ordinary-cm" /gallery \
+	--ro-bind "$(abspath $(COMPOSITE))" /composite
+quick-input-ordinary-cm: $(QUICK_PUBLIC_QA_BINS)
+	mkdir -p build/quick-public-qa-gallery/quick-input-ordinary-cm
+	$(PRIVATE) timeout 180 dbus-run-session -- /build/quick-public-qa-test input
+
+quick-input-compact-plain: PRIVATE_EXTRA = --bind "$(CURDIR)/build/quick-public-qa-gallery/quick-input-compact-plain" /gallery
+quick-input-compact-plain: $(QUICK_PUBLIC_QA_BINS)
+	mkdir -p build/quick-public-qa-gallery/quick-input-compact-plain
+	$(PRIVATE) timeout 180 dbus-run-session -- /build/quick-public-qa-test input-compact
+
+quick-input-compact-cm: PRIVATE_EXTRA = --bind "$(CURDIR)/build/quick-public-qa-gallery/quick-input-compact-cm" /gallery \
+	--ro-bind "$(abspath $(COMPOSITE))" /composite
+quick-input-compact-cm: $(QUICK_PUBLIC_QA_BINS)
+	mkdir -p build/quick-public-qa-gallery/quick-input-compact-cm
+	$(PRIVATE) timeout 180 dbus-run-session -- /build/quick-public-qa-test input-compact
+
+quick-input-plain: quick-input-ordinary-plain quick-input-compact-plain
+quick-input-composite: quick-input-ordinary-cm quick-input-compact-cm
+quick-input: quick-input-check quick-input-plain quick-input-composite
+quick-input-test: quick-input

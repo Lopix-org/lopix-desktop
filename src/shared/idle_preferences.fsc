@@ -1,0 +1,301 @@
+import shared.bus
+import std.mem
+
+// Idle preferences are an independent, versioned document owned by the
+// Session service. The wire form is four unsigned 32-bit words:
+// version, revision, display_ms and system_ms. The document form is
+// canonical ASCII key=value lines followed by an end marker.
+// A zero timer disables that action; an enabled timer is 1..86400000
+// milliseconds, and when both timers are enabled the system timer must
+// be strictly later than the display timer. This mirrors
+// session.power_idle.valid_policy without importing session: the
+// conversion is proved in tests/idle_preferences/run.fsc by mapping
+// each field to power_idle.Policy and checking valid_policy there.
+// GetIdlePreferences never writes. SetIdlePreferences is a checked
+// edit: the caller supplies the last observed revision, and the
+// service rejects stale revisions, invalid combinations, malformed or
+// future documents and failed writes. The revision advances by one
+// on every accepted save and never wraps.
+
+const GET = "GetIdlePreferences"
+const SET = "SetIdlePreferences"
+const DOCUMENT_VERSION = 1u32
+const MAX_TIMEOUT_MS = 86400000u32
+const MAX_REVISION = 4294967295u32
+const MAX_DOCUMENT = 256
+
+enum Status { Ok, Unavailable, Invalid, Stale, Rejected }
+
+struct IdlePreferences {
+    version: u32, revision: u32, display_ms: u32, system_ms: u32,
+}
+
+extern "libdbus-1.so.3" fn dbus_bus_get_unique_name(c: *void) -> *const u8
+extern "libdbus-1.so.3" fn dbus_message_get_error_name(m: *void) -> *const u8
+
+fn defaults() -> IdlePreferences {
+    return IdlePreferences { version: DOCUMENT_VERSION, revision: 1, display_ms: 0, system_ms: 0 }
+}
+
+fn display_enabled(p: *const IdlePreferences) -> bool {
+    return p.display_ms != 0
+}
+
+fn system_enabled(p: *const IdlePreferences) -> bool {
+    return p.system_ms != 0
+}
+
+fn valid_values(p: *const IdlePreferences) -> bool {
+    if p.version != DOCUMENT_VERSION || p.revision < 1 || p.revision > MAX_REVISION { return false }
+    if p.display_ms > MAX_TIMEOUT_MS || p.system_ms > MAX_TIMEOUT_MS { return false }
+    if p.display_ms != 0 && p.system_ms != 0 && p.system_ms <= p.display_ms { return false }
+    return true
+}
+
+// Returns the next revision, or 0 when the current revision is exhausted.
+fn next_revision(revision: u32) -> u32 {
+    if revision == MAX_REVISION { return 0 }
+    return revision + 1
+}
+
+fn append_u32(dst: *u8, pos: *i64, value: u32) {
+    if value >= 10 { append_u32(dst, pos, value / 10) }
+    dst[*pos] = (value % 10 + 48) as u8
+    *pos += 1
+}
+
+fn append_field(dst: []u8, pos: *i64, key: *const u8, value: u32) -> bool {
+    let n = str_len(key)
+    if *pos + n + 12 > dst.len { return false }
+    mem_copy_bytes(dst.ptr + *pos, key, n)
+    *pos += n
+    dst[*pos] = 61
+    *pos += 1
+    append_u32(dst.ptr, pos, value)
+    dst[*pos] = 10
+    *pos += 1
+    return true
+}
+
+// Encodes the canonical document. Returns its length, or -1 if the
+// values are invalid or the buffer is too small. The longest
+// canonical document is 74 bytes.
+fn encode_document(p: *const IdlePreferences, dst: []u8) -> i64 {
+    if !valid_values(p) || dst.len < 75 { return -1 }
+    var pos: i64
+    if !append_field(dst, &pos, "version", p.version) ||
+       !append_field(dst, &pos, "revision", p.revision) ||
+       !append_field(dst, &pos, "display_ms", p.display_ms) ||
+       !append_field(dst, &pos, "system_ms", p.system_ms) { return -1 }
+    if pos + 4 > dst.len { return -1 }
+    mem_copy_bytes(dst.ptr + pos, "end\n", 4)
+    return pos + 4
+}
+
+// Parses a decimal value without leading zeros. Advances pos past the
+// digits, or returns false leaving the caller to reject the document.
+// Accumulates in i64 and preflights each step against max, so values
+// above the bound reject cleanly instead of wrapping or trapping.
+fn parse_u32(data: []const u8, pos: *i64, max: u32, out: *u32) -> bool {
+    if *pos >= data.len || data[*pos] < 48 || data[*pos] > 57 { return false }
+    if data[*pos] == 48 && *pos + 1 < data.len && data[*pos + 1] >= 48 && data[*pos + 1] <= 57 { return false }
+    var value: i64
+    while *pos < data.len && data[*pos] >= 48 && data[*pos] <= 57 {
+        let digit = (data[*pos] - 48) as i64
+        if value > ((max as i64) - digit) / 10 { return false }
+        value = value * 10 + digit
+        *pos += 1
+    }
+    *out = value as u32
+    return true
+}
+
+fn expect_line(data: []const u8, pos: *i64, key: *const u8, max: u32, out: *u32) -> bool {
+    let n = str_len(key)
+    if *pos + n >= data.len || mem_cmp_bytes(data.ptr + *pos, key, n) != 0 { return false }
+    *pos += n
+    if *pos >= data.len || data[*pos] != 61 { return false }
+    *pos += 1
+    if !parse_u32(data, pos, max, out) { return false }
+    if *pos >= data.len || data[*pos] != 10 { return false }
+    *pos += 1
+    return true
+}
+
+// Strict decode: exactly version, revision, display_ms and system_ms
+// in canonical order, then the end marker and nothing else. Future
+// versions, duplicates, missing or extra fields, non-canonical
+// values, leading zeros and invalid combinations are all rejected.
+fn decode_document(data: []const u8, out: *IdlePreferences) -> bool {
+    if data.len < 50 || data.len > MAX_DOCUMENT { return false }
+    var pos: i64
+    var p: IdlePreferences
+    if !expect_line(data, &pos, "version", MAX_REVISION, &p.version) ||
+       !expect_line(data, &pos, "revision", MAX_REVISION, &p.revision) ||
+       !expect_line(data, &pos, "display_ms", MAX_TIMEOUT_MS, &p.display_ms) ||
+       !expect_line(data, &pos, "system_ms", MAX_TIMEOUT_MS, &p.system_ms) { return false }
+    if pos + 4 != data.len || mem_cmp_bytes(data.ptr + pos, "end\n", 4) != 0 { return false }
+    if !valid_values(&p) { return false }
+    *out = p
+    return true
+}
+
+fn append_idle_preferences(m: *void, p: *const IdlePreferences) -> bool {
+    var it: Iter
+    dbus_message_iter_init_append(m, &it)
+    let words = [p.version, p.revision, p.display_ms, p.system_ms]
+    for w in words {
+        if dbus_message_iter_append_basic(&it, 117, &w as *const void) == 0 { return false }
+    }
+    return true
+}
+
+fn unpack_idle_preferences(m: *void, out: *IdlePreferences) -> bool {
+    if dbus_message_has_signature(m, "uuuu") == 0 { return false }
+    var it: Iter
+    if dbus_message_iter_init(m, &it) == 0 { return false }
+    var words: [4]u32
+    for i in 0..4 {
+        dbus_message_iter_get_basic(&it, &words[i] as *void)
+        if i < 3 { dbus_message_iter_next(&it) }
+    }
+    let p = IdlePreferences { version: words[0], revision: words[1], display_ms: words[2], system_ms: words[3] }
+    if !valid_values(&p) { return false }
+    *out = p
+    return true
+}
+
+// Client state. The main connection is used for reads. A successful
+// read binds the client to the unique bus name of the Session owner
+// that answered, and opens a second connection targeted at that owner
+// (see shared.bus open_target / session_reply, which verify the reply
+// sender). Saves go only through the targeted connection, so a
+// replaced Session owner is rejected even when the revision is
+// unchanged. Any lost or failed observation clears the binding, and
+// the next save requires an explicit reread. The service remains
+// authoritative and re-checks every write.
+struct Client {
+    bus: *void, editor: *void, unique: [256]u8, owner: [256]u8,
+    known: IdlePreferences, has_known: bool,
+}
+
+fn drop_binding(c: *Client) {
+    if c.editor != null { close_bus(c.editor); c.editor = null }
+    c.owner[0] = 0
+    c.has_known = false
+}
+
+fn open_client(c: *Client) -> bool {
+    *c = Client {}
+    let bus = open_bus()
+    if bus == null { return false }
+    let unique = dbus_bus_get_unique_name(bus)
+    if unique == null || unique[0] != ':' || str_len(unique) > 255 {
+        close_bus(bus)
+        return false
+    }
+    mem_copy_bytes(&c.unique, unique, str_len(unique) + 1)
+    c.bus = bus
+    return true
+}
+
+fn close_client(c: *Client) {
+    drop_binding(c)
+    if c.bus != null { close_bus(c.bus) }
+    *c = Client {}
+}
+
+// Records the reply sender as the bound owner and opens the targeted
+// connection. Returns false when the sender is not a unique name or
+// the targeted connection cannot be opened.
+fn bind(c: *Client, reply: *void) -> bool {
+    let sender = dbus_message_get_sender(reply)
+    if sender == null || sender[0] != ':' || str_len(sender) > 255 { return false }
+    var owner: [256]u8
+    mem_copy_bytes(&owner, sender, str_len(sender) + 1)
+    let editor = open_target(&owner)
+    if editor == null { return false }
+    if c.editor != null { close_bus(c.editor) }
+    c.editor = editor
+    mem_copy_bytes(&c.owner, &owner, str_len(&owner) + 1)
+    return true
+}
+
+fn same_state(a: *const IdlePreferences, b: *const IdlePreferences) -> bool {
+    return a.version == b.version && a.revision == b.revision &&
+        a.display_ms == b.display_ms && a.system_ms == b.system_ms
+}
+
+// Returns Status.Ok and fills out, or a nonzero Status. Never writes.
+// Any failure, including an early request failure, clears any previous
+// owner binding.
+fn fetch(c: *Client, out: *IdlePreferences) -> i64 {
+    if c.bus == null || c.unique[0] == 0 { drop_binding(c); return Status.Unavailable }
+    let m = session_call(c.bus, GET)
+    if m == null { drop_binding(c); return Status.Unavailable }
+    defer dbus_message_unref(m)
+    let reply = session_reply(c.bus, m)
+    if reply == null { drop_binding(c); return Status.Unavailable }
+    defer dbus_message_unref(reply)
+    if dbus_message_get_error_name(reply) != null { drop_binding(c); return Status.Rejected }
+    var p: IdlePreferences
+    if !unpack_idle_preferences(reply, &p) { drop_binding(c); return Status.Invalid }
+    if !bind(c, reply) { drop_binding(c); return Status.Unavailable }
+    c.known = p
+    c.has_known = true
+    *out = p
+    return Status.Ok
+}
+
+// A pure availability probe: one read-only Get. It creates no file, no
+// state and no new authorization. Without an existing binding it leaves
+// the client unbound. An existing binding is preserved only when the
+// reply comes from the same owner with exactly the same state; an owner
+// change, state change or any failed observation clears it.
+fn probe(c: *Client) -> bool {
+    if c.bus == null || c.unique[0] == 0 { drop_binding(c); return false }
+    let m = session_call(c.bus, GET)
+    if m == null { drop_binding(c); return false }
+    defer dbus_message_unref(m)
+    let reply = session_reply(c.bus, m)
+    if reply == null { drop_binding(c); return false }
+    defer dbus_message_unref(reply)
+    if dbus_message_get_error_name(reply) != null { drop_binding(c); return false }
+    var p: IdlePreferences
+    if !unpack_idle_preferences(reply, &p) { drop_binding(c); return false }
+    let sender = dbus_message_get_sender(reply)
+    if sender == null || sender[0] != ':' || str_len(sender) > 255 { drop_binding(c); return false }
+    if !c.has_known || c.owner[0] == 0 || c.editor == null { drop_binding(c); return true }
+    if !str_equal(sender, &c.owner[0]) || !same_state(&p, &c.known) { drop_binding(c) }
+    return true
+}
+
+// Saves desired, whose revision is the last observed revision. On
+// success out holds the real saved state returned by the service.
+// Saves require a live owner binding from a previous successful read
+// or save; a stale expected revision, a missing binding, or a reply
+// from any other owner rejects the write and clears the binding. A
+// successful save keeps the already sender-verified targeted
+// connection and bound owner instead of opening another connection.
+fn save(c: *Client, desired: *const IdlePreferences, out: *IdlePreferences) -> i64 {
+    if c.bus == null || c.unique[0] == 0 { drop_binding(c); return Status.Unavailable }
+    if !valid_values(desired) { drop_binding(c); return Status.Invalid }
+    if !c.has_known || c.owner[0] == 0 || c.editor == null { drop_binding(c); return Status.Stale }
+    if desired.revision != c.known.revision { drop_binding(c); return Status.Stale }
+    if next_revision(desired.revision) == 0 { drop_binding(c); return Status.Rejected }
+    let m = session_call(c.editor, SET)
+    if m == null { drop_binding(c); return Status.Unavailable }
+    defer dbus_message_unref(m)
+    if !append_idle_preferences(m, desired) { drop_binding(c); return Status.Unavailable }
+    let reply = session_reply(c.editor, m)
+    if reply == null { drop_binding(c); return Status.Unavailable }
+    defer dbus_message_unref(reply)
+    if dbus_message_get_error_name(reply) != null { drop_binding(c); return Status.Rejected }
+    var p: IdlePreferences
+    if !unpack_idle_preferences(reply, &p) || p.revision != next_revision(desired.revision) ||
+       p.display_ms != desired.display_ms || p.system_ms != desired.system_ms { drop_binding(c); return Status.Invalid }
+    c.known = p
+    c.has_known = true
+    *out = p
+    return Status.Ok
+}

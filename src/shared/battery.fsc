@@ -1,0 +1,334 @@
+import lopix.service.client as svc
+import lopix.service.bus as sd
+import std.mem
+import std.os
+
+// Read-only UPower adapter. Telemetry only: no writes, no permissions.
+// One event-thread Adapter owns one svc.Client on the system bus.
+// All calls are nonblocking; dispatch() advances one sd-bus step and
+// issue() starts at most one outstanding call per step. A snapshot is
+// published only after every step completes for the current owner
+// generation; owner loss, direct replacement, errors and timeouts clear
+// it instead of publishing stale or cross-owner samples.
+// A PropertiesChanged match on the same connection invalidates a
+// collection in progress or a published snapshot. IsPresent is read
+// before battery metrics, so absent devices publish no metrics.
+
+const SERVICE = "org.freedesktop.UPower"
+const ROOT_PATH = "/org/freedesktop/UPower"
+const PROPS = "org.freedesktop.DBus.Properties"
+const DEVICE_IFACE = "org.freedesktop.UPower.Device"
+const REQUEST_TIMEOUT_MS = 1200i64
+const MAX_ATTEMPTS = 3i64
+const AUTO_REFRESH_US = 10000000u64
+const CHANGED_RULE = "type='signal',sender='org.freedesktop.UPower',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged'"
+
+enum Status { Closed, Discovering, Absent, Ready, Refreshing, Failed }
+enum Err { None, Unavailable, Denied, Timeout, Cancelled, Remote, Protocol, Transport, Busy, Invalid }
+enum Step { Idle, Display, OnBattery, Present, Percentage, TimeEmpty, TimeFull, State, Done }
+
+struct Snapshot {
+    generation: u64, device_path: [256]u8, on_battery: bool, present: bool,
+    percentage: f64, state: u32, time_to_empty_s: i64, time_to_full_s: i64,
+}
+struct GetArgs { iface: *const u8, name: *const u8 }
+struct Adapter {
+    client: svc.Client, status: Status, error: Err, snapshot: Snapshot, has: bool,
+    seen_gen: u64, step: Step, call_gen: u64, device_path: [256]u8, no_device: bool,
+    on_battery: bool, present: bool, percentage: f64, state: u32,
+    time_to_empty_s: i64, time_to_full_s: i64,
+    attempts: i64, retry_us: u64, waiting_retry: bool, in_refresh: bool,
+    complete_handled: bool, dirty: bool, last_refresh_us: u64,
+    get_args: GetArgs, match_slot: *void,
+}
+
+fn now_us() -> u64 { return (os_clock_ns() / 1000) as u64 }
+
+fn map_err(e: svc.Error) -> Err {
+    if e == svc.Error.None { return Err.None }
+    if e == svc.Error.Unavailable { return Err.Unavailable }
+    if e == svc.Error.Denied { return Err.Denied }
+    if e == svc.Error.Timeout { return Err.Timeout }
+    if e == svc.Error.Cancelled { return Err.Cancelled }
+    if e == svc.Error.Remote { return Err.Remote }
+    if e == svc.Error.Protocol { return Err.Protocol }
+    if e == svc.Error.Transport { return Err.Transport }
+    if e == svc.Error.Busy { return Err.Busy }
+    return Err.Invalid
+}
+
+fn props_changed(m: *void, data: *void, err: *void) -> i32 {
+    let a = data as *Adapter
+    a.dirty = true
+    return 0
+}
+fn props_installed(m: *void, data: *void, err: *void) -> i32 { return 0 }
+
+fn open(a: *Adapter) -> bool {
+    *a = Adapter {}
+    if svc.open(&a.client, SERVICE, true) != svc.Error.None { return false }
+    a.status = Status.Discovering
+    // Best-effort: periodic refresh still covers missed signals.
+    sd_bus_add_match_async(a.client.bus, &a.match_slot, CHANGED_RULE, props_changed, props_installed, a)
+    return true
+}
+
+fn close(a: *Adapter) {
+    sd_bus_slot_unref(a.match_slot)
+    svc.close(&a.client)
+    *a = Adapter {}
+}
+
+fn fail(a: *Adapter, e: Err) {
+    a.has = false
+    a.in_refresh = false
+    a.waiting_retry = false
+    a.complete_handled = false
+    a.step = Step.Idle
+    a.error = e
+    a.status = Status.Failed
+}
+
+fn encode_get(m: *void, data: *void) -> bool {
+    let g = data as *GetArgs
+    return sd_bus_message_append_basic(m, 's', g.iface as *const void) >= 0 &&
+        sd_bus_message_append_basic(m, 's', g.name as *const void) >= 0
+}
+
+fn read_variant_bool(m: *void, out: *bool) -> bool {
+    var v: i32
+    if sd_bus_message_enter_container(m, 'v', "b") <= 0 { return false }
+    if sd_bus_message_read_basic(m, 'b', &v) <= 0 { return false }
+    if sd_bus_message_exit_container(m) < 0 { return false }
+    *out = v != 0
+    return true
+}
+fn read_variant_u32(m: *void, out: *u32) -> bool {
+    if sd_bus_message_enter_container(m, 'v', "u") <= 0 { return false }
+    if sd_bus_message_read_basic(m, 'u', out) <= 0 { return false }
+    return sd_bus_message_exit_container(m) >= 0
+}
+fn read_variant_f64(m: *void, out: *f64) -> bool {
+    if sd_bus_message_enter_container(m, 'v', "d") <= 0 { return false }
+    if sd_bus_message_read_basic(m, 'd', out) <= 0 { return false }
+    return sd_bus_message_exit_container(m) >= 0
+}
+fn read_variant_i64(m: *void, out: *i64) -> bool {
+    if sd_bus_message_enter_container(m, 'v', "x") <= 0 { return false }
+    if sd_bus_message_read_basic(m, 'x', out) <= 0 { return false }
+    return sd_bus_message_exit_container(m) >= 0
+}
+
+fn issue(a: *Adapter) -> bool {
+    var method: svc.Method
+    if a.step == Step.Display {
+        method = svc.Method { path: ROOT_PATH, interface: SERVICE, member: "GetDisplayDevice", signature: "o" }
+    } else if a.step == Step.OnBattery {
+        a.get_args = GetArgs { iface: SERVICE, name: "OnBattery" }
+        method = svc.Method { path: ROOT_PATH, interface: PROPS, member: "Get", signature: "v", encode: encode_get, data: &a.get_args }
+    } else if a.step == Step.Present {
+        a.get_args = GetArgs { iface: DEVICE_IFACE, name: "IsPresent" }
+        method = svc.Method { path: &a.device_path, interface: PROPS, member: "Get", signature: "v", encode: encode_get, data: &a.get_args }
+    } else if a.step == Step.Percentage {
+        a.get_args = GetArgs { iface: DEVICE_IFACE, name: "Percentage" }
+        method = svc.Method { path: &a.device_path, interface: PROPS, member: "Get", signature: "v", encode: encode_get, data: &a.get_args }
+    } else if a.step == Step.TimeEmpty {
+        a.get_args = GetArgs { iface: DEVICE_IFACE, name: "TimeToEmpty" }
+        method = svc.Method { path: &a.device_path, interface: PROPS, member: "Get", signature: "v", encode: encode_get, data: &a.get_args }
+    } else if a.step == Step.TimeFull {
+        a.get_args = GetArgs { iface: DEVICE_IFACE, name: "TimeToFull" }
+        method = svc.Method { path: &a.device_path, interface: PROPS, member: "Get", signature: "v", encode: encode_get, data: &a.get_args }
+    } else if a.step == Step.State {
+        a.get_args = GetArgs { iface: DEVICE_IFACE, name: "State" }
+        method = svc.Method { path: &a.device_path, interface: PROPS, member: "Get", signature: "v", encode: encode_get, data: &a.get_args }
+    } else { return false }
+    a.call_gen = a.client.generation
+    a.complete_handled = false
+    let rc = svc.request(&a.client, method, REQUEST_TIMEOUT_MS)
+    if rc != svc.Error.None { step_error(a, map_err(rc)); return false }
+    return true
+}
+
+fn step_error(a: *Adapter, e: Err) {
+    if e == Err.Unavailable {
+        a.has = false
+        a.in_refresh = false
+        a.waiting_retry = false
+        a.complete_handled = false
+        a.step = Step.Idle
+        a.error = Err.Unavailable
+        a.status = Status.Absent
+        return
+    }
+    if (e == Err.Timeout || e == Err.Transport || e == Err.Remote) && a.attempts + 1 < MAX_ATTEMPTS {
+        a.attempts += 1
+        let backoff_ms = a.attempts * 100
+        a.retry_us = now_us() + (backoff_ms * 1000) as u64
+        a.waiting_retry = true
+        a.error = e
+        return
+    }
+    fail(a, e)
+}
+
+fn publish(a: *Adapter) {
+    a.snapshot = Snapshot {
+        generation: a.client.generation, device_path: a.device_path,
+        on_battery: a.on_battery, present: a.present, percentage: a.percentage,
+        state: a.state, time_to_empty_s: a.time_to_empty_s, time_to_full_s: a.time_to_full_s,
+    }
+    a.has = true
+    a.in_refresh = false
+    a.waiting_retry = false
+    a.complete_handled = false
+    a.step = Step.Done
+    a.error = Err.None
+    a.status = Status.Ready
+    a.last_refresh_us = now_us()
+}
+
+fn complete(a: *Adapter) {
+    a.complete_handled = true
+    if a.client.generation != a.call_gen { return }
+    if a.client.error != svc.Error.None { step_error(a, map_err(a.client.error)); return }
+    var ok = false
+    if a.step == Step.Display {
+        var path: *const u8
+        if sd_bus_message_read_basic(a.client.reply, 'o', &path) > 0 && path != null && path[0] == '/' &&
+            str_len(path) < 256 {
+            mem_copy_bytes(&a.device_path, path, str_len(path) + 1)
+            a.no_device = str_equal(path, "/")
+            a.step = Step.OnBattery
+            ok = true
+        }
+    } else if a.step == Step.OnBattery {
+        ok = read_variant_bool(a.client.reply, &a.on_battery)
+        if ok {
+            if a.no_device {
+                a.present = false; a.percentage = 0.0; a.state = 0
+                a.time_to_empty_s = -1; a.time_to_full_s = -1
+                publish(a); return
+            }
+            a.step = Step.Present
+        }
+    } else if a.step == Step.Present {
+        ok = read_variant_bool(a.client.reply, &a.present)
+        if ok {
+            if !a.present {
+                a.percentage = 0.0; a.state = 0
+                a.time_to_empty_s = -1; a.time_to_full_s = -1
+                publish(a); return
+            }
+            a.step = Step.Percentage
+        }
+    } else if a.step == Step.Percentage {
+        var v: f64
+        if read_variant_f64(a.client.reply, &v) && !(v != v) && v >= 0.0 && v <= 100.0 {
+            a.percentage = v; a.step = Step.TimeEmpty; ok = true
+        }
+    } else if a.step == Step.TimeEmpty {
+        var v: i64
+        if read_variant_i64(a.client.reply, &v) && v >= -1 { a.time_to_empty_s = v; a.step = Step.TimeFull; ok = true }
+    } else if a.step == Step.TimeFull {
+        var v: i64
+        if read_variant_i64(a.client.reply, &v) && v >= -1 { a.time_to_full_s = v; a.step = Step.State; ok = true }
+    } else if a.step == Step.State {
+        var v: u32
+        if read_variant_u32(a.client.reply, &v) && v <= 6 { a.state = v; ok = true; publish(a); return }
+    }
+    if !ok { fail(a, Err.Protocol); return }
+    issue(a)
+}
+
+fn start_refresh(a: *Adapter) -> bool {
+    if a.in_refresh || !svc.available(&a.client) { return false }
+    a.attempts = 0
+    a.has = false
+    a.in_refresh = true
+    a.waiting_retry = false
+    a.complete_handled = false
+    a.error = Err.None
+    a.status = Status.Refreshing
+    a.step = Step.Display
+    return issue(a) || a.waiting_retry
+}
+
+fn refresh(a: *Adapter) -> bool { return start_refresh(a) }
+
+fn dispatch(a: *Adapter) -> i32 {
+    let rc = svc.dispatch(&a.client)
+    if rc < 0 {
+        a.in_refresh = false
+        a.waiting_retry = false
+        a.complete_handled = false
+        a.has = false
+        if a.status != Status.Absent { a.status = Status.Failed; a.error = map_err(a.client.error) }
+        return -1
+    }
+    if a.client.generation != a.seen_gen {
+        a.seen_gen = a.client.generation
+        a.in_refresh = false
+        a.waiting_retry = false
+        a.complete_handled = false
+        a.has = false
+        a.step = Step.Idle
+        a.attempts = 0
+        if !svc.available(&a.client) {
+            a.status = Status.Absent
+            a.error = Err.Unavailable
+            return rc
+        }
+        start_refresh(a)
+        return rc
+    }
+    if a.dirty {
+        a.dirty = false
+        if a.in_refresh {
+            svc.cancel(&a.client)
+            a.in_refresh = false
+            a.waiting_retry = false
+            a.step = Step.Idle
+        }
+        start_refresh(a)
+        return rc
+    }
+    if a.in_refresh && a.waiting_retry && now_us() >= a.retry_us {
+        a.waiting_retry = false
+        issue(a)
+    }
+    if a.in_refresh && !a.waiting_retry && !a.complete_handled && a.client.state == svc.State.Complete { complete(a) }
+    if a.has && a.status == Status.Ready && now_us() - a.last_refresh_us >= AUTO_REFRESH_US { start_refresh(a) }
+    return rc
+}
+
+fn interest(a: *Adapter, out: *svc.Interest) -> bool {
+    if a.client.bus == null || a.status == Status.Closed { return false }
+    return svc.interest(&a.client, out)
+}
+
+fn deadline_us(a: *const Adapter) -> u64 {
+    if a.waiting_retry { return a.retry_us }
+    return 0xffffffffffffffffu64
+}
+
+fn snapshot(a: *const Adapter, out: *Snapshot) -> bool {
+    if !a.has || a.status != Status.Ready || !svc.available(&a.client) ||
+        a.client.generation != a.snapshot.generation { return false }
+    *out = a.snapshot
+    return true
+}
+
+fn cancel(a: *Adapter) -> bool {
+    if !a.in_refresh { return false }
+    svc.cancel(&a.client)
+    a.in_refresh = false
+    a.waiting_retry = false
+    a.complete_handled = false
+    a.step = Step.Idle
+    a.error = Err.Cancelled
+    if svc.available(&a.client) { a.status = Status.Discovering } else { a.status = Status.Absent }
+    return true
+}
+
+fn available(a: *const Adapter) -> bool { return svc.available(&a.client) }
+fn needs_refresh(a: *const Adapter) -> bool { return !a.has && !a.in_refresh && svc.available(&a.client) }

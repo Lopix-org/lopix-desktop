@@ -1,0 +1,303 @@
+// Session idle decision component. Pure decision only: no power
+// operation, system activation, lock, DPMS, X connection, guest wiring
+// or persistence. Callers supply monotonic millisecond timestamps and
+// explicit session inputs; this component never reads a clock itself.
+// Disabled by default: a zero Policy enables neither action. Display
+// sleep and system sleep are separately enabled, timed and gated.
+// System sleep additionally requires an active local session, the
+// system-sleep capability and confirmed lock readiness. Proposals are
+// typed, once-only and rechecked at consume time against the live
+// shared.power_inhibitors adapter (pi.current), policy, activity,
+// capabilities, lock readiness and inhibitor masks. A block or
+// block-weak inhibitor blocks its action; a sleep delay does not
+// permanently block system sleep and is reported as delay_present,
+// never bypassing logind. Activity and cancel remain usable when the
+// inhibitor service fails. After a consume, no automatic replay is
+// offered until activity or resume. next_deadline exposes the next
+// future deadline without polling.
+import shared.power_inhibitors as pi
+
+const NO_DEADLINE = 0xffffffffffffffffu64
+const MAX_TIMEOUT_MS = 86400000u64
+
+enum Kind { DisplaySleep, SystemSleep }
+enum Err { None, InvalidPolicy, ClockReversed, NoActivity, Disabled, InactiveSession, CapabilityMissing, LockNotReady, InhibitorUnavailable, Blocked, Early, Stale, NoProposal, AlreadyPending, Suppressed, Consumed }
+
+struct Policy {
+    display_enabled: bool, display_ms: u64,
+    system_enabled: bool, system_ms: u64,
+}
+
+struct Inputs {
+    active: bool, display_capable: bool, system_capable: bool, lock_ready: bool,
+}
+
+struct Proposal {
+    kind: Kind, issued_ms: u64, deadline_ms: u64,
+    policy_generation: u64, activity_generation: u64,
+    inhibitor_authority: u64, inhibitor_generation: u64,
+    block_mask: u32, block_weak_mask: u32, delay_mask: u32,
+    delay_present: bool,
+}
+
+struct Tracker {
+    policy: Policy, policy_generation: u64, activity_generation: u64,
+    last_activity_ms: u64, has_activity: bool, last_seen_ms: u64, seen: bool,
+    pending: Proposal, has_pending: bool, suppressed: bool, sleep_pending: bool,
+    error: Err,
+}
+
+fn valid_policy(p: *const Policy) -> bool {
+    if p.display_enabled && (p.display_ms == 0 || p.display_ms > MAX_TIMEOUT_MS) { return false }
+    if !p.display_enabled && p.display_ms != 0 { return false }
+    if p.system_enabled && (p.system_ms == 0 || p.system_ms > MAX_TIMEOUT_MS) { return false }
+    if !p.system_enabled && p.system_ms != 0 { return false }
+    if p.display_enabled && p.system_enabled && p.system_ms <= p.display_ms { return false }
+    return true
+}
+
+fn deadline_from(last: u64, timeout: u64) -> u64 {
+    if last > NO_DEADLINE - timeout { return NO_DEADLINE }
+    return last + timeout
+}
+
+fn check_monotonic(t: *Tracker, now: u64) -> bool {
+    if t.seen && now < t.last_seen_ms {
+        t.has_pending = false
+        t.error = Err.ClockReversed
+        return false
+    }
+    t.last_seen_ms = now
+    t.seen = true
+    return true
+}
+
+fn reset(t: *Tracker) {
+    t.policy = Policy {}
+    t.policy_generation = 0
+    t.activity_generation = 0
+    t.last_activity_ms = 0
+    t.has_activity = false
+    t.last_seen_ms = 0
+    t.seen = false
+    t.pending = Proposal {}
+    t.has_pending = false
+    t.suppressed = false
+    t.sleep_pending = false
+    t.error = Err.None
+}
+
+fn set_policy(t: *Tracker, p: Policy) -> bool {
+    if !valid_policy(&p) {
+        t.has_pending = false
+        t.error = Err.InvalidPolicy
+        return false
+    }
+    t.policy = p
+    t.policy_generation += 1
+    t.has_pending = false
+    t.error = Err.None
+    return true
+}
+
+fn activity(t: *Tracker, now: u64) -> bool {
+    if !check_monotonic(t, now) { return false }
+    t.last_activity_ms = now
+    t.has_activity = true
+    t.activity_generation += 1
+    t.has_pending = false
+    t.suppressed = false
+    t.sleep_pending = false
+    t.error = Err.None
+    return true
+}
+
+fn resume(t: *Tracker, now: u64) -> bool {
+    if !check_monotonic(t, now) { return false }
+    t.last_activity_ms = now
+    t.has_activity = true
+    t.activity_generation += 1
+    t.has_pending = false
+    t.suppressed = false
+    t.sleep_pending = false
+    t.error = Err.None
+    return true
+}
+
+fn cancel(t: *Tracker) -> bool {
+    if t.has_pending {
+        t.has_pending = false
+        t.error = Err.None
+        return true
+    }
+    if t.sleep_pending {
+        t.sleep_pending = false
+        return true
+    }
+    t.error = Err.NoProposal
+    return false
+}
+
+fn idle_ms(t: *const Tracker, now: u64) -> i64 {
+    if !t.has_activity || !t.seen || now < t.last_seen_ms { return -1 }
+    let diff = now - t.last_activity_ms
+    if diff > 9223372036854775807u64 { return 9223372036854775807 }
+    return diff as i64
+}
+
+fn next_deadline(t: *const Tracker, now: u64) -> u64 {
+    if !t.has_activity || !t.seen || now < t.last_seen_ms || t.has_pending || t.suppressed { return NO_DEADLINE }
+    if !valid_policy(&t.policy) { return NO_DEADLINE }
+    var best: u64 = NO_DEADLINE
+    if t.policy.display_enabled {
+        let d = deadline_from(t.last_activity_ms, t.policy.display_ms)
+        if d != NO_DEADLINE && d > now && d < best { best = d }
+    }
+    if t.policy.system_enabled {
+        let d = deadline_from(t.last_activity_ms, t.policy.system_ms)
+        if d != NO_DEADLINE && d > now && d < best { best = d }
+    }
+    return best
+}
+
+fn allowed(kind: Kind, s: *const pi.Snapshot) -> bool {
+    if kind == Kind.DisplaySleep {
+        return !pi.idle_block(s) && !pi.idle_block_weak(s)
+    }
+    return !pi.sleep_block(s) && !pi.sleep_block_weak(s)
+}
+
+fn same_proposal(a: *const Proposal, b: *const Proposal) -> bool {
+    return a.kind == b.kind && a.issued_ms == b.issued_ms && a.deadline_ms == b.deadline_ms &&
+        a.policy_generation == b.policy_generation && a.activity_generation == b.activity_generation &&
+        a.inhibitor_authority == b.inhibitor_authority && a.inhibitor_generation == b.inhibitor_generation &&
+        a.block_mask == b.block_mask && a.block_weak_mask == b.block_weak_mask &&
+        a.delay_mask == b.delay_mask && a.delay_present == b.delay_present
+}
+
+fn propose(t: *Tracker, now: u64, inputs: *const Inputs, adapter: *pi.Adapter, snapshot: *const pi.Snapshot, out: *Proposal) -> bool {
+    if !check_monotonic(t, now) { return false }
+    if t.has_pending {
+        t.error = Err.AlreadyPending
+        return false
+    }
+    if t.suppressed {
+        t.error = Err.Suppressed
+        return false
+    }
+    if !t.has_activity {
+        t.error = Err.NoActivity
+        return false
+    }
+    if !valid_policy(&t.policy) {
+        t.error = Err.InvalidPolicy
+        return false
+    }
+    if !inputs.active {
+        t.error = Err.InactiveSession
+        return false
+    }
+    if !pi.current(adapter, snapshot) {
+        t.error = Err.InhibitorUnavailable
+        return false
+    }
+    let idle = now - t.last_activity_ms
+    var first_err: Err = Err.Early
+    var found: bool = false
+    var chosen: Kind = Kind.DisplaySleep
+    var chosen_timeout: u64 = 0
+    if t.policy.display_enabled && idle >= t.policy.display_ms {
+        if !inputs.display_capable { first_err = Err.CapabilityMissing }
+        else if !allowed(Kind.DisplaySleep, snapshot) { first_err = Err.Blocked }
+        else { found = true; chosen = Kind.DisplaySleep; chosen_timeout = t.policy.display_ms }
+    }
+    if !found && t.policy.system_enabled && idle >= t.policy.system_ms {
+        if !inputs.system_capable { first_err = Err.CapabilityMissing }
+        else if !inputs.lock_ready { first_err = Err.LockNotReady }
+        else if !allowed(Kind.SystemSleep, snapshot) { first_err = Err.Blocked }
+        else { found = true; chosen = Kind.SystemSleep; chosen_timeout = t.policy.system_ms }
+    }
+    if !found {
+        t.error = first_err
+        return false
+    }
+    var p = Proposal {
+        kind: chosen, issued_ms: now,
+        deadline_ms: deadline_from(t.last_activity_ms, chosen_timeout),
+        policy_generation: t.policy_generation, activity_generation: t.activity_generation,
+        inhibitor_authority: snapshot.authority, inhibitor_generation: snapshot.generation,
+        block_mask: snapshot.block_mask, block_weak_mask: snapshot.block_weak_mask,
+        delay_mask: snapshot.delay_mask,
+        delay_present: chosen == Kind.SystemSleep && pi.sleep_delay(snapshot),
+    }
+    t.pending = p
+    t.has_pending = true
+    t.error = Err.None
+    *out = p
+    return true
+}
+
+fn consume(t: *Tracker, p: *const Proposal, now: u64, inputs: *const Inputs, adapter: *pi.Adapter, snapshot: *const pi.Snapshot) -> bool {
+    if !check_monotonic(t, now) { return false }
+    if !t.has_pending {
+        if t.sleep_pending { t.error = Err.Consumed } else { t.error = Err.NoProposal }
+        return false
+    }
+    if !same_proposal(p, &t.pending) {
+        t.has_pending = false
+        t.error = Err.Stale
+        return false
+    }
+    if p.policy_generation != t.policy_generation || p.activity_generation != t.activity_generation {
+        t.has_pending = false
+        t.error = Err.Stale
+        return false
+    }
+    if !inputs.active {
+        t.has_pending = false
+        t.error = Err.InactiveSession
+        return false
+    }
+    if p.kind == Kind.DisplaySleep && !inputs.display_capable {
+        t.has_pending = false
+        t.error = Err.CapabilityMissing
+        return false
+    }
+    if p.kind == Kind.SystemSleep && !inputs.system_capable {
+        t.has_pending = false
+        t.error = Err.CapabilityMissing
+        return false
+    }
+    if p.kind == Kind.SystemSleep && !inputs.lock_ready {
+        t.has_pending = false
+        t.error = Err.LockNotReady
+        return false
+    }
+    if !pi.current(adapter, snapshot) {
+        t.has_pending = false
+        t.error = Err.InhibitorUnavailable
+        return false
+    }
+    if snapshot.authority != p.inhibitor_authority || snapshot.generation != p.inhibitor_generation ||
+        snapshot.block_mask != p.block_mask || snapshot.block_weak_mask != p.block_weak_mask ||
+        snapshot.delay_mask != p.delay_mask {
+        t.has_pending = false
+        t.error = Err.Stale
+        return false
+    }
+    if !allowed(p.kind, snapshot) {
+        t.has_pending = false
+        t.error = Err.Blocked
+        return false
+    }
+    if now < p.deadline_ms || now < p.issued_ms {
+        t.has_pending = false
+        t.error = Err.Early
+        return false
+    }
+    t.has_pending = false
+    t.suppressed = true
+    t.sleep_pending = true
+    t.error = Err.None
+    return true
+}

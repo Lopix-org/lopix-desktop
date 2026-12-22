@@ -1,0 +1,409 @@
+// Driver for session.power_idle. Uses fake monotonic timestamps for
+// idle timing and the real private logind fixture from
+// tests/power_inhibitors/fixture.fsc (built as build/power-idle-fixture
+// by power-idle.mk) on the private Bubblewrap dbus-run-session.
+// No real power, lock, display or host session is touched.
+import session.power_idle as idle
+import shared.power_inhibitors as pi
+import lopix.service.client as svc
+import lopix.service.bus as sd
+import std.env
+import std.io
+import std.os
+import std.fs
+import std.process
+import std.mem
+
+extern "libc.so.6" fn poll(fds: *Poll, n: u64, ms: i32) -> i32
+extern "libsystemd.so.0" fn sd_bus_close(bus: *void) -> *void
+extern "libsystemd.so.0" fn sd_bus_call(bus: *void, m: *void, us: u64, err: *void, reply: **void) -> i32
+
+const SERVICE = "org.freedesktop.login1"
+const PATH = "/org/freedesktop/login1"
+const CONTROL = "org.lopix.PowerInhibitorsFixture"
+const FIXTURE = "/build/power-idle-fixture"
+
+struct Poll { fd: i32, events: i16, returned: i16 }
+struct Entry {
+    what: [2048]u8, who: [2048]u8, why: [2048]u8, mode: [2048]u8,
+    uid: u32, pid: u32,
+}
+
+fn fail(name: *const u8) -> bool {
+    io_print("power-idle: FAIL ")
+    io_println(name)
+    return false
+}
+
+fn check(cond: bool, name: *const u8) -> bool {
+    if !cond { return fail(name) }
+    return true
+}
+
+fn copy_text(dst: *u8, src: *const u8) -> bool {
+    if src == null { return false }
+    mem_set_bytes(dst, 0, 2048)
+    mem_copy_bytes(dst, src, str_len(src) + 1)
+    return true
+}
+
+fn mk_entry(e: *Entry, what: *const u8, who: *const u8, why: *const u8, mode: *const u8, uid: u32, pid: u32) -> bool {
+    if !copy_text(&e.what[0], what) || !copy_text(&e.who[0], who) ||
+        !copy_text(&e.why[0], why) || !copy_text(&e.mode[0], mode) { return false }
+    e.uid = uid
+    e.pid = pid
+    return true
+}
+
+fn ctrl(bus: *void, member: *const u8) -> bool {
+    var m: *void
+    if sd_bus_message_new_method_call(bus, &m, SERVICE, PATH, CONTROL, member) < 0 { return false }
+    defer sd_bus_message_unref(m)
+    var reply: *void
+    if sd_bus_call(bus, m, 2000000, null, &reply) < 0 || reply == null { return false }
+    sd_bus_message_unref(reply)
+    return true
+}
+
+fn ctrl_entries(bus: *void, member: *const u8, entries: *Entry, n: i64) -> bool {
+    var m: *void
+    if sd_bus_message_new_method_call(bus, &m, SERVICE, PATH, CONTROL, member) < 0 { return false }
+    defer sd_bus_message_unref(m)
+    if sd_bus_message_open_container(m, 'a', "(ssssuu)") < 0 { return false }
+    for i in 0..n {
+        if sd_bus_message_open_container(m, 'r', "ssssuu") < 0 { return false }
+        if sd_bus_message_append_basic(m, 's', &entries[i].what[0]) < 0 ||
+            sd_bus_message_append_basic(m, 's', &entries[i].who[0]) < 0 ||
+            sd_bus_message_append_basic(m, 's', &entries[i].why[0]) < 0 ||
+            sd_bus_message_append_basic(m, 's', &entries[i].mode[0]) < 0 ||
+            sd_bus_message_append_basic(m, 'u', &entries[i].uid) < 0 ||
+            sd_bus_message_append_basic(m, 'u', &entries[i].pid) < 0 ||
+            sd_bus_message_close_container(m) < 0 { return false }
+    }
+    if sd_bus_message_close_container(m) < 0 { return false }
+    var reply: *void
+    if sd_bus_call(bus, m, 2000000, null, &reply) < 0 || reply == null { return false }
+    sd_bus_message_unref(reply)
+    return true
+}
+
+fn alive(p: *Process) -> bool { return proc_try_wait(p, null) == 0 }
+
+fn stopped(slot: **Process) -> bool {
+    let p = *slot
+    *slot = null
+    var status: ProcStatus
+    return proc_wait(p, &status) == 0 && status.exited && status.exit_code == 0
+}
+
+fn cleanup_fixture(slot: **Process) {
+    let p = *slot
+    if p == null { return }
+    if alive(p) { proc_kill(p) }
+    proc_wait(p, null)
+}
+
+fn spawn_fixture() -> *Process {
+    let args = [FIXTURE]
+    var opts = ProcOpts { stdout_mode: PROC_STDIO_NULL, stderr_mode: PROC_STDIO_NULL }
+    return proc_spawn(args[..], &opts)
+}
+
+fn step(a: *pi.Adapter) -> bool {
+    if pi.dispatch(a) < 0 { return false }
+    if a.client.state == svc.State.Complete && pi.pending(a) { pi.complete(a) }
+    return true
+}
+
+fn wait_state(a: *pi.Adapter, ms: i64, want_available: bool) -> bool {
+    let end = os_clock_ns() + ms * 1000000
+    loop {
+        if !step(a) { return false }
+        if pi.available(a) == want_available && !pi.pending(a) { return true }
+        if os_clock_ns() > end { return false }
+        var w: svc.Interest
+        if !pi.interest(a, &w) { return false }
+        var wait_ms: i32 = 10
+        if w.deadline_us != 0xffffffffffffffffu64 {
+            let rem = w.deadline_us as i64 - os_clock_ns() / 1000
+            if rem <= 0 { continue }
+            wait_ms = ((rem + 999) / 1000) as i32
+            if wait_ms > 50 { wait_ms = 50 }
+        }
+        var fds = [Poll { fd: w.fd, events: w.events, returned: 0 }]
+        if poll(&fds, 1, wait_ms) < 0 { return false }
+    }
+}
+
+fn settle(a: *pi.Adapter, ms: i64) -> bool {
+    let end = os_clock_ns() + ms * 1000000
+    loop {
+        if !step(a) { return false }
+        if !pi.pending(a) && (a.client.state == svc.State.Ready ||
+            a.client.state == svc.State.Absent || a.client.state == svc.State.Complete) {
+            return true
+        }
+        if os_clock_ns() > end { return false }
+        var w: svc.Interest
+        if !pi.interest(a, &w) { return false }
+        var wait_ms: i32 = 10
+        if w.deadline_us != 0xffffffffffffffffu64 {
+            let rem = w.deadline_us as i64 - os_clock_ns() / 1000
+            if rem <= 0 { continue }
+            wait_ms = ((rem + 999) / 1000) as i32
+            if wait_ms > 50 { wait_ms = 50 }
+        }
+        var fds = [Poll { fd: w.fd, events: w.events, returned: 0 }]
+        if poll(&fds, 1, wait_ms) < 0 { return false }
+    }
+}
+
+fn wait_refresh_marked(a: *pi.Adapter, ms: i64) -> bool {
+    let end = os_clock_ns() + ms * 1000000
+    loop {
+        if !step(a) { return false }
+        if a.need_refresh { return true }
+        if os_clock_ns() > end { return false }
+        var w: svc.Interest
+        if !pi.interest(a, &w) { return false }
+        var fds = [Poll { fd: w.fd, events: w.events, returned: 0 }]
+        if poll(&fds, 1, 10) < 0 { return false }
+    }
+}
+
+fn refresh_current(a: *pi.Adapter) -> bool {
+    return pi.refresh(a) && settle(a, 3000) && pi.current(a, &a.snapshot)
+}
+
+fn set_and_refresh(bus: *void, a: *pi.Adapter, entries: *Entry, n: i64) -> bool {
+    return ctrl_entries(bus, "SetEntries", entries, n) && refresh_current(a)
+}
+
+fn good_inputs() -> idle.Inputs {
+    return idle.Inputs { active: true, display_capable: true, system_capable: true, lock_ready: true }
+}
+
+fn both_policy() -> idle.Policy {
+    return idle.Policy { display_enabled: true, display_ms: 1000, system_enabled: true, system_ms: 2000 }
+}
+
+fn main() -> i64 {
+    if !env_has("DBUS_SESSION_BUS_ADDRESS") || !fs_exists(FIXTURE) { return 1 }
+    var bus: *void
+    if sd_bus_open_user(&bus) < 0 { return 2 }
+    defer sd_bus_close_unref(bus)
+    var a: pi.Adapter
+    if !pi.open(&a, false) { return 3 }
+    defer pi.close(&a)
+
+    // Absence: activity/cancel still usable, no proposal.
+    if !settle(&a, 3000) || pi.available(&a) { return 4 }
+    var t: idle.Tracker
+    var gi = good_inputs()
+    if !check(idle.next_deadline(&t, 0) == idle.NO_DEADLINE, "disabled default deadline") ||
+        !check(idle.idle_ms(&t, 0) == -1, "no activity") ||
+        !check(idle.activity(&t, 0), "activity without service") ||
+        !check(!idle.cancel(&t), "cancel with no pending") ||
+        !check(idle.next_deadline(&t, 0) == idle.NO_DEADLINE, "disabled after activity") { return 5 }
+
+    var peer = spawn_fixture()
+    if peer == null { return 6 }
+    defer cleanup_fixture(&peer)
+    if !wait_state(&a, 5000, true) || !refresh_current(&a) { return 7 }
+
+    // Invalid policy rejected, previous policy unchanged.
+    if !check(!idle.set_policy(&t, idle.Policy { display_enabled: true, display_ms: 0, system_enabled: false, system_ms: 0 }), "zero timeout rejected") ||
+        !check(!idle.set_policy(&t, idle.Policy { display_enabled: true, display_ms: 1000, system_enabled: true, system_ms: 1000 }), "system not after display rejected") ||
+        !check(!idle.set_policy(&t, idle.Policy { display_enabled: false, display_ms: 1, system_enabled: false, system_ms: 0 }), "disabled with timeout rejected") { return 8 }
+
+    // Deadlines with fake monotonic time.
+    if !check(idle.set_policy(&t, both_policy()), "both policy") ||
+        !check(idle.activity(&t, 0), "activity 0") ||
+        !check(idle.next_deadline(&t, 0) == 1000, "next deadline display") ||
+        !check(idle.next_deadline(&t, 999) == 1000, "next deadline before due") ||
+        !check(idle.next_deadline(&t, 1000) == 2000, "next deadline is system after display due") ||
+        !check(idle.next_deadline(&t, 2000) == idle.NO_DEADLINE, "no polling after both due") ||
+        !check(idle.idle_ms(&t, 1000) == 1000, "idle ms") { return 9 }
+
+    // Default fixture: sleep block + idle block-weak block both actions.
+    var out: idle.Proposal
+    if !check(!idle.propose(&t, 1000, &gi, &a, &a.snapshot, &out), "idle weak blocks display") ||
+        !check(t.error == idle.Err.Blocked, "display blocked error") ||
+        !check(!idle.propose(&t, 2000, &gi, &a, &a.snapshot, &out), "sleep block blocks system") ||
+        !check(t.error == idle.Err.Blocked, "system blocked error") { return 10 }
+
+    // Empty inhibitors: display proposal, once-only consume, suppression.
+    var empty: [80]Entry
+    if !set_and_refresh(bus, &a, &empty, 0) { return 11 }
+    if !check(idle.activity(&t, 2000), "activity for empty") { return 12 }
+    if !check(!idle.propose(&t, 2999, &gi, &a, &a.snapshot, &out), "early display") ||
+        !check(t.error == idle.Err.Early, "early error") ||
+        !check(idle.propose(&t, 3000, &gi, &a, &a.snapshot, &out), "display proposal") ||
+        !check(out.kind == idle.Kind.DisplaySleep && out.deadline_ms == 3000 && !out.delay_present, "display proposal fields") ||
+        !check(!idle.propose(&t, 3000, &gi, &a, &a.snapshot, &out), "already pending") ||
+        !check(idle.consume(&t, &out, 3000, &gi, &a, &a.snapshot), "display consume") ||
+        !check(!idle.consume(&t, &out, 3000, &gi, &a, &a.snapshot), "second consume rejected") ||
+        !check(!idle.propose(&t, 3000, &gi, &a, &a.snapshot, &out), "no immediate replay") ||
+        !check(t.error == idle.Err.Suppressed, "suppressed error") { return 13 }
+    if !check(idle.activity(&t, 3001), "wake activity") ||
+        !check(idle.propose(&t, 4001, &gi, &a, &a.snapshot, &out), "proposal after wake") ||
+        !check(idle.cancel(&t), "cancel pending") ||
+        !check(!idle.consume(&t, &out, 4001, &gi, &a, &a.snapshot), "consume after cancel") ||
+        !check(idle.propose(&t, 4001, &gi, &a, &a.snapshot, &out), "propose after cancel") { return 14 }
+    if !check(idle.cancel(&t), "cancel again") { return 15 }
+
+    // System-only policy: system proposal, resume resets.
+    if !check(idle.set_policy(&t, idle.Policy { display_enabled: false, display_ms: 0, system_enabled: true, system_ms: 2000 }), "system only policy") ||
+        !check(idle.activity(&t, 5000), "activity 5000") ||
+        !check(idle.next_deadline(&t, 5000) == 7000, "system deadline") ||
+        !check(idle.propose(&t, 7000, &gi, &a, &a.snapshot, &out), "system proposal") ||
+        !check(out.kind == idle.Kind.SystemSleep && out.deadline_ms == 7000, "system fields") ||
+        !check(idle.consume(&t, &out, 7000, &gi, &a, &a.snapshot), "system consume") ||
+        !check(idle.resume(&t, 8000), "resume") ||
+        !check(idle.propose(&t, 10000, &gi, &a, &a.snapshot, &out), "system after resume") { return 16 }
+    if !check(idle.cancel(&t), "cancel system proposal") { return 17 }
+
+    // Display preferred when both due.
+    if !check(idle.set_policy(&t, both_policy()), "both again") ||
+        !check(idle.activity(&t, 11000), "activity 11000") ||
+        !check(idle.propose(&t, 13000, &gi, &a, &a.snapshot, &out), "both due proposal") ||
+        !check(out.kind == idle.Kind.DisplaySleep, "display preferred") { return 18 }
+    if !check(idle.cancel(&t), "cancel display preferred") { return 19 }
+
+    // Idle block alone blocks display but not system.
+    var idle_only: [80]Entry
+    if !mk_entry(&idle_only[0], "idle", "app", "busy", "block", 1000, 51) { return 20 }
+    if !set_and_refresh(bus, &a, &idle_only, 1) { return 21 }
+    if !check(idle.activity(&t, 14000), "activity idle-only") ||
+        !check(!idle.propose(&t, 15000, &gi, &a, &a.snapshot, &out), "idle block blocks display") ||
+        !check(idle.propose(&t, 16000, &gi, &a, &a.snapshot, &out), "system despite idle block") ||
+        !check(out.kind == idle.Kind.SystemSleep, "system after idle block") ||
+        !check(idle.consume(&t, &out, 16000, &gi, &a, &a.snapshot), "consume system after idle block") { return 22 }
+
+    // Sleep block blocks system, display still works.
+    var sleep_only: [80]Entry
+    if !mk_entry(&sleep_only[0], "sleep", "app", "busy", "block", 1000, 52) { return 23 }
+    if !set_and_refresh(bus, &a, &sleep_only, 1) { return 24 }
+    if !check(idle.activity(&t, 17000), "activity sleep-only") ||
+        !check(idle.propose(&t, 18000, &gi, &a, &a.snapshot, &out), "display despite sleep block") ||
+        !check(idle.cancel(&t), "cancel display despite sleep block") ||
+        !check(idle.set_policy(&t, idle.Policy { display_enabled: false, display_ms: 0, system_enabled: true, system_ms: 2000 }), "system only for sleep block") ||
+        !check(!idle.propose(&t, 19000, &gi, &a, &a.snapshot, &out), "sleep block blocks system") ||
+        !check(t.error == idle.Err.Blocked, "sleep block error") { return 25 }
+
+    // Sleep block-weak blocks system.
+    var sleep_weak: [80]Entry
+    if !mk_entry(&sleep_weak[0], "sleep", "app", "busy", "block-weak", 1000, 53) { return 26 }
+    if !set_and_refresh(bus, &a, &sleep_weak, 1) { return 27 }
+    if !check(idle.set_policy(&t, both_policy()), "both for sleep weak display") ||
+        !check(idle.activity(&t, 20000), "activity sleep-weak") ||
+        !check(idle.propose(&t, 21000, &gi, &a, &a.snapshot, &out), "display despite sleep weak") ||
+        !check(idle.cancel(&t), "cancel sleep-weak display") ||
+        !check(idle.set_policy(&t, idle.Policy { display_enabled: false, display_ms: 0, system_enabled: true, system_ms: 2000 }), "system only for sleep weak") ||
+        !check(!idle.propose(&t, 22000, &gi, &a, &a.snapshot, &out), "sleep weak blocks system") ||
+        !check(t.error == idle.Err.Blocked, "sleep weak error") { return 28 }
+
+    // Sleep delay does not permanently block system; flagged, not bypassed.
+    var sleep_delay: [80]Entry
+    if !mk_entry(&sleep_delay[0], "sleep", "app", "busy", "delay", 1000, 54) { return 30 }
+    if !set_and_refresh(bus, &a, &sleep_delay, 1) { return 31 }
+    if !check(idle.set_policy(&t, idle.Policy { display_enabled: false, display_ms: 0, system_enabled: true, system_ms: 2000 }), "system only for delay") ||
+        !check(idle.activity(&t, 23000), "activity delay") ||
+        !check(idle.propose(&t, 25000, &gi, &a, &a.snapshot, &out), "delay does not block system") ||
+        !check(out.kind == idle.Kind.SystemSleep && out.delay_present, "delay flagged") ||
+        !check(idle.consume(&t, &out, 25000, &gi, &a, &a.snapshot), "consume delay proposal") { return 32 }
+
+    // Lock, capability and active-session gates (system-only policy).
+    if !set_and_refresh(bus, &a, &empty, 0) { return 33 }
+    var no_lock = idle.Inputs { active: true, display_capable: true, system_capable: true, lock_ready: false }
+    if !check(idle.activity(&t, 26000), "activity gates") ||
+        !check(!idle.propose(&t, 28000, &no_lock, &a, &a.snapshot, &out), "lock not ready blocks system") ||
+        !check(t.error == idle.Err.LockNotReady, "lock error") ||
+        !check(idle.propose(&t, 28000, &gi, &a, &a.snapshot, &out), "system with lock ready") { return 34 }
+    if !check(idle.cancel(&t), "cancel gates system") { return 35 }
+    var no_cap = idle.Inputs { active: true, display_capable: true, system_capable: false, lock_ready: true }
+    if !check(!idle.propose(&t, 28000, &no_cap, &a, &a.snapshot, &out), "no system capability") ||
+        !check(t.error == idle.Err.CapabilityMissing, "capability error") { return 36 }
+    var inactive = idle.Inputs { active: false, display_capable: true, system_capable: true, lock_ready: true }
+    if !check(!idle.propose(&t, 28000, &inactive, &a, &a.snapshot, &out), "inactive session") ||
+        !check(t.error == idle.Err.InactiveSession, "inactive error") { return 37 }
+
+    // Display capability gate.
+    if !check(idle.set_policy(&t, idle.Policy { display_enabled: true, display_ms: 1000, system_enabled: false, system_ms: 0 }), "display only") ||
+        !check(idle.activity(&t, 29000), "activity display cap") ||
+        !check(idle.propose(&t, 30000, &no_cap, &a, &a.snapshot, &out), "display ignores system capability") ||
+        !check(idle.cancel(&t), "cancel display cap proposal") { return 38 }
+    var no_disp = idle.Inputs { active: true, display_capable: false, system_capable: true, lock_ready: true }
+    if !check(!idle.propose(&t, 30000, &no_disp, &a, &a.snapshot, &out), "no display capability") ||
+        !check(t.error == idle.Err.CapabilityMissing, "display capability error") { return 39 }
+
+    // Policy change invalidates a pending proposal.
+    if !check(idle.set_policy(&t, both_policy()), "both for stale") ||
+        !check(idle.activity(&t, 31000), "activity stale") ||
+        !check(idle.propose(&t, 32000, &gi, &a, &a.snapshot, &out), "proposal before policy change") ||
+        !check(idle.set_policy(&t, idle.Policy { display_enabled: true, display_ms: 1500, system_enabled: true, system_ms: 3000 }), "policy change") ||
+        !check(!idle.consume(&t, &out, 32000, &gi, &a, &a.snapshot), "consume after policy change") ||
+        !check(idle.next_deadline(&t, 32000) == 32500, "deadline after policy change") { return 40 }
+
+    // Activity cancels a pending proposal.
+    if !check(idle.activity(&t, 33000), "activity cancel test") ||
+        !check(idle.propose(&t, 34500, &gi, &a, &a.snapshot, &out), "proposal to cancel by activity") ||
+        !check(idle.activity(&t, 34501), "activity cancels") ||
+        !check(!idle.consume(&t, &out, 34501, &gi, &a, &a.snapshot), "consume after activity") ||
+        !check(idle.propose(&t, 36001, &gi, &a, &a.snapshot, &out), "proposal after activity") { return 41 }
+    if !check(idle.cancel(&t), "cancel after activity test") { return 42 }
+
+    // Clock reversal rejects and does not move last_seen.
+    if !check(idle.set_policy(&t, both_policy()), "both for clock") ||
+        !check(idle.activity(&t, 37000), "activity clock") ||
+        !check(!idle.propose(&t, 36000, &gi, &a, &a.snapshot, &out), "clock reversal proposal") ||
+        !check(t.error == idle.Err.ClockReversed, "clock reversal error") ||
+        !check(!idle.activity(&t, 36000), "clock reversal activity") ||
+        !check(idle.propose(&t, 38000, &gi, &a, &a.snapshot, &out), "proposal after reversal") { return 43 }
+    if !check(idle.cancel(&t), "cancel clock proposal") { return 44 }
+
+    // Forged authority and signal-stale snapshot are rejected.
+    var forged = a.snapshot
+    forged.authority += 1
+    if !check(idle.activity(&t, 39000), "activity forged") ||
+        !check(!idle.propose(&t, 40000, &gi, &a, &forged, &out), "forged authority rejected") ||
+        !check(t.error == idle.Err.InhibitorUnavailable, "forged error") { return 45 }
+    var stale_snapshot = a.snapshot
+    if !set_and_refresh(bus, &a, &idle_only, 1) { return 46 }
+    if !check(!idle.propose(&t, 40000, &gi, &a, &stale_snapshot, &out), "signal-stale snapshot rejected") ||
+        !check(t.error == idle.Err.InhibitorUnavailable, "stale snapshot error") { return 47 }
+
+    // Owner loss: activity and deadline still usable, propose fails.
+    if !ctrl(bus, "Stop") { return 48 }
+    if !wait_state(&a, 3000, false) || pi.available(&a) { return 49 }
+    if !stopped(&peer) { return 50 }
+    if !check(idle.activity(&t, 41000), "activity after owner loss") ||
+        !check(idle.next_deadline(&t, 41000) == 42000, "deadline after owner loss") ||
+        !check(!idle.propose(&t, 42000, &gi, &a, &a.snapshot, &out), "propose after owner loss") ||
+        !check(t.error == idle.Err.InhibitorUnavailable, "owner loss error") { return 51 }
+
+    // Restart owner, clear inhibitors, propose again.
+    var peer2 = spawn_fixture()
+    if peer2 == null { return 52 }
+    defer cleanup_fixture(&peer2)
+    if !wait_state(&a, 5000, true) || !set_and_refresh(bus, &a, &empty, 0) { return 53 }
+    if !check(idle.activity(&t, 43000), "activity after restart") ||
+        !check(idle.propose(&t, 44000, &gi, &a, &a.snapshot, &out), "proposal after restart") { return 54 }
+    if !check(idle.cancel(&t), "cancel after restart") { return 55 }
+
+    // Denial failure: propose fails, activity still works, refresh recovers.
+    if !ctrl(bus, "DenyNext") { return 56 }
+    if !check(pi.refresh(&a), "denied refresh") { return 57 }
+    if !settle(&a, 3000) || a.error != pi.Err.Denied { return 58 }
+    if !check(idle.activity(&t, 45000), "activity after denial") ||
+        !check(!idle.propose(&t, 46000, &gi, &a, &a.snapshot, &out), "propose after denial") ||
+        !check(t.error == idle.Err.InhibitorUnavailable, "denial error") { return 59 }
+    if !refresh_current(&a) { return 60 }
+    if !check(idle.propose(&t, 46000, &gi, &a, &a.snapshot, &out), "proposal after denial recovery") ||
+        !check(idle.consume(&t, &out, 46000, &gi, &a, &a.snapshot), "consume after denial recovery") ||
+        !check(idle.resume(&t, 47000), "resume after recovery") ||
+        !check(idle.propose(&t, 48000, &gi, &a, &a.snapshot, &out), "proposal after resume") { return 61 }
+    if !check(idle.cancel(&t), "final cancel") { return 62 }
+    io_println("power-idle passed")
+    return 0
+}

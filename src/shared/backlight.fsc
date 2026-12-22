@@ -3,27 +3,48 @@ import lopix.service.bus as sd
 import std.mem
 import std.os
 import std.fs
+import std.sync
 
 // Backlight adapter. Read-only sysfs discovery plus one checked
 // org.freedesktop.login1.Session.SetBrightness per explicit request.
 // One event-thread Adapter owns one svc.Client on the system bus.
 // All bus calls are nonblocking; dispatch() advances one sd-bus step.
-// The caller session is resolved from logind for the calling process
-// (GetSessionByPID) and every session property is validated before
-// any mutation is accepted: Active, graphical Type, Class "user",
-// not Remote, and User UID equal to getuid(). A snapshot is published
-// only after resolution completes for the current owner generation
-// and a fresh sysfs scan succeeds. SetBrightness is sent only to the
-// resolved session object, with subsystem "backlight", the exact
-// device name from the current snapshot and an absolute level within
-// that device's maximum. The reply is confirmed by a fresh sysfs
-// readback; a mismatch, denial, owner loss or stale generation never
-// publishes a new snapshot and never replays the request. The adapter
-// never writes sysfs itself; logind performs the privileged write.
-// Sysfs entries that are symlinks are followed with fs_stat; dangling
-// links, malformed values, zero maxima and current > maximum are
-// skipped. Device order is sorted by name so snapshots are
-// deterministic regardless of directory order.
+//
+// Authority is an exact Observation, never a device name alone.
+// snapshot() publishes a Snapshot with a process-wide non-reused
+// authority, owner, session path/id, generation and expiry. observe()
+// binds one device in that snapshot (name, followed fs_stat inode,
+// current and maximum) into an Observation. set_brightness() accepts
+// only an Observation that still exactly matches the adapter's
+// current snapshot, owner, session and generation and is unexpired.
+// Before any SetBrightness is sent, set_brightness() runs an async
+// preflight: it re-resolves the caller's session with
+// GetSessionByPID and re-checks Id/Active/Type/Class/Remote/User
+// for the same local user, then compares the newly resolved session
+// path and id, owner, generation, authority and expires_us exactly
+// to the pending Observation and its original snapshot, re-scans
+// sysfs just before sending and compares inode, current and
+// maximum. A changed session or device rejects the request instead
+// of rebinding to a new target. The send uses the pending
+// Observation's session path, never the re-resolved path alone.
+// On a successful SetBrightness reply the adapter re-scans and
+// publishes only if the same inode is still present at exactly the
+// requested level. Cancellation, timeout, transport loss, owner
+// change and preflight mismatch retire the snapshot and never
+// replay. The adapter never writes sysfs itself; logind performs
+// the privileged write. Sysfs entries that are symlinks are
+// followed with fs_stat; dangling links, malformed values, zero
+// maxima and current > maximum are skipped. Device order is sorted
+// by name so snapshots are deterministic regardless of directory
+// order. Traversal is bounded: at most MAX_COLLECT entries are
+// examined and at most MAX_DEVICES are published.
+//
+// Non-atomic boundary: the preflight re-scan and the SetBrightness
+// send are separate steps. A device or session change between the
+// re-scan and the send is not observable to the adapter until the
+// readback, which is why the readback identity/level check is
+// required and why a held SetBrightness that completes after
+// cancellation still applies remotely exactly once.
 
 const SERVICE = "org.freedesktop.login1"
 const MANAGER_PATH = "/org/freedesktop/login1"
@@ -36,35 +57,58 @@ const MAX_ATTEMPTS = 3i64
 const MAX_DEVICES = 16
 const MAX_COLLECT = 64
 const AUTO_REFRESH_US = 2000000u64
+const OBSERVATION_TTL_US = 2000000u64
 const NO_DEADLINE = 0xffffffffffffffffu64
 
 enum Status { Closed, Discovering, Absent, Ready, Refreshing, Applying, Failed }
-enum Err { None, Unavailable, Denied, Timeout, Cancelled, Remote, Protocol, Transport, Busy, Invalid }
+enum Err { None, Unavailable, Denied, Timeout, Cancelled, Remote, Protocol, Transport, Busy, Invalid, Stale }
 enum Step { Idle, SessionByPid, PropId, PropActive, PropType, PropClass, PropRemote, PropUser, Done }
+enum Phase { Idle, Refreshing, Preflight, Applying }
 
 struct Device {
-    name: [128]u8, current: u32, maximum: u32,
+    name: [128]u8, ino: u64, current: u32, maximum: u32,
 }
 struct Snapshot {
-    generation: u64, session_path: [256]u8, session_id: [64]u8,
+    generation: u64, authority: u64, owner: [256]u8, expires_us: u64,
+    session_path: [256]u8, session_id: [64]u8,
     count: i64, devices: [16]Device,
+}
+struct Observation {
+    authority: u64, generation: u64, owner: [256]u8, expires_us: u64,
+    session_path: [256]u8, session_id: [64]u8,
+    name: [128]u8, ino: u64, current: u32, maximum: u32,
 }
 struct GetArgs { iface: *const u8, name: *const u8 }
 struct PidArgs { pid: u32 }
 struct SetArgs { subsystem: *const u8, name: *const u8, level: u32 }
 struct Adapter {
     client: svc.Client, status: Status, error: Err, snapshot: Snapshot, has: bool,
-    root: [256]u8, seen_gen: u64, step: Step, call_gen: u64,
+    root: [256]u8, seen_gen: u64, step: Step, call_gen: u64, phase: Phase,
     session_path: [256]u8, session_id: [64]u8,
     type_buf: [32]u8, class_buf: [32]u8,
-    attempts: i64, retry_us: u64, waiting_retry: bool, in_refresh: bool,
-    complete_handled: bool, last_refresh_us: u64,
-    applying: bool, pending_name: [128]u8, pending_level: u32, pending_gen: u64,
+    attempts: i64, retry_us: u64, waiting_retry: bool, complete_handled: bool, last_refresh_us: u64,
+    current_authority: u64,
+    pending_obs: Observation, pending_level: u32, pending_gen: u64, pending_name: [128]u8,
     get_args: GetArgs, pid_args: PidArgs, set_args: SetArgs,
 }
 
+var bl_authority_counter: AtomicU64 = AtomicU64 { val: 0 }
+
 extern "libc.so.6" fn getuid() -> u32
 extern "libc.so.6" fn getpid() -> i32
+
+fn next_authority() -> u64 {
+    if au64_load(&bl_authority_counter) == 0 {
+        var seed = ((os_clock_ns() as u64) ^ (@rdtsc())) * 1099511628211u64
+        seed = seed ^ 0x9E3779B97F4A7C15u64
+        if seed == 0 { seed = 1 }
+        var expected: u64 = 0
+        au64_cas(&bl_authority_counter, &expected, seed)
+    }
+    var value = au64_fetch_add(&bl_authority_counter, 1u64) + 1
+    if value == 0 { value = au64_fetch_add(&bl_authority_counter, 1u64) + 1 }
+    return value
+}
 
 fn now_us() -> u64 { return (os_clock_ns() / 1000) as u64 }
 
@@ -130,16 +174,18 @@ fn read_u32_file(path: *const u8, out: *u32) -> bool {
     }
     var value: u64 = 0
     var digits: i64 = 0
+    var seen_ws: bool = false
     var i: i64 = 0
     while i < total {
         let c = buf[i]
         if c >= 48 && c <= 57 {
+            if seen_ws { return false }
             value = value * 10 + (c - 48) as u64
             if value > 4294967295u64 { return false }
             digits += 1
         } else if c == 10 || c == 32 || c == 9 || c == 13 {
-            // trailing whitespace only after digits
             if digits == 0 { return false }
+            seen_ws = true
         } else { return false }
         i += 1
     }
@@ -148,14 +194,26 @@ fn read_u32_file(path: *const u8, out: *u32) -> bool {
     return true
 }
 
+fn find_device(devices: *Device, count: i64, name: *const u8) -> i64 {
+    var i: i64 = 0
+    while i < count {
+        if str_equal(name, &devices[i].name) { return i }
+        i += 1
+    }
+    return -1
+}
+
 fn discover(root: *const u8, out: *Device, out_count: *i64) -> bool {
     var tmp: [64]Device
     var n: i64 = 0
+    var examined: i64 = 0
     var dir = fs_dir_open(root)
     if dir == null { return false }
     defer fs_dir_close(dir)
     var entry: FsDirEntry
     while fs_dir_next(dir, &entry) {
+        if examined >= MAX_COLLECT { break }
+        examined += 1
         if entry.name_len < 1 || entry.name_len >= 128 { continue }
         if entry.kind != FS_KIND_DIR && entry.kind != FS_KIND_SYMLINK { continue }
         var devpath: [384]u8
@@ -166,6 +224,7 @@ fn discover(root: *const u8, out: *Device, out_count: *i64) -> bool {
         var st: FsStat
         if fs_stat(&devpath, &st) < 0 { continue }
         if st.kind != FS_KIND_DIR { continue }
+        if find_device(&tmp, n, &namebuf) >= 0 { continue }
         var curpath: [512]u8
         var maxpath: [512]u8
         if !join_path(&curpath, 512, &devpath, "brightness") { continue }
@@ -175,8 +234,8 @@ fn discover(root: *const u8, out: *Device, out_count: *i64) -> bool {
         if !read_u32_file(&curpath, &cur) { continue }
         if !read_u32_file(&maxpath, &maxv) { continue }
         if maxv == 0 || cur > maxv { continue }
-        if n >= MAX_COLLECT { continue }
         mem_copy_bytes(&tmp[n].name, &namebuf, entry.name_len + 1)
+        tmp[n].ino = st.ino
         tmp[n].current = cur
         tmp[n].maximum = maxv
         n += 1
@@ -271,30 +330,33 @@ fn close(a: *Adapter) {
     *a = Adapter {}
 }
 
-fn fail(a: *Adapter, e: Err) {
+fn retire(a: *Adapter, e: Err) {
     a.has = false
-    a.in_refresh = false
+    a.current_authority = 0
     a.waiting_retry = false
-    a.complete_handled = false
-    a.applying = false
+    a.complete_handled = true
+    a.phase = Phase.Idle
     a.step = Step.Idle
     a.error = e
     a.status = Status.Failed
 }
 
+fn fail(a: *Adapter, e: Err) { retire(a, e) }
+
 fn absent(a: *Adapter) {
     a.has = false
-    a.in_refresh = false
+    a.current_authority = 0
     a.waiting_retry = false
-    a.complete_handled = false
-    a.applying = false
+    a.complete_handled = true
+    a.phase = Phase.Idle
     a.step = Step.Idle
     a.error = Err.Unavailable
     a.status = Status.Absent
 }
 
 fn step_error(a: *Adapter, e: Err) {
-    if e == Err.Unavailable { absent(a); return }
+    if a.phase == Phase.Preflight && e == Err.Unavailable { fail(a, Err.Stale); return }
+    if a.phase == Phase.Refreshing && e == Err.Unavailable { absent(a); return }
     if (e == Err.Timeout || e == Err.Transport || e == Err.Remote) && a.attempts + 1 < MAX_ATTEMPTS {
         a.attempts += 1
         a.retry_us = now_us() + ((a.attempts * 100) * 1000) as u64
@@ -302,6 +364,7 @@ fn step_error(a: *Adapter, e: Err) {
         a.error = e
         return
     }
+    if a.phase == Phase.Preflight { fail(a, Err.Stale); return }
     fail(a, e)
 }
 
@@ -336,20 +399,82 @@ fn issue(a: *Adapter) -> bool {
     return true
 }
 
+fn publish(a: *Adapter, devices: *Device, count: i64) {
+    var snap: Snapshot
+    snap.generation = a.client.generation
+    snap.authority = next_authority()
+    mem_copy_bytes(&snap.owner, &a.client.owner, 256)
+    snap.expires_us = now_us() + OBSERVATION_TTL_US
+    mem_copy_bytes(&snap.session_path, &a.session_path, 256)
+    mem_copy_bytes(&snap.session_id, &a.session_id, 64)
+    snap.count = count
+    var k: i64 = 0
+    while k < count { snap.devices[k] = devices[k]; k += 1 }
+    a.snapshot = snap
+    a.current_authority = snap.authority
+    a.has = true
+    a.phase = Phase.Idle
+    a.step = Step.Done
+    a.waiting_retry = false
+    a.complete_handled = true
+    a.error = Err.None
+    a.status = Status.Ready
+    a.last_refresh_us = now_us()
+}
+
 fn finish_refresh(a: *Adapter) {
     var devices: [16]Device
     var count: i64 = 0
     var ok = discover(&a.root, &devices, &count)
     if !ok { count = 0 }
-    a.snapshot = Snapshot { generation: a.client.generation, session_path: a.session_path, session_id: a.session_id, count: count, devices: devices }
-    a.has = true
-    a.in_refresh = false
-    a.waiting_retry = false
+    publish(a, &devices, count)
+}
+
+fn session_reject(a: *Adapter) {
+    if a.phase == Phase.Preflight { fail(a, Err.Stale); return }
+    absent(a)
+}
+
+fn preflight_matches(a: *Adapter) -> bool {
+    if a.phase != Phase.Preflight || a.pending_obs.authority == 0 ||
+        a.pending_obs.authority != a.current_authority ||
+        a.client.generation != a.pending_gen || a.client.generation != a.pending_obs.generation ||
+        a.client.generation != a.snapshot.generation ||
+        a.pending_obs.expires_us != a.snapshot.expires_us ||
+        now_us() >= a.pending_obs.expires_us || now_us() >= a.snapshot.expires_us ||
+        mem_cmp_bytes(&a.pending_obs.owner, &a.client.owner, 256) != 0 ||
+        mem_cmp_bytes(&a.pending_obs.owner, &a.snapshot.owner, 256) != 0 ||
+        !str_equal(&a.pending_obs.session_path, &a.session_path) ||
+        !str_equal(&a.pending_obs.session_id, &a.session_id) ||
+        !str_equal(&a.pending_obs.session_path, &a.snapshot.session_path) ||
+        !str_equal(&a.pending_obs.session_id, &a.snapshot.session_id) { return false }
+    return true
+}
+
+fn issue_set(a: *Adapter) -> bool {
+    mem_copy_bytes(&a.pending_name, &a.pending_obs.name, 128)
+    a.set_args = SetArgs { subsystem: "backlight", name: &a.pending_name, level: a.pending_level }
+    let method = svc.Method { path: &a.pending_obs.session_path, interface: SESSION_IFACE, member: "SetBrightness", signature: "", encode: encode_set, data: &a.set_args }
+    a.call_gen = a.client.generation
     a.complete_handled = false
+    a.phase = Phase.Applying
     a.step = Step.Done
-    a.error = Err.None
-    a.status = Status.Ready
-    a.last_refresh_us = now_us()
+    let rc = svc.request(&a.client, method, REQUEST_TIMEOUT_MS)
+    if rc != svc.Error.None { fail(a, map_err(rc)); return false }
+    a.status = Status.Applying
+    return true
+}
+
+fn preflight_rescan(a: *Adapter) {
+    if !preflight_matches(a) { fail(a, Err.Stale); return }
+    var devices: [16]Device
+    var count: i64 = 0
+    if !discover(&a.root, &devices, &count) { fail(a, Err.Stale); return }
+    let idx = find_device(&devices, count, &a.pending_obs.name)
+    if idx < 0 { fail(a, Err.Stale); return }
+    if devices[idx].ino != a.pending_obs.ino || devices[idx].current != a.pending_obs.current ||
+        devices[idx].maximum != a.pending_obs.maximum { fail(a, Err.Stale); return }
+    if !issue_set(a) { return }
 }
 
 fn complete(a: *Adapter) {
@@ -371,22 +496,22 @@ fn complete(a: *Adapter) {
     } else if a.step == Step.PropActive {
         var v: bool
         if read_variant_bool(a.client.reply, &v) {
-            if !v { absent(a); return }
+            if !v { session_reject(a); return }
             a.step = Step.PropType
             ok = true
         }
     } else if a.step == Step.PropType {
         ok = read_variant_string(a.client.reply, &a.type_buf, 32)
-        if ok && !(str_equal(&a.type_buf, "x11") || str_equal(&a.type_buf, "wayland")) { absent(a); return }
+        if ok && !(str_equal(&a.type_buf, "x11") || str_equal(&a.type_buf, "wayland")) { session_reject(a); return }
         if ok { a.step = Step.PropClass }
     } else if a.step == Step.PropClass {
         ok = read_variant_string(a.client.reply, &a.class_buf, 32)
-        if ok && !str_equal(&a.class_buf, "user") { absent(a); return }
+        if ok && !str_equal(&a.class_buf, "user") { session_reject(a); return }
         if ok { a.step = Step.PropRemote }
     } else if a.step == Step.PropRemote {
         var v: bool
         if read_variant_bool(a.client.reply, &v) {
-            if v { absent(a); return }
+            if v { session_reject(a); return }
             a.step = Step.PropUser
             ok = true
         }
@@ -394,9 +519,13 @@ fn complete(a: *Adapter) {
         var uid: u32
         var pathbuf: [256]u8
         if read_variant_user(a.client.reply, &uid, &pathbuf, 256) {
-            if uid != getuid() { absent(a); return }
-            finish_refresh(a)
-            return
+            if uid != getuid() { session_reject(a); return }
+            if a.phase == Phase.Refreshing { finish_refresh(a); return }
+            if a.phase == Phase.Preflight {
+                if !preflight_matches(a) { fail(a, Err.Stale); return }
+                preflight_rescan(a); return
+            }
+            fail(a, Err.Protocol); return
         }
     }
     if !ok { fail(a, Err.Protocol); return }
@@ -405,10 +534,11 @@ fn complete(a: *Adapter) {
 }
 
 fn start_refresh(a: *Adapter) -> bool {
-    if a.in_refresh || a.applying || !svc.available(&a.client) { return false }
+    if a.phase != Phase.Idle || !svc.available(&a.client) { return false }
     a.attempts = 0
     a.has = false
-    a.in_refresh = true
+    a.current_authority = 0
+    a.phase = Phase.Refreshing
     a.waiting_retry = false
     a.complete_handled = false
     a.error = Err.None
@@ -416,7 +546,8 @@ fn start_refresh(a: *Adapter) -> bool {
     a.step = Step.SessionByPid
     a.session_path[0] = 0
     a.session_id[0] = 0
-    return issue(a) || a.waiting_retry
+    if !issue(a) { return a.waiting_retry }
+    return true
 }
 
 fn refresh(a: *Adapter) -> bool { return start_refresh(a) }
@@ -424,22 +555,23 @@ fn refresh(a: *Adapter) -> bool { return start_refresh(a) }
 fn dispatch(a: *Adapter) -> i32 {
     let rc = svc.dispatch(&a.client)
     if rc < 0 {
-        a.in_refresh = false
-        a.waiting_retry = false
-        a.complete_handled = false
-        a.applying = false
         a.has = false
+        a.current_authority = 0
+        a.phase = Phase.Idle
+        a.step = Step.Idle
+        a.waiting_retry = false
+        a.complete_handled = true
         if a.status != Status.Absent { a.status = Status.Failed; a.error = map_err(a.client.error) }
         return -1
     }
     if a.client.generation != a.seen_gen {
         a.seen_gen = a.client.generation
-        a.in_refresh = false
-        a.waiting_retry = false
-        a.complete_handled = false
-        a.applying = false
         a.has = false
+        a.current_authority = 0
+        a.phase = Phase.Idle
         a.step = Step.Idle
+        a.waiting_retry = false
+        a.complete_handled = true
         a.attempts = 0
         if !svc.available(&a.client) {
             a.status = Status.Absent
@@ -449,19 +581,19 @@ fn dispatch(a: *Adapter) -> i32 {
         start_refresh(a)
         return rc
     }
-    if a.in_refresh && a.waiting_retry && now_us() >= a.retry_us {
+    if (a.phase == Phase.Refreshing || a.phase == Phase.Preflight) && a.waiting_retry && now_us() >= a.retry_us {
         a.waiting_retry = false
         issue(a)
     }
-    if a.applying && !a.complete_handled && a.client.state == svc.State.Complete { complete_action(a) }
-    if a.in_refresh && !a.waiting_retry && !a.complete_handled && a.client.state == svc.State.Complete { complete(a) }
-    if a.has && a.status == Status.Ready && !a.applying && now_us() - a.last_refresh_us >= AUTO_REFRESH_US { start_refresh(a) }
+    if a.phase == Phase.Applying && !a.complete_handled && a.client.state == svc.State.Complete { complete_action(a) }
+    if (a.phase == Phase.Refreshing || a.phase == Phase.Preflight) && !a.waiting_retry && !a.complete_handled && a.client.state == svc.State.Complete { complete(a) }
+    if a.phase == Phase.Idle && a.has && a.status == Status.Ready && now_us() - a.last_refresh_us >= AUTO_REFRESH_US { start_refresh(a) }
     return rc
 }
 
 fn adapter_deadline(a: *const Adapter) -> u64 {
     if a.waiting_retry { return a.retry_us }
-    if a.has && a.status == Status.Ready { return a.last_refresh_us + AUTO_REFRESH_US }
+    if a.phase == Phase.Idle && a.has && a.status == Status.Ready { return a.last_refresh_us + AUTO_REFRESH_US }
     return NO_DEADLINE
 }
 
@@ -482,102 +614,96 @@ fn deadline_us(a: *Adapter) -> u64 {
 }
 
 fn snapshot(a: *const Adapter, out: *Snapshot) -> bool {
-    if !a.has || a.status != Status.Ready || !svc.available(&a.client) ||
-        a.client.generation != a.snapshot.generation { return false }
+    if !a.has || a.status != Status.Ready || a.phase != Phase.Idle || !svc.available(&a.client) ||
+        a.client.generation != a.snapshot.generation || a.snapshot.authority == 0 ||
+        a.snapshot.authority != a.current_authority || now_us() >= a.snapshot.expires_us ||
+        !str_equal(&a.snapshot.session_path, &a.session_path) ||
+        !str_equal(&a.snapshot.session_id, &a.session_id) ||
+        mem_cmp_bytes(&a.snapshot.owner, &a.client.owner, 256) != 0 { return false }
     *out = a.snapshot
     return true
 }
 
-fn cancel(a: *Adapter) -> bool {
-    if a.applying {
-        svc.cancel(&a.client)
-        a.applying = false
-        a.complete_handled = false
-        a.error = Err.Cancelled
-        if a.has { a.status = Status.Ready } else { a.status = Status.Discovering }
-        return true
+fn observe(a: *Adapter, name: *const u8, out: *Observation) -> bool {
+    if a.phase != Phase.Idle { a.error = Err.Busy; return false }
+    var snap: Snapshot
+    if !snapshot(a, &snap) {
+        if a.phase != Phase.Idle { a.error = Err.Busy } else if a.has && a.status == Status.Ready { a.error = Err.Stale } else { a.error = Err.Invalid }
+        return false
     }
-    if !a.in_refresh { return false }
+    if name == null { a.error = Err.Invalid; return false }
+    let idx = find_device(&snap.devices, snap.count, name)
+    if idx < 0 { a.error = Err.Invalid; return false }
+    *out = Observation { authority: snap.authority, generation: snap.generation, owner: snap.owner,
+        expires_us: snap.expires_us, session_path: snap.session_path, session_id: snap.session_id,
+        name: snap.devices[idx].name, ino: snap.devices[idx].ino, current: snap.devices[idx].current,
+        maximum: snap.devices[idx].maximum }
+    return true
+}
+
+fn cancel(a: *Adapter) -> bool {
+    if a.phase == Phase.Idle { return false }
     svc.cancel(&a.client)
-    a.in_refresh = false
-    a.waiting_retry = false
-    a.complete_handled = false
+    a.has = false
+    a.current_authority = 0
+    a.phase = Phase.Idle
     a.step = Step.Idle
+    a.waiting_retry = false
+    a.complete_handled = true
     a.error = Err.Cancelled
     if svc.available(&a.client) { a.status = Status.Discovering } else { a.status = Status.Absent }
     return true
 }
 
 fn available(a: *const Adapter) -> bool { return svc.available(&a.client) }
-fn needs_refresh(a: *const Adapter) -> bool { return !a.has && !a.in_refresh && !a.applying && svc.available(&a.client) }
+fn needs_refresh(a: *const Adapter) -> bool { return !a.has && a.phase == Phase.Idle && svc.available(&a.client) }
 
-fn set_brightness(a: *Adapter, name: *const u8, level: u32) -> bool {
-    if a.applying || a.in_refresh {
-        a.error = Err.Busy
-        return false
+fn set_brightness(a: *Adapter, obs: *const Observation, level: u32) -> bool {
+    if a.phase != Phase.Idle { a.error = Err.Busy; return false }
+    if obs == null || obs.authority == 0 || obs.authority != a.current_authority ||
+        !a.has || a.status != Status.Ready || !svc.available(&a.client) ||
+        a.client.generation != obs.generation || a.client.generation != a.snapshot.generation ||
+        obs.expires_us != a.snapshot.expires_us ||
+        now_us() >= obs.expires_us || now_us() >= a.snapshot.expires_us ||
+        mem_cmp_bytes(&obs.owner, &a.client.owner, 256) != 0 ||
+        !str_equal(&obs.session_path, &a.session_path) || !str_equal(&obs.session_id, &a.session_id) {
+        a.error = Err.Stale; return false
     }
-    if !a.has || a.status != Status.Ready || !svc.available(&a.client) ||
-        a.client.generation != a.snapshot.generation {
-        a.error = Err.Invalid
-        return false
+    let idx = find_device(&a.snapshot.devices, a.snapshot.count, &obs.name)
+    if idx < 0 || a.snapshot.devices[idx].ino != obs.ino ||
+        a.snapshot.devices[idx].current != obs.current || a.snapshot.devices[idx].maximum != obs.maximum {
+        a.error = Err.Stale; return false
     }
-    var found: bool = false
-    var maximum: u32 = 0
-    var i: i64 = 0
-    while i < a.snapshot.count {
-        if str_equal(name, &a.snapshot.devices[i].name) {
-            found = true
-            maximum = a.snapshot.devices[i].maximum
-            break
-        }
-        i += 1
-    }
-    if !found || level > maximum {
-        a.error = Err.Invalid
-        return false
-    }
-    if !copy_cstr(&a.pending_name, 128, name) {
-        a.error = Err.Invalid
-        return false
-    }
+    if level > obs.maximum { a.error = Err.Invalid; return false }
+    a.pending_obs = *obs
     a.pending_level = level
     a.pending_gen = a.client.generation
-    a.set_args = SetArgs { subsystem: "backlight", name: &a.pending_name, level: level }
-    let method = svc.Method { path: &a.session_path, interface: SESSION_IFACE, member: "SetBrightness", signature: "", encode: encode_set, data: &a.set_args }
-    a.call_gen = a.client.generation
+    a.attempts = 0
+    a.phase = Phase.Preflight
+    a.waiting_retry = false
     a.complete_handled = false
-    let rc = svc.request(&a.client, method, REQUEST_TIMEOUT_MS)
-    if rc != svc.Error.None {
-        a.error = map_err(rc)
-        return false
-    }
-    a.applying = true
-    a.status = Status.Applying
+    a.error = Err.None
+    a.step = Step.SessionByPid
+    a.session_path[0] = 0
+    a.session_id[0] = 0
+    if !issue(a) { return a.phase == Phase.Preflight }
     return true
 }
 
 fn complete_action(a: *Adapter) {
     a.complete_handled = true
     if a.client.generation != a.call_gen || a.client.generation != a.pending_gen {
-        a.applying = false
+        a.has = false
+        a.current_authority = 0
+        a.phase = Phase.Idle
         return
     }
     if a.client.error != svc.Error.None { fail(a, map_err(a.client.error)); return }
     var devices: [16]Device
     var count: i64 = 0
     if !discover(&a.root, &devices, &count) { fail(a, Err.Remote); return }
-    var found: bool = false
-    var i: i64 = 0
-    while i < count {
-        if str_equal(&a.pending_name, &devices[i].name) && devices[i].current == a.pending_level { found = true; break }
-        i += 1
-    }
-    if !found { fail(a, Err.Remote); return }
-    a.snapshot = Snapshot { generation: a.client.generation, session_path: a.session_path, session_id: a.session_id, count: count, devices: devices }
-    a.has = true
-    a.applying = false
-    a.step = Step.Done
-    a.error = Err.None
-    a.status = Status.Ready
-    a.last_refresh_us = now_us()
+    let idx = find_device(&devices, count, &a.pending_obs.name)
+    if idx < 0 || devices[idx].ino != a.pending_obs.ino || devices[idx].maximum != a.pending_obs.maximum ||
+        devices[idx].current != a.pending_level { fail(a, Err.Remote); return }
+    publish(a, &devices, count)
 }

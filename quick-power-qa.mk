@@ -59,4 +59,5 @@ quick-power-qa-positive-cm: $(QUICK_POWER_QA_BINS)
 	$(PRIVATE) timeout 180 dbus-run-session -- /build/quick-power-qa-test positive
 
 quick-power-qa: quick-power-qa-check quick-power-qa-controls
-quick-power-qa-test: quick-power-qa
+quick-power-qa-test: quick-power-qa-check quick-power-qa-controls quick-power-qa-controls-cm \
+	quick-power-qa-positive-plain quick-power-qa-positive-cm

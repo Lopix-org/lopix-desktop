@@ -14,7 +14,18 @@ include Makefile
 	shell-acceptance-full shell-acceptance-core shell-acceptance-core-full \
 	shell-acceptance-composite shell-acceptance-general
 
-shell-acceptance: shell-acceptance-fast shell-acceptance-strict shell-acceptance-full
+# Each tier needs a fresh archive, its own build directory and a matching
+# read-only server. Never run different tiers back to back in this tree.
+ifeq ($(MODE),fast)
+shell-acceptance: shell-acceptance-fast
+else ifeq ($(MODE),strict)
+shell-acceptance: shell-acceptance-strict
+else ifeq ($(MODE),full)
+shell-acceptance: shell-acceptance-full
+else
+shell-acceptance:
+	$(error Choose MODE=fast, MODE=strict or MODE=full in a fresh archive)
+endif
 
 shell-acceptance-fast:
 	$(MAKE) -j1 -f shell-acceptance.mk shell-acceptance-core FLAGS='-O2 --memory=fast'
@@ -49,7 +60,7 @@ shell-acceptance-core:
 	$(MAKE) -j1 -f start-missing-pin.mk start-missing-pin FLAGS='$(FLAGS)'
 	$(MAKE) -j1 -f start-map.mk start-map-plain FLAGS='$(FLAGS)'
 	$(MAKE) -j1 -f Makefile shell-test FLAGS='$(FLAGS)'
-	$(MAKE) -j1 -f Makefile shell-session-test FLAGS='$(FLAGS)'
+	$(MAKE) -j1 -f settings-shell-parity.mk settings-shell-parity FLAGS='$(FLAGS)'
 	$(MAKE) -j1 -f task-groups.mk task-groups-test FLAGS='$(FLAGS)'
 	$(MAKE) -j1 -f task-source.mk task-source-test FLAGS='$(FLAGS)'
 	$(MAKE) -j1 -f task-filter.mk task-filter-test FLAGS='$(FLAGS)'
@@ -130,7 +141,7 @@ shell-acceptance-composite:
 shell-acceptance-core-full:
 	$(MAKE) -j1 -f start-input.mk start-input-0-plain-session FLAGS='$(FLAGS)'
 	$(MAKE) -j1 -f start-public-qa.mk start-public-qa-plain FLAGS='$(FLAGS)'
-	$(MAKE) -j1 -f Makefile shell-session-test FLAGS='$(FLAGS)'
+	$(MAKE) -j1 -f settings-shell-parity.mk settings-shell-parity FLAGS='$(FLAGS)'
 	$(MAKE) -j1 -f task-picker.mk task-picker-controls-plain FLAGS='$(FLAGS)'
 	$(MAKE) -j1 -f task-strip-qa.mk task-strip-qa FLAGS='$(FLAGS)'
 	$(MAKE) -j1 -f tray-status.mk tray-status-plain FLAGS='$(FLAGS)'

@@ -1,0 +1,419 @@
+import lopix.service.client as svc
+import lopix.service.bus as sd
+import std.mem
+import std.os
+import std.sync
+
+// Read-only logind inhibitor adapter. Published endpoint: bus name
+// org.freedesktop.login1, interface org.freedesktop.login1.Manager at
+// /org/freedesktop/login1, method ListInhibitors() returning a(ssssuu).
+// Production callers open the system bus with open(a, true); tests drive
+// the same adapter against a private fixture on the user bus with
+// open(a, false). No environment override is consulted. One stable
+// svc.Client on one event thread accepts one in-flight call. The adapter
+// never calls Inhibit, never acquires a lock and never takes a power
+// action: it only reports which (what, mode) pairs are currently held.
+// A snapshot is published only from a validated reply of the current
+// owner; an authoritative empty reply is a published snapshot with
+// count 0 and all masks clear, distinct from Absent, Denied, Timeout,
+// Malformed and Transport states, which never publish. A PropertiesChanged
+// match on the exact manager path, sender-checked against the current
+// owner and interface-checked against the Manager interface, only sets
+// dirty flags and invalidates the authority; a finite fallback deadline
+// (FALLBACK_US after a successful publish) refreshes silently changed
+// state even when no signal arrives. Every published snapshot carries a
+// non-reused authority; current() accepts only a current observation.
+// The "what" field is parsed as an exact colon-separated list of known
+// tokens; unknown, empty or duplicated tokens and unknown modes are
+// malformed. Unrelated valid tokens (handle-*) are decoded and counted
+// but contribute no idle or sleep bit. who/why are length-checked only
+// and are not exposed: no private application string is required.
+const SERVICE = "org.freedesktop.login1"
+const PATH = "/org/freedesktop/login1"
+const INTERFACE = "org.freedesktop.login1.Manager"
+const PROPS_IFACE = "org.freedesktop.DBus.Properties"
+const CHANGED_RULE = "type='signal',sender='org.freedesktop.login1',path='/org/freedesktop/login1',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged'"
+const MAX_INHIBITORS = 64
+const MAX_TEXT = 1024
+const REQUEST_TIMEOUT_MS = 1000
+const FALLBACK_US = 1000000u64
+const NO_DEADLINE = 0xffffffffffffffffu64
+const TOKEN_SHUTDOWN = 1u32
+const TOKEN_SLEEP = 2u32
+const TOKEN_IDLE = 4u32
+const TOKEN_HANDLE_POWER_KEY = 8u32
+const TOKEN_HANDLE_REBOOT_KEY = 16u32
+const TOKEN_HANDLE_SUSPEND_KEY = 32u32
+const TOKEN_HANDLE_HIBERNATE_KEY = 64u32
+const TOKEN_HANDLE_LID_SWITCH = 128u32
+
+enum Err { None, Absent, Unsupported, Denied, Timeout, Malformed, Cancelled, Remote, Transport, Busy, Unavailable, Stale, Recovery }
+enum Phase { Idle, Refreshing }
+
+struct Snapshot {
+    generation: u64, authority: u64, owner: [256]u8,
+    block_mask: u32, block_weak_mask: u32, delay_mask: u32, count: i64,
+}
+
+struct Adapter {
+    client: svc.Client, match_slot: *void, match_failed: bool,
+    observed_generation: u64, has_snapshot: bool, snapshot: Snapshot,
+    phase: Phase, pending_generation: u64,
+    error: Err, need_refresh: bool, dirty: bool, dirty_during: bool,
+    current_authority: u64, last_publish_us: u64,
+}
+
+var pi_authority_counter: AtomicU64 = AtomicU64 { val: 0 }
+
+fn now_us() -> u64 { return (os_clock_ns() / 1000) as u64 }
+
+fn next_authority() -> u64 {
+    if au64_load(&pi_authority_counter) == 0 {
+        var seed = ((os_clock_ns() as u64) ^ (@rdtsc())) * 1099511628211u64
+        seed = seed ^ 0x9E3779B97F4A7C15u64
+        if seed == 0 { seed = 1 }
+        var expected: u64 = 0
+        au64_cas(&pi_authority_counter, &expected, seed)
+    }
+    var value = au64_fetch_add(&pi_authority_counter, 1u64) + 1
+    if value == 0 { value = au64_fetch_add(&pi_authority_counter, 1u64) + 1 }
+    return value
+}
+
+fn map_err(e: svc.Error) -> Err {
+    if e == svc.Error.None { return Err.None }
+    if e == svc.Error.Unavailable { return Err.Absent }
+    if e == svc.Error.Denied { return Err.Denied }
+    if e == svc.Error.Timeout { return Err.Timeout }
+    if e == svc.Error.Cancelled { return Err.Cancelled }
+    if e == svc.Error.Remote { return Err.Remote }
+    if e == svc.Error.Protocol { return Err.Malformed }
+    if e == svc.Error.Transport { return Err.Transport }
+    if e == svc.Error.Busy { return Err.Busy }
+    if e == svc.Error.Invalid { return Err.Malformed }
+    return Err.Unavailable
+}
+
+fn text_ok(p: *const u8) -> bool {
+    return p != null && str_len(p) <= MAX_TEXT
+}
+
+fn token_bit(name: *const u8) -> u32 {
+    if str_equal(name, "shutdown") { return TOKEN_SHUTDOWN }
+    if str_equal(name, "sleep") { return TOKEN_SLEEP }
+    if str_equal(name, "idle") { return TOKEN_IDLE }
+    if str_equal(name, "handle-power-key") { return TOKEN_HANDLE_POWER_KEY }
+    if str_equal(name, "handle-reboot-key") { return TOKEN_HANDLE_REBOOT_KEY }
+    if str_equal(name, "handle-suspend-key") { return TOKEN_HANDLE_SUSPEND_KEY }
+    if str_equal(name, "handle-hibernate-key") { return TOKEN_HANDLE_HIBERNATE_KEY }
+    if str_equal(name, "handle-lid-switch") { return TOKEN_HANDLE_LID_SWITCH }
+    return 0
+}
+
+// Parse an exact colon-separated "what" list into a token mask. Empty
+// segments, unknown tokens and duplicated tokens are malformed.
+fn parse_what(what: *const u8, out: *u32) -> bool {
+    if what == null || what[0] == 0 { return false }
+    var mask: u32 = 0
+    var i: i64 = 0
+    let n = str_len(what)
+    loop {
+        var j: i64 = i
+        while j < n && what[j] != 58 { j += 1 }
+        if j == i { return false }
+        var token: [256]u8
+        mem_set_bytes(&token, 0, 256)
+        if j - i > 255 { return false }
+        mem_copy_bytes(&token, &what[i], j - i)
+        let bit = token_bit(&token[0])
+        if bit == 0 || (mask & bit) != 0 { return false }
+        mask |= bit
+        if j >= n { break }
+        i = j + 1
+        if i > n { return false }
+    }
+    *out = mask
+    return true
+}
+
+// 0 = block, 1 = block-weak, 2 = delay, -1 = unknown mode.
+fn parse_mode(mode: *const u8) -> i32 {
+    if mode != null && str_equal(mode, "block") { return 0 }
+    if mode != null && str_equal(mode, "block-weak") { return 1 }
+    if mode != null && str_equal(mode, "delay") { return 2 }
+    return -1
+}
+
+fn same_snapshot(a: *const Snapshot, b: *const Snapshot) -> bool {
+    return a.generation == b.generation && a.authority == b.authority &&
+        mem_cmp_bytes(&a.owner, &b.owner, 256) == 0 &&
+        a.block_mask == b.block_mask && a.block_weak_mask == b.block_weak_mask &&
+        a.delay_mask == b.delay_mask && a.count == b.count
+}
+
+fn invalidate(a: *Adapter) { a.current_authority = 0 }
+
+fn retire(a: *Adapter, err: Err) {
+    a.current_authority = 0
+    a.phase = Phase.Idle
+    a.pending_generation = 0
+    a.dirty = false
+    a.dirty_during = false
+    a.error = err
+    a.need_refresh = false
+}
+
+fn retire_transport(a: *Adapter) {
+    a.has_snapshot = false
+    a.snapshot = Snapshot {}
+    a.last_publish_us = 0
+    retire(a, Err.Transport)
+}
+
+// Only flag state is touched here. The message is never retained and no
+// request is issued, so a signal arriving during a read cannot corrupt
+// the in-flight call; complete() discards such a read and restarts it.
+fn props_changed(m: *void, data: *void, err: *void) -> i32 {
+    if m == null || data == null { return 0 }
+    let a = data as *Adapter
+    if a.client.bus == null || a.client.state == svc.State.Failed { return 0 }
+    let sender = sd.sd_bus_message_get_sender(m)
+    if sender == null || !str_equal(sender, &a.client.owner) { return 0 }
+    var iface: *const u8
+    if sd.sd_bus_message_read_basic(m, 's', &iface) <= 0 || iface == null ||
+        !str_equal(iface, INTERFACE) { return 0 }
+    a.dirty = true
+    if a.phase != Phase.Idle { a.dirty_during = true }
+    return 0
+}
+
+fn props_installed(m: *void, data: *void, err: *void) -> i32 {
+    if data != null && sd.sd_bus_message_get_error(m) != null {
+        (data as *Adapter).match_failed = true
+    }
+    return 1
+}
+
+fn open(a: *Adapter, system: bool) -> bool {
+    if a.client.bus != null { return false }
+    if svc.open(&a.client, SERVICE, system) != svc.Error.None { return false }
+    if sd.sd_bus_add_match_async(a.client.bus, &a.match_slot, CHANGED_RULE,
+        props_changed, props_installed, a) < 0 { close(a); return false }
+    a.match_failed = false
+    a.observed_generation = 0
+    a.has_snapshot = false
+    a.snapshot = Snapshot {}
+    a.phase = Phase.Idle
+    a.pending_generation = 0
+    a.error = Err.None
+    a.need_refresh = false
+    a.dirty = false
+    a.dirty_during = false
+    a.current_authority = 0
+    a.last_publish_us = 0
+    return true
+}
+
+fn close(a: *Adapter) {
+    if a.match_slot != null { a.match_slot = sd.sd_bus_slot_unref(a.match_slot) }
+    svc.close(&a.client)
+    a.observed_generation = 0
+    a.has_snapshot = false
+    a.snapshot = Snapshot {}
+    a.phase = Phase.Idle
+    a.pending_generation = 0
+    a.error = Err.None
+    a.need_refresh = false
+    a.dirty = false
+    a.dirty_during = false
+    a.current_authority = 0
+    a.last_publish_us = 0
+}
+
+fn dispatch(a: *Adapter) -> i32 {
+    let rc = svc.dispatch(&a.client)
+    if rc < 0 { retire_transport(a); return -1 }
+    if a.match_failed {
+        svc.fail(&a.client, svc.Error.Transport)
+        retire_transport(a)
+        return -1
+    }
+    if a.client.generation != a.observed_generation {
+        let was = a.phase
+        a.observed_generation = a.client.generation
+        a.has_snapshot = false
+        a.snapshot = Snapshot {}
+        a.phase = Phase.Idle
+        a.pending_generation = 0
+        a.dirty = false
+        a.dirty_during = false
+        a.current_authority = 0
+        a.last_publish_us = 0
+        if was != Phase.Idle { a.error = Err.Recovery }
+        else if !svc.available(&a.client) { a.error = Err.Absent }
+        else { a.error = Err.None }
+        a.need_refresh = svc.available(&a.client)
+    } else if a.dirty && a.phase == Phase.Idle {
+        a.dirty = false
+        a.need_refresh = true
+        a.current_authority = 0
+    }
+    if a.phase == Phase.Idle && a.has_snapshot && a.error == Err.None &&
+        !a.need_refresh && !a.dirty && a.last_publish_us != 0 &&
+        now_us() - a.last_publish_us >= FALLBACK_US {
+        start_refresh(a)
+    }
+    return rc
+}
+
+fn fallback_deadline(a: *const Adapter) -> u64 {
+    if a.has_snapshot && a.phase == Phase.Idle && a.error == Err.None &&
+        !a.need_refresh && !a.dirty && a.last_publish_us != 0 {
+        return a.last_publish_us + FALLBACK_US
+    }
+    return NO_DEADLINE
+}
+
+fn interest(a: *Adapter, out: *svc.Interest) -> bool {
+    if a.match_failed { retire_transport(a); return false }
+    if !svc.interest(&a.client, out) { retire_transport(a); return false }
+    let own = fallback_deadline(a)
+    if own < out.deadline_us { out.deadline_us = own }
+    return true
+}
+
+fn available(a: *const Adapter) -> bool { return svc.available(&a.client) }
+fn pending(a: *const Adapter) -> bool { return a.phase != Phase.Idle }
+
+fn current(a: *const Adapter, obs: *const Snapshot) -> bool {
+    if !svc.available(&a.client) { return false }
+    if a.phase != Phase.Idle || a.need_refresh || a.dirty || a.dirty_during { return false }
+    if !a.has_snapshot || obs == null || a.current_authority == 0 { return false }
+    if obs.authority != a.current_authority || obs.authority == 0 { return false }
+    if obs.generation != a.client.generation || obs.generation != a.observed_generation { return false }
+    if mem_cmp_bytes(&obs.owner, &a.client.owner, 256) != 0 { return false }
+    return same_snapshot(&a.snapshot, obs)
+}
+
+fn start_refresh(a: *Adapter) -> bool {
+    if !svc.available(&a.client) { a.error = Err.Absent; return false }
+    let method = svc.Method { path: PATH, interface: INTERFACE, member: "ListInhibitors",
+        signature: "a(ssssuu)", encode: null, data: null }
+    let rc = svc.request(&a.client, method, REQUEST_TIMEOUT_MS)
+    if rc != svc.Error.None { a.error = map_err(rc); return false }
+    a.phase = Phase.Refreshing
+    a.pending_generation = a.client.generation
+    a.dirty_during = false
+    a.error = Err.None
+    return true
+}
+
+fn refresh(a: *Adapter) -> bool {
+    if a.phase != Phase.Idle { return false }
+    return start_refresh(a)
+}
+
+fn decode_list(m: *void, out: *Snapshot) -> bool {
+    if m == null || sd.sd_bus_message_enter_container(m, 'a', "(ssssuu)") <= 0 { return false }
+    var ended = false
+    for _ in 0..(MAX_INHIBITORS + 1) {
+        if sd.sd_bus_message_enter_container(m, 'r', "ssssuu") <= 0 { ended = true; break }
+        var what: *const u8
+        var who: *const u8
+        var why: *const u8
+        var mode: *const u8
+        var uid: u32
+        var pid: u32
+        if sd.sd_bus_message_read_basic(m, 's', &what) <= 0 ||
+            sd.sd_bus_message_read_basic(m, 's', &who) <= 0 ||
+            sd.sd_bus_message_read_basic(m, 's', &why) <= 0 ||
+            sd.sd_bus_message_read_basic(m, 's', &mode) <= 0 ||
+            sd.sd_bus_message_read_basic(m, 'u', &uid) <= 0 ||
+            sd.sd_bus_message_read_basic(m, 'u', &pid) <= 0 { return false }
+        if sd.sd_bus_message_exit_container(m) < 0 { return false }
+        if !text_ok(what) || !text_ok(who) || !text_ok(why) || !text_ok(mode) { return false }
+        var what_mask: u32
+        let mode_kind = parse_mode(mode)
+        if mode_kind < 0 || !parse_what(what, &what_mask) { return false }
+        if mode_kind == 0 { out.block_mask |= what_mask }
+        else if mode_kind == 1 { out.block_weak_mask |= what_mask }
+        else { out.delay_mask |= what_mask }
+        out.count += 1
+    }
+    if !ended { return false }
+    if sd.sd_bus_message_exit_container(m) < 0 { return false }
+    return true
+}
+
+fn publish(a: *Adapter, next: Snapshot) {
+    next.generation = a.client.generation
+    mem_copy_bytes(&next.owner, &a.client.owner, 256)
+    next.authority = next_authority()
+    a.snapshot = next
+    a.has_snapshot = true
+    a.current_authority = next.authority
+    a.error = Err.None
+    a.need_refresh = false
+    a.last_publish_us = now_us()
+}
+
+// Consume one svc.State.Complete reply for the in-flight read. A signal
+// seen during the read discards it and starts another. Returns false
+// when nothing was pending.
+fn complete(a: *Adapter) -> bool {
+    if a.phase == Phase.Idle || a.client.state != svc.State.Complete { return false }
+    let phase = a.phase
+    let gen = a.pending_generation
+    a.phase = Phase.Idle
+    a.pending_generation = 0
+    if gen != a.client.generation || a.client.generation != a.observed_generation {
+        a.error = Err.Stale
+        a.need_refresh = svc.available(&a.client)
+        invalidate(a)
+        return true
+    }
+    if a.client.error != svc.Error.None {
+        a.error = map_err(a.client.error)
+        if a.client.error == svc.Error.Timeout { invalidate(a) }
+        a.need_refresh = true
+        return true
+    }
+    var next: Snapshot
+    if !decode_list(a.client.reply, &next) {
+        a.error = Err.Malformed
+        a.need_refresh = true
+        invalidate(a)
+        return true
+    }
+    if a.dirty || a.dirty_during {
+        a.dirty = false
+        a.dirty_during = false
+        if !start_refresh(a) { invalidate(a) }
+        return true
+    }
+    publish(a, next)
+    return true
+}
+
+fn cancel(a: *Adapter) -> bool {
+    if a.phase == Phase.Idle { return false }
+    svc.cancel(&a.client)
+    a.phase = Phase.Idle
+    a.pending_generation = 0
+    a.dirty_during = false
+    a.error = Err.Cancelled
+    a.need_refresh = true
+    invalidate(a)
+    return true
+}
+
+fn has_bit(mask: u32, bit: u32) -> bool { return (mask & bit) != 0 }
+fn idle_block(s: *const Snapshot) -> bool { return has_bit(s.block_mask, TOKEN_IDLE) }
+fn idle_block_weak(s: *const Snapshot) -> bool { return has_bit(s.block_weak_mask, TOKEN_IDLE) }
+fn idle_delay(s: *const Snapshot) -> bool { return has_bit(s.delay_mask, TOKEN_IDLE) }
+fn sleep_block(s: *const Snapshot) -> bool { return has_bit(s.block_mask, TOKEN_SLEEP) }
+fn sleep_block_weak(s: *const Snapshot) -> bool { return has_bit(s.block_weak_mask, TOKEN_SLEEP) }
+fn sleep_delay(s: *const Snapshot) -> bool { return has_bit(s.delay_mask, TOKEN_SLEEP) }
+fn shutdown_block(s: *const Snapshot) -> bool { return has_bit(s.block_mask, TOKEN_SHUTDOWN) }
+fn shutdown_block_weak(s: *const Snapshot) -> bool { return has_bit(s.block_weak_mask, TOKEN_SHUTDOWN) }
+fn shutdown_delay(s: *const Snapshot) -> bool { return has_bit(s.delay_mask, TOKEN_SHUTDOWN) }

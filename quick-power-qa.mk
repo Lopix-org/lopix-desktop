@@ -16,7 +16,7 @@ build/quick-power-qa-test: tests/quick_power_qa/run.fsc $(QUICK_POWER_QA_INPUTS)
 QUICK_POWER_QA_BINS = build/quick-power-qa-test build/battery-mock build/power-profiles-fixture \
 	build/lopix-shell build/lopix-wm build/lopix-session build/lopix-settings
 
-.PHONY: quick-power-qa-check quick-power-qa-controls quick-power-qa-positive-plain \
+.PHONY: quick-power-qa-check quick-power-qa-controls quick-power-qa-controls-cm quick-power-qa-positive-plain \
 	quick-power-qa-positive-cm quick-power-qa quick-power-qa-test
 
 quick-power-qa-check: $(LIB_INPUTS)
@@ -27,6 +27,12 @@ quick-power-qa-check: $(LIB_INPUTS)
 quick-power-qa-controls: PRIVATE_EXTRA = --bind "$(CURDIR)/build/quick-power-qa-gallery/controls" /gallery
 quick-power-qa-controls: $(QUICK_POWER_QA_BINS)
 	mkdir -p build/quick-power-qa-gallery/controls
+	$(PRIVATE) timeout 180 dbus-run-session -- /build/quick-power-qa-test controls
+
+quick-power-qa-controls-cm: PRIVATE_EXTRA = --bind "$(CURDIR)/build/quick-power-qa-gallery/controls-cm" /gallery \
+	--ro-bind "$(abspath $(COMPOSITE))" /composite
+quick-power-qa-controls-cm: $(QUICK_POWER_QA_BINS)
+	mkdir -p build/quick-power-qa-gallery/controls-cm
 	$(PRIVATE) timeout 180 dbus-run-session -- /build/quick-power-qa-test controls
 
 quick-power-qa-positive-plain: PRIVATE_EXTRA = --bind "$(CURDIR)/build/quick-power-qa-gallery/positive-plain" /gallery

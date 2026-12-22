@@ -1,0 +1,330 @@
+// Independent driver for shared.power_profiles against tests/power_profiles/fixture.fsc.
+// Runs only inside the private Bubblewrap dbus-run-session. The fixture is
+// spawned per phase and driven through its test-only control interface.
+import shared.power_profiles as pp
+import lopix.service.client as svc
+import lopix.service.bus as sd
+import std.env
+import std.io
+import std.os
+import std.fs
+import std.process
+import std.mem
+
+extern "libc.so.6" fn poll(fds: *Poll, n: u64, ms: i32) -> i32
+extern "libsystemd.so.0" fn sd_bus_call(bus: *void, m: *void, us: u64, err: *void, reply: **void) -> i32
+
+const SERVICE = "org.freedesktop.UPower.PowerProfiles"
+const PATH = "/org/freedesktop/UPower/PowerProfiles"
+const CONTROL = "org.lopix.PowerProfilesFixture"
+const FIXTURE = "/build/power-profiles-fixture"
+
+struct Poll { fd: i32, events: i16, returned: i16 }
+struct Counts { sets: i64, gets: i64 }
+
+fn set_name(dst: *u8, src: *const u8) -> bool {
+    mem_set_bytes(dst, 0, 256)
+    mem_copy_bytes(dst, src, str_len(src) + 1)
+    return true
+}
+
+fn fail(name: *const u8) -> bool {
+    io_print("power-profiles: FAIL ")
+    io_println(name)
+    return false
+}
+
+fn check(cond: bool, name: *const u8) -> bool {
+    if !cond { return fail(name) }
+    return true
+}
+
+fn ctrl(bus: *void, member: *const u8) -> bool {
+    var m: *void
+    if sd_bus_message_new_method_call(bus, &m, SERVICE, PATH, CONTROL, member) < 0 { return false }
+    defer sd_bus_message_unref(m)
+    var reply: *void
+    return sd_bus_call(bus, m, 2000000, null, &reply) >= 0 && reply != null
+}
+
+fn ctrl_active(bus: *void, value: *const u8) -> bool {
+    var m: *void
+    if sd_bus_message_new_method_call(bus, &m, SERVICE, PATH, CONTROL, "ChangeActive") < 0 { return false }
+    defer sd_bus_message_unref(m)
+    if sd_bus_message_append_basic(m, 's', value) < 0 { return false }
+    var reply: *void
+    return sd_bus_call(bus, m, 2000000, null, &reply) >= 0 && reply != null
+}
+
+fn ctrl_profiles(bus: *void, values: [3][256]u8) -> bool {
+    var m: *void
+    if sd_bus_message_new_method_call(bus, &m, SERVICE, PATH, CONTROL, "ChangeProfiles") < 0 { return false }
+    defer sd_bus_message_unref(m)
+    if sd_bus_message_open_container(m, 'a', "s") < 0 { return false }
+    for i in 0..3 {
+        if sd_bus_message_append_basic(m, 's', &values[i][0]) < 0 { return false }
+    }
+    if sd_bus_message_close_container(m) < 0 { return false }
+    var reply: *void
+    return sd_bus_call(bus, m, 2000000, null, &reply) >= 0 && reply != null
+}
+
+fn ctrl_counts(bus: *void, out: *Counts) -> bool {
+    var m: *void
+    if sd_bus_message_new_method_call(bus, &m, SERVICE, PATH, CONTROL, "Counts") < 0 { return false }
+    defer sd_bus_message_unref(m)
+    var reply: *void
+    if sd_bus_call(bus, m, 2000000, null, &reply) < 0 || reply == null { return false }
+    defer sd_bus_message_unref(reply)
+    var sets = 0u32
+    var gets = 0u32
+    if sd_bus_message_read_basic(reply, 'u', &sets) <= 0 ||
+        sd_bus_message_read_basic(reply, 'u', &gets) <= 0 { return false }
+    *out = Counts { sets: sets as i64, gets: gets as i64 }
+    return true
+}
+
+// Draft-signature negative: SetActiveProfile is not part of the published
+// contract. The fixture must reject it with an error reply.
+fn ctrl_draft_set(bus: *void) -> bool {
+    var m: *void
+    if sd_bus_message_new_method_call(bus, &m, SERVICE, PATH, SERVICE, "SetActiveProfile") < 0 { return false }
+    defer sd_bus_message_unref(m)
+    if sd_bus_message_append_basic(m, 's', "performance") < 0 { return false }
+    var reply: *void
+    let rc = sd_bus_call(bus, m, 2000000, null, &reply)
+    if rc >= 0 && reply != null { sd_bus_message_unref(reply) }
+    return rc < 0
+}
+
+fn spawn_fixture(replace: bool) -> *Process {
+    let args = [FIXTURE]
+    var opts = ProcOpts { stdout_mode: PROC_STDIO_NULL, stderr_mode: PROC_STDIO_NULL }
+    if replace {
+        let envs = [ProcEnvPair { key: "PP_FIXTURE_REPLACE", val: "1" }]
+        opts.env_overrides = envs[..]
+    }
+    return proc_spawn(args[..], &opts)
+}
+
+// Dispatch until the adapter reaches the wanted availability, or timeout.
+// Keeps waiting while the client is in a stable state that does not match
+// (e.g. Absent before the fixture claims the name).
+fn wait_state(a: *pp.Adapter, ms: i64, want_available: bool) -> bool {
+    let end = os_clock_ns() + ms * 1000000
+    loop {
+        if pp.dispatch(a) < 0 { return false }
+        if a.client.state == svc.State.Complete && pp.pending(a) {
+            pp.complete(a)
+            continue
+        }
+        if pp.available(a) == want_available && !pp.pending(a) { return true }
+        if os_clock_ns() > end { return false }
+        var w: svc.Interest
+        if !pp.interest(a, &w) { return false }
+        var wait_ms: i32 = 10
+        if w.deadline_us != 0xffffffffffffffffu64 {
+            let rem = w.deadline_us as i64 - os_clock_ns() / 1000
+            if rem <= 0 { continue }
+            wait_ms = ((rem + 999) / 1000) as i32
+            if wait_ms > 50 { wait_ms = 50 }
+        }
+        var fds = [Poll { fd: w.fd, events: w.events, returned: 0 }]
+        if poll(&fds, 1, wait_ms) < 0 { return false }
+    }
+}
+
+// Dispatch until the adapter is idle and its client is in a stable state.
+// Returns false on dispatch failure or timeout.
+fn settle(a: *pp.Adapter, ms: i64) -> bool {
+    let end = os_clock_ns() + ms * 1000000
+    loop {
+        if pp.dispatch(a) < 0 { return false }
+        if a.client.state == svc.State.Complete && pp.pending(a) {
+            pp.complete(a)
+            continue
+        }
+        if !pp.pending(a) && (a.client.state == svc.State.Ready ||
+            a.client.state == svc.State.Absent || a.client.state == svc.State.Complete) {
+            return true
+        }
+        if os_clock_ns() > end { return false }
+        var w: svc.Interest
+        if !pp.interest(a, &w) { return false }
+        var wait_ms: i32 = 10
+        if w.deadline_us != 0xffffffffffffffffu64 {
+            let rem = w.deadline_us as i64 - os_clock_ns() / 1000
+            if rem <= 0 { continue }
+            wait_ms = ((rem + 999) / 1000) as i32
+            if wait_ms > 50 { wait_ms = 50 }
+        }
+        var fds = [Poll { fd: w.fd, events: w.events, returned: 0 }]
+        if poll(&fds, 1, wait_ms) < 0 { return false }
+    }
+}
+
+// Poll until the observation is no longer current (signal invalidation).
+fn wait_invalidated(a: *pp.Adapter, obs: *const pp.Snapshot, ms: i64) -> bool {
+    let end = os_clock_ns() + ms * 1000000
+    loop {
+        if pp.dispatch(a) < 0 { return false }
+        if !pp.current(a, obs) { return true }
+        if os_clock_ns() > end { return false }
+        var w: svc.Interest
+        if !pp.interest(a, &w) { return false }
+        var fds = [Poll { fd: w.fd, events: w.events, returned: 0 }]
+        if poll(&fds, 1, 10) < 0 { return false }
+    }
+}
+
+// Poll until a refresh is marked (PropertiesChanged seen while idle).
+fn wait_refresh_marked(a: *pp.Adapter, ms: i64) -> bool {
+    let end = os_clock_ns() + ms * 1000000
+    loop {
+        if pp.dispatch(a) < 0 { return false }
+        if a.need_refresh { return true }
+        if os_clock_ns() > end { return false }
+        var w: svc.Interest
+        if !pp.interest(a, &w) { return false }
+        var fds = [Poll { fd: w.fd, events: w.events, returned: 0 }]
+        if poll(&fds, 1, 10) < 0 { return false }
+    }
+}
+
+fn expect_snapshot(a: *pp.Adapter, active: *const u8) -> bool {
+    return check(a.has_snapshot && str_equal(&a.snapshot.active[0], active), "snapshot active")
+}
+
+fn main() -> i64 {
+    if !env_has("DBUS_SESSION_BUS_ADDRESS") || !fs_exists(FIXTURE) { return 1 }
+    var bus: *void
+    if sd_bus_open_user(&bus) < 0 { return 2 }
+    defer sd_bus_close_unref(bus)
+    var a: pp.Adapter
+    if !pp.open(&a, false) { return 3 }
+    defer pp.close(&a)
+
+    // Absence before any owner.
+    if !settle(&a, 3000) || pp.available(&a) || a.error != pp.Err.Absent { return 4 }
+    if !check(pp.refresh(&a) == false, "refresh while absent") { return 5 }
+
+    // First owner.
+    let peer = spawn_fixture(false)
+    if peer == null { return 6 }
+    if !wait_state(&a, 5000, true) { return 7 }
+    if !check(pp.refresh(&a), "initial refresh") { return 8 }
+    if !settle(&a, 3000) || !expect_snapshot(&a, "balanced") ||
+        !check(a.snapshot.count == 3, "initial profile count") { return 9 }
+    let obs1 = a.snapshot
+    let gen1 = a.client.generation
+
+    // Draft-signature negative: SetActiveProfile must be rejected.
+    if !ctrl_draft_set(bus) { return 10 }
+
+    // Explicit supported choice, confirmed by reread.
+    if !check(pp.set_active(&a, &obs1, "power-saver"), "set power-saver") { return 11 }
+    if !settle(&a, 3000) || !expect_snapshot(&a, "power-saver") ||
+        !check(a.error == pp.Err.None, "set confirmed") { return 12 }
+    var counts = Counts {}
+    if !ctrl_counts(bus, &counts) || !check(counts.sets == 1, "one set delivery") { return 13 }
+
+    // Stale observation and unsupported profile are rejected without traffic.
+    let stale = obs1
+    if !check(!pp.set_active(&a, &stale, "performance") && a.error == pp.Err.Stale, "stale rejected") { return 14 }
+    if !check(!pp.set_active(&a, &a.snapshot, "turbo") && a.error == pp.Err.Unsupported, "unsupported rejected") { return 15 }
+    if !ctrl_counts(bus, &counts) || !check(counts.sets == 1, "no replay on rejection") { return 16 }
+
+    // Denial leaves the actual snapshot unchanged.
+    if !ctrl(bus, "DenyNext") { return 17 }
+    if !check(pp.set_active(&a, &a.snapshot, "performance"), "denied set issued") { return 18 }
+    if !settle(&a, 3000) || !check(a.error == pp.Err.Denied, "denied reported") ||
+        !expect_snapshot(&a, "power-saver") { return 19 }
+    if !ctrl_counts(bus, &counts) || !check(counts.sets == 1, "denial not applied") { return 20 }
+
+    // Malformed GetAll preserves the previous good snapshot.
+    if !ctrl(bus, "MalformedNext") { return 21 }
+    if !check(pp.refresh(&a), "malformed refresh issued") { return 22 }
+    if !settle(&a, 3000) || !check(a.error == pp.Err.Malformed, "malformed reported") ||
+        !expect_snapshot(&a, "power-saver") { return 23 }
+    if !check(pp.refresh(&a), "refresh after malformed") { return 24 }
+    if !settle(&a, 3000) || !check(a.error == pp.Err.None, "recovered after malformed") { return 25 }
+
+    // A signal invalidates the current observation immediately: the next
+    // attempt is stale with zero additional delivery, then a fresh reread
+    // restores a usable observation.
+    let obs2 = a.snapshot
+    if !ctrl_active(bus, "balanced") { return 26 }
+    if !wait_invalidated(&a, &obs2, 2000) { return 27 }
+    if !check(!pp.set_active(&a, &obs2, "performance") && a.error == pp.Err.Stale, "signal-invalidated stale") { return 28 }
+    if !ctrl_counts(bus, &counts) || !check(counts.sets == 1, "no delivery after signal") { return 29 }
+    if !check(pp.refresh(&a), "reread after signal") { return 30 }
+    if !settle(&a, 3000) || !expect_snapshot(&a, "balanced") { return 31 }
+    let obs3 = a.snapshot
+
+    // Held write, cancelled locally, then delivered late: no publication,
+    // recovery only through an explicit reread.
+    if !ctrl(bus, "HoldSet") { return 32 }
+    if !check(pp.set_active(&a, &obs3, "performance"), "held set issued") { return 33 }
+    if !check(pp.pending(&a), "set pending") { return 34 }
+    if !check(pp.cancel(&a) && a.error == pp.Err.Cancelled, "set cancelled") { return 35 }
+    if !ctrl(bus, "ReleaseHeldSet") { return 36 }
+    if !settle(&a, 3000) || !check(!pp.pending(&a), "late reply not pending") ||
+        !expect_snapshot(&a, "balanced") { return 37 }
+    if !ctrl_counts(bus, &counts) || !check(counts.sets == 2, "late write applied once") { return 38 }
+    if !check(pp.refresh(&a), "reread after late write") { return 39 }
+    if !settle(&a, 3000) || !expect_snapshot(&a, "performance") { return 40 }
+
+    // PropertiesChanged during a held read: the stale read is discarded and
+    // replaced by a fresh one.
+    if !ctrl(bus, "HoldGet") { return 41 }
+    if !check(pp.refresh(&a), "held refresh issued") { return 42 }
+    if !ctrl_active(bus, "balanced") { return 43 }
+    if !ctrl(bus, "ReleaseHeldGet") { return 44 }
+    if !settle(&a, 3000) || !check(!pp.pending(&a) && a.error == pp.Err.None, "held read not trusted") ||
+        !expect_snapshot(&a, "balanced") { return 45 }
+
+    // Timeout on a held read preserves the snapshot; the late reply is ignored.
+    if !ctrl(bus, "HoldGet") { return 46 }
+    if !check(pp.refresh(&a), "timeout refresh issued") { return 47 }
+    if !settle(&a, 3000) || !check(a.error == pp.Err.Timeout, "timeout reported") ||
+        !expect_snapshot(&a, "balanced") { return 48 }
+    if !ctrl(bus, "ReleaseHeldGet") { return 49 }
+    if !settle(&a, 1000) || !expect_snapshot(&a, "balanced") { return 50 }
+
+    // Changed profile list arrives through PropertiesChanged and a refresh.
+    var two: [3][256]u8
+    if !set_name(&two[0][0], "balanced") || !set_name(&two[1][0], "power-saver") ||
+        !set_name(&two[2][0], "performance") { return 51 }
+    if !ctrl_profiles(bus, two) { return 52 }
+    if !wait_refresh_marked(&a, 2000) { return 53 }
+    if !check(pp.refresh(&a), "refresh profile list") { return 54 }
+    if !settle(&a, 3000) || !check(a.snapshot.count == 3, "profile list refreshed") { return 55 }
+    let obs4 = a.snapshot
+
+    // Owner loss during a pending write is a recovery, never a success.
+    if !ctrl(bus, "HoldSet") { return 56 }
+    if !check(pp.set_active(&a, &obs4, "power-saver"), "set before loss") { return 57 }
+    if !ctrl(bus, "Stop") { return 58 }
+    if !settle(&a, 3000) || !check(!pp.pending(&a) && a.error == pp.Err.Recovery, "loss during set") { return 59 }
+    var status: ProcStatus
+    if proc_wait(peer, &status) != 0 || !status.exited { return 60 }
+
+    // Live replacement: a new fixture claims the name with replacement
+    // flags while the old process stays alive. The old observation is
+    // stale and a refresh against the new owner succeeds.
+    let peer2 = spawn_fixture(true)
+    if peer2 == null { return 61 }
+    if !wait_state(&a, 5000, true) ||
+        !check(a.client.generation > gen1, "replacement generation") { return 62 }
+    if !check(!pp.set_active(&a, &obs4, "performance") && a.error == pp.Err.Stale, "pre-replacement stale") { return 63 }
+    if !check(pp.refresh(&a), "refresh after replacement") { return 64 }
+    if !settle(&a, 3000) || !expect_snapshot(&a, "balanced") { return 65 }
+    if !check(pp.set_active(&a, &a.snapshot, "performance"), "set after replacement") { return 66 }
+    if !settle(&a, 3000) || !expect_snapshot(&a, "performance") { return 67 }
+
+    if !ctrl(bus, "Stop") { return 68 }
+    if !wait_state(&a, 5000, false) { return 69 }
+    if proc_wait(peer2, &status) != 0 || !status.exited { return 70 }
+    io_println("power-profiles passed")
+    return 0
+}

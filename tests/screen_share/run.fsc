@@ -1,0 +1,248 @@
+import integration.process as iproc
+import integration.xlib as xlib
+import lopix.x11.core as core
+import session.screen_share as ss
+import std.fs
+import std.io
+import std.mem
+import std.os
+import std.process
+import std.testing
+
+extern "libc.so.6" fn mkfifo(path: *const u8, mode: u32) -> i32
+extern "libc.so.6" fn kill(pid: i32, sig: i32) -> i32
+
+const FFMPEG = "/usr/bin/ffmpeg"
+
+fn color_close(r: i64, g: i64, b: i64, tr: i64, tg: i64, tb: i64) -> bool {
+    var dr = r - tr; if dr < 0 { dr = -dr }
+    var dg = g - tg; if dg < 0 { dg = -dg }
+    var db = b - tb; if db < 0 { db = -db }
+    return dr <= 40 && dg <= 40 && db <= 40
+}
+
+// Decodes one raw PPM P6 frame from path and checks dimensions + pixel color at (px, py).
+fn check_ppm_pixel(path: *const u8, want_w: i64, want_h: i64, px: i64, py: i64,
+                   tr: i64, tg: i64, tb: i64) -> bool {
+    var st: FsStat
+    if fs_lstat(path, &st) != 0 || st.size < 16 || st.size > 16777216 { return false }
+    let sz = st.size
+    if sz < 16 || sz > 16777216 { return false }
+    let fd = os_open(path, OS_O_RDONLY, 0)
+    if fd < 0 { return false }
+    defer os_close(fd)
+    let buf = heap_alloc(sz)
+    if buf == null { return false }
+    defer heap_free(buf)
+    var total: i64 = 0
+    while total < sz {
+        let nr = os_read(fd, buf + total, sz - total)
+        if nr <= 0 { break }
+        total += nr
+    }
+    if total < 16 || buf[0] != 'P' || buf[1] != '6' { return false }
+    // Parse "P6\n<W> <H>\n255\n"
+    var pos: i64 = 2
+    while pos < total && (buf[pos] == ' ' || buf[pos] == '\n' || buf[pos] == '\r' || buf[pos] == '\t') { pos += 1 }
+    var w: i64 = 0
+    while pos < total && buf[pos] >= '0' && buf[pos] <= '9' { w = w * 10 + (buf[pos] - '0') as i64; pos += 1 }
+    while pos < total && (buf[pos] == ' ' || buf[pos] == '\n' || buf[pos] == '\r' || buf[pos] == '\t') { pos += 1 }
+    var h: i64 = 0
+    while pos < total && buf[pos] >= '0' && buf[pos] <= '9' { h = h * 10 + (buf[pos] - '0') as i64; pos += 1 }
+    while pos < total && buf[pos] != '\n' { pos += 1 }
+    pos += 1
+    while pos < total && buf[pos] != '\n' { pos += 1 }
+    pos += 1
+    if w != want_w || h != want_h || px < 0 || py < 0 || px >= w || py >= h { return false }
+    let off = pos + (py * w + px) * 3
+    if off + 2 >= total { return false }
+    let r = buf[off] as i64
+    let g = buf[off + 1] as i64
+    let b = buf[off + 2] as i64
+    return color_close(r, g, b, tr, tg, tb)
+}
+
+// Verifies decoded s16le PCM WAV contains non-silent audio (amplitude > 2000).
+fn check_wav_has_audio(path: *const u8) -> bool {
+    var st: FsStat
+    if fs_lstat(path, &st) != 0 || st.size <= 1024 || st.size > 16777216 { return false }
+    let sz = st.size
+    if sz <= 1024 || sz > 16777216 { return false }
+    let fd = os_open(path, OS_O_RDONLY, 0)
+    if fd < 0 { return false }
+    defer os_close(fd)
+    let buf = heap_alloc(sz)
+    if buf == null { return false }
+    defer heap_free(buf)
+    var total: i64 = 0
+    while total < sz {
+        let nr = os_read(fd, buf + total, sz - total)
+        if nr <= 0 { break }
+        total += nr
+    }
+    if total <= 1024 || mem_cmp_bytes(buf, "RIFF", 4) != 0 { return false }
+    var max_abs: i64 = 0
+    var pos: i64 = 44
+    while pos + 1 < total {
+        var sample = ((buf[pos] as i32) | ((buf[pos + 1] as i32) << 8)) as i16 as i64
+        if sample < 0 { sample = -sample }
+        if sample > max_abs { max_abs = sample }
+        pos += 2
+    }
+    return max_abs > 2000
+}
+
+fn spawn_receiver(in_path: *const u8, ppm_out: *const u8, wav_out: *const u8) -> *Process {
+    let args = [
+        FFMPEG, "-hide_banner", "-loglevel", "error", "-y",
+        "-i", in_path,
+        "-frames:v", "1", "-f", "image2", ppm_out,
+        "-t", "1", "-vn", "-c:a", "pcm_s16le", wav_out
+    ]
+    var opts = ProcOpts { stdout_mode: PROC_STDIO_NULL, stderr_mode: PROC_STDIO_NULL, stdin_mode: PROC_STDIO_NULL }
+    return proc_spawn(args[..], &opts)
+}
+
+fn main() -> i64 {
+    let server = ["/server", ":91", "--headless", "--width", "800", "--height", "600", "--auth-out", "/tmp/auth"]
+    let spid = iproc.start(server[..])
+    test_expect(spid != 0, "start headless lopix-server")
+    if spid == 0 { return test_finish() }
+    defer { let _ = iproc.stop(spid, 15) }
+
+    var cd: core.Display
+    var ready = false
+    for _ in 0..200 {
+        if fs_exists("/tmp/auth") && xlib.connect() && core.connect(null, &cd) { ready = true; break }
+        os_sleep_ms(10)
+    }
+    test_expect(ready, "connect X11 server")
+    if !ready { return test_finish() }
+    defer { core.disconnect(&cd); xlib.XCloseDisplay(xlib.display) }
+
+    // Map two distinct windows: shared target A (red 0xcc3355) and private neighbor B (green 0x22aa44).
+    let win_a = xlib.XCreateSimpleWindow(xlib.display, xlib.root, 40, 40, 320, 240, 0, 0, 0xcc3355)
+    let win_b = xlib.XCreateSimpleWindow(xlib.display, xlib.root, 420, 40, 320, 240, 0, 0, 0x22aa44)
+    xlib.XMapWindow(xlib.display, win_a)
+    xlib.XMapWindow(xlib.display, win_b)
+    xlib.XSync(xlib.display, 0)
+    os_sleep_ms(80)
+
+    // 1. Fail-closed checks: missing consent, invalid window ID, unsafe path.
+    let no_consent = ["/build/lopix-screen-share", "--screen", "--out", "/tmp/home/bad.ts"]
+    var st_p: ProcStatus
+    test_expect(proc_run(no_consent[..], null, &st_p) == 0 && st_p.exited && st_p.exit_code == 2,
+                "missing --consent refused")
+    let bad_path = ["/build/lopix-screen-share", "--screen", "--consent", "--out", "/tmp/../evil.ts"]
+    test_expect(proc_run(bad_path[..], null, &st_p) == 0 && st_p.exited && st_p.exit_code == 2,
+                "traversal --out endpoint refused")
+    var state: ss.ShareState
+    ss.init_state(&state)
+    var bad_t: ss.TargetRect
+    test_expect(!ss.resolve_target(&cd, ss.ShareMode.Window, 0xdeadbeefu32, -1, &bad_t),
+                "invalid window ID fails closed")
+    test_expect(!ss.start_capture(&state, 99u64, FFMPEG, ":91", "/tmp/home/x.ts", null, 5, 15),
+                "start_capture without consent token refused")
+
+    // 2. Single-window share over FIFO to second-endpoint ffmpeg receiver (video + 440Hz audio).
+    let win_ts = "/tmp/home/share-win.ts"
+    let win_ppm = "/tmp/home/share-win.ppm"
+    let win_wav = "/tmp/home/share-win.wav"
+    let revoke_f = "/tmp/home/share-win.revoke"
+    let _ = fs_unlink(win_ts); let _ = fs_unlink(win_ppm); let _ = fs_unlink(win_wav); let _ = fs_unlink(revoke_f)
+    test_expect(mkfifo(win_ts, 384) == 0, "create window-share FIFO")
+
+    var win_id_buf: [24]u8
+    let _ = ss.fmt_i64(win_a as i64, &win_id_buf[0], 24)
+    let sender_args = [
+        "/build/lopix-screen-share", "--window", &win_id_buf[0], "--consent",
+        "--audio-lavfi", "sine=frequency=440", "--revoke-file", revoke_f,
+        "--duration", "15", "--fps", "15", "--out", win_ts
+    ]
+    let rx = spawn_receiver(win_ts, win_ppm, win_wav)
+    let tx = proc_spawn(sender_args[..], null)
+    test_expect(rx != null && tx != null, "spawn window sender and second endpoint receiver")
+    if rx != null && tx != null {
+        var rx_st: ProcStatus
+        let deadline = os_clock_ns() + 15000000000
+        var rx_done = false
+        while os_clock_ns() < deadline {
+            if proc_try_wait(rx, &rx_st) == 1 { rx_done = true; break }
+            os_sleep_ms(30)
+        }
+        if !rx_done { proc_kill(rx); proc_wait(rx, &rx_st) } else { proc_close(rx) }
+        test_expect(rx_done && rx_st.exited && rx_st.exit_code == 0, "second endpoint decoded window share cleanly")
+        test_expect(check_ppm_pixel(win_ppm, 320, 240, 160, 120, 0xcc, 0x33, 0x55),
+                    "second endpoint received exact shared Window A pixels (0xcc3355)")
+        test_expect(!check_ppm_pixel(win_ppm, 320, 240, 160, 120, 0x22, 0xaa, 0x44),
+                    "shared Window A stream excludes private Window B color")
+        test_expect(check_wav_has_audio(win_wav), "second endpoint received non-silent 440Hz audio")
+
+        // 3. Live revocation stops capture cleanly via revoke file!
+        let rfd = os_open(revoke_f, OS_O_WRONLY_CREAT_TRUNC, 384)
+        if rfd >= 0 { let _ = os_close(rfd) }
+        var tx_st: ProcStatus
+        let tx_dead = os_clock_ns() + 5000000000
+        var tx_done = false
+        while os_clock_ns() < tx_dead {
+            if proc_try_wait(tx, &tx_st) == 1 { tx_done = true; break }
+            os_sleep_ms(20)
+        }
+        if !tx_done { proc_kill(tx); proc_wait(tx, &tx_st) } else { proc_close(tx) }
+        test_expect(tx_done && tx_st.exited && tx_st.exit_code == 0, "live revoke stopped sender cleanly")
+    } else {
+        if rx != null { proc_kill(rx); proc_wait(rx, null) }
+        if tx != null { proc_kill(tx); proc_wait(tx, null) }
+    }
+
+    // 4. Full-screen share verifies 800x600 stream containing BOTH Window A and Window B + audio.
+    let scr_ts = "/tmp/home/share-scr.ts"
+    let scr_ppm = "/tmp/home/share-scr.ppm"
+    let scr_wav = "/tmp/home/share-scr.wav"
+    let _ = fs_unlink(scr_ts); let _ = fs_unlink(scr_ppm); let _ = fs_unlink(scr_wav)
+    test_expect(mkfifo(scr_ts, 384) == 0, "create screen-share FIFO")
+    let scr_args = [
+        "/build/lopix-screen-share", "--screen", "--consent",
+        "--audio-lavfi", "sine=frequency=660",
+        "--duration", "5", "--fps", "15", "--out", scr_ts
+    ]
+    let rx2 = spawn_receiver(scr_ts, scr_ppm, scr_wav)
+    let tx2 = proc_spawn(scr_args[..], null)
+    test_expect(rx2 != null && tx2 != null, "spawn screen sender and second endpoint receiver")
+    if rx2 != null && tx2 != null {
+        var rx2_st: ProcStatus
+        let d2 = os_clock_ns() + 15000000000
+        var rx2_done = false
+        while os_clock_ns() < d2 {
+            if proc_try_wait(rx2, &rx2_st) == 1 { rx2_done = true; break }
+            os_sleep_ms(30)
+        }
+        if !rx2_done { proc_kill(rx2); proc_wait(rx2, &rx2_st) } else { proc_close(rx2) }
+        test_expect(rx2_done && rx2_st.exited && rx2_st.exit_code == 0, "second endpoint decoded screen share cleanly")
+        test_expect(check_ppm_pixel(scr_ppm, 800, 600, 200, 160, 0xcc, 0x33, 0x55),
+                    "screen share contains Window A (0xcc3355)")
+        test_expect(check_ppm_pixel(scr_ppm, 800, 600, 580, 160, 0x22, 0xaa, 0x44),
+                    "screen share contains Window B (0x22aa44)")
+        test_expect(check_wav_has_audio(scr_wav), "screen share includes non-silent 660Hz audio")
+        let _ = kill(proc_pid(tx2) as i32, 15)
+        var tx2_st: ProcStatus
+        let _ = proc_wait(tx2, &tx2_st)
+        test_expect(tx2_st.exited && tx2_st.exit_code == 0, "SIGTERM cleanly revokes screen share")
+    } else {
+        if rx2 != null { proc_kill(rx2); proc_wait(rx2, null) }
+        if tx2 != null { proc_kill(tx2); proc_wait(tx2, null) }
+    }
+
+    // 5. Revoked token cannot be reused/replayed.
+    var s2: ss.ShareState
+    ss.init_state(&s2)
+    var t2: ss.TargetRect
+    test_expect(ss.resolve_target(&cd, ss.ShareMode.Window, win_a as u32, -1, &t2), "resolve Window A")
+    var tok2: u64 = 0
+    test_expect(ss.grant_consent(&s2, &t2, false, &tok2), "grant consent token")
+    ss.revoke(&s2)
+    test_expect(s2.phase == ss.SharePhase.Revoked && !ss.start_capture(&s2, tok2, FFMPEG, ":91", "/tmp/home/no.ts", null, 5, 15),
+                "revoked token cannot be replayed")
+
+    return test_finish()
+}

@@ -1,0 +1,307 @@
+import lopix.x11.core as x
+import lopix.x11.monitors as mon
+import lopix.x11.windows as win
+import std.env as env
+import std.fs
+import std.io
+import std.mem
+import std.os
+import std.process
+
+// Window and screen sharing controller + CLI .
+// Uses the supported X11 capture path (ffmpeg x11grab over XCB + optional audio
+// stream) with explicit consent gating, single-window vs full-screen targeting,
+// instant revocation (stops capture process & invalidates session token), and
+// clean MPEG-TS muxing for a second endpoint receiver.
+// Note: Arch's xdg-desktop-portal-gtk does not implement ScreenCast; this module
+// provides the clean-room X11 capture backend and CLI until a compositor/portal
+// ScreenCast backend is added.
+
+extern "libc.so.6" fn signal(sig: i32, handler: extern fn(i32)) -> *void
+
+const MAX_PATH = 4096
+const MAX_DURATION_S = 3600i64
+const DEFAULT_FPS = 15i64
+
+enum ShareMode { None = 0, Screen = 1, Window = 2 }
+enum SharePhase { Idle = 0, Consented = 1, Sharing = 2, Revoked = 3, Failed = 4 }
+
+struct TargetRect {
+    mode: i64,
+    window_id: u32,
+    display_idx: i64,
+    x: i64,
+    y: i64,
+    w: i64,
+    h: i64,
+}
+
+struct ShareState {
+    phase: i64,
+    token: u64,
+    next_tok: u64,
+    target: TargetRect,
+    audio_enabled: bool,
+    child: *Process,
+    has_child: bool,
+}
+
+var g_stop: i32
+fn handle_stop(sig: i32) { @atomic_store(&g_stop, 1, relaxed) }
+
+fn ss_copy(dst: *u8, cap: i64, src: *const u8) -> bool {
+    if dst == null || src == null || cap <= 1 { return false }
+    let n = str_len(src)
+    if n <= 0 || n >= cap { return false }
+    mem_copy_bytes(dst, src, n)
+    dst[n] = 0
+    return true
+}
+
+fn fmt_i64(v: i64, out: *u8, cap: i64) -> bool {
+    if cap < 2 { return false }
+    var tmp: [24]u8
+    var n: i64 = 0
+    var x = v
+    var neg = false
+    if x < 0 { neg = true; x = -x }
+    if x == 0 { tmp[0] = '0'; n = 1 }
+    else { while x > 0 { tmp[n] = ('0' + (x % 10) as u8); x /= 10; n += 1 } }
+    var pos: i64 = 0
+    if neg { out[pos] = '-'; pos += 1 }
+    if pos + n >= cap { return false }
+    for i in 0..n rev { out[pos] = tmp[i]; pos += 1 }
+    out[pos] = 0
+    return true
+}
+
+fn parse_i64(s: *const u8, out: *i64) -> bool {
+    if s == null || s[0] == 0 { return false }
+    let n = str_len(s)
+    if n <= 0 || n > 12 { return false }
+    var v: i64 = 0
+    for i in 0..n {
+        let c = s[i]
+        if c < '0' || c > '9' { return false }
+        v = v * 10 + (c - '0') as i64
+    }
+    *out = v
+    return true
+}
+
+fn init_state(s: *ShareState) {
+    if s == null { return }
+    *s = ShareState { phase: SharePhase.Idle, next_tok: 1 }
+}
+
+fn resolve_target(d: *const x.Display, mode: i64, window_id: u32, display_idx: i64, out: *TargetRect) -> bool {
+    if d == null || out == null { return false }
+    if mode == ShareMode.Window {
+        if window_id == 0 { return false }
+        var g: win.Geometry
+        if win.geometry(d, window_id, &g) != 0 { return false }
+        var gx = g.x as i64
+        var gy = g.y as i64
+        var gw = g.width as i64
+        var gh = g.height as i64
+        let sw = d.screen.width as i64
+        let sh = d.screen.height as i64
+        if gx < 0 { gw += gx; gx = 0 }
+        if gy < 0 { gh += gy; gy = 0 }
+        if gx + gw > sw { gw = sw - gx }
+        if gy + gh > sh { gh = sh - gy }
+        // yuv420p encoders require even dimensions >= 2.
+        gw = gw & ~1i64
+        gh = gh & ~1i64
+        if gw < 2 || gh < 2 { return false }
+        *out = TargetRect { mode: ShareMode.Window, window_id: window_id, x: gx, y: gy, w: gw, h: gh }
+        return true
+    }
+    if mode == ShareMode.Screen {
+        var lay: mon.Layout
+        if display_idx >= 0 && mon.query_monitors(d, &lay) && display_idx < lay.count {
+            let m = &lay.items[display_idx]
+            let gw = (m.width as i64) & ~1i64
+            let gh = (m.height as i64) & ~1i64
+            if gw < 2 || gh < 2 { return false }
+            *out = TargetRect { mode: ShareMode.Screen, display_idx: display_idx, x: m.x as i64, y: m.y as i64, w: gw, h: gh }
+            return true
+        }
+        let gw = (d.screen.width as i64) & ~1i64
+        let gh = (d.screen.height as i64) & ~1i64
+        if gw < 2 || gh < 2 { return false }
+        *out = TargetRect { mode: ShareMode.Screen, display_idx: -1, x: 0, y: 0, w: gw, h: gh }
+        return true
+    }
+    return false
+}
+
+fn grant_consent(s: *ShareState, target: *const TargetRect, audio: bool, tok_out: *u64) -> bool {
+    if s == null || target == null || tok_out == null { return false }
+    if s.phase != SharePhase.Idle { return false }
+    if target.w < 2 || target.h < 2 || (target.mode != ShareMode.Screen && target.mode != ShareMode.Window) {
+        return false
+    }
+    let tok = s.next_tok
+    s.next_tok += 1
+    if s.next_tok == 0 { s.next_tok = 1 }
+    s.token = tok
+    s.target = *target
+    s.audio_enabled = audio
+    s.phase = SharePhase.Consented
+    *tok_out = tok
+    return true
+}
+
+fn is_safe_output(out_path: *const u8) -> bool {
+    if out_path == null || out_path[0] == 0 { return false }
+    let n = str_len(out_path)
+    if n >= MAX_PATH { return false }
+    if str_equal(out_path, "-") { return true }
+    if out_path[0] == '/' {
+        // Reject ".." traversal segments.
+        for i in 0..n {
+            if out_path[i] == '.' && i + 1 < n && out_path[i + 1] == '.' {
+                let left_ok = i == 0 || out_path[i - 1] == '/'
+                let right_ok = i + 2 == n || out_path[i + 2] == '/'
+                if left_ok && right_ok { return false }
+            }
+        }
+        return true
+    }
+    // Allow loopback TCP MPEG-TS endpoints only.
+    let prefix = "tcp://127.0.0.1:"
+    let pl = str_len(prefix)
+    return n > pl && mem_cmp_bytes(out_path, prefix, pl) == 0
+}
+
+fn start_capture(s: *ShareState, tok: u64, ffmpeg_bin: *const u8, display_str: *const u8,
+                 out_path: *const u8, audio_lavfi: *const u8, duration_s: i64, fps: i64) -> bool {
+    if s == null || tok == 0 || s.token != tok || s.phase != SharePhase.Consented { return false }
+    if ffmpeg_bin == null || display_str == null || !is_safe_output(out_path) {
+        s.phase = SharePhase.Failed
+        return false
+    }
+    if duration_s <= 0 || duration_s > MAX_DURATION_S || fps <= 0 || fps > 60 {
+        s.phase = SharePhase.Failed
+        return false
+    }
+    var size_buf: [64]u8
+    var ws: [24]u8; var hs: [24]u8
+    if !fmt_i64(s.target.w, &ws[0], 24) || !fmt_i64(s.target.h, &hs[0], 24) { s.phase = SharePhase.Failed; return false }
+    var pos: i64 = 0
+    mem_copy_bytes(&size_buf[pos], &ws[0], str_len(&ws[0])); pos += str_len(&ws[0])
+    size_buf[pos] = 'x'; pos += 1
+    mem_copy_bytes(&size_buf[pos], &hs[0], str_len(&hs[0])); pos += str_len(&hs[0])
+    size_buf[pos] = 0
+
+    var src_buf: [160]u8
+    var xs: [24]u8; var ys: [24]u8
+    if !fmt_i64(s.target.x, &xs[0], 24) || !fmt_i64(s.target.y, &ys[0], 24) { s.phase = SharePhase.Failed; return false }
+    let dl = str_len(display_str)
+    let xl = str_len(&xs[0])
+    let yl = str_len(&ys[0])
+    if dl + xl + yl + 4 >= 160 { s.phase = SharePhase.Failed; return false }
+    pos = 0
+    mem_copy_bytes(&src_buf[pos], display_str, dl); pos += dl
+    src_buf[pos] = '+'; pos += 1
+    mem_copy_bytes(&src_buf[pos], &xs[0], xl); pos += xl
+    src_buf[pos] = ','; pos += 1
+    mem_copy_bytes(&src_buf[pos], &ys[0], yl); pos += yl
+    src_buf[pos] = 0
+
+    var fps_buf: [16]u8
+    var dur_buf: [16]u8
+    if !fmt_i64(fps, &fps_buf[0], 16) || !fmt_i64(duration_s, &dur_buf[0], 16) {
+        s.phase = SharePhase.Failed; return false
+    }
+
+    var argv: [48]*const u8
+    var argc: i64 = 0
+    argv[argc] = ffmpeg_bin; argc += 1
+    argv[argc] = "-hide_banner"; argc += 1
+    argv[argc] = "-loglevel"; argc += 1
+    argv[argc] = "error"; argc += 1
+    argv[argc] = "-y"; argc += 1
+    argv[argc] = "-f"; argc += 1
+    argv[argc] = "x11grab"; argc += 1
+    argv[argc] = "-draw_mouse"; argc += 1
+    argv[argc] = "0"; argc += 1
+    argv[argc] = "-framerate"; argc += 1
+    argv[argc] = &fps_buf[0]; argc += 1
+    argv[argc] = "-video_size"; argc += 1
+    argv[argc] = &size_buf[0]; argc += 1
+    argv[argc] = "-t"; argc += 1
+    argv[argc] = &dur_buf[0]; argc += 1
+    argv[argc] = "-i"; argc += 1
+    argv[argc] = &src_buf[0]; argc += 1
+    if s.audio_enabled && audio_lavfi != null && audio_lavfi[0] != 0 {
+        argv[argc] = "-f"; argc += 1
+        argv[argc] = "lavfi"; argc += 1
+        argv[argc] = "-t"; argc += 1
+        argv[argc] = &dur_buf[0]; argc += 1
+        argv[argc] = "-i"; argc += 1
+        argv[argc] = audio_lavfi; argc += 1
+        argv[argc] = "-c:a"; argc += 1
+        argv[argc] = "mp2"; argc += 1
+        argv[argc] = "-ar"; argc += 1
+        argv[argc] = "48000"; argc += 1
+        argv[argc] = "-ac"; argc += 1
+        argv[argc] = "1"; argc += 1
+    }
+    argv[argc] = "-c:v"; argc += 1
+    argv[argc] = "mpeg2video"; argc += 1
+    argv[argc] = "-q:v"; argc += 1
+    argv[argc] = "2"; argc += 1
+    argv[argc] = "-pix_fmt"; argc += 1
+    argv[argc] = "yuv420p"; argc += 1
+    argv[argc] = "-flush_packets"; argc += 1
+    argv[argc] = "1"; argc += 1
+    argv[argc] = "-f"; argc += 1
+    argv[argc] = "mpegts"; argc += 1
+    argv[argc] = out_path; argc += 1
+
+    var opts = ProcOpts {
+        stdout_mode: PROC_STDIO_NULL,
+        stderr_mode: PROC_STDIO_NULL,
+        stdin_mode: PROC_STDIO_NULL,
+    }
+    let child = proc_spawn(argv[..argc], &opts)
+    if child == null {
+        s.phase = SharePhase.Failed
+        return false
+    }
+    s.child = child
+    s.has_child = true
+    s.phase = SharePhase.Sharing
+    return true
+}
+
+fn revoke(s: *ShareState) {
+    if s == null { return }
+    if s.has_child {
+        let _ = proc_kill(s.child)
+        let _ = proc_wait(s.child, null)
+        s.child = null
+        s.has_child = false
+    }
+    s.token = 0
+    s.phase = SharePhase.Revoked
+}
+
+fn poll_finished(s: *ShareState, exit_code_out: *i64) -> bool {
+    if s == null || !s.has_child { return true }
+    var st = ProcStatus {}
+    let rc = proc_try_wait(s.child, &st)
+    if rc == 0 { return false }
+    proc_close(s.child)
+    s.child = null
+    s.has_child = false
+    if exit_code_out != null { *exit_code_out = st.exit_code }
+    if s.phase == SharePhase.Sharing {
+        if st.exited && st.exit_code == 0 { s.phase = SharePhase.Revoked }
+        else { s.phase = SharePhase.Failed }
+    }
+    s.token = 0
+    return true
+}

@@ -1,0 +1,172 @@
+import lopix.x11.core as x
+import lopix.x11.events as ev
+import session.idle_source as src
+import session.power_idle as idle
+import std.io
+import std.os
+import std.env
+import std.fs
+import std.process
+import std.mem
+
+extern "libc.so.6" fn poll(fds: *Poll, n: u64, ms: i32) -> i32
+extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
+extern "libX11.so.6" fn XCloseDisplay(d: *void) -> i32
+extern "libX11.so.6" fn XSync(d: *void, discard: i32) -> i32
+extern "libXtst.so.6" fn XTestFakeMotionEvent(d: *void, screen: i32, x: i32, y: i32, delay: i64) -> i32
+extern "libXtst.so.6" fn XTestFakeButtonEvent(d: *void, button: i32, down: i32, delay: i64) -> i32
+
+struct Poll { fd: i32, events: i16, returned: i16 }
+
+fn fail(name: *const u8) -> bool { io_print("idle-source: FAIL "); io_println(name); return false }
+fn check(cond: bool, name: *const u8) -> bool { if !cond { return fail(name) } return true }
+
+// Drain buffered events, feeding each to handle_event. Returns true if
+// a matching out was produced within the deadline.
+fn wait_out(s: *src.Source, want: src.OutKind, timeout_ms: i64) -> bool {
+    var deadline = os_clock_ns() / 1000000 + timeout_ms
+    while os_clock_ns() / 1000000 < deadline {
+        var p: Poll
+        p.fd = src.connection_fd(s); p.events = 1; p.returned = 0
+        if p.fd < 0 { return false }
+        if poll(&p, 1, 50) <= 0 { continue }
+        var e: ev.Event
+        while ev.next(s.d, false, &e) == 1 {
+            var out: src.Out
+            if src.handle_event(s, &e, &out) && out.kind == want { return true }
+        }
+    }
+    return false
+}
+
+fn make_reply(buf: *u8, entries: *const u32, names: *const u8, lens: *const u16, n: i64) -> i64 {
+    // Build a raw reply: header 32 bytes, then 14-byte records + name padded to 4.
+    mem_set_bytes(buf, 0, 4096)
+    var off: i64 = 32
+    for i in 0..n {
+        let nl = lens[i] as i64
+        let v = entries[i]
+        buf[off] = v as u8; buf[off+1] = (v >> 8) as u8; buf[off+2] = (v >> 16) as u8; buf[off+3] = (v >> 24) as u8
+        buf[off+12] = lens[i] as u8; buf[off+13] = (lens[i] >> 8) as u8
+        mem_copy_bytes(buf + off + 14, names + i * 16, nl)
+        off = (off + 14 + nl + 3) & ~3i64
+    }
+    let reply_len = (off - 32) / 4
+    buf[4] = reply_len as u8; buf[5] = (reply_len >> 8) as u8; buf[6] = (reply_len >> 16) as u8; buf[7] = (reply_len >> 24) as u8
+    buf[8] = n as u8; buf[9] = (n >> 8) as u8; buf[10] = (n >> 16) as u8; buf[11] = (n >> 24) as u8
+    return off
+}
+
+fn parser_tests() -> bool {
+    var buf: [4096]u8
+    var ids: [2]u32 = [11, 22]
+    var lens: [2]u16 = [10, 8]
+    var names: [32]u8
+    mem_set_bytes(&names[0], 0, 32)
+    mem_copy_bytes(&names[0], "SERVERTIME", 10)
+    mem_copy_bytes(&names[16], "IDLETIME", 8)
+    var out: u32
+    let total = make_reply(&buf[0], &ids[0], &names[0], &lens[0], 2)
+    if !check(src.parse_counters(&buf[0], total, &out) == 0 && out == 22, "parser-valid") { return false }
+    // duplicate IDLETIME
+    var ids2: [2]u32 = [11, 33]
+    var lens2: [2]u16 = [8, 8]
+    var names2: [32]u8
+    mem_set_bytes(&names2[0], 0, 32)
+    mem_copy_bytes(&names2[0], "IDLETIME", 8)
+    mem_copy_bytes(&names2[16], "IDLETIME", 8)
+    let t2 = make_reply(&buf[0], &ids2[0], &names2[0], &lens2[0], 2)
+    if !check(src.parse_counters(&buf[0], t2, &out) == 2, "parser-duplicate") { return false }
+    // missing
+    var ids3: [1]u32 = [11]
+    var lens3: [1]u16 = [10]
+    let t3 = make_reply(&buf[0], &ids3[0], &names[0], &lens3[0], 1)
+    if !check(src.parse_counters(&buf[0], t3, &out) == 1, "parser-missing") { return false }
+    // truncated name_len: claim 8 but end cuts it
+    let t4 = make_reply(&buf[0], &ids[0], &names[0], &lens[0], 2)
+    if !check(src.parse_counters(&buf[0], t4 - 2, &out) == 3, "parser-truncated") { return false }
+    // zero XID
+    var ids5: [1]u32 = [0]
+    var lens5: [1]u16 = [8]
+    let t5 = make_reply(&buf[0], &ids5[0], &names[16], &lens5[0], 1)
+    if !check(src.parse_counters(&buf[0], t5, &out) == 4, "parser-zero") { return false }
+    return true
+}
+
+fn live() -> bool {
+    if !parser_tests() { return false }
+    var d: x.Display
+    if !check(x.connect(null, &d), "connect") { return false }
+    defer x.disconnect(&d)
+    let xtest = XOpenDisplay(null)
+    if !check(xtest != null, "xtest-connect") { return false }
+    defer XCloseDisplay(xtest)
+    var s: src.Source
+    if !check(src.open(&s, &d), "open") { return false }
+    if !check(s.available, "available") { return false }
+    // Unrelated events preserved: synthetic MapNotify-like record must not be consumed.
+    var e: ev.Event
+    e.kind = 19; e.synthetic = false
+    var out: src.Out
+    out.kind = src.OutKind.None
+    if !check(!src.handle_event(&s, &e, &out) && out.kind == src.OutKind.None, "unrelated-preserved") { return false }
+    e.kind = 18
+    if !check(!src.handle_event(&s, &e, &out) && out.kind == src.OutKind.None, "property-preserved") { return false }
+    // Policy: display 200ms, system 400ms.
+    var policy: idle.Policy
+    policy.display_enabled = true; policy.display_ms = 200
+    policy.system_enabled = true; policy.system_ms = 400
+    if !check(src.configure(&s, policy), "configure") { return false }
+    if !check(wait_out(&s, src.OutKind.DisplayDue, 3000), "display-due") { return false }
+    if !check(wait_out(&s, src.OutKind.SystemDue, 3000), "system-due") { return false }
+    // Wake via XTEST input, then idle again.
+    XTestFakeMotionEvent(xtest, 0, 100, 100, 0)
+    XSync(xtest, 0)
+    if !check(wait_out(&s, src.OutKind.Activity, 3000), "wake") { return false }
+    if !check(wait_out(&s, src.OutKind.DisplayDue, 3000), "display-due-2") { return false }
+    // Cancel retires stale alarms; reconfigure works.
+    src.cancel(&s)
+    if !check(src.configure(&s, policy), "reconfigure") { return false }
+    XTestFakeButtonEvent(xtest, 1, 1, 0); XTestFakeButtonEvent(xtest, 1, 0, 0)
+    XSync(xtest, 0)
+    if !check(wait_out(&s, src.OutKind.Activity, 3000), "wake-2") { return false }
+    // Display replacement: fresh connection, old notices ignored.
+    var d2: x.Display
+    if !check(x.connect(null, &d2), "connect2") { return false }
+    defer x.disconnect(&d2)
+    src.replace_display(&s, &d2)
+    if !check(s.available, "replace-available") { return false }
+    if !check(src.configure(&s, policy), "configure2") { return false }
+    if !check(wait_out(&s, src.OutKind.DisplayDue, 3000), "display-due-3") { return false }
+    src.close(&s)
+    return true
+}
+
+fn main(argc: i64, argv: **u8) -> i64 {
+    if !env_has("LOPIX_ISOLATED") { return 1 }
+    let composite = argc == 2
+    var args: [9]*const u8
+    args = ["/server", ":91", "--headless", "--width", "800", "--height", "600", "--auth-out", "/tmp/auth"]
+    if !fs_exists(args[0]) { return 1 }
+    let pid = proc_spawn(args[..], null)
+    if pid == null { return 2 }
+    defer { proc_kill(pid); proc_wait(pid, null) }
+    for i in 0..200 {
+        var d: x.Display
+        if fs_exists("/tmp/auth") && x.connect(null, &d) { x.disconnect(&d); break }
+        os_sleep_ms(10)
+    }
+    if composite {
+        if !fs_exists("/composite") { return 1 }
+        var cm: [2]*const u8 = ["/composite", "-n"]
+        let cpid = proc_spawn(cm[..], null)
+        if cpid == null { return 2 }
+        defer { proc_kill(cpid); proc_wait(cpid, null) }
+        os_sleep_ms(200)
+    }
+    let result = live()
+    var code: i64 = 1
+    if result { code = 0 }
+    io_print("idle-source result "); io_print_i64(code); io_println("")
+    return code
+}

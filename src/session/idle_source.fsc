@@ -1,0 +1,272 @@
+// Session idle activity source over XSync IDLETIME. Event-driven only:
+// no polling timers, no DPMS, locking or power actions. Callers drain
+// already-buffered XCB events (events.next with wait=false) before
+// sleeping on connection_fd, then feed each decoded Event to handle_event.
+// Unrelated events return false and leave out untouched, so the caller
+// preserves them completely. SYNC bindings for ListSystemCounters and
+// alarm creation/change are local here because libxcb-sync's generated
+// systemcounter accessors use sizeof==16 (2 bytes tail padding) while
+// the wire record is 14 bytes. Only
+// xcb_sync_list_system_counters / _reply are used, parsed raw below.
+import lopix.x11.core
+import lopix.x11.events
+import lopix.x11.windows
+import lopix.x11.sync as sync
+import session.power_idle as idle
+import std.mem
+
+extern "libxcb-sync.so.1" fn xcb_sync_list_system_counters(c: *void) -> u32
+extern "libxcb-sync.so.1" fn xcb_sync_list_system_counters_reply(c: *void, seq: u32, err: **u8) -> *Reply
+extern "libxcb-sync.so.1" fn xcb_sync_create_alarm_checked(c: *void, id: u32, mask: u32, values: *const u32) -> u32
+extern "libxcb-sync.so.1" fn xcb_sync_change_alarm_checked(c: *void, id: u32, mask: u32, values: *const u32) -> u32
+
+const NEGATIVE_TRANSITION = 1u32
+const POSITIVE_COMPARISON = 2u32
+const ABSOLUTE = 0u32
+
+enum OutKind { None, DisplayDue, SystemDue, Activity }
+struct Out { kind: OutKind, idle_ms: i64 }
+
+struct Source {
+    d: *Display, info: sync.SyncInfo, counter: u32, available: bool,
+    policy: idle.Policy, configured: bool, generation: u64,
+    display_alarm: u32, display_target: i64, display_gen: u64,
+    system_alarm: u32, system_target: i64, system_gen: u64,
+    wake_alarm: u32, wake_gen: u64,
+    display_delivered: bool, system_delivered: bool,
+}
+
+fn u32_at(p: *u8, off: i64) -> u32 {
+    return p[off] as u32 | (p[off+1] as u32 << 8) | (p[off+2] as u32 << 16) | (p[off+3] as u32 << 24)
+}
+fn u16_at(p: *u8, off: i64) -> u16 {
+    return p[off] as u16 | (p[off+1] as u16 << 8)
+}
+
+// Parse a raw ListSystemCounters reply buffer of `total` bytes.
+// Returns 0 found, 1 missing, 2 duplicate, 3 malformed, 4 zero XID.
+// end = 32 + reply_length*4 (offset 4); counters_len at offset 8;
+// each record is 14 bytes + name, padded to a multiple of 4.
+fn parse_counters(buf: *u8, total: i64, out: *u32) -> i64 {
+    if buf == null || total < 32 { return 3 }
+    let reply_len = u32_at(buf, 4) as i64
+    if reply_len < 0 || reply_len > (9223372036854775807i64 - 32) / 4 { return 3 }
+    let end = 32 + reply_len * 4
+    if end < 32 || end > total { return 3 }
+    let count = u32_at(buf, 8) as i64
+    if count < 0 { return 3 }
+    var off: i64 = 32
+    var found: u32 = 0
+    var seen: bool = false
+    for i in 0..count {
+        if off + 14 > end { return 3 }
+        let xid = u32_at(buf, off)
+        let name_len = u16_at(buf, off + 12) as i64
+        if off + 14 + name_len > end { return 3 }
+        if name_len == 8 && mem_cmp_bytes(buf + off + 14, "IDLETIME", 8) == 0 {
+            if seen { return 2 }
+            seen = true
+            found = xid
+        }
+        off = (off + 14 + name_len + 3) & ~3i64
+        if off > end { return 3 }
+    }
+    if !seen { return 1 }
+    if found == 0 { return 4 }
+    *out = found
+    return 0
+}
+
+fn list_idle(d: *const Display, out: *u32) -> bool {
+    var err: *u8
+    let r = xcb_sync_list_system_counters_reply(d.conn, xcb_sync_list_system_counters(d.conn), &err)
+    if r == null {
+        if err != null { d.release(err as *void) }
+        return false
+    }
+    defer d.release(r as *void)
+    // Reply allocation is at least 32 + reply_length*4 bytes; pass a
+    // generous bound and let parse_counters enforce end <= total.
+    return parse_counters(r as *u8, 65536, out) == 0
+}
+
+fn alarm_list(counter: u32, wait_type: u32, test_type: u32, value: i64, delta: i64, events: u32) -> [8]u32 {
+    return [counter, wait_type, sync.high_word(value) as u32, sync.low_word(value),
+        test_type, sync.high_word(delta) as u32, sync.low_word(delta), events]
+}
+
+fn create_alarm_full(d: *const Display, counter: u32, wait_type: u32, test_type: u32,
+    value: i64, delta: i64, events: u32, out: *u32) -> i32 {
+    if counter == 0 { return -2 }
+    let id = xcb_generate_id(d.conn)
+    if id == 0 || id == 0xffffffffu32 { return -1 }
+    let attrs = alarm_list(counter, wait_type, test_type, value, delta, events)
+    let status = check(d, xcb_sync_create_alarm_checked(d.conn, id, 63, &attrs))
+    if status == 0 { *out = id }
+    return status
+}
+
+fn change_alarm_full(d: *const Display, alarm: u32, counter: u32, wait_type: u32, test_type: u32,
+    value: i64, delta: i64, events: u32) -> i32 {
+    if alarm == 0 || counter == 0 { return -2 }
+    let attrs = alarm_list(counter, wait_type, test_type, value, delta, events)
+    return check(d, xcb_sync_change_alarm_checked(d.conn, alarm, 63, &attrs))
+}
+
+fn retire(src: *Source) {
+    if src.d != null {
+        if src.display_alarm != 0 { sync.destroy_alarm(src.d, src.display_alarm) }
+        if src.system_alarm != 0 { sync.destroy_alarm(src.d, src.system_alarm) }
+        if src.wake_alarm != 0 { sync.destroy_alarm(src.d, src.wake_alarm) }
+    }
+    src.display_alarm = 0; src.system_alarm = 0; src.wake_alarm = 0
+    src.display_target = 0; src.system_target = 0
+}
+
+fn arm_wake(src: *Source) -> bool {
+    if !src.available || src.d == null || src.counter == 0 { return false }
+    var id: u32
+    if create_alarm_full(src.d, src.counter, ABSOLUTE, NEGATIVE_TRANSITION, 1, 0, 1, &id) != 0 { return false }
+    src.wake_alarm = id; src.wake_gen = src.generation
+    return true
+}
+
+fn arm_next(src: *Source) -> bool {
+    if !src.available || src.d == null || src.counter == 0 || !src.configured { return false }
+    var now: i64
+    if sync.query_counter(src.d, src.counter, &now) != 0 { return false }
+    if src.policy.display_enabled && !src.display_delivered {
+        var target: i64 = src.policy.display_ms as i64
+        if now > target { target = now }
+        var id: u32
+        if create_alarm_full(src.d, src.counter, ABSOLUTE, POSITIVE_COMPARISON, target, 0, 1, &id) != 0 { return false }
+        src.display_alarm = id; src.display_target = target; src.display_gen = src.generation
+        return true
+    }
+    if src.policy.system_enabled && !src.system_delivered {
+        var target: i64 = src.policy.system_ms as i64
+        if now > target { target = now }
+        var id: u32
+        if create_alarm_full(src.d, src.counter, ABSOLUTE, POSITIVE_COMPARISON, target, 0, 1, &id) != 0 { return false }
+        src.system_alarm = id; src.system_target = target; src.system_gen = src.generation
+        return true
+    }
+    return true
+}
+
+fn open(src: *Source, d: *Display) -> bool {
+    *src = Source {}
+    src.d = d
+    if !sync.initialize(d, &src.info) { src.available = false; return false }
+    var counter: u32
+    if !list_idle(d, &counter) { src.available = false; return false }
+    src.counter = counter
+    var n: i64
+    if sync.query_counter(d, counter, &n) != 0 { src.available = false; return false }
+    src.available = true
+    return true
+}
+
+fn configure(src: *Source, policy: idle.Policy) -> bool {
+    if !idle.valid_policy(&policy) { return false }
+    retire(src)
+    src.generation += 1
+    src.policy = policy
+    src.configured = true
+    src.display_delivered = false
+    src.system_delivered = false
+    if !src.available || src.d == null { return false }
+    if !arm_wake(src) { return false }
+    return arm_next(src)
+}
+
+fn handle_event(src: *Source, ev: *const events.Event, out: *Out) -> bool {
+    if !src.available || src.d == null { return false }
+    var notice: sync.AlarmNotice
+    if !sync.alarm_notice(&src.info, ev, &notice) { return false }
+    // Any parsed alarm notice is consumed; stale/destroyed ones set no out.
+    if notice.state == sync.DESTROYED {
+        if notice.alarm == src.display_alarm { src.display_alarm = 0 }
+        if notice.alarm == src.system_alarm { src.system_alarm = 0 }
+        if notice.alarm == src.wake_alarm { src.wake_alarm = 0 }
+        return true
+    }
+    if notice.alarm == src.wake_alarm && src.wake_gen == src.generation {
+        retire(src)
+        src.display_delivered = false
+        src.system_delivered = false
+        var now: i64
+        let ok = sync.query_counter(src.d, src.counter, &now) == 0
+        if ok && now < 1 {
+            *out = Out { kind: OutKind.Activity, idle_ms: now }
+        }
+        arm_wake(src)
+        arm_next(src)
+        return true
+    }
+    if notice.alarm == src.display_alarm && src.display_gen == src.generation {
+        if notice.counter_value < src.display_target || notice.state == sync.DESTROYED { src.display_alarm = 0; return true }
+        var now: i64
+        if sync.query_counter(src.d, src.counter, &now) != 0 || now < src.policy.display_ms as i64 {
+            src.display_alarm = 0
+            arm_next(src)
+            return true
+        }
+        src.display_alarm = 0
+        src.display_delivered = true
+        *out = Out { kind: OutKind.DisplayDue, idle_ms: now }
+        arm_next(src)
+        return true
+    }
+    if notice.alarm == src.system_alarm && src.system_gen == src.generation {
+        if notice.counter_value < src.system_target || notice.state == sync.DESTROYED { src.system_alarm = 0; return true }
+        var now: i64
+        if sync.query_counter(src.d, src.counter, &now) != 0 || now < src.policy.system_ms as i64 {
+            src.system_alarm = 0
+            arm_next(src)
+            return true
+        }
+        src.system_alarm = 0
+        src.system_delivered = true
+        *out = Out { kind: OutKind.SystemDue, idle_ms: now }
+        return true
+    }
+    return true
+}
+
+fn cancel(src: *Source) -> bool {
+    retire(src)
+    src.generation += 1
+    src.display_delivered = false
+    src.system_delivered = false
+    return true
+}
+
+fn close(src: *Source) {
+    retire(src)
+    src.generation += 1
+    src.d = null
+    src.available = false
+    src.configured = false
+    src.counter = 0
+}
+
+fn replace_display(src: *Source, new_d: *Display) {
+    retire(src)
+    let next_gen = src.generation + 1
+    *src = Source {}
+    src.generation = next_gen
+    src.d = new_d
+    if !sync.initialize(new_d, &src.info) { src.available = false; return }
+    var counter: u32
+    if !list_idle(new_d, &counter) { src.available = false; return }
+    src.counter = counter
+    var n: i64
+    if sync.query_counter(new_d, counter, &n) != 0 { src.available = false; return }
+    src.available = true
+}
+
+fn connection_fd(src: *const Source) -> i32 {
+    if src.d == null || src.d.conn == null { return -1 }
+    return xcb_get_file_descriptor(src.d.conn)
+}

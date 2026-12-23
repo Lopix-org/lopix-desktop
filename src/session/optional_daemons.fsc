@@ -1,0 +1,180 @@
+import session.children as ch
+import session.service as svc
+import shared.bus as bus_api
+import shared.notification_bus as nb
+import std.env
+import std.fs
+import std.io
+import std.mem
+import std.os
+import std.process
+
+const MAX_ATTEMPTS = 4
+
+extern "libdbus-1.so.3" fn dbus_message_iter_open_container(it: *bus_api.Iter, kind: i32, sig: *const u8, sub: *bus_api.Iter) -> i32
+extern "libdbus-1.so.3" fn dbus_message_iter_close_container(it: *bus_api.Iter, sub: *bus_api.Iter) -> i32
+extern "libdbus-1.so.3" fn dbus_message_set_auto_start(m: *void, v: i32)
+
+struct DaemonSlot {
+    child: ch.Child,
+    arg1: *const u8,
+    enabled: bool,
+    safe_mode: bool,
+    restarts: u32,
+    notified_safe: bool,
+    label: *const u8,
+}
+
+struct OptionalDaemons {
+    compositor: DaemonSlot,
+    powerd: DaemonSlot,
+}
+
+fn env_is_one(name: *const u8) -> bool {
+    var buf: [8]u8
+    let n = env_get(name, buf[..])
+    return n == 1 && buf[0] == '1'
+}
+
+fn init_slot(slot: *DaemonSlot, bin_name: *const u8, arg1: *const u8, label: *const u8, disable_env: *const u8) {
+    *slot = DaemonSlot { arg1: arg1, label: label }
+    if disable_env != null && env_is_one(disable_env) { return }
+    if !ch.sibling(&slot.child, bin_name) { return }
+    if !fs_exists(&slot.child.path[0]) { return }
+    slot.enabled = true
+}
+
+fn init_optional(d: *OptionalDaemons) {
+    *d = OptionalDaemons {}
+    init_slot(&d.compositor, "lopix-composite", "-n", "Compositor", "LOPIX_NO_COMPOSITE")
+    init_slot(&d.powerd, "lopix-powerd", null, "Power manager", "LOPIX_NO_POWERD")
+}
+
+// Fire-and-forget user-visible crash/recovery notice via org.freedesktop.Notifications.
+// Never blocks Session and never triggers D-Bus auto-activation.
+fn send_notice(bus: *void, summary: *const u8, body: *const u8, urgency: u8) {
+    io_print("lopix-session: notice: ")
+    io_print(summary)
+    io_print(" - ")
+    io_println(body)
+    if bus == null { return }
+    let m = bus_api.dbus_message_new_method_call(nb.NOTIFICATIONS, nb.NOTIFICATION_PATH, nb.NOTIFICATIONS, "Notify")
+    if m == null { return }
+    defer bus_api.dbus_message_unref(m)
+    nb.dbus_message_set_no_reply(m, 1)
+    dbus_message_set_auto_start(m, 0)
+    var it: bus_api.Iter
+    bus_api.dbus_message_iter_init_append(m, &it)
+    var app: *const u8 = "Lopix Session"
+    var replaces: u32 = 0
+    var icon: *const u8 = ""
+    var timeout: i32 = 6000
+    if bus_api.dbus_message_iter_append_basic(&it, 's', &app as *const void) == 0 { return }
+    if bus_api.dbus_message_iter_append_basic(&it, 'u', &replaces as *const void) == 0 { return }
+    if bus_api.dbus_message_iter_append_basic(&it, 's', &icon as *const void) == 0 { return }
+    if bus_api.dbus_message_iter_append_basic(&it, 's', &summary as *const void) == 0 { return }
+    if bus_api.dbus_message_iter_append_basic(&it, 's', &body as *const void) == 0 { return }
+    var actions: bus_api.Iter
+    if dbus_message_iter_open_container(&it, 'a', "s", &actions) == 0 { return }
+    if dbus_message_iter_close_container(&it, &actions) == 0 { return }
+    var hints: bus_api.Iter
+    var pair: bus_api.Iter
+    var val: bus_api.Iter
+    var ukey: *const u8 = "urgency"
+    if dbus_message_iter_open_container(&it, 'a', "{sv}", &hints) == 0 { return }
+    if dbus_message_iter_open_container(&hints, 'e', null, &pair) == 0 { return }
+    if bus_api.dbus_message_iter_append_basic(&pair, 's', &ukey as *const void) == 0 { return }
+    if dbus_message_iter_open_container(&pair, 'v', "y", &val) == 0 { return }
+    if bus_api.dbus_message_iter_append_basic(&val, 'y', &urgency as *const void) == 0 { return }
+    if dbus_message_iter_close_container(&pair, &val) == 0 { return }
+    if dbus_message_iter_close_container(&hints, &pair) == 0 { return }
+    if dbus_message_iter_close_container(&it, &hints) == 0 { return }
+    if bus_api.dbus_message_iter_append_basic(&it, 'i', &timeout as *const void) == 0 { return }
+    let _ = bus_api.dbus_connection_send(bus, m, null)
+    bus_api.dbus_connection_flush(bus)
+}
+
+fn tick_slot(slot: *DaemonSlot, bus: *void, safe_msg: *const u8) {
+    if !slot.enabled || slot.safe_mode { return }
+    let now = os_clock_ns()
+    if slot.child.process != null {
+        var st: ProcStatus
+        if proc_try_wait(slot.child.process, &st) == 0 { return }
+        proc_close(slot.child.process)
+        slot.child.process = null
+        slot.restarts += 1
+        io_print("lopix-session: exited ")
+        io_println(&slot.child.path[0])
+        if slot.child.attempts >= MAX_ATTEMPTS {
+            slot.safe_mode = true
+            if !slot.notified_safe {
+                slot.notified_safe = true
+                send_notice(bus, slot.label, safe_msg, 2u8)
+            }
+            return
+        }
+        send_notice(bus, slot.label, "Component exited unexpectedly; restarting.", 1u8)
+        slot.child.due = now + slot.child.attempts * 200000000
+    }
+    if slot.child.attempts >= MAX_ATTEMPTS {
+        slot.safe_mode = true
+        if !slot.notified_safe {
+            slot.notified_safe = true
+            send_notice(bus, slot.label, safe_msg, 2u8)
+        }
+        return
+    }
+    if now >= slot.child.due {
+        var args: [2]*const u8 = [&slot.child.path[0], slot.arg1]
+        var argc: i64 = 1
+        if slot.arg1 != null { argc = 2 }
+        slot.child.attempts += 1
+        slot.child.process = proc_spawn(args[..argc], null)
+        slot.child.due = now + slot.child.attempts * 200000000
+    }
+}
+
+fn tick_optional(d: *OptionalDaemons, bus: *void) {
+    if d == null { return }
+    tick_slot(&d.compositor, bus, "Repeated crashes detected; switched to opaque safe mode.")
+    tick_slot(&d.powerd, bus, "Repeated crashes detected; power daemon disabled for this session.")
+}
+
+fn shutdown_optional(d: *OptionalDaemons) {
+    if d == null { return }
+    ch.shutdown(&d.powerd.child)
+    ch.shutdown(&d.compositor.child)
+}
+
+fn handle_health(d: *const OptionalDaemons, bus: *void, m: *void) -> bool {
+    if d == null || bus == null || m == null { return false }
+    if bus_api.dbus_message_has_path(m, bus_api.OBJECT) == 0 { return false }
+    if bus_api.dbus_message_is_method_call(m, bus_api.SERVICE, "GetSessionHealth") == 0 { return false }
+    if bus_api.dbus_message_has_signature(m, "") == 0 {
+        svc.send(bus, bus_api.dbus_message_new_error(m, "org.lopix.Session1.Rejected", "Invalid signature"), null)
+        return true
+    }
+    let reply = bus_api.dbus_message_new_method_return(m)
+    if reply == null { return true }
+    var it: bus_api.Iter
+    bus_api.dbus_message_iter_init_append(reply, &it)
+    var comp_active: u32 = 0
+    var comp_safe: u32 = 0
+    var pow_active: u32 = 0
+    if d.compositor.child.process != null { comp_active = 1 }
+    if d.compositor.safe_mode { comp_safe = 1 }
+    if d.powerd.child.process != null { pow_active = 1 }
+    var comp_restarts = d.compositor.restarts
+    var pow_restarts = d.powerd.restarts
+    let ok = bus_api.dbus_message_iter_append_basic(&it, 'b', &comp_active as *const void) != 0 &&
+        bus_api.dbus_message_iter_append_basic(&it, 'u', &comp_restarts as *const void) != 0 &&
+        bus_api.dbus_message_iter_append_basic(&it, 'b', &comp_safe as *const void) != 0 &&
+        bus_api.dbus_message_iter_append_basic(&it, 'b', &pow_active as *const void) != 0 &&
+        bus_api.dbus_message_iter_append_basic(&it, 'u', &pow_restarts as *const void) != 0
+    if !ok {
+        bus_api.dbus_message_unref(reply)
+        return true
+    }
+    svc.send(bus, reply, null)
+    return true
+}

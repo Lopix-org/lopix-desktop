@@ -1,0 +1,158 @@
+import lopix.x11.core as x
+import shared.bus
+import shared.notification_bus
+import std.env
+import std.fs
+import std.mem
+import std.os
+import std.process
+import std.testing
+
+extern "libc.so.6" fn kill(pid: i32, sig: i32) -> i32
+
+const AUTH = "/tmp/auth"
+const COMP_LOG = "/tmp/ss-comp-seen"
+const POW_LOG = "/tmp/ss-powerd-seen"
+
+struct Health {
+    comp_active: bool,
+    comp_restarts: u32,
+    comp_safe: bool,
+    pow_active: bool,
+    pow_restarts: u32,
+}
+
+fn wait_owner(c: *void, name: *const u8, ms: i64) -> i64 {
+    let end = os_clock_ns() + ms * 1000000
+    while os_clock_ns() < end {
+        let pid = bus_pid(c, name)
+        if pid > 1 { return pid }
+        os_sleep_ms(15)
+    }
+    return 0
+}
+
+fn get_health(c: *void, out: *Health) -> bool {
+    let m = dbus_message_new_method_call(SERVICE, OBJECT, SERVICE, "GetSessionHealth")
+    if m == null { return false }
+    defer dbus_message_unref(m)
+    let r = dbus_connection_send_with_reply_and_block(c, m, 2000, null)
+    if r == null { return false }
+    defer dbus_message_unref(r)
+    if dbus_message_has_signature(r, "bubbu") == 0 { return false }
+    var it: Iter
+    if dbus_message_iter_init(r, &it) == 0 { return false }
+    var ca: u32 = 0
+    var cs: u32 = 0
+    var pa: u32 = 0
+    dbus_message_iter_get_basic(&it, &ca as *void); dbus_message_iter_next(&it)
+    dbus_message_iter_get_basic(&it, &out.comp_restarts as *void); dbus_message_iter_next(&it)
+    dbus_message_iter_get_basic(&it, &cs as *void); dbus_message_iter_next(&it)
+    dbus_message_iter_get_basic(&it, &pa as *void); dbus_message_iter_next(&it)
+    dbus_message_iter_get_basic(&it, &out.pow_restarts as *void)
+    out.comp_active = ca != 0
+    out.comp_safe = cs != 0
+    out.pow_active = pa != 0
+    return true
+}
+
+fn count_lines(path: *const u8) -> i64 {
+    let fd = os_open(path, OS_O_RDONLY, 0)
+    if fd < 0 { return 0 }
+    var buf: [256]u8
+    let n = os_read(fd, &buf[0], 256)
+    let _ = os_close(fd)
+    if n <= 0 { return 0 }
+    var lines: i64 = 0
+    for i in 0..n { if buf[i] == '\n' { lines += 1 } }
+    return lines
+}
+
+fn stop_proc(p: *Process) {
+    let _ = kill(proc_pid(p) as i32, 15)
+    var st: ProcStatus
+    for _ in 0..100 {
+        if proc_try_wait(p, &st) != 0 { proc_close(p); return }
+        os_sleep_ms(20)
+    }
+    proc_kill(p)
+    let _ = proc_wait(p, null)
+}
+
+fn main() -> i64 {
+    fs_unlink(COMP_LOG)
+    fs_unlink(POW_LOG)
+    let sargv = ["/server", ":91", "--headless", "--software", "--no-reset", "--width", "800", "--height", "600", "--auth-out", AUTH]
+    let srv = proc_spawn(sargv[..], null)
+    test_expect(srv != null, "spawn headless server")
+    if srv == null { return test_finish() }
+    defer { proc_kill(srv); let _ = proc_wait(srv, null) }
+    var d: x.Display
+    var ready = false
+    for _ in 0..100 {
+        if fs_exists(AUTH) && x.connect(null, &d) { ready = true; break }
+        os_sleep_ms(20)
+    }
+    test_expect(ready, "connect private display")
+    if !ready { return test_finish() }
+    defer x.disconnect(&d)
+
+    let c = open_bus()
+    test_expect(c != null, "open private session bus")
+    if c == null { return test_finish() }
+    defer close_bus(c)
+
+    // 1. Healthy start: compositor (-n) and powerd start alongside Session1.
+    let sargs = ["/build/lopix-session"]
+    let p1 = proc_spawn(sargs[..], null)
+    test_expect(p1 != null, "spawn lopix-session")
+    test_expect(wait_owner(c, SERVICE, 5000) == proc_pid(p1), "Session1 owned")
+    test_expect(wait_owner(c, NOTIFICATIONS, 5000) > 1, "notifications online")
+    var h: Health
+    var both_up = false
+    for _ in 0..80 {
+        if get_health(c, &h) && h.comp_active && h.pow_active { both_up = true; break }
+        os_sleep_ms(25)
+    }
+    test_expect(both_up && !h.comp_safe && h.comp_restarts == 0 && h.pow_restarts == 0, "compositor and powerd started healthy")
+    test_expect(count_lines(COMP_LOG) == 1 && count_lines(POW_LOG) == 1, "fake compositor got -n and powerd started once")
+    stop_proc(p1)
+    os_sleep_ms(100)
+
+    // 2. Crash-looping compositor falls back to opaque safe mode while session stays alive.
+    fs_unlink(COMP_LOG)
+    fs_unlink(POW_LOG)
+    var opts = ProcOpts {}
+    let envs = [ProcEnvPair { key: "FAKE_COMP_CRASH", val: "1" }]
+    opts.env_overrides = envs[..]
+    let p2 = proc_spawn(sargs[..], &opts)
+    test_expect(p2 != null, "spawn session with crashing compositor")
+    test_expect(wait_owner(c, SERVICE, 5000) == proc_pid(p2), "Session1 owned with crashing compositor")
+    var safe = false
+    for _ in 0..160 {
+        if get_health(c, &h) && h.comp_safe && !h.comp_active && h.pow_active { safe = true; break }
+        os_sleep_ms(40)
+    }
+    test_expect(safe && h.comp_restarts == 4, "compositor entered opaque safe mode after 4 crashes")
+    test_expect(count_lines(COMP_LOG) == 4 && count_lines(POW_LOG) == 1, "4 compositor attempts, powerd unaffected")
+    test_expect(bus_pid(c, SERVICE) == proc_pid(p2), "session remained alive in opaque safe mode")
+    stop_proc(p2)
+    os_sleep_ms(100)
+
+    // 3. LOPIX_NO_COMPOSITE=1 starts directly without compositor.
+    fs_unlink(COMP_LOG)
+    let envs3 = [ProcEnvPair { key: "LOPIX_NO_COMPOSITE", val: "1" }]
+    opts.env_overrides = envs3[..]
+    let p3 = proc_spawn(sargs[..], &opts)
+    test_expect(p3 != null, "spawn session with LOPIX_NO_COMPOSITE=1")
+    test_expect(wait_owner(c, SERVICE, 5000) == proc_pid(p3), "Session1 owned without compositor")
+    var pow_only = false
+    for _ in 0..80 {
+        if get_health(c, &h) && !h.comp_active && h.pow_active { pow_only = true; break }
+        os_sleep_ms(25)
+    }
+    test_expect(pow_only && count_lines(COMP_LOG) == 0 && !h.comp_safe, "LOPIX_NO_COMPOSITE skips compositor cleanly")
+    stop_proc(p3)
+
+    return test_finish()
+}

@@ -10,8 +10,14 @@ power-daemon-check: $(LIB_INPUTS)
 build/lopix-powerd: src/session/power_daemon.fsc $(POWER_DAEMON_INPUTS) | build
 	$(COMPILE) $< -o $@
 
+build/power-bus.conf: tests/power_inhibitors/bus.conf | build
+	cp $< $@
+
+build/power-daemon-inhibitors: tests/power_inhibitors/fixture.fsc $(POWER_DAEMON_INPUTS) | build
+	$(COMPILE) -I tests $< -o $@
+
 build/power-daemon-test: tests/power_daemon/run.fsc $(POWER_DAEMON_INPUTS) | build
 	$(COMPILE) -I tests $< -o $@
 
-power-daemon-test: power-daemon-check build/lopix-powerd build/power-daemon-test
+power-daemon-test: power-daemon-check build/lopix-powerd build/power-bus.conf build/power-daemon-inhibitors build/power-daemon-test
 	$(PRIVATE) timeout 60 dbus-run-session -- /build/power-daemon-test

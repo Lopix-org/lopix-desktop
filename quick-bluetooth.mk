@@ -30,6 +30,7 @@ quick-bluetooth-test: PRIVATE_EXTRA = --bind "$(CURDIR)/build/quick-bluetooth-ca
 quick-bluetooth-test: quick-bluetooth-check $(QUICK_BT_BINS)
 	mkdir -p build/quick-bluetooth-captures
 	$(PRIVATE) timeout 240 dbus-run-session -- /build/quick-bluetooth-test functional
+	$(PRIVATE) timeout 240 dbus-run-session -- /build/quick-bluetooth-test adapters
 	$(PRIVATE) timeout 300 dbus-run-session -- /build/quick-bluetooth-test captures
 
 quick-bluetooth: quick-bluetooth-test

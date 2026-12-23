@@ -21,7 +21,8 @@ $(retire_cases): PRIVATE_EXTRA = --bind "$(CURDIR)/build/$@" /gallery \
 	--setenv GSK_RENDERER cairo --setenv LIBGL_ALWAYS_SOFTWARE 1 --setenv TZ UTC
 $(retire_cases): all build/lopix-shell build/gallery-retirement
 	test -f "$(SHEET)" -a -x "$(SHEET)" -a -f "$(retire_manager)" -a -x "$(retire_manager)"
-	mkdir build/$@
+	rm -rf build/$@
+	mkdir -p build/$@
 	@echo '$@ $(FLAGS) libs=$(LOPIX_LIBS_REV)' >build/$@/trace
 	$(FICSHC) --version >>build/$@/trace 2>&1
 	@scene=0; manager=0; \

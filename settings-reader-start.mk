@@ -20,5 +20,6 @@ $(START_ROWS): PRIVATE_EXTRA = --bind "$(CURDIR)/build/$@" /gallery \
 	--setenv GDK_BACKEND x11 --setenv GSK_RENDERER cairo --setenv LIBGL_ALWAYS_SOFTWARE 1 --setenv TZ UTC
 start-gtk pair-gtk: PRIVATE_EXTRA += --setenv GTK_CONTROL 1
 $(START_ROWS): reader-start-build
-	mkdir build/$@
+	rm -rf build/$@
+	mkdir -p build/$@
 	$(PRIVATE) timeout -k 3 45 dbus-run-session -- /build/reader-start >build/$@/stdout 2>build/$@/stderr

@@ -1,47 +1,152 @@
 #!/usr/bin/env python3
+"""Run every feature suite and say by name what was left out and why.
+
+A suite is one makefile. Its public *-test targets run without being listed.
+feature-suites.tsv lists all others: more targets to run, known failures with
+their board task, and targets that are left out with a reason. A makefile
+that is neither found nor listed stops the run.
+"""
 import argparse
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
+import threading
+from collections import namedtuple
 from pathlib import Path
 
 TARGET_RE = re.compile(r'^([a-z0-9][a-z0-9-]*-test):', re.M)
-EXTRA_SUITES = [('workspace-editor.mk', 'workspace-editor')]
+LEGACY_RE = re.compile(r'^\s*SETTINGS_HOST\s*:?=\s*legacy', re.M)
+TASK_RE = re.compile(r'^[A-Z]+-[0-9]+\b')
+TABLE = 'feature-suites.tsv'
+# Programs a suite takes from the caller. The value is the default, if any.
+TOOLS = {
+    'SERVER': '../lopix-server/build/lopix-server',
+    'COMPOSITE': '../lopix-composite/build/lopix-composite',
+    'ORCA_ROOT': None, 'DUMMY_DRIVERS': None, 'XCOMPMGR': None, 'XINIT': None,
+    'XEPHYR': None, 'XLIBRE': None, 'FEATHERPAD_ROOT': None,
+}
+COMMON = ['all', 'build/lopix-shell', 'build/lopix-notifications']
+Suite = namedtuple('Suite', 'mk targets known legacy')
+Result = namedtuple('Result', 'suite rc seconds log again')
 
 
-def discover(root):
+def name_of(suite):
+    return suite.mk.removesuffix('.mk')
+
+
+def load(root):
+    """Return (suites, left out, errors)."""
+    rows = {}
+    left, errors = [], []
+    path = root / TABLE
+    for number, line in enumerate(path.read_text().splitlines(), 1):
+        if not line or line.startswith('#'):
+            continue
+        parts = line.split('\t')
+        if len(parts) != 4 or parts[1] not in ('run', 'known', 'skip'):
+            errors.append(f'{TABLE}:{number}: expected file, run|known|skip, targets, note')
+            continue
+        mk, action, targets, note = parts
+        if not (root / mk).is_file():
+            errors.append(f'{TABLE}:{number}: {mk} does not exist')
+        elif action == 'known' and not TASK_RE.match(note):
+            errors.append(f'{TABLE}:{number}: a known failure needs a board task')
+        elif action == 'skip' and len(note) < 10:
+            errors.append(f'{TABLE}:{number}: a suite is left out without a reason')
+        else:
+            rows.setdefault(mk, []).append((action, targets.split(), note))
     suites = []
-    for mk in sorted(root.glob('*.mk')):
-        text = mk.read_text()
-        for target in sorted(set(TARGET_RE.findall(text))):
-            suites.append((mk.name, target))
-    for item in EXTRA_SUITES:
-        if item not in suites:
-            suites.append(item)
-    suites.sort()
-    return suites
+    for file in sorted(root.glob('*.mk')):
+        text = file.read_text()
+        legacy = bool(LEGACY_RE.search(text))
+        run = sorted(set(TARGET_RE.findall(text)))
+        listed = rows.get(file.name, [])
+        if not run and not listed:
+            errors.append(f'{file.name}: no *-test target and not in {TABLE}')
+        for action, targets, note in listed:
+            run = [t for t in run if t not in targets]
+            if action == 'skip':
+                left.append((file.name, targets, note))
+            elif action == 'known':
+                suites.append(Suite(file.name, targets, note, legacy))
+            else:
+                run += targets
+        if run:
+            suites.append(Suite(file.name, run, None, legacy))
+    return suites, left, errors
 
 
-def unavailable(root, mk, target, env):
-    if target == 'graphics-paths-test' and not Path('/dev/dri/renderD128').exists():
-        return 'requires /dev/dri/renderD128 (hardware render node)'
-    text = (root / mk).read_text()
-    if '$(PRIVATE)' in text or '$(SERVER)' in text:
-        server = env.get('SERVER', '../lopix-server/build/lopix-server')
-        p = Path(server)
-        if not p.is_absolute():
-            p = (root / p).resolve()
-        if not (p.is_file() and os.access(p, os.X_OK)):
-            return f'SERVER unavailable ({server})'
-    if '$(COMPOSITE)' in text:
-        comp = env.get('COMPOSITE', '../lopix-composite/build/lopix-composite')
-        p = Path(comp)
-        if not p.is_absolute():
-            p = (root / p).resolve()
-        if not (p.is_file() and os.access(p, os.X_OK)):
-            return f'COMPOSITE unavailable ({comp})'
-    return None
+def missing_tools(root, env):
+    missing = {}
+    for name, default in TOOLS.items():
+        value = env.get(name) or default
+        if value:
+            path = Path(value)
+            path = path if path.is_absolute() else root / path
+            if path.exists():
+                continue
+        missing[name] = value
+    return missing
+
+
+def unavailable(root, suite, env, missing):
+    if 'graphics-paths-test' in suite.targets and not Path('/dev/dri/renderD128').exists():
+        return 'needs /dev/dri/renderD128 (a hardware render node)'
+    if not missing:
+        return None
+    # Ask Make for the commands with a marker in place of each missing program.
+    marks = [f'{name}=/missing-{name}' for name in missing]
+    plan = subprocess.run(['make', '-n', '-k', '-f', suite.mk, *suite.targets, *marks], cwd=root, env=env,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace').stdout
+    used = [name for name in missing if f'/missing-{name}' in plan]
+    return 'needs ' + ' and '.join(used) if used else None
+
+
+class Sweep:
+    def __init__(self, args, env):
+        self.args, self.env = args, env
+        self.lock = threading.Lock()
+        self.results = []
+
+    def make(self, tree, goal, log):
+        cmd = ['make', f'-j{self.args.jobs}', *goal, f'FLAGS={self.args.flags}']
+        with log.open('w') as out:
+            out.write(' '.join(cmd) + '\n')
+            out.flush()
+            return subprocess.call(cmd, cwd=tree, env=self.env, stdin=subprocess.DEVNULL,
+                                   stdout=out, stderr=subprocess.STDOUT)
+
+    def run(self, tree, suite, again=False):
+        name = name_of(suite) + ('.again' if again else '')
+        if suite.known:
+            name += '.known'
+        log = Path(self.args.log_dir) / f'{name}.log'
+        start = os.times().elapsed
+        rc = self.make(tree, ['-k', '-f', suite.mk, *suite.targets], log)
+        result = Result(suite, rc, os.times().elapsed - start, log, again)
+        word = 'PASS' if rc == 0 else 'KNOWN' if suite.known else 'FAIL'
+        with self.lock:
+            print(f'{word} {name} {result.seconds:.0f}s', flush=True)
+        return result
+
+    def lane(self, tree, queues):
+        for queue in queues:
+            while True:
+                with self.lock:
+                    if not queue:
+                        break
+                    suite = queue.pop(0)
+                result = self.run(tree, suite)
+                with self.lock:
+                    self.results.append(result)
+
+
+def copy_tree(root, lane):
+    lane.mkdir()
+    subprocess.check_call(['cp', '-a', '--reflink=auto', f'{root}/.', str(lane)])
 
 
 def main():
@@ -50,72 +155,103 @@ def main():
     ap.add_argument('--log-dir', required=True)
     ap.add_argument('--flags', default='-O2 --memory=fast')
     ap.add_argument('--jobs', default='16')
+    ap.add_argument('--lanes', type=int, default=4, help='suites that run at the same time')
     ap.add_argument('--list', action='store_true')
+    ap.add_argument('--only', nargs='*', help='run only these makefiles')
     args = ap.parse_args()
     root = Path(args.root).resolve()
-    suites = discover(root)
-    known_path = root / 'feature-suites.known'
-    known = set(known_path.read_text().split()) if known_path.exists() else set()
-    suite_files = {mk for mk, _ in suites}
-    unclassified = []
-    new_suites = []
-    for mk in sorted(root.glob('*.mk')):
-        if mk.name not in known:
-            if mk.name in suite_files:
-                new_suites.append(mk.name)
-            else:
-                unclassified.append(mk.name)
-    if unclassified:
-        print('feature-suites: unclassified .mk file(s) without a *-test target:', file=sys.stderr)
-        for name in unclassified:
-            print(f'  {name}', file=sys.stderr)
-        print('Add a *-test target or update feature-suites.known.', file=sys.stderr)
+    suites, left, errors = load(root)
+    if errors:
+        for line in errors:
+            print(f'feature-suites: {line}', file=sys.stderr)
+        print(f'Add a *-test target or a line in {TABLE}.', file=sys.stderr)
         return 2
+    if args.only:
+        suites = [s for s in suites if s.mk in args.only]
     if args.list:
-        for mk, target in suites:
-            print(f'{mk}:{target}')
+        for s in suites:
+            print(f'{s.mk}: {" ".join(s.targets)}' + (f'  [known failure: {s.known}]' if s.known else ''))
+        for mk, targets, note in left:
+            print(f'{mk}: {" ".join(targets)}  [left out: {note}]')
         return 0
-    for name in new_suites:
-        print(f'feature-suites: picked up new suite file {name}')
-    log_dir = Path(args.log_dir)
+    log_dir = Path(args.log_dir).resolve()
     log_dir.mkdir(parents=True, exist_ok=True)
+    args.log_dir = log_dir
     env = os.environ.copy()
     env.pop('MAKEFLAGS', None)
     env.pop('MFLAGS', None)
-    passed = []
-    failed = []
-    skipped = []
-    for mk, target in suites:
-        reason = unavailable(root, mk, target, env)
-        log = log_dir / f'{target}.log'
+    sweep = Sweep(args, env)
+    start = os.times().elapsed
+
+    ready, absent = [], []
+    missing = missing_tools(root, env)
+    for suite in suites:
+        reason = unavailable(root, suite, env, missing)
         if reason:
-            skipped.append((target, reason, log))
-            with log.open('w') as f:
-                f.write(f'NOT RUN: {reason}\n')
-            print(f'NOT RUN {target}: {reason}')
-            continue
-        cmd = ['make', f'-j{args.jobs}', '-f', mk, target, f'FLAGS={args.flags}']
-        print(f'RUN {target} ({mk}) -> {log}', flush=True)
-        with log.open('w') as f:
-            f.write(' '.join(cmd) + '\n')
-            f.flush()
-            rc = subprocess.call(cmd, cwd=root, env=env, stdout=f, stderr=subprocess.STDOUT)
-        if rc == 0:
-            passed.append(target)
-            print(f'PASS {target}', flush=True)
+            absent.append((suite, reason))
+            print(f'NOT RUN {name_of(suite)}: {reason}', flush=True)
         else:
-            failed.append((target, rc, log))
-            print(f'FAIL {target} exit {rc}: {log}', flush=True)
+            ready.append(suite)
+
+    # Every lane starts from the same built programs. Suites for the classic
+    # editor stay in one lane, because a change of editor builds it again.
+    if sweep.make(root, ['-k', *COMMON], log_dir / 'build.log'):
+        print(f'feature-suites: the build failed ({log_dir / "build.log"})')
+        return 1
+    legacy = [s for s in ready if s.legacy]
+    native = [s for s in ready if not s.legacy]
+    native.sort(key=lambda s: not s.mk.startswith('settings-'))  # the long ones first
+    count = max(1, min(args.lanes, len(ready)))
+    scratch = Path(tempfile.mkdtemp(prefix='feature-suites.'))
+    try:
+        trees = [root]
+        for i in range(1, count):
+            copy_tree(root, scratch / str(i))
+            trees.append(scratch / str(i))
+        lanes = [threading.Thread(target=sweep.lane, args=(tree, [legacy, native] if i == 0 else [native, legacy]))
+                 for i, tree in enumerate(trees)]
+        for lane in lanes:
+            lane.start()
+        for lane in lanes:
+            lane.join()
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+
+    failed = [r for r in sweep.results if r.rc and not r.suite.known]
+    unsteady = []
+    for first in list(failed):
+        # Alone this time. The result is reported either way.
+        if sweep.run(root, first.suite, again=True).rc == 0:
+            failed.remove(first)
+            unsteady.append(first)
+    known = [r for r in sweep.results if r.suite.known]
+    passed = [r for r in sweep.results if r.rc == 0 and not r.suite.known]
+
     print('')
-    print(f'feature-suites: {len(passed)} passed, {len(failed)} failed, {len(skipped)} not run')
-    if skipped:
+    print(f'feature-suites: {len(passed)} passed, {len(unsteady)} passed only the second time, {len(failed)} failed, '
+          f'{len(known)} known failures, {len(absent)} not run, {len(left)} left out, '
+          f'{os.times().elapsed - start:.0f} s')
+    if left:
+        print('Left out:')
+        for mk, targets, note in left:
+            print(f'  {mk} {" ".join(targets)}: {note}')
+    if absent:
         print('Not run:')
-        for target, reason, log in skipped:
-            print(f'  {target}: {reason} ({log})')
+        for suite, reason in absent:
+            print(f'  {name_of(suite)}: {reason}')
+    if known:
+        print('Known failures:')
+        for r in known:
+            state = 'passes now, take it out of the list' if r.rc == 0 else f'exit {r.rc}'
+            print(f'  {name_of(r.suite)} {" ".join(r.suite.targets)}: {r.suite.known}: {state} ({r.log})')
+    if unsteady:
+        print('Passed only the second time:')
+        for r in unsteady:
+            print(f'  {name_of(r.suite)} ({r.log})')
     if failed:
         print('Failures:')
-        for target, rc, log in failed:
-            print(f'  {target}: exit {rc} ({log})')
+        for r in failed:
+            print(f'  {name_of(r.suite)}: exit {r.rc} ({r.log})')
         return 1
     return 0
 

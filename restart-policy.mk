@@ -23,4 +23,4 @@ restart-real-test: restart-policy-check build/lopix-session-short build/lopix-wm
 	@if test -f build/ss-fake-daemon && cmp -s build/lopix-powerd build/ss-fake-daemon; then \
 		echo "restart-real-test refuses fake build/lopix-powerd" >&2; exit 1; fi
 	cp -f "$(COMPOSITE)" build/lopix-composite
-	$(PRIVATE) timeout 240 dbus-run-session -- /build/session-restart-real-test
+	$(PRIVATE) timeout 240 dbus-run-session -- /build/session-restart-real-test; status=$$?; rm -f build/lopix-composite; exit $$status

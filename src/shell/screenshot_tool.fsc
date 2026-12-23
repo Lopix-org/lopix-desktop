@@ -1,0 +1,382 @@
+import lopix.x11.core as x
+import lopix.x11.events as ev
+import lopix.x11.monitors as mon
+import lopix.x11.properties as prop
+import lopix.x11.windows as win
+import shared.screenshot as ss
+import std.fs
+import std.io
+import std.mem
+import std.os
+
+// Clean-room X11 screenshot tool wrapping shared.screenshot .
+// Works with or without a compositor (Plain / Composited).
+//   - Queries RandR monitors via lopix.x11.monitors (up to 8, root fallback).
+//   - Validates targets (FullVirtualDesktop, Display, Region, Window),
+//     clamping, filenames (ss.validate_filename), and monotonic tokens.
+//   - Captures pixels via xcb_get_image (ZPixmap).
+//   - Writes valid PNG atomically via libcairo (temp file + rename) ONLY
+//     when ss.can_deliver(&st, tok) is true (never after cancel/fail).
+//   - Optionally serves image/png on CLIPBOARD (and sends SAVE_TARGETS when
+//     a CLIPBOARD_MANAGER owner exists).
+
+extern "libxcb.so.1" fn xcb_get_image(c: *void, format: u8, drawable: u32, x: i16, y: i16, w: u16, h: u16, plane_mask: u32) -> u32
+extern "libxcb.so.1" fn xcb_get_image_reply(c: *void, seq: u32, err: **u8) -> *u8
+extern "libxcb.so.1" fn xcb_get_image_data(reply: *const u8) -> *u8
+extern "libxcb.so.1" fn xcb_get_image_data_length(reply: *const u8) -> i32
+
+extern "libcairo.so.2" fn cairo_image_surface_create_for_data(data: *u8, fmt: i32, w: i32, h: i32, stride: i32) -> *void
+extern "libcairo.so.2" fn cairo_surface_write_to_png(surf: *void, path: *const u8) -> i32
+extern "libcairo.so.2" fn cairo_surface_destroy(surf: *void)
+
+const CAIRO_FORMAT_RGB24 = 1i32
+const CAIRO_STATUS_SUCCESS = 0i32
+const MAX_PNG_BYTES = 16777216
+
+fn st_copy(dst: *u8, cap: i64, src: *const u8) -> bool {
+    if dst == null || src == null || cap <= 0 { return false }
+    let n = str_len(src)
+    if n >= cap { return false }
+    mem_copy_bytes(dst, src, n)
+    dst[n] = 0
+    return true
+}
+
+fn st_join(dst: *u8, cap: i64, dir: *const u8, name: *const u8) -> bool {
+    let dn = str_len(dir)
+    let nn = str_len(name)
+    var need_sep = dn > 0 && dir[dn - 1] != '/'
+    var total = dn + nn
+    if need_sep { total += 1 }
+    if total >= cap { return false }
+    mem_copy_bytes(dst, dir, dn)
+    var pos = dn
+    if need_sep { dst[pos] = '/'; pos += 1 }
+    mem_copy_bytes(dst + pos, name, nn)
+    dst[pos + nn] = 0
+    return true
+}
+
+fn parse_i64(s: *const u8, out: *i64) -> bool {
+    if s == null || s[0] == 0 { return false }
+    var neg = false
+    var i: i64 = 0
+    if s[0] == '-' { neg = true; i = 1 }
+    let n = str_len(s)
+    if i >= n || n - i > 12 { return false }
+    var v: i64 = 0
+    while i < n {
+        let c = s[i]
+        if c < '0' || c > '9' { return false }
+        v = v * 10 + (c - '0') as i64
+        i += 1
+    }
+    if neg { v = -v }
+    *out = v
+    return true
+}
+
+fn parse_region(s: *const u8, x0: *i64, y0: *i64, x1: *i64, y1: *i64) -> bool {
+    var parts: [4][32]u8
+    var p: i64 = 0
+    var k: i64 = 0
+    let n = str_len(s)
+    for i in 0..n {
+        if s[i] == ',' {
+            if p >= 3 || k == 0 { return false }
+            parts[p][k] = 0
+            p += 1
+            k = 0
+        } else {
+            if k >= 31 { return false }
+            parts[p][k] = s[i]
+            k += 1
+        }
+    }
+    if p != 3 || k == 0 { return false }
+    parts[3][k] = 0
+    return parse_i64(&parts[0][0], x0) && parse_i64(&parts[1][0], y0) &&
+        parse_i64(&parts[2][0], x1) && parse_i64(&parts[3][0], y1)
+}
+
+fn load_monitors(d: *const x.Display, out: []ss.MonitorRect) -> i64 {
+    var lay: mon.Layout
+    var count: i64 = 0
+    if mon.query_monitors(d, &lay) && lay.count > 0 {
+        for i in 0..lay.count {
+            if count >= out.len || count >= ss.MAX_MONITORS { break }
+            let m = &lay.items[i]
+            if m.width > 0 && m.height > 0 {
+                out[count] = ss.MonitorRect {
+                    id: (count + 1) as u32,
+                    x: m.x as i64,
+                    y: m.y as i64,
+                    w: m.width as i64,
+                    h: m.height as i64,
+                }
+                count += 1
+            }
+        }
+    }
+    if count == 0 {
+        out[0] = ss.MonitorRect {
+            id: 1,
+            x: 0,
+            y: 0,
+            w: d.screen.width as i64,
+            h: d.screen.height as i64,
+        }
+        count = 1
+    }
+    return count
+}
+
+fn write_png_atomic(pixels: *u8, w: i64, h: i64, final_path: *const u8) -> bool {
+    var tmp_path: [4120]u8
+    let fn_len = str_len(final_path)
+    if fn_len + 12 >= 4120 { return false }
+    mem_copy_bytes(&tmp_path[0], final_path, fn_len)
+    mem_copy_bytes(&tmp_path[fn_len], ".tmp.png", 9)
+    let surf = cairo_image_surface_create_for_data(pixels, CAIRO_FORMAT_RGB24, w as i32, h as i32, (w * 4) as i32)
+    if surf == null { return false }
+    let rc = cairo_surface_write_to_png(surf, &tmp_path[0])
+    cairo_surface_destroy(surf)
+    if rc != CAIRO_STATUS_SUCCESS {
+        let _ = fs_unlink(&tmp_path[0])
+        return false
+    }
+    if fs_rename(&tmp_path[0], final_path) != 0 {
+        let _ = fs_unlink(&tmp_path[0])
+        return false
+    }
+    return true
+}
+
+fn copy_png_to_clipboard(d: *const x.Display, png_path: *const u8, hold_ms: i64) -> bool {
+    var st: FsStat
+    if fs_lstat(png_path, &st) != 0 || st.kind != FS_KIND_FILE || st.size <= 0 || st.size > MAX_PNG_BYTES {
+        return false
+    }
+    let sz = st.size
+    if sz <= 0 || sz > MAX_PNG_BYTES { return false }
+    let buf = heap_alloc(sz)
+    if buf == null { return false }
+    defer heap_free(buf)
+    let fd = os_open(png_path, OS_O_RDONLY, 0)
+    if fd < 0 { return false }
+    var off: i64 = 0
+    while off < sz {
+        let nr = os_read(fd, buf + off, sz - off)
+        if nr <= 0 { let _ = os_close(fd); return false }
+        off += nr
+    }
+    let _ = os_close(fd)
+
+    let cb = prop.atom(d, "CLIPBOARD"[..])
+    let mgr = prop.atom(d, "CLIPBOARD_MANAGER"[..])
+    let save_t = prop.atom(d, "SAVE_TARGETS"[..])
+    let targets = prop.atom(d, "TARGETS"[..])
+    let png = prop.atom(d, "image/png"[..])
+    let wid = x.window(d, d.screen.root, 0, 0, 1, 1, 0, ev.PROPERTY, true)
+    if wid == 0 { return false }
+    defer x.destroy(d, wid)
+    if x.check(d, prop.xcb_set_selection_owner_checked(d.conn, wid, cb, 1)) != 0 { return false }
+    var cur: u32
+    if !prop.owner(d, cb, &cur) || cur != wid { return false }
+
+    // If a CLIPBOARD_MANAGER owner exists, ask it to save our offer before exit.
+    var mgr_owner: u32 = 0
+    let has_mgr = prop.owner(d, mgr, &mgr_owner) && mgr_owner != 0
+    if has_mgr {
+        let _ = x.check(d, ev.xcb_convert_selection_checked(d.conn, wid, mgr, save_t, save_t, 1))
+    }
+    let end = os_clock_ns() + hold_ms * 1000000
+    var e: ev.Event
+    while os_clock_ns() < end {
+        let r = ev.next(d, false, &e)
+        if r < 0 { return false }
+        if r == 0 { os_sleep_ms(5); continue }
+        if e.kind == 29 && e.window == wid && e.atom == cb { return true }
+        if e.kind == 31 && has_mgr {
+            var q: ev.Selection
+            if ev.selection(&e, &q) && q.selection == mgr && q.target == save_t {
+                return q.property != 0
+            }
+        }
+        if e.kind == 30 {
+            var q: ev.Selection
+            if !ev.selection(&e, &q) || q.selection != cb { continue }
+            var key = q.property
+            if key == 0 { key = q.target }
+            var ok = false
+            if q.target == targets {
+                let list: [2]u32 = [targets, png]
+                ok = prop.put32(d, q.requestor, key, 4, list[..])
+            } else if q.target == png {
+                ok = prop.put8(d, q.requestor, key, png, buf[..sz])
+            }
+            if ok { let _ = ev.notify_selection(d, &q, key) }
+            else { let _ = ev.notify_selection(d, &q, 0) }
+        }
+    }
+    return true
+}
+
+fn usage() {
+    io_println("usage: lopix-screenshot [--full|--display ID|--region x0,y0,x1,y1|--window ID] [--out-dir DIR] [--filename NAME.png] [--copy|--both] [--composited] [--cancel]")
+}
+
+fn main(argc: i64, argv: **u8) -> i64 {
+    var kind = ss.TargetKind.FullVirtualDesktop
+    var monitor_id: u32 = 1
+    var window_id: u32 = 0
+    var rx0: i64 = 0; var ry0: i64 = 0; var rx1: i64 = 0; var ry1: i64 = 0
+    var out_dir: [4096]u8
+    var filename: [256]u8
+    var has_dir = false
+    var has_name = false
+    var do_copy = false
+    var do_save = true
+    var composited = false
+    var do_cancel = false
+    var hold_ms: i64 = 1200
+    let _ = st_copy(&out_dir[0], 4096, ".")
+
+    var i: i64 = 1
+    while i < argc {
+        let a = argv[i]
+        if str_equal(a, "--help") || str_equal(a, "-h") { usage(); return 0 }
+        else if str_equal(a, "--full") { kind = ss.TargetKind.FullVirtualDesktop; i += 1 }
+        else if str_equal(a, "--display") && i + 1 < argc {
+            var v: i64
+            if !parse_i64(argv[i + 1], &v) || v <= 0 { return 1 }
+            kind = ss.TargetKind.Display; monitor_id = v as u32; i += 2
+        } else if str_equal(a, "--region") && i + 1 < argc {
+            if !parse_region(argv[i + 1], &rx0, &ry0, &rx1, &ry1) { io_println("invalid region"); return 1 }
+            kind = ss.TargetKind.Region; i += 2
+        } else if str_equal(a, "--window") && i + 1 < argc {
+            var v: i64
+            if !parse_i64(argv[i + 1], &v) || v <= 0 { return 1 }
+            kind = ss.TargetKind.Window; window_id = v as u32; i += 2
+        } else if str_equal(a, "--out-dir") && i + 1 < argc {
+            if !st_copy(&out_dir[0], 4096, argv[i + 1]) { return 1 }
+            has_dir = true; i += 2
+        } else if str_equal(a, "--filename") && i + 1 < argc {
+            if !st_copy(&filename[0], 256, argv[i + 1]) { return 1 }
+            has_name = true; i += 2
+        } else if str_equal(a, "--copy") { do_copy = true; do_save = false; i += 1 }
+        else if str_equal(a, "--both") { do_copy = true; do_save = true; i += 1 }
+        else if str_equal(a, "--composited") { composited = true; i += 1 }
+        else if str_equal(a, "--cancel") { do_cancel = true; i += 1 }
+        else if str_equal(a, "--hold-ms") && i + 1 < argc {
+            if !parse_i64(argv[i + 1], &hold_ms) || hold_ms <= 0 || hold_ms > 10000 { return 1 }
+            i += 2
+        } else { usage(); return 1 }
+    }
+
+    var dest = ss.Destination.SaveFile
+    if do_copy && do_save { dest = ss.Destination.Both }
+    else if do_copy { dest = ss.Destination.CopyClipboard }
+    var fn_arg: *const u8 = ""
+    if has_name { fn_arg = &filename[0] }
+    else if do_save { io_println("missing --filename"); return 1 }
+    if !ss.validate_filename(dest, fn_arg) {
+        io_println("lopix-screenshot: invalid filename")
+        return 2
+    }
+
+    var d: x.Display
+    if !x.connect(null, &d) { io_println("lopix-screenshot: cannot open display"); return 1 }
+    defer x.disconnect(&d)
+
+    var monitors: [8]ss.MonitorRect
+    let mcount = load_monitors(&d, monitors[..])
+    var target = ss.Target { kind: kind, monitor_id: monitor_id, window_id: window_id }
+    if kind == ss.TargetKind.Region {
+        target.x0 = rx0; target.y0 = ry0; target.x1 = rx1; target.y1 = ry1
+    } else if kind == ss.TargetKind.Window {
+        var g: win.Geometry
+        if win.geometry(&d, window_id, &g) != 0 {
+            io_println("lopix-screenshot: cannot query window geometry")
+            return 1
+        }
+        target.x = g.x as i64; target.y = g.y as i64; target.w = g.width as i64; target.h = g.height as i64
+    }
+
+    var cmode = ss.CompositorMode.Plain
+    if composited { cmode = ss.CompositorMode.Composited }
+
+    var state: ss.State
+    ss.init_state(&state)
+    var tok: u64 = 0
+    let now = (os_clock_ns() / 1000000) as u64
+    if !ss.begin_capture(&state, &monitors[0], mcount, target, dest, fn_arg, cmode, now, 5000, &tok) {
+        io_println("lopix-screenshot: invalid capture request")
+        return 2
+    }
+    if kind == ss.TargetKind.Region {
+        if !ss.update_selection(&state, tok, rx0, ry0, rx1, ry1) ||
+           !ss.confirm_selection(&state, tok, &monitors[0], mcount, now) {
+            io_println("lopix-screenshot: invalid region")
+            return 2
+        }
+    }
+    if do_cancel {
+        let _ = ss.cancel(&state, tok)
+        if ss.can_deliver(&state, tok) { return 3 }
+        io_println("CANCELLED")
+        return 0
+    }
+
+    let rect = state.resolved
+    let seq = xcb_get_image(d.conn, 2, d.screen.root, rect.x as i16, rect.y as i16, rect.w as u16, rect.h as u16, 0xffffffffu32)
+    let reply = xcb_get_image_reply(d.conn, seq, null)
+    if reply == null {
+        io_println("lopix-screenshot: xcb_get_image failed")
+        return 1
+    }
+    defer d.release(reply as *void)
+    let data = xcb_get_image_data(reply)
+    let data_len = xcb_get_image_data_length(reply) as i64
+    if data == null || data_len < rect.w * rect.h * 4 {
+        io_println("lopix-screenshot: incomplete image reply")
+        return 1
+    }
+
+    let now2 = (os_clock_ns() / 1000000) as u64
+    if !ss.complete_capture(&state, tok, rect.w, rect.h, data_len as u64, now2) {
+        io_println("lopix-screenshot: capture rejected by state machine")
+        return 1
+    }
+    if !ss.can_deliver(&state, tok) {
+        io_println("lopix-screenshot: delivery blocked")
+        return 3
+    }
+
+    var final_path: [4100]u8
+    if do_save {
+        if !st_join(&final_path[0], 4100, &out_dir[0], fn_arg) { return 2 }
+    } else {
+        let _ = st_copy(&final_path[0], 4100, "/tmp/.lopix-shot-clip.png")
+    }
+    if !write_png_atomic(data, rect.w, rect.h, &final_path[0]) {
+        io_println("lopix-screenshot: PNG write failed")
+        return 1
+    }
+
+    var copied = false
+    if do_copy {
+        copied = copy_png_to_clipboard(&d, &final_path[0], hold_ms)
+        if !do_save { let _ = fs_unlink(&final_path[0]) }
+    }
+    if !ss.finish_delivery(&state, tok, copied, do_save) {
+        io_println("lopix-screenshot: delivery failed")
+        return 1
+    }
+    io_print("CAPTURED ")
+    io_print_i64(rect.w)
+    io_print("x")
+    io_print_i64(rect.h)
+    io_println("")
+    return 0
+}

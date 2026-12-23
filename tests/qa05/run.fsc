@@ -1,0 +1,537 @@
+import lopix.service.bus as sd
+import lopix.service.client as svc
+import lopix.x11.core as x
+import session.lifecycle_ctl as lfc
+import session.lock_ctl as lct
+import session.session_lifecycle as sl
+import shared.audio as au
+import shared.bluetooth as bt
+import shared.removable_media as rm
+import shell.bluetooth_ctl as btc
+import shell.quick_audio as qau
+import shell.quick_network as qnet
+import shell.quick_view as qv
+import shell.removable_media_ctl as rmc
+import std.env
+import std.fs
+import std.mem
+import std.os
+import std.process
+import std.testing
+
+extern "libc.so.6" fn poll(fds: *PollFd, n: u64, ms: i32) -> i32
+extern "libsystemd.so.0" fn sd_bus_open_user(ret: **void) -> i32
+extern "libsystemd.so.0" fn sd_bus_flush_close_unref(bus: *void) -> *void
+extern "libsystemd.so.0" fn sd_bus_call(bus: *void, m: *void, us: u64, err: *void, reply: **void) -> i32
+extern "libsystemd.so.0" fn sd_bus_message_set_auto_start(m: *void, b: i32) -> i32
+
+struct PollFd { fd: i32, events: i16, returned: i16 }
+
+const QN_FIXTURE = "/build/qa05-qn-fixture"
+const AUDIO_FIXTURE = "/build/qa05-audio-fixture"
+const BT_FIXTURE = "/build/qa05-bt-fixture"
+const RM_FIXTURE = "/build/qa05-rm-fixture"
+const INH_FIXTURE = "/build/qa05-inhibitors-fixture"
+const MOCK_LOCKER = "/build/qa05-mock-locker"
+const NOTIF_DAEMON = "/build/qa05-notifications"
+
+const AUDIO_STATE = "/tmp/qa05-audio-state.txt"
+const AUTH = "/tmp/qa05-srv.auth"
+
+const NM_SVC = "org.freedesktop.NetworkManager"
+const NM_CTRL_PATH = "/org/freedesktop/NetworkManager/Fixture"
+const NM_CTRL = "org.lopix.NetworkFixture"
+const WIFI_DEV = "/org/freedesktop/NetworkManager/Devices/2"
+const WIFI_CONN = "/org/freedesktop/NetworkManager/Settings/Connection/2"
+
+const BT_SVC = "org.bluez"
+const BT_CTRL = "org.lopix.BluetoothFixture"
+
+const RM_SVC = "org.freedesktop.UDisks2"
+const RM_ROOT = "/org/freedesktop/UDisks2"
+const RM_CTRL = "org.lopix.RemovableFixture"
+
+const LOGIN_SVC = "org.freedesktop.login1"
+const LOGIN_PATH = "/org/freedesktop/login1"
+const LOGIN_CTRL = "org.lopix.PowerInhibitorsFixture"
+
+const NOTIF_SVC = "org.freedesktop.Notifications"
+const NOTIF_PATH = "/org/freedesktop/Notifications"
+
+fn write_text(path: *const u8, data: *const u8) -> bool {
+    let fd = os_open(path, OS_O_WRONLY_CREAT_TRUNC, 420)
+    if fd < 0 { return false }
+    let n = str_len(data)
+    var off: i64 = 0
+    while off < n {
+        let w = os_write(fd, &data[off], n - off)
+        if w <= 0 { let _ = os_close(fd); return false }
+        off += w
+    }
+    return os_close(fd) == 0
+}
+
+fn copy_cstr(dst: *u8, cap: i64, src: *const u8) {
+    mem_set_bytes(dst, 0, cap)
+    let n = str_len(src)
+    if n < cap { mem_copy_bytes(dst, src, n + 1) }
+}
+
+fn make_audio_cfg() -> au.Config {
+    var c = au.default_config()
+    copy_cstr(&c.pw_dump[0], 256, AUDIO_FIXTURE)
+    copy_cstr(&c.wpctl[0], 256, AUDIO_FIXTURE)
+    copy_cstr(&c.state_path[0], 256, AUDIO_STATE)
+    c.timeout_ms = 2000
+    c.fixture_env = true
+    return c
+}
+
+fn spawn_priv(path: *const u8) -> *Process {
+    let argv = [path]
+    var opts = ProcOpts { stdout_mode: PROC_STDIO_NULL, stderr_mode: PROC_STDIO_NULL, stdin_mode: PROC_STDIO_NULL }
+    let envs = [ProcEnvPair { key: "LOPIX_PRIVATE_FIXTURE", val: "1" }]
+    opts.env_overrides = envs[..]
+    return proc_spawn(argv[..], &opts)
+}
+
+fn spawn_server() -> *Process {
+    let argv = ["/server", ":91", "--headless", "--software", "--no-reset", "--width", "1024", "--height", "768", "--auth-out", AUTH]
+    var opts = ProcOpts { stdout_mode: PROC_STDIO_NULL, stderr_mode: PROC_STDIO_NULL, stdin_mode: PROC_STDIO_NULL }
+    let p = proc_spawn(argv[..], &opts)
+    if p == null { return null }
+    for _ in 0..100 {
+        if fs_exists(AUTH) && fs_exists("/tmp/.X11-unix/X91") { return p }
+        os_sleep_ms(20)
+    }
+    proc_kill(p)
+    let _ = proc_wait(p, null)
+    return null
+}
+
+fn ctrl_call(bus: *void, svc_name: *const u8, path: *const u8, iface: *const u8, member: *const u8) -> bool {
+    var m: *void = null
+    if sd.sd_bus_message_new_method_call(bus, &m, svc_name, path, iface, member) < 0 { return false }
+    defer sd.sd_bus_message_unref(m)
+    var reply: *void = null
+    if sd_bus_call(bus, m, 2000000u64, null, &reply) < 0 { return false }
+    if reply != null { sd.sd_bus_message_unref(reply) }
+    return true
+}
+
+fn bt_ping(bus: *void) -> bool {
+    var m: *void = null
+    if sd.sd_bus_message_new_method_call(bus, &m, BT_SVC, "/", BT_CTRL, "Counts") < 0 { return false }
+    defer sd.sd_bus_message_unref(m)
+    var reply: *void = null
+    if sd_bus_call(bus, m, 2000000u64, null, &reply) < 0 || reply == null { return false }
+    sd.sd_bus_message_unref(reply)
+    return true
+}
+
+fn rm_ping(bus: *void) -> bool {
+    var m: *void = null
+    if sd.sd_bus_message_new_method_call(bus, &m, RM_SVC, RM_ROOT, RM_CTRL, "Counts") < 0 { return false }
+    defer sd.sd_bus_message_unref(m)
+    var reply: *void = null
+    if sd_bus_call(bus, m, 2000000u64, null, &reply) < 0 || reply == null { return false }
+    sd.sd_bus_message_unref(reply)
+    return true
+}
+
+fn set_empty_inhibitors(bus: *void) -> bool {
+    var m: *void = null
+    var reply: *void = null
+    if sd.sd_bus_message_new_method_call(bus, &m, LOGIN_SVC, LOGIN_PATH, LOGIN_CTRL, "SetEntries") < 0 { return false }
+    defer sd.sd_bus_message_unref(m)
+    if sd.sd_bus_message_open_container(m, 'a', "(ssssuu)") < 0 { return false }
+    if sd.sd_bus_message_close_container(m) < 0 { return false }
+    if sd_bus_call(bus, m, 2000000u64, null, &reply) < 0 { return false }
+    if reply != null { sd.sd_bus_message_unref(reply) }
+    return true
+}
+
+fn notif_has_owner(bus: *void) -> bool {
+    var m: *void = null
+    var reply: *void = null
+    if sd.sd_bus_message_new_method_call(bus, &m, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "NameHasOwner") < 0 { return false }
+    defer sd.sd_bus_message_unref(m)
+    if sd.sd_bus_message_append_basic(m, 's', NOTIF_SVC as *void) < 0 { return false }
+    if sd_bus_call(bus, m, 1000000u64, null, &reply) < 0 || reply == null { return false }
+    defer sd.sd_bus_message_unref(reply)
+    var has: i32 = 0
+    return sd.sd_bus_message_read_basic(reply, 'b', &has as *void) > 0 && has != 0
+}
+
+fn notif_owner_pid(bus: *void, pid_out: *u32) -> bool {
+    var m: *void = null
+    var reply: *void = null
+    if sd.sd_bus_message_new_method_call(bus, &m, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "GetConnectionUnixProcessID") < 0 { return false }
+    defer sd.sd_bus_message_unref(m)
+    if sd.sd_bus_message_append_basic(m, 's', NOTIF_SVC as *void) < 0 { return false }
+    if sd_bus_call(bus, m, 1000000u64, null, &reply) < 0 || reply == null { return false }
+    defer sd.sd_bus_message_unref(reply)
+    return sd.sd_bus_message_read_basic(reply, 'u', pid_out as *void) > 0
+}
+
+fn notif_server_info(bus: *void) -> bool {
+    var m: *void = null
+    var reply: *void = null
+    if sd.sd_bus_message_new_method_call(bus, &m, NOTIF_SVC, NOTIF_PATH, NOTIF_SVC, "GetServerInformation") < 0 { return false }
+    defer sd.sd_bus_message_unref(m)
+    let _ = sd_bus_message_set_auto_start(m, 0)
+    if sd_bus_call(bus, m, 1000000u64, null, &reply) < 0 || reply == null { return false }
+    defer sd.sd_bus_message_unref(reply)
+    var name: *const u8 = null
+    return sd.sd_bus_message_read_basic(reply, 's', &name as *void) > 0 && name != null && str_equal(name, "Lopix Notifications")
+}
+
+fn notif_send(bus: *void, app: *const u8, summary: *const u8, body: *const u8, id_out: *u32) -> bool {
+    var m: *void = null
+    var reply: *void = null
+    if sd.sd_bus_message_new_method_call(bus, &m, NOTIF_SVC, NOTIF_PATH, NOTIF_SVC, "Notify") < 0 { return false }
+    defer sd.sd_bus_message_unref(m)
+    var replaces: u32 = 0
+    var icon: *const u8 = ""
+    var timeout: i32 = 5000
+    if sd.sd_bus_message_append_basic(m, 's', app as *void) < 0 { return false }
+    if sd.sd_bus_message_append_basic(m, 'u', &replaces as *void) < 0 { return false }
+    if sd.sd_bus_message_append_basic(m, 's', icon as *void) < 0 { return false }
+    if sd.sd_bus_message_append_basic(m, 's', summary as *void) < 0 { return false }
+    if sd.sd_bus_message_append_basic(m, 's', body as *void) < 0 { return false }
+    if sd.sd_bus_message_open_container(m, 'a', "s") < 0 || sd.sd_bus_message_close_container(m) < 0 { return false }
+    if sd.sd_bus_message_open_container(m, 'a', "{sv}") < 0 || sd.sd_bus_message_close_container(m) < 0 { return false }
+    if sd.sd_bus_message_append_basic(m, 'i', &timeout as *void) < 0 { return false }
+    if sd_bus_call(bus, m, 2000000u64, null, &reply) < 0 || reply == null { return false }
+    defer sd.sd_bus_message_unref(reply)
+    return sd.sd_bus_message_read_basic(reply, 'u', id_out as *void) > 0 && *id_out != 0
+}
+
+fn notif_close(bus: *void, id: u32) -> bool {
+    var m: *void = null
+    var reply: *void = null
+    if sd.sd_bus_message_new_method_call(bus, &m, NOTIF_SVC, NOTIF_PATH, NOTIF_SVC, "CloseNotification") < 0 { return false }
+    defer sd.sd_bus_message_unref(m)
+    if sd.sd_bus_message_append_basic(m, 'u', &id as *void) < 0 { return false }
+    if sd_bus_call(bus, m, 2000000u64, null, &reply) < 0 { return false }
+    if reply != null { sd.sd_bus_message_unref(reply) }
+    return true
+}
+
+fn wait_net_status(c: *qnet.Controller, want: i64, out: *qnet.Snapshot) -> bool {
+    let end = os_clock_ns() + 4000000000
+    while os_clock_ns() < end {
+        if qnet.snapshot(c, out) && out.status == want { return true }
+        os_sleep_ms(10)
+    }
+    return false
+}
+
+fn wait_net_active(c: *qnet.Controller, want_active: bool, out: *qnet.Snapshot) -> bool {
+    let end = os_clock_ns() + 4000000000
+    while os_clock_ns() < end {
+        if qnet.snapshot(c, out) && out.status == qnet.Status.Ready && out.has_active == want_active { return true }
+        os_sleep_ms(10)
+    }
+    return false
+}
+
+fn wait_audio_status(c: *qau.Controller, want: i64, out: *qau.Snapshot) -> bool {
+    let end = os_clock_ns() + 3000000000
+    while os_clock_ns() < end {
+        if qau.snapshot(c, out) && out.status == want { return true }
+        os_sleep_ms(10)
+    }
+    return false
+}
+
+fn find_audio_node(s: *const au.Snapshot, id: u32) -> i64 {
+    for i in 0..s.count { if s.nodes[i].id == id { return i } }
+    return -1
+}
+
+fn wait_audio_node(c: *qau.Controller, id: u32, muted: bool, is_def: bool, out: *qau.Snapshot) -> bool {
+    let end = os_clock_ns() + 3000000000
+    while os_clock_ns() < end {
+        if qau.snapshot(c, out) && out.status == qau.Status.Ready && out.has_audio {
+            let idx = find_audio_node(&out.audio, id)
+            if idx >= 0 && out.audio.nodes[idx].muted == muted && out.audio.nodes[idx].is_default == is_def {
+                return true
+            }
+        }
+        os_sleep_ms(10)
+    }
+    return false
+}
+
+fn bt_wait_avail(c: *btc.Controller, ms: i64) -> bool {
+    let end = os_clock_ns() + ms * 1000000
+    while os_clock_ns() < end {
+        let _ = btc.tick(c)
+        if bt.available(&c.bt_adapter) && !bt.pending(&c.bt_adapter) { return true }
+        var w: svc.Interest
+        if bt.interest(&c.bt_adapter, &w) {
+            var fds = [PollFd { fd: w.fd, events: w.events, returned: 0 }]
+            let _ = poll(&fds[0], 1, 15)
+        } else { os_sleep_ms(10) }
+    }
+    return false
+}
+
+fn bt_settle(c: *btc.Controller, want: i64, ms: i64) -> bool {
+    let end = os_clock_ns() + ms * 1000000
+    while os_clock_ns() < end {
+        let _ = btc.tick(c)
+        if c.state == want && !bt.pending(&c.bt_adapter) { return true }
+        var w: svc.Interest
+        if bt.interest(&c.bt_adapter, &w) {
+            var fds = [PollFd { fd: w.fd, events: w.events, returned: 0 }]
+            let _ = poll(&fds[0], 1, 15)
+        } else { os_sleep_ms(10) }
+    }
+    return false
+}
+
+fn rm_wait_avail(c: *rmc.Controller, ms: i64) -> bool {
+    let end = os_clock_ns() + ms * 1000000
+    while os_clock_ns() < end {
+        let _ = rmc.tick(c)
+        if rm.available(&c.adapter) && !rm.pending(&c.adapter) { return true }
+        var w: svc.Interest
+        if rm.interest(&c.adapter, &w) {
+            var fds = [PollFd { fd: w.fd, events: w.events, returned: 0 }]
+            let _ = poll(&fds[0], 1, 15)
+        } else { os_sleep_ms(10) }
+    }
+    return false
+}
+
+fn rm_settle(c: *rmc.Controller, want: i64, ms: i64) -> bool {
+    let end = os_clock_ns() + ms * 1000000
+    while os_clock_ns() < end {
+        let _ = rmc.tick(c)
+        if c.state == want && !rm.pending(&c.adapter) { return true }
+        var w: svc.Interest
+        if rm.interest(&c.adapter, &w) {
+            var fds = [PollFd { fd: w.fd, events: w.events, returned: 0 }]
+            let _ = poll(&fds[0], 1, 15)
+        } else { os_sleep_ms(10) }
+    }
+    return false
+}
+
+fn test_missing_services(bus: *void) -> bool {
+    var net_c: qnet.Controller
+    var net_s: qnet.Snapshot
+    var obs: qv.QuickObservation
+    test_expect(qnet.open(&net_c), "open quick_network without system bus")
+    test_expect(wait_net_status(&net_c, qnet.Status.Absent, &net_s), "network reports Absent without system bus")
+    test_expect(qnet.observe(&net_c, &obs) && obs.availability == qv.QuickAvailability.Absent, "network tile omitted when absent")
+    qnet.close(&net_c)
+
+    var au_c: qau.Controller
+    var au_s: qau.Snapshot
+    test_expect(qau.open(&au_c), "open quick_audio without pipewire socket")
+    test_expect(wait_audio_status(&au_c, qau.Status.Absent, &au_s), "audio reports Absent without pipewire")
+    qau.close(&au_c)
+
+    var bt_c: btc.Controller
+    var bt_views: [4]btc.DeviceView
+    test_expect(btc.open(&bt_c, true) && bt_c.state == btc.ViewStatus.Absent && btc.build_views(&bt_c, bt_views[..]) == 0, "bluetooth reports Absent without system bus")
+    btc.close(&bt_c)
+
+    var rm_c: rmc.Controller
+    var rm_views: [4]rmc.DeviceView
+    test_expect(rmc.open(&rm_c, true) && rm_c.state == rmc.ViewStatus.Absent && rmc.build_views(&rm_c, rm_views[..]) == 0, "removable media reports Absent without system bus")
+    rmc.close(&rm_c)
+
+    test_expect(!notif_has_owner(bus), "notifications absent before daemon starts")
+    return true
+}
+
+fn main() -> i64 {
+    test_expect(env_has("DBUS_SESSION_BUS_ADDRESS"), "private session bus present")
+    test_expect(fs_exists(QN_FIXTURE) && fs_exists(AUDIO_FIXTURE) && fs_exists(BT_FIXTURE) &&
+        fs_exists(RM_FIXTURE) && fs_exists(INH_FIXTURE) && fs_exists(MOCK_LOCKER) &&
+        fs_exists(NOTIF_DAEMON), "all  fixtures and daemon present")
+    fs_unlink(AUDIO_STATE)
+    fs_unlink(AUTH)
+
+    var bus: *void = null
+    test_expect(sd_bus_open_user(&bus) >= 0 && bus != null, "open private session bus")
+    defer sd_bus_flush_close_unref(bus)
+
+    // 1. Missing services degrade cleanly before fixtures start.
+    test_expect(test_missing_services(bus), "missing services handled cleanly")
+
+    // 2. Join Wi-Fi + Wi-Fi hotplug/unmanaged recovery ().
+    let qn_proc = spawn_priv(QN_FIXTURE)
+    test_expect(qn_proc != null, "spawn network fixture")
+    defer { proc_kill(qn_proc); let _ = proc_wait(qn_proc, null) }
+    var qn_up = false
+    for _ in 0..100 {
+        if ctrl_call(bus, NM_SVC, NM_CTRL_PATH, NM_CTRL, "RestoreDevices") { qn_up = true; break }
+        os_sleep_ms(20)
+    }
+    test_expect(qn_up, "network fixture ready")
+    var qn: qnet.Controller
+    test_expect(qnet.open_with_bus(&qn, false), "open quick_network on private bus")
+    defer qnet.close(&qn)
+    var qns: qnet.Snapshot
+    test_expect(wait_net_status(&qn, qnet.Status.Ready, &qns), "network ready")
+    test_expect(qnet.request_connect(&qn, WIFI_CONN, WIFI_DEV) && wait_net_active(&qn, true, &qns), "joined Wi-Fi")
+    test_expect(ctrl_call(bus, NM_SVC, NM_CTRL_PATH, NM_CTRL, "SetWifiUnmanaged") && qnet.refresh(&qn) &&
+        wait_net_status(&qn, qnet.Status.Ready, &qns), "Wi-Fi unmanaged hotplug handled")
+    test_expect(ctrl_call(bus, NM_SVC, NM_CTRL_PATH, NM_CTRL, "RestoreDevices") && qnet.refresh(&qn) &&
+        wait_net_status(&qn, qnet.Status.Ready, &qns), "Wi-Fi hotplug restored")
+
+    // 3. Pair/connect BT headset, switch default audio sink to headset, mute, hotplug USB audio & BT adapter ( + ).
+    let base_audio = "node 10 Audio/Sink alsa_output.speaker Speakers 500 0 0\nnode 20 Audio/Sink bluez_output.aa_11_22_33_44_55.a2dp-sink BT_Headset 600 0 0\nnode 2 Audio/Source Mic Mic 400 0 0\ndefault_sink 10\ndefault_source 2\n"
+    test_expect(write_text(AUDIO_STATE, base_audio), "seed audio fixture with speaker and BT headset")
+
+    let bt_proc = spawn_priv(BT_FIXTURE)
+    test_expect(bt_proc != null, "spawn bluetooth fixture")
+    defer { proc_kill(bt_proc); let _ = proc_wait(bt_proc, null) }
+    var bt_up = false
+    for _ in 0..100 {
+        if bt_ping(bus) { bt_up = true; break }
+        os_sleep_ms(20)
+    }
+    test_expect(bt_up, "bluetooth fixture ready")
+    var btc_c: btc.Controller
+    test_expect(btc.open(&btc_c, false), "open bluetooth controller on private bus")
+    defer btc.close(&btc_c)
+    test_expect(bt_wait_avail(&btc_c, 3000) && btc.refresh(&btc_c) && bt_settle(&btc_c, btc.ViewStatus.Ready, 3000), "bluetooth discovery ready")
+    var bviews: [8]btc.DeviceView
+    var bvn = btc.build_views(&btc_c, bviews[..])
+    var hi: i64 = -1
+    for i in 0..bvn {
+        if btc.btc_contains_ci(&bviews[i].address[0], "AA:11:22:33:44:55") { hi = i; break }
+    }
+    test_expect(hi >= 0 && btc.connect_device(&btc_c, bviews[hi].dev_index) && bt_settle(&btc_c, btc.ViewStatus.Ready, 3000), "BT headset connected")
+    bvn = btc.build_views(&btc_c, bviews[..])
+    hi = -1
+    for i in 0..bvn {
+        if btc.btc_contains_ci(&bviews[i].address[0], "AA:11:22:33:44:55") { hi = i; break }
+    }
+    test_expect(hi >= 0 && bviews[hi].connected, "headset reported connected")
+
+    let acfg = make_audio_cfg()
+    var au_ctl: au.Controller
+    test_expect(au.open(&au_ctl, &acfg), "open audio controller")
+    defer au.close(&au_ctl)
+    test_expect(btc.route_media_to_headset(&btc_c, bviews[hi].dev_index, &au_ctl), "route audio to BT headset sink")
+    var asnap: au.Snapshot
+    test_expect(au.snapshot(&au_ctl, &asnap) && asnap.default_sink_id == 20, "default audio sink switched to BT headset 20")
+
+    var qau_c: qau.Controller
+    test_expect(qau.open_with_config(&qau_c, &acfg, false), "open quick_audio on shared fixture state")
+    defer qau.close(&qau_c)
+    var qas: qau.Snapshot
+    test_expect(wait_audio_status(&qau_c, qau.Status.Ready, &qas), "quick_audio ready")
+    test_expect(qau.request_set_mute(&qau_c, 20, true) && wait_audio_node(&qau_c, 20, true, true, &qas), "BT headset muted with readback")
+
+    let hp_audio = "node 10 Audio/Sink alsa_output.speaker Speakers 500 0 0\nnode 20 Audio/Sink bluez_output.aa_11_22_33_44_55.a2dp-sink BT_Headset 600 1 0\nnode 21 Audio/Sink usb_headset USB_Headset 750 0 0\nnode 2 Audio/Source Mic Mic 400 0 0\ndefault_sink 20\ndefault_source 2\n"
+    test_expect(write_text(AUDIO_STATE, hp_audio) && qau.refresh(&qau_c), "hotplug USB headset sink")
+    var saw_usb = false
+    let usb_end = os_clock_ns() + 3000000000
+    while os_clock_ns() < usb_end {
+        if qau.snapshot(&qau_c, &qas) && qas.status == qau.Status.Ready && find_audio_node(&qas.audio, 21) >= 0 {
+            saw_usb = true; break
+        }
+        os_sleep_ms(10)
+    }
+    test_expect(saw_usb, "hotplugged USB headset discovered")
+
+    test_expect(ctrl_call(bus, BT_SVC, "/", BT_CTRL, "RemoveAdapter"), "hotplug remove BT adapter")
+    os_sleep_ms(40)
+    test_expect(btc.refresh(&btc_c) && bt_settle(&btc_c, btc.ViewStatus.NoAdapter, 3000), "BT NoAdapter surfaced")
+    test_expect(ctrl_call(bus, BT_SVC, "/", BT_CTRL, "RestoreAdapter") && btc.refresh(&btc_c) &&
+        bt_settle(&btc_c, btc.ViewStatus.Ready, 3000), "BT adapter hotplug restored")
+
+    // 4. Receive and close a notification via lopix-notifications ().
+    let n_argv = [NOTIF_DAEMON]
+    var n_opts = ProcOpts { stdout_mode: PROC_STDIO_NULL, stderr_mode: PROC_STDIO_NULL, stdin_mode: PROC_STDIO_NULL }
+    let n_proc = proc_spawn(n_argv[..], &n_opts)
+    test_expect(n_proc != null, "spawn lopix-notifications daemon")
+    defer { proc_kill(n_proc); let _ = proc_wait(n_proc, null) }
+    var n_up = false
+    var n_pid: u32 = 0
+    for _ in 0..100 {
+        if notif_owner_pid(bus, &n_pid) && n_pid as i64 == proc_pid(n_proc) && notif_server_info(bus) { n_up = true; break }
+        os_sleep_ms(20)
+    }
+    var nid: u32 = 0
+    test_expect(n_up && notif_send(bus, "qa05", "Connected guest", "Headset muted and drive ready", &nid) && nid != 0, "notification received with nonzero ID")
+    test_expect(notif_close(bus, nid), "notification closed cleanly")
+
+    // 5. USB drive hotplug remove/restore, mount, unmount, eject ().
+    let rm_proc = spawn_priv(RM_FIXTURE)
+    test_expect(rm_proc != null, "spawn removable media fixture")
+    defer { proc_kill(rm_proc); let _ = proc_wait(rm_proc, null) }
+    var rm_up = false
+    for _ in 0..100 {
+        if rm_ping(bus) { rm_up = true; break }
+        os_sleep_ms(20)
+    }
+    test_expect(rm_up, "removable media fixture ready")
+    var rm_c: rmc.Controller
+    test_expect(rmc.open(&rm_c, false), "open removable media controller on private bus")
+    defer rmc.close(&rm_c)
+    test_expect(rm_wait_avail(&rm_c, 3000) && rmc.refresh(&rm_c) && rm_settle(&rm_c, rmc.ViewStatus.Ready, 3000), "removable media ready")
+    var rviews: [4]rmc.DeviceView
+    test_expect(rmc.build_views(&rm_c, rviews[..]) == 1, "USB drive discovered")
+    test_expect(ctrl_call(bus, RM_SVC, RM_ROOT, RM_CTRL, "RemoveUsb") && rmc.refresh(&rm_c) &&
+        rm_settle(&rm_c, rmc.ViewStatus.Ready, 3000) && rmc.build_views(&rm_c, rviews[..]) == 0, "USB hotplug remove cleared drive")
+    test_expect(ctrl_call(bus, RM_SVC, RM_ROOT, RM_CTRL, "RestoreUsb") && rmc.refresh(&rm_c) &&
+        rm_settle(&rm_c, rmc.ViewStatus.Ready, 3000) && rmc.build_views(&rm_c, rviews[..]) == 1, "USB hotplug restore discovered drive")
+    test_expect(rmc.mount_volume(&rm_c, rviews[0].vol_index) && rm_settle(&rm_c, rmc.ViewStatus.Ready, 3000), "USB drive mounted")
+    test_expect(rmc.build_views(&rm_c, rviews[..]) == 1 && rviews[0].mounted, "mounted state visible")
+    test_expect(rmc.unmount_volume(&rm_c, rviews[0].vol_index) && rm_settle(&rm_c, rmc.ViewStatus.Ready, 3000), "USB drive unmounted")
+    test_expect(rmc.build_views(&rm_c, rviews[..]) == 1 && rviews[0].can_eject, "eject enabled after unmount")
+    test_expect(rmc.eject_drive(&rm_c, rviews[0].drive_index) && rm_settle(&rm_c, rmc.ViewStatus.Ready, 3000), "USB drive ejected")
+    test_expect(rmc.build_views(&rm_c, rviews[..]) == 0, "drive gone after eject")
+
+    // 6. Lock-before-sleep, suspend, resume with apps intact, and unlock ().
+    let srv = spawn_server()
+    let inh_proc = spawn_priv(INH_FIXTURE)
+    test_expect(srv != null && inh_proc != null, "headless X11 server and logind fixture started")
+    if srv == null || inh_proc == null {
+        if inh_proc != null { proc_kill(inh_proc); let _ = proc_wait(inh_proc, null) }
+        if srv != null { proc_kill(srv); let _ = proc_wait(srv, null) }
+        return test_finish()
+    }
+    defer { proc_kill(inh_proc); let _ = proc_wait(inh_proc, null) }
+    defer { proc_kill(srv); let _ = proc_wait(srv, null) }
+    let _ = env_set("DISPLAY", ":91")
+    let _ = env_set("XAUTHORITY", AUTH)
+    var d: x.Display
+    test_expect(x.connect(null, &d), "connect private display for lifecycle")
+    defer x.disconnect(&d)
+    var lcfg = lct.Config { timeout_ms: 2000u64 }
+    let _ = lct.lct_copy(&lcfg.locker[0], 256, MOCK_LOCKER)
+    var lfc_c: lfc.Controller
+    test_expect(lfc.init(&lfc_c, &lcfg, false), "init lifecycle controller")
+    defer lfc.close(&lfc_c)
+    test_expect(lfc.sync_monitors(&lfc_c, &d), "sync monitors from X11")
+    test_expect(lfc.register_client(&lfc_c, 101u32) && lfc.register_client(&lfc_c, 102u32), "register two running apps")
+    var inh_up = false
+    for _ in 0..50 {
+        if set_empty_inhibitors(bus) { inh_up = true; break }
+        os_sleep_ms(30)
+    }
+    test_expect(inh_up && lfc.refresh_inhibitors(&lfc_c, 3000), "inhibitors refreshed")
+    var lock_tok: u64 = 0
+    var susp_tok: u64 = 0
+    test_expect(lfc.lock_for_sleep(&lfc_c, 2000u64, &lock_tok), "locked before sleep")
+    test_expect(lfc.request(&lfc_c, sl.Action.Suspend, 2000u64, 5000u64, &susp_tok) &&
+        lfc.confirm(&lfc_c, susp_tok, false, 2100u64) &&
+        lfc.execute_step(&lfc_c, 2200u64) &&
+        lfc_c.exec_count == 1 && lfc_c.last_exec_action == sl.Action.Suspend &&
+        lfc_c.last_lock_seq < lfc_c.last_exec_seq, "suspend executed after lock")
+    test_expect(!lfc.resume_and_unlock(&lfc_c, lock_tok + 99u64), "stale unlock rejected after resume")
+    test_expect(lfc.resume_and_unlock(&lfc_c, lock_tok), "resume unlocked with valid token")
+    test_expect(lfc_c.life.client_count == 2, "both running apps preserved across suspend/resume")
+
+    return test_finish()
+}

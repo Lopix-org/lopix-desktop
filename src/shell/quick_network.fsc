@@ -1,5 +1,6 @@
 import shared.network as nm
 import shared.quick_preferences as qp
+import shared.reopen
 import shell.quick_view as qv
 import lopix.service.client as svc
 import std.env as env
@@ -73,6 +74,9 @@ struct Controller {
 struct Worker {
     adapter: nm.Adapter,
     dead: bool,
+    // Shown as absent from the loss until the bus answers a new connection.
+    away: bool,
+    reopen: Reopen,
     has_snap: bool,
     snap: nm.Snapshot,
     generation: u64,
@@ -274,7 +278,7 @@ fn qnet_publish(c: *Controller, w: *Worker) {
     } else if w.adapter.error == nm.Err.Denied {
         next.status = Status.Denied
         next.recoverable = true
-    } else if w.adapter.error == nm.Err.Absent || w.dead || w.adapter.status == nm.Status.Absent {
+    } else if w.adapter.error == nm.Err.Absent || w.away || w.adapter.status == nm.Status.Absent {
         next.status = Status.Absent
     } else if w.adapter.error != nm.Err.None {
         next.status = Status.Failed
@@ -295,6 +299,37 @@ fn qnet_publish(c: *Controller, w: *Worker) {
     if changed { qnet_notify_host(c) }
 }
 
+// Drop the connection and plan the next one. What it showed is not true now.
+fn qnet_lost(w: *Worker) {
+    nm.close(&w.adapter)
+    w.dead = true
+    w.away = true
+    w.applying = false
+    w.bad_status = -1
+    lost(&w.reopen)
+}
+
+fn qnet_reopen(c: *Controller, w: *Worker) {
+    if !due_now(&w.reopen) { return }
+    w.dead = !nm.open(&w.adapter, c.use_system_bus)
+    if w.dead { qnet_lost(w) }
+}
+
+// Only a read may be repeated without being asked. A user action that got no
+// answer keeps its message.
+fn qnet_dispatch(w: *Worker) {
+    let reading = w.adapter.phase == nm.Phase.Discovering
+    if nm.dispatch(&w.adapter) < 0 { qnet_lost(w); return }
+    while nm.pending(&w.adapter) && w.adapter.client.state == svc.State.Complete {
+        nm.complete(&w.adapter)
+    }
+    if heard(&w.adapter.client) { answered(&w.reopen); w.away = false }
+    if !reading || nm.pending(&w.adapter) { return }
+    if w.adapter.error == nm.Err.Timeout { qnet_lost(w) }
+    // The service was replaced while it was read.
+    else if w.adapter.error == nm.Err.Recovery && nm.available(&w.adapter) { nm.refresh(&w.adapter) }
+}
+
 fn qnet_do_command(c: *Controller, w: *Worker, kind: i64, token: u64, conn: *const u8, dev: *const u8) {
     if kind == CMD_CANCEL {
         if nm.pending(&w.adapter) { nm.cancel(&w.adapter) }
@@ -309,8 +344,9 @@ fn qnet_do_command(c: *Controller, w: *Worker, kind: i64, token: u64, conn: *con
     if kind == CMD_REFRESH {
         w.bad_status = -1
         if w.dead {
-            nm.close(&w.adapter)
-            if nm.open(&w.adapter, c.use_system_bus) { w.dead = false }
+            w.away = false
+            at_once(&w.reopen)
+            qnet_reopen(c, w)
         }
         if !w.dead && !nm.pending(&w.adapter) && nm.available(&w.adapter) {
             nm.refresh(&w.adapter)
@@ -366,15 +402,9 @@ fn qnet_worker(ctx: *Controller) {
     let c = ctx
     var w: Worker
     w.bad_status = -1
-    if !qnet_bus_present(c.use_system_bus) || !nm.open(&w.adapter, c.use_system_bus) {
-        w.dead = true
-        mutex_lock(&c.mutex)
-        c.pub.status = Status.Absent
-        c.done = true
-        mutex_unlock(&c.mutex)
-        qnet_notify_host(c)
-        return
-    }
+    w.dead = true
+    w.away = !qnet_bus_present(c.use_system_bus)
+    at_once(&w.reopen)
     loop {
         mutex_lock(&c.mutex)
         let stop = c.stopping
@@ -393,16 +423,8 @@ fn qnet_worker(ctx: *Controller) {
         }
         mutex_unlock(&c.mutex)
         if stop { break }
-        if !w.dead {
-            if nm.dispatch(&w.adapter) < 0 {
-                w.dead = true
-                w.has_snap = false
-            } else {
-                while nm.pending(&w.adapter) && w.adapter.client.state == svc.State.Complete {
-                    nm.complete(&w.adapter)
-                }
-            }
-        }
+        if w.dead { qnet_reopen(c, &w) }
+        if !w.dead { qnet_dispatch(&w) }
         if have {
             qnet_do_command(c, &w, kind, token, &conn[0], &dev[0])
             continue
@@ -411,32 +433,30 @@ fn qnet_worker(ctx: *Controller) {
             w.prev_gen = w.adapter.client.generation
             w.generation += 1
         }
+        // An observation is good for a limited time. Read again when it ends.
+        let expired = w.adapter.has_snapshot && until_us(w.adapter.expiry_us) == 0
         if !w.dead && !nm.pending(&w.adapter) && w.adapter.error == nm.Err.None &&
-            (w.adapter.need_refresh || !w.adapter.has_snapshot) && nm.available(&w.adapter) {
+            (w.adapter.need_refresh || !w.adapter.has_snapshot || expired) && nm.available(&w.adapter) {
             nm.refresh(&w.adapter)
         }
         qnet_publish(c, &w)
         var fds: [2]PollFd
         var n: i64 = 1
         fds[0] = PollFd { fd: c.wake, events: 1 }
-        var timeout: i32 = 500
+        var timeout: i32 = -1
+        // Sleep until something happens. Only a real deadline ends it early.
         if !w.dead {
             var ni: svc.Interest
             if nm.interest(&w.adapter, &ni) {
                 fds[n] = PollFd { fd: ni.fd, events: ni.events }
                 n += 1
-                if ni.deadline_us != 0xffffffffffffffffu64 {
-                    let now_us = (os.os_clock_ns() / 1000) as u64
-                    if ni.deadline_us <= now_us { timeout = 0 }
-                    else {
-                        let ms = ((ni.deadline_us - now_us + 999) / 1000) as i32
-                        if ms < timeout { timeout = ms }
-                    }
+                timeout = until_us(ni.deadline_us)
+                if w.adapter.has_snapshot && w.adapter.error == nm.Err.None && !nm.pending(&w.adapter) {
+                    timeout = sooner(timeout, until_us(w.adapter.expiry_us))
                 }
-            } else {
-                w.dead = true
-            }
+            } else { qnet_lost(&w); qnet_publish(c, &w) }
         }
+        timeout = sooner(timeout, wait_ms(&w.reopen))
         let rc = poll(&fds[0], n, timeout)
         if rc >= 0 && (fds[0].ready & 1) != 0 { qnet_drain_fd(c.wake) }
     }

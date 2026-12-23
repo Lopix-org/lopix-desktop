@@ -1,0 +1,366 @@
+//  fake polkit helper fixture. Speaks the polkit agent helper protocol
+// on a private Unix socket (--listen PATH) or as the spawned helper program
+// (argv[1] = username, cookie on stdin). Behaviour is selected by files under
+// /tmp so the test can change modes without putting any password in argv/env.
+import std.fs
+import std.io
+import std.os
+
+extern "libc.so.6" fn read(fd: i32, buf: *u8, count: u64) -> i64
+extern "libc.so.6" fn write(fd: i32, buf: *const u8, count: u64) -> i64
+extern "libc.so.6" fn __errno_location() -> *i32
+extern "libc.so.6" fn getpid() -> i32
+extern "libc.so.6" fn getuid() -> u32
+
+struct SockAddrUn { family: u16, path: [108]u8 }
+
+const TEST_PW = "lopix-ses10-secret-9f3c7a"
+const MODE_FILE = "/tmp/pk-helper-mode"
+const ATTEMPTS_FILE = "/tmp/pk-helper-attempts"
+const COOKIE_FILE = "/tmp/pk-helper-cookie"
+const LOG_FILE = "/tmp/pk-helper-log"
+const LEN_FILE = "/tmp/pk-helper-len"
+const READY_FILE = "/tmp/pk-helper-ready"
+
+fn slen(s: *const u8) -> i64 {
+    var n: i64 = 0
+    while s[n] != 0 { n += 1 }
+    return n
+}
+
+fn eq(a: *const u8, b: *const u8) -> bool {
+    let na = slen(a)
+    let nb = slen(b)
+    if na != nb { return false }
+    for i in 0..na { if a[i] != b[i] { return false } }
+    return true
+}
+
+fn write_all(fd: i32, s: *const u8, n: i64) -> bool {
+    var off: i64 = 0
+    while off < n {
+        let w = write(fd, s + off, (n - off) as u64)
+        if w <= 0 { return false }
+        off += w
+    }
+    return true
+}
+
+fn write_str(fd: i32, s: *const u8) -> bool {
+    return write_all(fd, s, slen(s))
+}
+
+// Read one newline-terminated line (bounded). Returns length excluding newline,
+// or -1 on EOF before any byte. Overlong lines are truncated and drained.
+fn read_line(fd: i32, dst: *u8, cap: i64) -> i64 {
+    if dst == null || cap <= 0 { return -1 }
+    var n: i64 = 0
+    var any = false
+    var overflow = false
+    loop {
+        var b: u8
+        let r = read(fd, &b, 1u64)
+        if r < 0 {
+            let ep = __errno_location()
+            if ep != null && (ep[0] == 4 || ep[0] == 11) { continue }
+            break
+        }
+        if r == 0 { break }
+        any = true
+        if b == 10 { break }
+        if n < cap - 1 {
+            dst[n] = b
+            n += 1
+        } else {
+            overflow = true
+        }
+    }
+    dst[n] = 0
+    if !any { return -1 }
+    let _ = overflow
+    return n
+}
+
+fn append_log(s: *const u8) {
+    let fd = os_open(LOG_FILE, 0x441, 0x1a4)
+    if fd < 0 { return }
+    let _ = os_write(fd, s, slen(s))
+    let _ = os_write(fd, "\n", 1)
+    let _ = os_close(fd)
+}
+
+fn log_pair(key: *const u8, val: *const u8) {
+    var buf: [512]u8
+    var p: i64 = 0
+    let kn = slen(key)
+    let vn = slen(val)
+    if kn + vn + 2 >= 512 { return }
+    for i in 0..kn { buf[p] = key[i]; p += 1 }
+    buf[p] = '='; p += 1
+    for i in 0..vn { buf[p] = val[i]; p += 1 }
+    buf[p] = 0
+    append_log(&buf[0])
+}
+
+fn read_file(path: *const u8, dst: *u8, cap: i64) -> i64 {
+    if dst == null || cap <= 0 { return -1 }
+    dst[0] = 0
+    let fd = os_open(path, 0, 0)
+    if fd < 0 { return -1 }
+    var n: i64 = 0
+    while n < cap - 1 {
+        let r = os_read(fd, dst + n, cap - 1 - n)
+        if r <= 0 { break }
+        n += r
+    }
+    let _ = os_close(fd)
+    while n > 0 && (dst[n - 1] == 10 || dst[n - 1] == 13 || dst[n - 1] == 32) { n -= 1 }
+    dst[n] = 0
+    return n
+}
+
+fn write_file(path: *const u8, data: *const u8, len: i64) {
+    let fd = os_open(path, 0x241, 0x1a4)
+    if fd < 0 { return }
+    let _ = os_write(fd, data, len)
+    let _ = os_close(fd)
+}
+
+fn fmt_i64(v: i64, out: *u8) -> i64 {
+    var tmp: [24]u8
+    var pos: i64 = 24
+    var n = v
+    if n == 0 {
+        pos -= 1
+        tmp[pos] = '0'
+    }
+    while n > 0 {
+        pos -= 1
+        tmp[pos] = ('0' as i64 + n % 10) as u8
+        n /= 10
+    }
+    var k: i64 = 0
+    for i in pos..24 {
+        out[k] = tmp[i]
+        k += 1
+    }
+    out[k] = 0
+    return k
+}
+
+fn parse_i64(s: *const u8) -> i64 {
+    var v: i64 = 0
+    var i: i64 = 0
+    while s[i] != 0 {
+        if s[i] < '0' || s[i] > '9' { break }
+        v = v * 10 + (s[i] - '0') as i64
+        i += 1
+    }
+    return v
+}
+
+fn next_attempt() -> i64 {
+    var buf: [64]u8
+    let n = read_file(ATTEMPTS_FILE, &buf[0], 64)
+    var old: i64 = 0
+    if n > 0 { old = parse_i64(&buf[0]) }
+    let cur = old + 1
+    var out: [32]u8
+    let len = fmt_i64(cur, &out[0])
+    write_file(ATTEMPTS_FILE, &out[0], len)
+    return cur
+}
+
+fn get_mode(out: *u8, cap: i64) {
+    let n = read_file(MODE_FILE, out, cap)
+    if n <= 0 { out[0] = 'o'; out[1] = 'k'; out[2] = 0 }
+}
+
+fn check_cookie(cookie: *const u8) -> bool {
+    var exp: [256]u8
+    let n = read_file(COOKIE_FILE, &exp[0], 256)
+    if n <= 0 {
+        append_log("COOKIE_MISSING")
+        return false
+    }
+    if eq(cookie, &exp[0]) {
+        append_log("COOKIE_OK")
+        return true
+    }
+    append_log("COOKIE_BAD")
+    return false
+}
+
+fn send_failure(fd: i32) {
+    let _ = write_str(fd, "FAILURE\n")
+}
+
+fn send_success(fd: i32) {
+    let _ = write_str(fd, "SUCCESS\n")
+}
+
+fn log_len(len: i64) {
+    var b: [32]u8
+    let n = fmt_i64(len, &b[0])
+    write_file(LEN_FILE, &b[0], n)
+}
+
+// Runs one helper conversation after the cookie line has been read.
+fn conversation(in_fd: i32, out_fd: i32, cookie: *const u8, attempt: i64, mode: *const u8) -> i64 {
+    var abuf: [32]u8
+    let an = fmt_i64(attempt, &abuf[0])
+    var line: [512]u8
+    if !check_cookie(cookie) {
+        send_failure(out_fd)
+        return 2
+    }
+    if eq(mode, "die_after_prompt") {
+        let _ = write_str(out_fd, "PAM_PROMPT_ECHO_OFF Password: \n")
+        append_log("DIE_AFTER_PROMPT")
+        return 2
+    }
+    if eq(mode, "malformed") {
+        let _ = write_str(out_fd, "NOT A VALID HELPER LINE\n")
+        append_log("MALFORMED_SENT")
+        return 2
+    }
+    if eq(mode, "longline") {
+        var chunk: [512]u8
+        for i in 0..512 { chunk[i] = 'A' }
+        for _ in 0..10 { let _ = write_all(out_fd, &chunk[0], 512) }
+        append_log("LONGLINE_SENT")
+        return 2
+    }
+    if eq(mode, "multi") {
+        let _ = write_str(out_fd, "PAM_ERROR_MSG Demonstration error notice\n")
+        let _ = write_str(out_fd, "PAM_TEXT_INFO Enter your credentials\n")
+        let _ = write_str(out_fd, "PAM_PROMPT_ECHO_OFF Password: \n")
+        let n1 = read_line(in_fd, &line[0], 512)
+        if n1 < 0 { append_log("EOF_FIRST"); return 2 }
+        log_len(n1)
+        if !eq(&line[0], TEST_PW) {
+            send_failure(out_fd)
+            append_log("RESULT_FAILURE")
+            return 2
+        }
+        let _ = write_str(out_fd, "PAM_PROMPT_ECHO_ON Verification code: \n")
+        let n2 = read_line(in_fd, &line[0], 512)
+        if n2 < 0 { append_log("EOF_SECOND"); return 2 }
+        if eq(&line[0], "code-ok") {
+            send_success(out_fd)
+            append_log("RESULT_SUCCESS")
+            return 0
+        }
+        send_failure(out_fd)
+        append_log("RESULT_FAILURE")
+        return 2
+    }
+    // Prompt / response modes.
+    let _ = write_str(out_fd, "PAM_PROMPT_ECHO_OFF Password: \n")
+    if eq(mode, "die_midway") {
+        let n = read_line(in_fd, &line[0], 512)
+        if n >= 0 {
+            log_len(n)
+            append_log("DIE_MIDWAY")
+        } else {
+            append_log("EOF_DIE_MIDWAY")
+        }
+        return 2
+    }
+    let n = read_line(in_fd, &line[0], 512)
+    if n < 0 {
+        append_log("EOF_NO_RESPONSE")
+        return 2
+    }
+    log_len(n)
+    var ok = false
+    if eq(mode, "always_wrong") { ok = false }
+    else if eq(mode, "long") { ok = n == 255 }
+    else { ok = eq(&line[0], TEST_PW) }
+    if ok {
+        send_success(out_fd)
+        append_log("RESULT_SUCCESS")
+        return 0
+    }
+    send_failure(out_fd)
+    append_log("RESULT_FAILURE")
+    let _ = an
+    return 2
+}
+
+fn raw_socket_listen() -> @acquire_res("socket", fail="<0") i64 {
+    return @syscall(41, 1, 1, 0)
+}
+
+fn raw_close_plain(fd: i64) {
+    @syscall(3, fd)
+}
+
+@allow(mem_resource)
+fn raw_close_socket(@release_res("socket") fd: i64) {
+    @syscall(3, fd)
+}
+
+fn run_listener(path: *const u8) -> i64 {
+    let n = slen(path)
+    if n <= 0 || n > 107 { return 2 }
+    let _ = fs_unlink(path)
+    let lfd = raw_socket_listen()
+    if lfd < 0 { return 3 }
+    var addr: SockAddrUn
+    addr.family = 1
+    for i in 0..n { addr.path[i] = path[i] }
+    addr.path[n] = 0
+    if @syscall(49, lfd, &addr as *const void, (2 + n + 1) as u64) != 0 {
+        raw_close_socket(lfd)
+        return 4
+    }
+    if @syscall(50, lfd, 8) != 0 {
+        raw_close_socket(lfd)
+        return 5
+    }
+    write_file(READY_FILE, "ready\n", 6)
+    loop {
+        let cfd = @syscall(43, lfd, 0, 0)
+        if cfd < 0 { continue }
+        let attempt = next_attempt()
+        var mode: [64]u8
+        get_mode(&mode[0], 64)
+        var user: [256]u8
+        let un = read_line(cfd as i32, &user[0], 256)
+        var cookie: [256]u8
+        let cn = read_line(cfd as i32, &cookie[0], 256)
+        if un >= 0 { log_pair("SOCKET_USER", &user[0]) }
+        if cn < 0 {
+            append_log("NO_COOKIE")
+            raw_close_plain(cfd)
+            continue
+        }
+        log_pair("MODE", &mode[0])
+        let rc = conversation(cfd as i32, cfd as i32, &cookie[0], attempt, &mode[0])
+        raw_close_plain(cfd)
+        var rcbuf: [32]u8
+        let _ = fmt_i64(rc, &rcbuf[0])
+        log_pair("SESSION_RC", &rcbuf[0])
+    }
+    return 0
+}
+
+fn main(argc: i64, argv: **u8) -> i64 {
+    if argc >= 3 && eq(argv[1], "--listen") {
+        return run_listener(argv[2])
+    }
+    if argc < 2 { return 2 }
+    let attempt = next_attempt()
+    var mode: [64]u8
+    get_mode(&mode[0], 64)
+    log_pair("PROGRAM_USER", argv[1])
+    log_pair("MODE", &mode[0])
+    var cookie: [256]u8
+    let cn = read_line(0, &cookie[0], 256)
+    if cn < 0 {
+        append_log("PROGRAM_NO_COOKIE")
+        return 2
+    }
+    return conversation(0, 1, &cookie[0], attempt, &mode[0])
+}

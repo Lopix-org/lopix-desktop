@@ -1,70 +1,154 @@
 import shared.bus
 import shared.layout
-import shared.layout_bus
 import shared.widget_bus as widget
-import shared.widget_file
+import shared.widget_file as saved
 import shared.widget_layout as codec
-import lopix.config.file
+import session.optional_daemons as od
+import shared.notification_bus as nb
+import lopix.config.file as config
+import std.fs
 import std.mem
+import std.os
+import std.io
 
-fn failure(m: *void, modern: bool, name: *const u8, reason: *const u8) -> *void {
-    if modern { return dbus_message_new_error(m,name,reason) }
-    return dbus_message_new_error(m,"org.lopix.Session1.Rejected",reason)
+extern "libc.so.6" fn link(from: *const u8, to: *const u8) -> i32
+extern "libdbus-1.so.3" fn dbus_bus_name_has_owner(c: *void, name: *const u8, err: *void) -> i32
+
+fn layout_path(desktop: *const u8, out: *u8) -> bool {
+    let dir = str_len(desktop)-str_len("desktop.conf")
+    if dir < 1 || dir > 4096-12 { return false }
+    mem_copy_bytes(out,desktop,dir)
+    mem_copy_bytes(&out[dir],"layout.conf",12)
+    return true
 }
 
 // Called serially under the desktop writer lock. Prepare the complete
 // acknowledgement before replacing the file.
-fn layout_reply(desktop: *const u8, m: *void, write: bool, modern: bool) -> *void {
+fn layout_reply(desktop: *const u8, m: *void, write: bool) -> *void {
     var path: [4096]u8
-    let dir = str_len(desktop)-str_len("desktop.conf")
-    if dir < 1 || dir > 4096-12 { return null }
-    mem_copy_bytes(&path,desktop,dir)
-    mem_copy_bytes(&path[dir],"layout.conf",12)
+    if !layout_path(desktop,&path) { return null }
     var current: codec.State
-    if !stored_widgets(&path,&current) {
-        return failure(m,modern,widget.UNREADABLE,"Cannot read or decode layout.conf")
+    if !saved.current_widgets(&path,&current) {
+        return dbus_message_new_error(m,widget.UNREADABLE,"Cannot read or decode layout.conf")
     }
     if write {
         var draft: codec.State
-        if !widget.unpack_state(m,&draft) || draft.v5 != modern {
-            return failure(m,modern,widget.INVALID,"Invalid layout or wrong document version")
-        }
-        if current.v5 && !modern {
-            return failure(m,false,widget.INVALID,"Widget layout requires a v5 editor")
+        if !widget.unpack_state(m,&draft) {
+            return dbus_message_new_error(m,widget.INVALID,"Invalid layout or wrong document version")
         }
         if draft.view.source.revision != current.view.source.revision {
-            return failure(m,modern,widget.STALE,"Layout changed. Read again before editing")
+            return dbus_message_new_error(m,widget.STALE,"Layout changed. Read again before editing")
         }
         if current.view.source.revision == LAST_LAYOUT_REVISION {
-            return failure(m,modern,widget.EXHAUSTED,"Layout revision exhausted")
+            return dbus_message_new_error(m,widget.EXHAUSTED,"Layout revision exhausted")
         }
         var next: codec.State
         if !codec.prepare(&current,&draft,&next) {
-            return failure(m,modern,widget.INVALID,"Invalid layout transition or retired widget ID")
+            return dbus_message_new_error(m,widget.INVALID,"Invalid layout transition or retired widget ID")
         }
         current = next
     } else if dbus_message_has_signature(m,"") == 0 {
-        return failure(m,modern,widget.INVALID,"Layout read takes no arguments")
+        return dbus_message_new_error(m,widget.INVALID,"Layout read takes no arguments")
     }
     var doc: codec.Document
-    if !modern && current.v5 {
-        // Only reachable for reads. Never replace the authoritative document.
-        var panels: PanelLayout
-        var legacy: LayoutDocument
-        if !codec.legacy_view(&current,&panels) || !format_layout(&panels,&legacy) {
-            return failure(m,false,widget.INVALID,"Cannot display layout with a legacy client")
-        }
-        mem_copy_bytes(&doc.data,&legacy.data,legacy.len+1)
-    } else if !codec.encode(&current,&doc) { return null }
+    if !codec.encode(&current,&doc) { return null }
     let reply = dbus_message_new_method_return(m)
     if reply == null { return null }
-    if !append_layout(reply,&doc.data) {
+    if !widget.append_document(reply,&doc.data) {
         dbus_message_unref(reply)
         return null
     }
-    if write && !atomic_write(&path,doc.data[..doc.len]) {
-        dbus_message_unref(reply)
-        return failure(m,modern,widget.WRITE_FAILED,"Cannot replace layout.conf")
+    if write {
+        // The replacement is safe on its own. A backup that cannot be
+        // written must not keep the user from changing the taskbar.
+        keep_backup(&path)
+        if !config.atomic_write(&path,doc.data[..doc.len]) {
+            dbus_message_unref(reply)
+            return dbus_message_new_error(m,widget.WRITE_FAILED,"Cannot replace layout.conf")
+        }
     }
     return reply
+}
+
+// Copy the exact bytes of a file that decodes.
+fn keep_backup(path: *const u8) -> bool {
+    var backup: [4096]u8
+    var bytes: codec.Document
+    var state: codec.State
+    if !saved.beside(path,saved.BACKUP,&backup) { return false }
+    let content = saved.read_document(path,&bytes,&state)
+    return (content == saved.Content.Good || content == saved.Content.Older) &&
+        config.atomic_write(&backup,bytes.data[..bytes.len])
+}
+
+// Keep a second name for the unusable file. Its own name stays taken until
+// the replacement, so an interruption never looks like a missing file.
+fn put_aside(path: *const u8, suffix: *const u8, moved: *bool) -> bool {
+    var aside: [4096]u8
+    var fresh: [4096]u8
+    if !saved.beside(path,suffix,&aside) || !saved.beside(&aside,"~",&fresh) { return false }
+    fs_unlink(&fresh)
+    if link(path,&fresh) == 0 {
+        if fs_rename(&fresh,&aside) == 0 { return true }
+        fs_unlink(&fresh)
+        return false
+    }
+    // A directory has no second name.
+    *moved = fs_rename(path,&aside) == 0
+    return *moved
+}
+
+// Convert or recover the file once, before Shell and any client can read it.
+// On every failure the file stays as it is and readers work from memory.
+fn prepare_layout(desktop: *const u8) -> i64 {
+    var path: [4096]u8
+    if !layout_path(desktop,&path) { return saved.Origin.Saved }
+    var state: codec.State
+    var doc: codec.Document
+    let from = saved.stored_widgets(&path,&state)
+    if from == saved.Origin.Saved || from == saved.Origin.Missing || !codec.encode(&state,&doc) { return from }
+    if from == saved.Origin.Older {
+        if !keep_backup(&path) || !config.atomic_write(&path,doc.data[..doc.len]) {
+            io_eprintln("lopix-session: layout.conf stays in its old form, cannot write beside it")
+        }
+        return from
+    }
+    var suffix = saved.ASIDE
+    if from == saved.Origin.NewerBackup || from == saved.Origin.NewerDefault { suffix = saved.ASIDE_NEWER }
+    var moved = false
+    if !put_aside(&path,suffix,&moved) { return from }
+    if !config.atomic_write(&path,doc.data[..doc.len]) && moved {
+        var aside: [4096]u8
+        if saved.beside(&path,suffix,&aside) { fs_rename(&aside,&path) }
+    }
+    return from
+}
+
+// Say once what happened, as soon as a notification service can show it.
+struct LayoutNotice { from: i64, due: i64, until: i64 }
+
+fn announce_layout(n: *LayoutNotice, from: i64) {
+    *n = LayoutNotice {}
+    if from < saved.Origin.Backup { return }
+    n.from = from
+    n.until = os_clock_ns()+60000000000
+    io_eprintln(notice_text(from))
+}
+
+fn notice_text(from: i64) -> *const u8 {
+    if from == saved.Origin.Backup { return "The taskbar settings could not be read. Your last saved copy is in use." }
+    if from == saved.Origin.NewerBackup { return "The taskbar settings are from a newer Lopix. Your last saved copy is in use." }
+    if from == saved.Origin.NewerDefault { return "The taskbar settings are from a newer Lopix. The standard taskbar is in use." }
+    return "The taskbar settings could not be read. The standard taskbar is in use."
+}
+
+fn tick_layout_notice(n: *LayoutNotice, bus: *void) {
+    if n.from == 0 { return }
+    let now = os_clock_ns()
+    if now < n.due { return }
+    n.due = now+250000000
+    if dbus_bus_name_has_owner(bus,nb.NOTIFICATIONS,null) != 0 {
+        od.send_notice(bus,"Taskbar settings",notice_text(n.from),1u8)
+        n.from = 0
+    } else if now > n.until { n.from = 0 }
 }

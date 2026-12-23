@@ -11,10 +11,14 @@ import lopix.draw.text
 import lopix.draw.xcb as dxcb
 import lopix.service.bus as sb
 import lopix.theme.index
+import lopix.theme.metrics
 import lopix.theme.roles
 import lopix.x11.core as x
 import lopix.x11.events as ev
+import lopix.x11.monitors as monitors
+import lopix.x11.properties
 import lopix.x11.windows as win
+import shared.appearance
 import std.env
 import std.fs
 import std.io
@@ -43,16 +47,25 @@ const MAX_PROMPT = 512
 const MAX_HELPER_LINE = 2048
 const MAX_HANDSHAKE = MAX_USER + MAX_COOKIE + 16
 const MAX_TRIES = 3
-const DIALOG_W = 460
-const DIALOG_H = 270
-const BTN_CANCEL_X = 218
-const BTN_CANCEL_Y = 216
-const BTN_CANCEL_W = 100
-const BTN_CANCEL_H = 36
-const BTN_OK_X = 332
-const BTN_OK_Y = 216
-const BTN_OK_W = 108
-const BTN_OK_H = 36
+const DIALOG_W = 500
+const DIALOG_H = 312
+const BTN_CANCEL_X = 224
+const BTN_CANCEL_Y = 262
+const BTN_CANCEL_W = 112
+const BTN_CANCEL_H = 38
+const BTN_OK_X = 348
+const BTN_OK_Y = 262
+const BTN_OK_W = 128
+const BTN_OK_H = 38
+const FIELD_X = 24
+const FIELD_Y = 150
+const FIELD_W = 452
+const FIELD_H = 42
+const GRAB_WAIT_NS = 2000000000
+const GRAB_RETRY_NS = 20000000
+const POLKIT_ERR_FAILED = "org.freedesktop.PolicyKit1.Error.Failed"
+const POLKIT_ERR_CANCELLED = "org.freedesktop.PolicyKit1.Error.Cancelled"
+const DBUS_ERR_ACCESS = "org.freedesktop.DBus.Error.AccessDenied"
 const ERR_CANCELLED = "Authentication was cancelled."
 const ERR_BUSY = "An authentication session is already underway."
 const ERR_LOCKED = "Authentication is not available while the screen is locked."
@@ -90,13 +103,21 @@ extern "libxcb.so.1" fn xcb_grab_keyboard(conn: *void, owner_events: u8, grab_wi
     pointer_mode: u8, keyboard_mode: u8) -> u32
 extern "libxcb.so.1" fn xcb_grab_keyboard_reply(conn: *void, seq: u32, err: **void) -> *u8
 extern "libxcb.so.1" fn xcb_ungrab_keyboard_checked(conn: *void, time: u32) -> u32
+extern "libxcb.so.1" fn xcb_query_pointer(conn: *void, id: u32) -> u32
+extern "libxcb.so.1" fn xcb_query_pointer_reply(conn: *void, seq: u32, err: **void) -> *PointerReply
 
 struct Passwd { pw_name: *const u8, pw_passwd: *const u8, pw_uid: u32, pw_gid: u32 }
 struct SockAddrUn { family: u16, path: [108]u8 }
 struct PollFd { fd: i32, events: i16, revents: i16 }
+struct PointerReply {
+    response: u8, same: u8, sequence: u16, length: u32,
+    root: u32, child: u32, root_x: i16, root_y: i16,
+    win_x: i16, win_y: i16, mask: u16, pad: u16,
+}
 
 var g_stopping: i32
 fn on_sig(sig: i32) { @atomic_store(&g_stopping, 1, relaxed) }
+fn on_ignore_sig(sig: i32) { let _ = sig }
 
 fn wipe(buf: *u8, n: i64) {
     if buf == null || n <= 0 { return }
@@ -205,7 +226,7 @@ fn unescape_text(dst: *u8, cap: i64, src: *const u8) {
 // uses stdin/stdout for the same protocol. Passwords are written directly from
 // the one Request.pw buffer.
 
-enum ReqState { Idle = 0, CheckingLock, Active }
+enum ReqState { Idle = 0, CheckingLock, Grabbing, Active }
 enum Outcome { None = 0, Success, Failure, Broken }
 
 struct Helper {
@@ -254,6 +275,10 @@ struct Request {
     has_error: bool,
     has_info: bool,
     tries: i64,
+    focus: i64,
+    caps_on: bool,
+    grab_next: i64,
+    grab_deadline: i64,
     outcome: Outcome,
     helper: Helper,
 }
@@ -269,6 +294,8 @@ struct Agent {
     session_path: [256]u8,
     session_id: [128]u8,
     locale: [64]u8,
+    authority_owner: [128]u8,
+    appearance_key: u32,
     registered: bool,
     reg_pending: bool,
     reg_done: bool,
@@ -379,6 +406,101 @@ fn find_logind_session(a: *Agent) -> bool {
     return a.session_id[0] != 0
 }
 
+fn refresh_authority_owner(a: *Agent) -> bool {
+    a.authority_owner[0] = 0
+    if !a.system_bus { return true }
+    var m: *void
+    if sb.sd_bus_message_new_method_call(a.bus, &m, "org.freedesktop.DBus", "/",
+            "org.freedesktop.DBus", "GetNameOwner") < 0 { return false }
+    if sb.sd_bus_message_append_basic(m, 's', AUTHORITY_DEST) < 0 {
+        let _ = sb.sd_bus_message_unref(m)
+        return false
+    }
+    var reply: *void
+    let rc = sd_bus_call(a.bus, m, 1500000, null, &reply)
+    let _ = sb.sd_bus_message_unref(m)
+    if rc < 0 || reply == null {
+        if reply != null { let _ = sb.sd_bus_message_unref(reply) }
+        return false
+    }
+    var owner: *const u8
+    let ok = sb.sd_bus_message_has_signature(reply, "s") > 0 &&
+        sb.sd_bus_message_read_basic(reply, 's', &owner) > 0
+    let _ = sb.sd_bus_message_unref(reply)
+    if !ok || owner == null || owner[0] == 0 { return false }
+    copy_trunc(&a.authority_owner[0], 128, owner)
+    return true
+}
+
+fn is_authority_sender(a: *Agent, m: *void) -> bool {
+    if !a.system_bus { return true }
+    if a.authority_owner[0] == 0 { return false }
+    let sender = sb.sd_bus_message_get_sender(m)
+    if sender == null || sender[0] == 0 { return false }
+    return str_equal(sender, &a.authority_owner[0])
+}
+
+fn refresh_theme(a: *Agent) {
+    var snap: Snapshot
+    if !read_appearance(a.d, a.appearance_key, &snap) { return }
+    let app = to_appearance(&snap)
+    var next: Theme
+    if !resolve(app, &next) { return }
+    *a.t = next
+    a.scale = app.scale
+}
+
+fn query_pointer_info(d: *const x.Display, out_x: *i32, out_y: *i32, out_mask: *u32) -> bool {
+    let p = xcb_query_pointer_reply(d.conn, xcb_query_pointer(d.conn, d.screen.root), null)
+    if p == null { return false }
+    let same = p.same
+    if out_x != null { *out_x = p.root_x as i32 }
+    if out_y != null { *out_y = p.root_y as i32 }
+    if out_mask != null { *out_mask = p.mask as u32 }
+    d.release(p as *void)
+    return same != 0
+}
+
+fn caps_locked(a: *Agent) -> bool {
+    var mask: u32 = 0
+    if !query_pointer_info(a.d, null, null, &mask) { return false }
+    return (mask & 2) != 0
+}
+
+fn pointer_monitor(a: *Agent, out_x: *i64, out_y: *i64, out_w: *i64, out_h: *i64) {
+    *out_x = 0
+    *out_y = 0
+    *out_w = a.d.screen.width as i64
+    *out_h = a.d.screen.height as i64
+    var layout: monitors.Layout
+    if !monitors.query_monitors(a.d, &layout) || layout.count <= 0 { return }
+    var px: i32 = 0
+    var py: i32 = 0
+    let have_pointer = query_pointer_info(a.d, &px, &py, null)
+    var chosen: i64 = -1
+    var primary: i64 = -1
+    for i in 0..layout.count {
+        let m = &layout.items[i]
+        let bx = m.x as i64
+        let by = m.y as i64
+        let bw = m.width as i64
+        let bh = m.height as i64
+        if m.primary && primary < 0 { primary = i }
+        if have_pointer && (px as i64) >= bx && (px as i64) < bx + bw && (py as i64) >= by && (py as i64) < by + bh {
+            chosen = i
+        }
+    }
+    if chosen < 0 { chosen = primary }
+    if chosen < 0 { chosen = 0 }
+    if chosen >= 0 && chosen < layout.count {
+        let m = &layout.items[chosen]
+        *out_x = m.x as i64
+        *out_y = m.y as i64
+        *out_w = m.width as i64
+        *out_h = m.height as i64
+    }
+}
+
 fn reg_done(m: *void, data: *void, err: *void) -> i32 {
     let a = data as *Agent
     a.reg_slot = sb.sd_bus_slot_unref(a.reg_slot)
@@ -450,6 +572,7 @@ fn on_owner_changed(m: *void, data: *void, err: *void) -> i32 {
     if sb.sd_bus_message_read_basic(m, 's', &new_owner) <= 0 { return 0 }
     if name == null || !str_equal(name, AUTHORITY_DEST) { return 0 }
     if old_owner != null && old_owner[0] != 0 && (new_owner == null || new_owner[0] == 0) {
+        a.authority_owner[0] = 0
         a.registered = false
         if a.reg_pending {
             a.reg_slot = sb.sd_bus_slot_unref(a.reg_slot)
@@ -458,6 +581,7 @@ fn on_owner_changed(m: *void, data: *void, err: *void) -> i32 {
         return 0
     }
     if new_owner != null && new_owner[0] != 0 {
+        copy_trunc(&a.authority_owner[0], 128, new_owner)
         if !a.registered && !a.reg_pending {
             let _ = start_register(a)
         }
@@ -552,23 +676,36 @@ fn start_lock_query(a: *Agent) -> bool {
 // Dialog and input
 // ---------------------------------------------------------------------------
 
+fn paint_text_box(c: *const Canvas, box: Box, name: *const u8, t: *const Theme,
+                  size: i64, weight: i32, rgb: u32, align: i64, wrap: bool) {
+    if name == null || box.w <= 0 || box.h <= 0 { return }
+    let style = TextStyle { family: t.font, size: size, weight: weight, tabular: false }
+    let o = TextOptions { width: box.w, wrap: wrap, rtl: false, align: align }
+    let _ = paint_text_centered(c, box, box.x, name, style, o, rgb)
+}
+
 fn paint_prompt(a: *Agent, p: *Request) {
     if !p.active || p.wid == 0 { return }
-    let d = a.d
     let t = a.t
     let sc = a.scale
     let physw = (DIALOG_W * sc + 50) / 100
     let physh = (DIALOG_H * sc + 50) / 100
     var c: Canvas
-    if !dxcb.target(d, p.wid, physw as i32, physh as i32, t.scale, &c) { return }
+    if !dxcb.target(a.d, p.wid, physw as i32, physh as i32, t.scale, &c) { return }
     defer finish(&c)
     clear(&c, t.face)
     fill(&c, Box { w: DIALOG_W, h: DIALOG_H }, 0, t.frame)
     fill(&c, Box { x: 1, y: 1, w: DIALOG_W - 2, h: DIALOG_H - 2 }, 0, t.face)
-    let slot = icons.measure_icon(20, 18, 24, 100)
-    icons.paint_icon(&c, icons.Icon.Warning, slot, indicator_ink(t.face, t.warning), false)
-    label(&c, Box { x: 52, y: 16, w: DIALOG_W - 72, h: 26 }, "Authentication Required", t.font, 16, 650, t.ink)
-    label(&c, Box { x: 20, y: 48, w: DIALOG_W - 40, h: 32 }, &p.message[0], t.font, 13, 500, t.ink)
+    let raise = icons.measure_icon(24, 20, 24, sc)
+    icons.paint_icon(&c, icons.Icon.Warning, raise, readable_ink(t.face, t.warning), false)
+    let body = t.text_size
+    let title = body + 2
+    var aux = body - 2
+    if aux < 10 { aux = 10 }
+    paint_text_box(&c, Box { x: 56, y: 16, w: DIALOG_W - 80, h: 28 }, "Authentication Required",
+        t, title, 650, t.ink, TextAlign.Leading, false)
+    paint_text_box(&c, Box { x: 24, y: 50, w: DIALOG_W - 48, h: 44 }, &p.message[0],
+        t, body, 500, t.ink, TextAlign.Leading, true)
 
     var who: [MAX_USER + 24]u8
     let prefix = "Signing in as "
@@ -579,20 +716,28 @@ fn paint_prompt(a: *Agent, p: *Request) {
     if uk > MAX_USER - 1 { uk = MAX_USER - 1 }
     if uk > 0 { mem_copy_bytes(&who[pn], &p.user[0], uk) }
     who[pn + uk] = 0
-    label(&c, Box { x: 20, y: 82, w: DIALOG_W - 40, h: 20 }, &who[0], t.font, 11, 400, t.sub)
+    paint_text_box(&c, Box { x: 24, y: 96, w: DIALOG_W - 48, h: 18 }, &who[0],
+        t, aux, 400, t.sub, TextAlign.Leading, false)
 
     var prompt: *const u8 = "Enter your password"
     if p.prompt_text[0] != 0 { prompt = &p.prompt_text[0] }
-    label(&c, Box { x: 20, y: 108, w: DIALOG_W - 40, h: 22 }, prompt, t.font, 13, 500, t.ink)
+    paint_text_box(&c, Box { x: 24, y: 121, w: DIALOG_W - 48, h: 24 }, prompt,
+        t, body, 550, t.ink, TextAlign.Leading, false)
 
-    let box = Box { x: 20, y: 132, w: DIALOG_W - 40, h: 38 }
+    let box = Box { x: FIELD_X, y: FIELD_Y, w: FIELD_W, h: FIELD_H }
+    if p.focus == 0 {
+        let ring = t.ring
+        fill(&c, Box { x: box.x - ring, y: box.y - ring, w: box.w + 2 * ring, h: box.h + 2 * ring },
+            6, t.focus)
+    }
     var edge = t.field_edge
     if p.has_error { edge = t.error }
-    fill(&c, box, 4, indicator_ink(t.face, edge))
+    fill(&c, box, 4, readable_ink(t.face, edge))
     fill(&c, inset(box, 1), 3, t.deep)
+    let text_box = Box { x: FIELD_X + 12, y: FIELD_Y, w: FIELD_W - 24, h: FIELD_H }
     if p.awaiting_input && p.pw_len > 0 {
         if p.prompt_echo {
-            label(&c, Box { x: 32, y: 132, w: DIALOG_W - 64, h: 38 }, &p.pw[0], t.font, 14, 500, t.ink)
+            paint_text_box(&c, text_box, &p.pw[0], t, body, 500, t.ink, TextAlign.Leading, false)
         } else {
             var bullets: [MAX_PW * 3 + 4]u8
             var lim = p.pw_len
@@ -603,10 +748,10 @@ fn paint_prompt(a: *Agent, p: *Request) {
                 bullets[i * 3 + 2] = 0xa2
             }
             bullets[lim * 3] = 0
-            label(&c, Box { x: 32, y: 132, w: DIALOG_W - 64, h: 38 }, &bullets[0], t.font, 14, 500, t.ink)
+            paint_text_box(&c, text_box, &bullets[0], t, body, 500, t.ink, TextAlign.Leading, false)
         }
     } else if !p.awaiting_input && !p.checking {
-        label(&c, Box { x: 32, y: 132, w: DIALOG_W - 64, h: 38 }, "Enter password", t.font, 13, 400, t.sub)
+        paint_text_box(&c, text_box, "Enter password", t, body, 400, t.sub, TextAlign.Leading, false)
     }
 
     var status: *const u8 = "Press Enter to authenticate, Esc to cancel"
@@ -621,15 +766,30 @@ fn paint_prompt(a: *Agent, p: *Request) {
         status = &p.info_text[0]
         scol = t.sub
     }
-    label(&c, Box { x: 20, y: 178, w: DIALOG_W - 40, h: 24 }, status, t.font, 12, 500, readable_ink(t.face, scol))
+    paint_text_box(&c, Box { x: 24, y: 198, w: DIALOG_W - 48, h: 36 }, status,
+        t, aux, 500, readable_ink(t.face, scol), TextAlign.Leading, true)
+    if p.caps_on {
+        paint_text_box(&c, Box { x: 24, y: 238, w: DIALOG_W - 48, h: 18 }, "Caps Lock is on",
+            t, aux, 600, readable_ink(t.face, t.warning), TextAlign.Leading, false)
+    }
 
     let cancel_btn = Box { x: BTN_CANCEL_X, y: BTN_CANCEL_Y, w: BTN_CANCEL_W, h: BTN_CANCEL_H }
     let ok_btn = Box { x: BTN_OK_X, y: BTN_OK_Y, w: BTN_OK_W, h: BTN_OK_H }
+    if p.focus == 1 {
+        let ring = t.ring
+        fill(&c, Box { x: cancel_btn.x - ring, y: cancel_btn.y - ring,
+            w: cancel_btn.w + 2 * ring, h: cancel_btn.h + 2 * ring }, 6, t.focus)
+    }
     fill(&c, cancel_btn, 4, t.control)
-    label(&c, cancel_btn, "Cancel", t.font, 13, 500, t.ink)
+    paint_text_box(&c, cancel_btn, "Cancel", t, body, 550, t.ink, TextAlign.Center, false)
+    if p.focus == 2 {
+        let ring = t.ring
+        fill(&c, Box { x: ok_btn.x - ring, y: ok_btn.y - ring,
+            w: ok_btn.w + 2 * ring, h: ok_btn.h + 2 * ring }, 6, t.focus)
+    }
     fill(&c, ok_btn, 4, t.action)
-    label(&c, ok_btn, "Authenticate", t.font, 13, 600, t.on_action)
-    let _ = dxcb.present(d, &c)
+    paint_text_box(&c, ok_btn, "Authenticate", t, body, 650, t.on_action, TextAlign.Center, false)
+    let _ = dxcb.present(a.d, &c)
 }
 
 fn wipe_request_pw(p: *Request) {
@@ -689,18 +849,28 @@ fn open_prompt_win(a: *Agent, p: *Request) -> bool {
     let d = a.d
     let physw = (DIALOG_W * a.scale + 50) / 100
     let physh = (DIALOG_H * a.scale + 50) / 100
-    var wx = (d.screen.width as i64 - physw) / 2
-    var wy = (d.screen.height as i64 - physh) / 2
+    var mx: i64 = 0
+    var my: i64 = 0
+    var mw: i64 = 0
+    var mh: i64 = 0
+    pointer_monitor(a, &mx, &my, &mw, &mh)
+    var wx = mx + (mw - physw) / 2
+    var wy = my + (mh - physh) / 2
+    if wx < mx { wx = mx }
+    if wy < my { wy = my }
+    if wx + physw > mx + mw { wx = mx + mw - physw }
+    if wy + physh > my + mh { wy = my + mh - physh }
     if wx < 0 { wx = 0 }
     if wy < 0 { wy = 0 }
     let wid = x.window(d, d.screen.root, wx as i16, wy as i16, physw as u16, physh as u16,
-                       0x1c1d20u32, 0x28005u32, true)
+                       a.t.face, 0x28005u32, true)
     if wid == 0 { return false }
     if !x.map_window(d, wid) {
         let _ = x.destroy(d, wid)
         return false
     }
     p.wid = wid
+    p.caps_on = caps_locked(a)
     let _ = xcb_flush(d.conn)
     return true
 }
@@ -1078,7 +1248,7 @@ fn end_request_failed(a: *Agent, p: *Request) {
 fn end_request_cancelled(a: *Agent, p: *Request, msg: *const u8) {
     detach_helper(&p.helper, true)
     close_dialog(a, p)
-    reply_begin_error(a, p, "org.freedesktop.PolicyKit1.Error.Failed", msg)
+    reply_begin_error(a, p, POLKIT_ERR_CANCELLED, msg)
     p.active = false
     p.state = ReqState.Idle
     clear_request_text(p)
@@ -1098,7 +1268,7 @@ fn end_request_success(a: *Agent, p: *Request) {
 fn end_request_refused(a: *Agent, p: *Request, msg: *const u8) {
     detach_helper(&p.helper, true)
     close_dialog(a, p)
-    reply_begin_error(a, p, "org.freedesktop.PolicyKit1.Error.Failed", msg)
+    reply_begin_error(a, p, POLKIT_ERR_FAILED, msg)
     p.active = false
     p.state = ReqState.Idle
     clear_request_text(p)
@@ -1166,12 +1336,7 @@ fn helper_tick(a: *Agent, p: *Request) {
     }
 }
 
-fn show_dialog(a: *Agent, p: *Request) {
-    if !grab_keyboard(a) {
-        io_println("POLKIT_GRAB_FAILED")
-        end_request_refused(a, p, "Keyboard is unavailable; cannot ask for a password.")
-        return
-    }
+fn on_grab_acquired(a: *Agent, p: *Request) {
     p.grabbed = true
     if !open_prompt_win(a, p) {
         close_dialog(a, p)
@@ -1179,12 +1344,24 @@ fn show_dialog(a: *Agent, p: *Request) {
         return
     }
     p.state = ReqState.Active
+    p.focus = 0
     paint_prompt(a, p)
     if !start_helper(a, p) {
         end_request_failed(a, p)
         return
     }
     io_println("POLKIT_DIALOG_OPEN")
+}
+
+fn start_grab(a: *Agent, p: *Request) {
+    if grab_keyboard(a) {
+        on_grab_acquired(a, p)
+        return
+    }
+    let now = os_clock_ns()
+    p.state = ReqState.Grabbing
+    p.grab_deadline = now + GRAB_WAIT_NS
+    p.grab_next = now + GRAB_RETRY_NS
 }
 
 fn request_tick(a: *Agent) {
@@ -1202,7 +1379,23 @@ fn request_tick(a: *Agent) {
             end_request_refused(a, p, ERR_LOCKED)
             return
         }
-        show_dialog(a, p)
+        start_grab(a, p)
+        return
+    }
+    if p.state == ReqState.Grabbing {
+        let now = os_clock_ns()
+        if now >= p.grab_deadline {
+            io_println("POLKIT_GRAB_FAILED")
+            end_request_refused(a, p, "Keyboard is unavailable; cannot ask for a password.")
+            return
+        }
+        if now >= p.grab_next {
+            p.grab_next = now + GRAB_RETRY_NS
+            if grab_keyboard(a) {
+                on_grab_acquired(a, p)
+                return
+            }
+        }
         return
     }
     if p.state == ReqState.Active {
@@ -1283,7 +1476,7 @@ fn lookup_user(p: *Request) -> bool {
 fn begin_authentication(a: *Agent, m: *void) {
     let p = &a.req
     if p.active {
-        reply_err(a, m, "org.freedesktop.PolicyKit1.Error.Failed", ERR_BUSY)
+        reply_err(a, m, POLKIT_ERR_FAILED, ERR_BUSY)
         return
     }
     if sb.sd_bus_message_has_signature(m, "sssa{ss}sa(sa{sv})") <= 0 {
@@ -1302,18 +1495,26 @@ fn begin_authentication(a: *Agent, m: *void) {
         reply_err(a, m, "org.freedesktop.DBus.Error.InvalidArgs", "Malformed authentication request")
         return
     }
+    let cookie_len = str_len(cookie)
+    if cookie_len <= 0 || cookie_len >= MAX_COOKIE {
+        reply_err(a, m, "org.freedesktop.DBus.Error.InvalidArgs", "Authentication cookie is too long or empty")
+        return
+    }
+    refresh_theme(a)
     copy_trunc(&p.action_id[0], MAX_ACTION, action_id)
     copy_trunc(&p.message[0], MAX_MSG, message)
     copy_trunc(&p.cookie[0], MAX_COOKIE, cookie)
     p.uid = 0
     p.user[0] = 0
+    p.focus = 0
+    p.caps_on = false
     if !parse_identities(a, m, p) {
-        reply_err(a, m, "org.freedesktop.PolicyKit1.Error.Failed", "No supported identity was offered")
+        reply_err(a, m, POLKIT_ERR_FAILED, "No supported identity was offered")
         clear_request_text(p)
         return
     }
     if !lookup_user(p) {
-        reply_err(a, m, "org.freedesktop.PolicyKit1.Error.Failed", "No account exists for the selected identity")
+        reply_err(a, m, POLKIT_ERR_FAILED, "No account exists for the selected identity")
         clear_request_text(p)
         return
     }
@@ -1359,17 +1560,25 @@ fn cancel_authentication(a: *Agent, m: *void) {
         reply_ok(a, m)
         return
     }
-    reply_err(a, m, "org.freedesktop.PolicyKit1.Error.Failed", "No pending authentication request")
+    reply_err(a, m, POLKIT_ERR_FAILED, "No pending authentication request")
 }
 
 fn handle_bus_call(a: *Agent, m: *void) {
     let path = sd_bus_message_get_path(m)
     if path == null || !str_equal(path, AGENT_PATH) { return }
     if sd_bus_message_is_method_call(m, AGENT_IFACE, "BeginAuthentication") > 0 {
+        if !is_authority_sender(a, m) {
+            reply_err(a, m, DBUS_ERR_ACCESS, "Only the current PolicyKit1 authority may call AuthenticationAgent")
+            return
+        }
         begin_authentication(a, m)
         return
     }
     if sd_bus_message_is_method_call(m, AGENT_IFACE, "CancelAuthentication") > 0 {
+        if !is_authority_sender(a, m) {
+            reply_err(a, m, DBUS_ERR_ACCESS, "Only the current PolicyKit1 authority may call AuthenticationAgent")
+            return
+        }
         cancel_authentication(a, m)
         return
     }
@@ -1390,13 +1599,20 @@ fn load_keymap(d: *const x.Display, km: *KeyMap) -> bool {
     return win.keyboard_mapping(d, range.first, range.count, km.symbols[..], &km.stride) == 0 && km.stride > 0
 }
 
-fn km_keysym(km: *const KeyMap, kc: u8, shift: bool) -> u32 {
+fn km_keysym(km: *const KeyMap, kc: u8, shift: bool, caps: bool) -> u32 {
     if kc < km.first { return 0 }
     let idx = (kc - km.first) as i64
     if idx >= km.count as i64 { return 0 }
     let base = idx * km.stride as i64
+    let sym0 = km.symbols[base]
+    if (sym0 >= 97 && sym0 <= 122) || (sym0 >= 65 && sym0 <= 90) {
+        var lower = sym0
+        if sym0 >= 65 && sym0 <= 90 { lower = sym0 + 32 }
+        if shift != caps { return lower - 32 }
+        return lower
+    }
     if shift && km.stride > 1 && km.symbols[base + 1] != 0 { return km.symbols[base + 1] }
-    return km.symbols[base]
+    return sym0
 }
 
 fn submit_password(a: *Agent, p: *Request) {
@@ -1411,16 +1627,18 @@ fn submit_password(a: *Agent, p: *Request) {
     io_println("POLKIT_DIALOG_SUBMITTED")
 }
 
-fn hit_button(a: *Agent, p: *Request, px: i64, py: i64) -> i32 {
+fn hit_region(a: *Agent, p: *Request, px: i64, py: i64) -> i32 {
     let sc = a.scale
     let lx = px * 100 / sc
     let ly = py * 100 / sc
+    if ly >= FIELD_Y && ly <= FIELD_Y + FIELD_H &&
+       lx >= FIELD_X && lx <= FIELD_X + FIELD_W { return 0 }
     if ly >= BTN_CANCEL_Y && ly <= BTN_CANCEL_Y + BTN_CANCEL_H {
         if lx >= BTN_CANCEL_X && lx <= BTN_CANCEL_X + BTN_CANCEL_W { return 1 }
         if lx >= BTN_OK_X && lx <= BTN_OK_X + BTN_OK_W { return 2 }
     }
     let _ = p
-    return 0
+    return -1
 }
 
 fn handle_x_event(a: *Agent, km: *const KeyMap, e: *const ev.Event) {
@@ -1438,9 +1656,36 @@ fn handle_x_event(a: *Agent, km: *const KeyMap, e: *const ev.Event) {
         return
     }
     if e.kind == 2 {
-        let sym = km_keysym(km, e.detail, (e.state & 1u16) != 0)
+        let state = e.state as u32
+        let shift = (state & 1) != 0
+        let caps_state = (state & 2) != 0
+        let sym = km_keysym(km, e.detail, shift, caps_state)
         if sym == 0xff1b {
             end_request_cancelled(a, p, ERR_CANCELLED)
+            return
+        }
+        if sym == 0xffe5 {
+            let now_caps = caps_locked(a)
+            if now_caps != p.caps_on { p.caps_on = now_caps; paint_prompt(a, p) }
+            return
+        }
+        if caps_state != p.caps_on {
+            p.caps_on = caps_state
+            paint_prompt(a, p)
+        }
+        if sym == 0xff09 || sym == 0xfe20 {
+            let back = shift || sym == 0xfe20
+            if back { p.focus = (p.focus + 2) % 3 } else { p.focus = (p.focus + 1) % 3 }
+            paint_prompt(a, p)
+            return
+        }
+        let activate = sym == 0xff0d || sym == 0xff8d || sym == 0x20
+        if p.focus == 1 {
+            if activate { end_request_cancelled(a, p, ERR_CANCELLED) }
+            return
+        }
+        if p.focus == 2 {
+            if activate && p.awaiting_input && !p.resp_sending { submit_password(a, p) }
             return
         }
         if !p.awaiting_input || p.resp_sending { return }
@@ -1462,11 +1707,17 @@ fn handle_x_event(a: *Agent, km: *const KeyMap, e: *const ev.Event) {
     }
     if e.kind == 4 {
         if e.window != p.wid { return }
-        let btn = hit_button(a, p, e.x as i64, e.y as i64)
-        if btn == 1 {
+        let region = hit_region(a, p, e.x as i64, e.y as i64)
+        if region == 0 {
+            p.focus = 0
+            paint_prompt(a, p)
+        } else if region == 1 {
+            p.focus = 1
             end_request_cancelled(a, p, ERR_CANCELLED)
-        } else if btn == 2 {
+        } else if region == 2 {
+            p.focus = 2
             if p.awaiting_input && !p.resp_sending { submit_password(a, p) }
+            paint_prompt(a, p)
         }
     }
 }
@@ -1511,7 +1762,6 @@ fn main(argc: i64, argv: **u8) -> i64 {
     copy_trunc(&helper_path[0], 512, DEFAULT_HELPER_PATH)
     var helper_socket: [128]u8
     copy_trunc(&helper_socket[0], 128, DEFAULT_HELPER_SOCKET)
-    var scale_percent: i64 = 100
     var i: i64 = 1
     while i < argc {
         let a = argv[i]
@@ -1529,24 +1779,21 @@ fn main(argc: i64, argv: **u8) -> i64 {
             copy_trunc(&helper_socket[0], 128, argv[i + 1])
             if helper_socket[0] == 0 { return 1 }
             i += 2
-        } else if str_equal(a, "--scale") && i + 1 < argc {
-            var pct: i32 = 0
-            if !parse_u32(argv[i + 1], &pct) || pct < 75 || pct > 400 { return 1 }
-            scale_percent = pct as i64
-            i += 2
         } else if str_equal(a, "--help") || str_equal(a, "-h") {
-            io_println("usage: lopix-polkit-agent [--system-bus|--session-bus] [--bus-name NAME] [--scale PERCENT]")
+            io_println("usage: lopix-polkit-agent [--system-bus|--session-bus] [--bus-name NAME]")
             return 0
         } else { return 1 }
     }
     let _ = signal(15, on_sig)
     let _ = signal(2, on_sig)
+    let _ = signal(13, on_ignore_sig)
 
     var d: x.Display
     if !x.connect(null, &d) { return 2 }
     defer x.disconnect(&d)
     var t: Theme
-    if !resolve(Appearance { scale: scale_percent }, &t) { return 2 }
+    if !resolve(Appearance { accent: 0, scale: 100 }, &t) { return 2 }
+    let appearance_key = atom(&d, APPEARANCE_KEY[..])
     var kmap: KeyMap
     if !load_keymap(&d, &kmap) { return 2 }
 
@@ -1556,11 +1803,14 @@ fn main(argc: i64, argv: **u8) -> i64 {
     else { rc = sb.sd_bus_open_user(&bus) }
     if rc < 0 || bus == null { return 3 }
     defer sb.sd_bus_close_unref(bus)
-    if sd_bus_request_name(bus, &bus_name_buf[0], 0) < 0 { return 4 }
+    if !use_system {
+        if sd_bus_request_name(bus, &bus_name_buf[0], 0) < 0 { return 4 }
+    }
 
     var agent = Agent {
-        bus: bus, d: &d, t: &t, scale: scale_percent, system_bus: use_system,
+        bus: bus, d: &d, t: &t, scale: 100, system_bus: use_system,
     }
+    agent.appearance_key = appearance_key
     copy_trunc(&agent.helper_path[0], 512, &helper_path[0])
     copy_trunc(&agent.helper_socket[0], 128, &helper_socket[0])
     locale_from_env(&agent.locale[0], 64)
@@ -1581,6 +1831,7 @@ fn main(argc: i64, argv: **u8) -> i64 {
             cleanup_all(&agent)
             return 3
         }
+        let _ = refresh_authority_owner(&agent)
         if !start_register(&agent) {
             io_eprint("lopix-polkit-agent: registration failed: ")
             io_eprint(&agent.reg_err_name[0])

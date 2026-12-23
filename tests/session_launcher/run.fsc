@@ -1,3 +1,7 @@
+import lopix.x11.core
+import lopix.x11.properties
+import shared.appearance
+import std.env
 import std.fs
 import std.io
 import std.mem
@@ -6,10 +10,13 @@ import std.process
 import std.testing
 
 extern "libc.so.6" fn kill(pid: i32, sig: i32) -> i32
+extern "libc.so.6" fn flock(fd: i32, op: i32) -> i32
+extern "libc.so.6" fn readlink(path: *const u8, buf: *u8, n: i64) -> i64
 
 const LAUNCHER = "/build/lopix-session-launcher"
 const FAKE_SESSION = "/build/sl-fake-session"
 const AUTO_HELPER = "/build/sl-auto-helper"
+const FAKE_SERVER = "/build/sl-fake-server"
 const LOCK_PATH = "/tmp/sl-test.lock"
 const USER_DIR = "/tmp/sl-user-auto"
 const SYS_DIR = "/tmp/sl-sys-auto"
@@ -213,10 +220,668 @@ fn test_full_lifecycle_duplicate_and_logout() -> bool {
     return true
 }
 
+const SERVER_BIN = "/server"
+const REAL_SESSION = "/build/lopix-session"
+const ERR_OUT = "/tmp/sl-stderr.txt"
+
+fn run_capture(argv: []const *const u8, envs: []const ProcEnvPair, err_path: *const u8) -> i64 {
+    let _ = fs_unlink(err_path)
+    let fd = os_open(err_path, OS_O_WRONLY_CREAT_TRUNC, 420)
+    if fd < 0 { return -1 }
+    var opts = ProcOpts { stdout_mode: PROC_STDIO_FD, stdout_fd: fd, stderr_mode: PROC_STDIO_NULL }
+    if envs.len > 0 { opts.env_overrides = envs }
+    let p = proc_spawn(argv, &opts)
+    let _ = os_close(fd)
+    if p == null { return -1 }
+    var st = ProcStatus {}
+    let _ = proc_wait(p, &st)
+    if st.exited { return st.exit_code }
+    return -1
+}
+
+fn no_display_envs(runtime: *const u8) -> [4]ProcEnvPair {
+    return [ProcEnvPair { key: "DISPLAY", val: null }, ProcEnvPair { key: "XAUTHORITY", val: null }, ProcEnvPair { key: "XDG_RUNTIME_DIR", val: runtime }, ProcEnvPair { key: "HOME", val: "/tmp/home" }]
+}
+
+fn wait_env_file(buf: *u8, cap: i64, polls: i64) -> bool {
+    for _ in 0..polls {
+        let n = read_all(ENV_OUT, buf, cap)
+        if n > 0 { return true }
+        os_sleep_ms(25)
+    }
+    return false
+}
+
+fn find_server_pid() -> i64 {
+    let d = fs_dir_open("/proc")
+    if d == null { return -1 }
+    defer fs_dir_close(d)
+    var ent: FsDirEntry
+    while fs_dir_next(d, &ent) {
+        var numeric = true
+        if ent.name_len == 0 { continue }
+        for k in 0..ent.name_len { if ent.name[k] < 48 || ent.name[k] > 57 { numeric = false; break } }
+        if !numeric { continue }
+        var path: [64]u8
+        if !sl_join_test(&path[0], 64, "/proc", &ent.name[0]) { continue }
+        var cmd: [64]u8
+        var full: [128]u8
+        if !sl_join_test(&full[0], 128, &path[0], "cmdline") { continue }
+        let fd = os_open(&full[0], OS_O_RDONLY, 0)
+        if fd < 0 { continue }
+        let nr = os_read(fd, &cmd[0], 16)
+        let _ = os_close(fd)
+        if nr >= 7 && cmd[0] == '/' && cmd[1] == 's' && cmd[2] == 'e' && cmd[3] == 'r' && cmd[4] == 'v' && cmd[5] == 'e' && cmd[6] == 'r' { return parse_i64(&ent.name[0]) }
+    }
+    return -1
+}
+
+fn sl_join_test(dst: *u8, cap: i64, dir: *const u8, name: *const u8) -> bool {
+    let dn = str_len(dir)
+    let nn = str_len(name)
+    if dn + nn + 1 >= cap { return false }
+    mem_copy_bytes(dst, dir, dn)
+    dst[dn] = '/'
+    mem_copy_bytes(dst + dn + 1, name, nn)
+    dst[dn + 1 + nn] = 0
+    return true
+}
+
+fn parse_i64(s: *const u8) -> i64 {
+    var v: i64 = 0
+    for k in 0..str_len(s) { if s[k] >= 48 && s[k] <= 57 { v = v * 10 + s[k] as i64 - 48 } }
+    return v
+}
+
+fn runtime_auth_display(runtime: *const u8) -> i64 {
+    let d = fs_dir_open(runtime)
+    if d == null { return -1 }
+    defer fs_dir_close(d)
+    var ent: FsDirEntry
+    while fs_dir_next(d, &ent) {
+        let nl = ent.name_len
+        if nl > 11 && ent.name[0] == 'l' && ent.name[1] == 'o' && ent.name[2] == 'p' && ent.name[3] == 'i' && ent.name[4] == 'x' && ent.name[5] == '-' &&
+            ent.name[nl - 5] == '.' && ent.name[nl - 4] == 'a' && ent.name[nl - 3] == 'u' && ent.name[nl - 2] == 't' && ent.name[nl - 1] == 'h' {
+            return parse_i64(&ent.name[6])
+        }
+    }
+    return -1
+}
+
+fn cleanup_runtime(runtime: *const u8) {
+    let d = fs_dir_open(runtime)
+    if d == null { return }
+    defer fs_dir_close(d)
+    var ent: FsDirEntry
+    while fs_dir_next(d, &ent) {
+        var full: [512]u8
+        if sl_join_test(&full[0], 512, runtime, &ent.name[0]) { let _ = fs_unlink(&full[0]) }
+    }
+}
+
+fn test_server_missing() -> bool {
+    clean_files()
+    let _ = fs_mkdir_p("/tmp/sl-runtime-missing", 448)
+    cleanup_runtime("/tmp/sl-runtime-missing")
+    let argv: [8]*const u8 = [LAUNCHER, "--session-bin", FAKE_SESSION, "--server-bin", "/build/does-not-exist", "--lock-path", "/tmp/sl-missing.lock", "--no-activation-env"]
+    let envs = no_display_envs("/tmp/sl-runtime-missing")
+    let rc = run_capture(argv[..], envs[..], ERR_OUT)
+    var buf: [512]u8
+    let n = read_all(ERR_OUT, &buf[0], 512)
+    test_expect(rc == 1, "missing server exits 1")
+    test_expect(n > 0 && contains(&buf[0], "X server not found"), "missing server error message")
+    test_expect(!fs_exists(ENV_OUT), "fake session not spawned when server missing")
+    return true
+}
+
+fn claim_name_for(n: i64, out: *u8, cap: i64) -> bool {
+    var name: [32]u8
+    mem_copy_bytes(&name[0], "lopix-", 6)
+    var pos: i64 = 6
+    if n == 0 { name[pos] = '0'; pos += 1 }
+    var tmp: [16]u8
+    var len: i64 = 0
+    var v = n
+    while v > 0 { tmp[len] = (48 + (v % 10) as u8); len += 1; v /= 10 }
+    var i = len - 1
+    while i >= 0 { name[pos] = tmp[i]; pos += 1; i -= 1 }
+    mem_copy_bytes(&name[pos], ".claim", 6); pos += 6
+    name[pos] = 0
+    return sl_join_test(out, cap, "/tmp/.X11-unix", &name[0])
+}
+
+fn test_no_free_display() -> bool {
+    clean_files()
+    let _ = fs_mkdir_p("/tmp/sl-runtime-nofree", 448)
+    cleanup_runtime("/tmp/sl-runtime-nofree")
+    var held: [100]i64
+    for n in 0..100 { held[n] = -1 }
+    for n in 0..100 {
+        var full: [64]u8
+        if claim_name_for(n, &full[0], 64) {
+            let fd = os_open(&full[0], OS_O_WRONLY | OS_O_CREAT | 0x80000, 384)
+            if fd >= 0 && flock(fd as i32, 2) == 0 { held[n] = fd }
+        }
+    }
+    let argv: [10]*const u8 = [LAUNCHER, "--session-bin", FAKE_SESSION, "--server-bin", SERVER_BIN, "--server-mode", "headless", "--lock-path", "/tmp/sl-nofree.lock", "--no-activation-env"]
+    let envs = no_display_envs("/tmp/sl-runtime-nofree")
+    let rc = run_capture(argv[..], envs[..], ERR_OUT)
+    for n in 0..100 {
+        if held[n] >= 0 { let _ = os_close(held[n]) }
+        var full: [64]u8
+        if claim_name_for(n, &full[0], 64) { let _ = fs_unlink(&full[0]) }
+    }
+    var buf: [512]u8
+    let n2 = read_all(ERR_OUT, &buf[0], 512)
+    test_expect(rc == 1, "no free display exits 1")
+    test_expect(n2 > 0 && contains(&buf[0], "no free display"), "no free display error message")
+    return true
+}
+
+fn test_server_not_ready() -> bool {
+    clean_files()
+    let _ = fs_mkdir_p("/tmp/sl-runtime-notready", 448)
+    cleanup_runtime("/tmp/sl-runtime-notready")
+    let argv: [16]*const u8 = [LAUNCHER, "--session-bin", FAKE_SESSION, "--server-bin", SERVER_BIN, "--server-mode", "headless", "--server-arg", "--width", "--server-arg", "99999", "--server-timeout-ms", "2000", "--lock-path", "/tmp/sl-notready.lock", "--no-activation-env"]
+    let envs = no_display_envs("/tmp/sl-runtime-notready")
+    let rc = run_capture(argv[..], envs[..], ERR_OUT)
+    var buf: [1024]u8
+    let n = read_all(ERR_OUT, &buf[0], 1024)
+    test_expect(rc == 1, "server not ready exits 1")
+    test_expect(n > 0 && contains(&buf[0], "failed to become ready"), "not-ready error message")
+    test_expect(n > 0 && contains(&buf[0], "lopix-server-"), "not-ready error mentions log path")
+    test_expect(!fs_exists(ENV_OUT), "fake session not spawned when server not ready")
+    return true
+}
+
+fn test_failed_server_log_tail() -> bool {
+    clean_files()
+    let _ = fs_mkdir_p("/tmp/sl-runtime-tail", 448)
+    cleanup_runtime("/tmp/sl-runtime-tail")
+    let argv: [12]*const u8 = [LAUNCHER, "--session-bin", FAKE_SESSION, "--server-bin", FAKE_SERVER, "--server-mode", "headless", "--server-arg", "--fail-lines", "--lock-path", "/tmp/sl-tail.lock", "--no-activation-env"]
+    let envs = no_display_envs("/tmp/sl-runtime-tail")
+    let rc = run_capture(argv[..], envs[..], ERR_OUT)
+    var buf: [2048]u8
+    let n = read_all(ERR_OUT, &buf[0], 2048)
+    test_expect(rc == 1, "early server exit gives 1")
+    test_expect(n > 0 && contains(&buf[0], "3\n4\n5\n6\n7\n8\n9\nlast line"), "last eight server log lines shown")
+    test_expect(n > 0 && !contains(&buf[0], "first line"), "older server log lines left out")
+    return true
+}
+
+fn test_native_card_permission() -> bool {
+    clean_files()
+    let _ = fs_mkdir_p("/tmp/sl-runtime-native", 448)
+    cleanup_runtime("/tmp/sl-runtime-native")
+    let argv: [12]*const u8 = [LAUNCHER, "--session-bin", FAKE_SESSION, "--server-bin", SERVER_BIN, "--server-mode", "native", "--server-card", "/dev/dri/card99", "--lock-path", "/tmp/sl-native.lock", "--no-activation-env"]
+    let envs = no_display_envs("/tmp/sl-runtime-native")
+    let rc = run_capture(argv[..], envs[..], ERR_OUT)
+    var buf: [512]u8
+    let n = read_all(ERR_OUT, &buf[0], 512)
+    test_expect(rc == 1, "native missing card exits 1")
+    test_expect(n > 0 && contains(&buf[0], "no such card"), "missing card error message")
+    return true
+}
+
+fn test_display_set_unchanged() -> bool {
+    clean_files()
+    let argv: [8]*const u8 = [LAUNCHER, "--session-bin", FAKE_SESSION, "--server-bin", "/build/does-not-exist", "--lock-path", "/tmp/sl-display-set.lock", "--no-activation-env"]
+    let envs = [ProcEnvPair { key: "DISPLAY", val: ":91" }, ProcEnvPair { key: "XAUTHORITY", val: "/tmp/auth" }]
+    var opts = ProcOpts { stdout_mode: PROC_STDIO_NULL, stderr_mode: PROC_STDIO_NULL, env_overrides: envs[..] }
+    let p = proc_spawn(argv[..], &opts)
+    test_expect(p != null, "spawn launcher with DISPLAY set")
+    var buf: [2048]u8
+    test_expect(wait_env_file(&buf[0], 2048, 160), "session env written with DISPLAY set")
+    test_expect(contains(&buf[0], "DISPLAY=:91"), "DISPLAY unchanged when set")
+    let _ = kill(proc_pid(p) as i32, 15)
+    var st = ProcStatus {}
+    test_expect(proc_wait(p, &st) == 0 && st.exited && st.exit_code == 0, "DISPLAY-set logout exits 0")
+    return true
+}
+
+fn test_real_server_fake_session() -> bool {
+    clean_files()
+    let _ = fs_mkdir_p("/tmp/sl-runtime-real", 448)
+    cleanup_runtime("/tmp/sl-runtime-real")
+    let argv: [12]*const u8 = [LAUNCHER, "--session-bin", FAKE_SESSION, "--server-bin", SERVER_BIN, "--server-mode", "headless", "--server-arg", "--software", "--lock-path", "/tmp/sl-real.lock", "--no-activation-env"]
+    let envs = no_display_envs("/tmp/sl-runtime-real")
+    var opts = ProcOpts { stdout_mode: PROC_STDIO_NULL, stderr_mode: PROC_STDIO_NULL, env_overrides: envs[..] }
+    let p = proc_spawn(argv[..], &opts)
+    test_expect(p != null, "spawn launcher with real server, no DISPLAY")
+    var buf: [2048]u8
+    test_expect(wait_env_file(&buf[0], 2048, 200), "session env written on launcher-started server")
+    let disp_n = runtime_auth_display("/tmp/sl-runtime-real")
+    test_expect(disp_n >= 0, "auth file created in runtime dir")
+    var disp_str: [16]u8
+    disp_str[0] = ':'
+    var pos: i64 = 1
+    var v = disp_n
+    if v == 0 { disp_str[pos] = '0'; pos += 1 }
+    var tmp: [16]u8
+    var len: i64 = 0
+    while v > 0 { tmp[len] = (48 + (v % 10) as u8); len += 1; v /= 10 }
+    var i = len - 1
+    while i >= 0 { disp_str[pos] = tmp[i]; pos += 1; i -= 1 }
+    disp_str[pos] = 0
+    test_expect(contains(&buf[0], "DISPLAY=:"), "DISPLAY exported to session")
+    var st2: FsStat
+    var auth_full: [512]u8
+    var aname: [32]u8
+    var apos: i64 = 0
+    mem_copy_bytes(&aname[0], "lopix-", 6); apos = 6
+    var v2 = disp_n
+    if v2 == 0 { aname[apos] = '0'; apos += 1 }
+    var tmp2: [16]u8
+    var len2: i64 = 0
+    while v2 > 0 { tmp2[len2] = (48 + (v2 % 10) as u8); len2 += 1; v2 /= 10 }
+    var j = len2 - 1
+    while j >= 0 { aname[apos] = tmp2[j]; apos += 1; j -= 1 }
+    mem_copy_bytes(&aname[apos], ".auth", 5); apos += 5
+    aname[apos] = 0
+    test_expect(sl_join_test(&auth_full[0], 512, "/tmp/sl-runtime-real", &aname[0]) && fs_stat(&auth_full[0], &st2) == 0 && (st2.mode & 511) == 384, "authority file mode 0600")
+    var sock_name: [32]u8
+    var spos: i64 = 0
+    mem_copy_bytes(&sock_name[0], "X", 1); spos = 1
+    var sv = disp_n
+    if sv == 0 { sock_name[spos] = '0'; spos += 1 }
+    var stmp: [16]u8
+    var slen: i64 = 0
+    while sv > 0 { stmp[slen] = (48 + (sv % 10) as u8); slen += 1; sv /= 10 }
+    var si = slen - 1
+    while si >= 0 { sock_name[spos] = stmp[si]; spos += 1; si -= 1 }
+    sock_name[spos] = 0
+    var sock: [64]u8
+    test_expect(sl_join_test(&sock[0], 64, "/tmp/.X11-unix", &sock_name[0]) && fs_exists(&sock[0]), "X socket exists while server runs")
+    let _ = kill(proc_pid(p) as i32, 15)
+    var st = ProcStatus {}
+    test_expect(proc_wait(p, &st) == 0 && st.exited && st.exit_code == 0, "logout after real server exits 0")
+    test_expect(!fs_exists(&auth_full[0]), "authority file cleaned up")
+    test_expect(!fs_exists(&sock[0]), "X socket cleaned up")
+    test_expect(find_server_pid() == -1, "no orphan server process")
+    return true
+}
+
+fn test_kill_server_stops_session() -> bool {
+    clean_files()
+    let _ = fs_mkdir_p("/tmp/sl-runtime-kill", 448)
+    cleanup_runtime("/tmp/sl-runtime-kill")
+    let argv: [12]*const u8 = [LAUNCHER, "--session-bin", FAKE_SESSION, "--server-bin", SERVER_BIN, "--server-mode", "headless", "--server-arg", "--software", "--lock-path", "/tmp/sl-kill.lock", "--no-activation-env"]
+    let envs = no_display_envs("/tmp/sl-runtime-kill")
+    var opts = ProcOpts { stdout_mode: PROC_STDIO_NULL, stderr_mode: PROC_STDIO_NULL, env_overrides: envs[..] }
+    let p = proc_spawn(argv[..], &opts)
+    test_expect(p != null, "spawn launcher for kill-server test")
+    var buf: [2048]u8
+    test_expect(wait_env_file(&buf[0], 2048, 200), "session started before server kill")
+    var srv_pid: i64 = -1
+    for _ in 0..40 { srv_pid = find_server_pid(); if srv_pid >= 0 { break } os_sleep_ms(25) }
+    test_expect(srv_pid >= 0, "server pid found")
+    if srv_pid >= 0 { let _ = kill(srv_pid as i32, 9) }
+    var st = ProcStatus {}
+    test_expect(proc_wait(p, &st) == 0 && st.exited && st.exit_code != 0, "launcher exits nonzero when server dies")
+    test_expect(find_server_pid() == -1, "server process gone after kill")
+    return true
+}
+
+fn test_two_launchers_different_displays() -> bool {
+    clean_files()
+    let _ = fs_mkdir_p("/tmp/sl-runtime-a", 448)
+    let _ = fs_mkdir_p("/tmp/sl-runtime-b", 448)
+    cleanup_runtime("/tmp/sl-runtime-a")
+    cleanup_runtime("/tmp/sl-runtime-b")
+    let argv_a: [12]*const u8 = [LAUNCHER, "--session-bin", FAKE_SESSION, "--server-bin", SERVER_BIN, "--server-mode", "headless", "--server-arg", "--software", "--lock-path", "/tmp/sl-two-a.lock", "--no-activation-env"]
+    let argv_b: [12]*const u8 = [LAUNCHER, "--session-bin", FAKE_SESSION, "--server-bin", SERVER_BIN, "--server-mode", "headless", "--server-arg", "--software", "--lock-path", "/tmp/sl-two-b.lock", "--no-activation-env"]
+    let envs_a = no_display_envs("/tmp/sl-runtime-a")
+    let envs_b = no_display_envs("/tmp/sl-runtime-b")
+    var opts_a = ProcOpts { stdout_mode: PROC_STDIO_NULL, stderr_mode: PROC_STDIO_NULL, env_overrides: envs_a[..] }
+    var opts_b = ProcOpts { stdout_mode: PROC_STDIO_NULL, stderr_mode: PROC_STDIO_NULL, env_overrides: envs_b[..] }
+    let pa = proc_spawn(argv_a[..], &opts_a)
+    let pb = proc_spawn(argv_b[..], &opts_b)
+    test_expect(pa != null && pb != null, "spawn two launchers at once")
+    var na: i64 = -1
+    var nb: i64 = -1
+    for _ in 0..200 {
+        na = runtime_auth_display("/tmp/sl-runtime-a")
+        nb = runtime_auth_display("/tmp/sl-runtime-b")
+        if na >= 0 && nb >= 0 { break }
+        os_sleep_ms(25)
+    }
+    test_expect(na >= 0 && nb >= 0 && na != nb, "two launchers got different displays")
+    if pa != null { let _ = kill(proc_pid(pa) as i32, 15) }
+    if pb != null { let _ = kill(proc_pid(pb) as i32, 15) }
+    var sta = ProcStatus {}
+    var stb = ProcStatus {}
+    if pa != null { test_expect(proc_wait(pa, &sta) == 0 && sta.exited && sta.exit_code == 0, "first launcher exits 0") }
+    if pb != null { test_expect(proc_wait(pb, &stb) == 0 && stb.exited && stb.exit_code == 0, "second launcher exits 0") }
+    test_expect(find_server_pid() == -1, "no orphan servers after two-launcher test")
+    return true
+}
+
+fn test_real_session_paints() -> bool {
+    clean_files()
+    let _ = fs_mkdir_p("/tmp/sl-runtime-paint", 448)
+    cleanup_runtime("/tmp/sl-runtime-paint")
+    test_expect(fs_exists(REAL_SESSION), "real lopix-session present")
+    let argv: [20]*const u8 = [LAUNCHER, "--session-bin", REAL_SESSION, "--server-bin", SERVER_BIN, "--server-mode", "headless", "--server-arg", "--software", "--server-arg", "--width", "--server-arg", "800", "--server-arg", "--height", "--server-arg", "600", "--lock-path", "/tmp/sl-paint.lock", "--no-activation-env"]
+    let envs = no_display_envs("/tmp/sl-runtime-paint")
+    var opts = ProcOpts { stdout_mode: PROC_STDIO_NULL, stderr_mode: PROC_STDIO_NULL, env_overrides: envs[..] }
+    let p = proc_spawn(argv[..], &opts)
+    test_expect(p != null, "spawn launcher with real session, no DISPLAY")
+    var disp_n: i64 = -1
+    for _ in 0..200 { disp_n = runtime_auth_display("/tmp/sl-runtime-paint"); if disp_n >= 0 { break } os_sleep_ms(25) }
+    test_expect(disp_n >= 0, "real server auth file created")
+    var painted = false
+    if disp_n >= 0 {
+        var disp_str: [16]u8
+        disp_str[0] = ':'
+        var pos: i64 = 1
+        var v = disp_n
+        if v == 0 { disp_str[pos] = '0'; pos += 1 }
+        var tmp: [16]u8
+        var len: i64 = 0
+        while v > 0 { tmp[len] = (48 + (v % 10) as u8); len += 1; v /= 10 }
+        var i = len - 1
+        while i >= 0 { disp_str[pos] = tmp[i]; pos += 1; i -= 1 }
+        disp_str[pos] = 0
+        var auth_full: [512]u8
+        var aname: [32]u8
+        var apos: i64 = 0
+        mem_copy_bytes(&aname[0], "lopix-", 6); apos = 6
+        var av = disp_n
+        if av == 0 { aname[apos] = '0'; apos += 1 }
+        var atmp: [16]u8
+        var alen: i64 = 0
+        while av > 0 { atmp[alen] = (48 + (av % 10) as u8); alen += 1; av /= 10 }
+        var ai = alen - 1
+        while ai >= 0 { aname[apos] = atmp[ai]; apos += 1; ai -= 1 }
+        mem_copy_bytes(&aname[apos], ".auth", 5); apos += 5
+        aname[apos] = 0
+        if sl_join_test(&auth_full[0], 512, "/tmp/sl-runtime-paint", &aname[0]) {
+            let _ = env_set("XAUTHORITY", &auth_full[0])
+        }
+        var d: Display
+        if connect(&disp_str[0], &d) {
+            defer disconnect(&d)
+            let prop = atom(&d, APPEARANCE_KEY[..])
+            var w: [9]u32
+            for _ in 0..200 {
+                if get32(&d, d.screen.root, prop, 6, w[..]) == 9 && w[0] == 1 { painted = true; break }
+                os_sleep_ms(25)
+            }
+        }
+    }
+    test_expect(painted, "real session published appearance after panel paint")
+    if p != null { let _ = kill(proc_pid(p) as i32, 15) }
+    var st = ProcStatus {}
+    if p != null { test_expect(proc_wait(p, &st) == 0 && st.exited && st.exit_code == 0, "real session logout exits 0") }
+    test_expect(find_server_pid() == -1, "no orphan server after real session test")
+    return true
+}
+
+fn find_pid_by_cmdline(prefix: *const u8) -> i64 {
+    let d = fs_dir_open("/proc")
+    if d == null { return -1 }
+    defer fs_dir_close(d)
+    var ent: FsDirEntry
+    while fs_dir_next(d, &ent) {
+        var numeric = true
+        if ent.name_len == 0 { continue }
+        for k in 0..ent.name_len { if ent.name[k] < 48 || ent.name[k] > 57 { numeric = false; break } }
+        if !numeric { continue }
+        var full: [128]u8
+        if !sl_join_test(&full[0], 128, "/proc", &ent.name[0]) { continue }
+        var cmdpath: [160]u8
+        if !sl_join_test(&cmdpath[0], 160, &full[0], "cmdline") { continue }
+        let fd = os_open(&cmdpath[0], OS_O_RDONLY, 0)
+        if fd < 0 { continue }
+        var cmd: [64]u8
+        let nr = os_read(fd, &cmd[0], 63)
+        let _ = os_close(fd)
+        if nr >= str_len(prefix) && contains(&cmd[0], prefix) { return parse_i64(&ent.name[0]) }
+    }
+    return -1
+}
+
+fn child_has_claim_fd(pid: i64) -> bool {
+    var fdpath: [64]u8
+    mem_copy_bytes(&fdpath[0], "/proc/", 6)
+    var pos: i64 = 6
+    if pid == 0 { fdpath[pos] = '0'; pos += 1 }
+    var tmp: [16]u8
+    var len: i64 = 0
+    var v = pid
+    while v > 0 { tmp[len] = (48 + (v % 10) as u8); len += 1; v /= 10 }
+    var i = len - 1
+    while i >= 0 { fdpath[pos] = tmp[i]; pos += 1; i -= 1 }
+    mem_copy_bytes(&fdpath[pos], "/fd", 3); pos += 3
+    fdpath[pos] = 0
+    let d = fs_dir_open(&fdpath[0])
+    if d == null { return false }
+    defer fs_dir_close(d)
+    var ent: FsDirEntry
+    while fs_dir_next(d, &ent) {
+        var full: [128]u8
+        if !sl_join_test(&full[0], 128, &fdpath[0], &ent.name[0]) { continue }
+        var buf: [128]u8
+        let n = readlink(&full[0], &buf[0], 127)
+        if n > 0 && contains(&buf[0], ".claim") { return true }
+    }
+    return false
+}
+
+fn test_native_card_selection() -> bool {
+    clean_files()
+    let _ = fs_mkdir_p("/tmp/sl-fixture-dev", 448)
+    let _ = fs_mkdir_p("/tmp/sl-fixture-sys/card0-DP-1", 448)
+    let _ = fs_mkdir_p("/tmp/sl-fixture-sys/card1-HDMI-A-1", 448)
+    let _ = fs_mkdir_p("/tmp/sl-fixture-sys/card1-HDMI-A-2", 448)
+    let _ = write_file("/tmp/sl-fixture-dev/card0", "")
+    let _ = write_file("/tmp/sl-fixture-dev/card1", "")
+    let _ = write_file("/tmp/sl-fixture-sys/card0-DP-1/status", "disconnected\n")
+    let _ = write_file("/tmp/sl-fixture-sys/card1-HDMI-A-1/status", "connected\n")
+    let _ = write_file("/tmp/sl-fixture-sys/card1-HDMI-A-2/status", "disconnected\n")
+    let _ = fs_unlink("/tmp/sl-server-argv.txt")
+    let _ = fs_mkdir_p("/tmp/sl-runtime-card", 448)
+    cleanup_runtime("/tmp/sl-runtime-card")
+    let argv: [12]*const u8 = [LAUNCHER, "--session-bin", FAKE_SESSION, "--server-bin", FAKE_SERVER, "--server-dev-dir", "/tmp/sl-fixture-dev", "--server-sys-dir", "/tmp/sl-fixture-sys", "--lock-path", "/tmp/sl-card.lock", "--no-activation-env"]
+    let envs = no_display_envs("/tmp/sl-runtime-card")
+    var opts = ProcOpts { stdout_mode: PROC_STDIO_NULL, stderr_mode: PROC_STDIO_NULL, env_overrides: envs[..] }
+    let p = proc_spawn(argv[..], &opts)
+    test_expect(p != null, "spawn launcher with fixture cards")
+    var buf: [2048]u8
+    test_expect(wait_env_file(&buf[0], 2048, 200), "fake session started with selected card")
+    var argv_buf: [2048]u8
+    let n = read_all("/tmp/sl-server-argv.txt", &argv_buf[0], 2048)
+    test_expect(n > 0 && contains(&argv_buf[0], "--native"), "fake server got --native")
+    test_expect(n > 0 && contains(&argv_buf[0], "/tmp/sl-fixture-dev/card1"), "connected card1 selected")
+    if p != null { let _ = kill(proc_pid(p) as i32, 15) }
+    var st = ProcStatus {}
+    if p != null { test_expect(proc_wait(p, &st) == 0 && st.exited && st.exit_code == 0, "card selection logout exits 0") }
+    return true
+}
+
+fn test_examples_select_native() -> bool {
+    var buf: [4096]u8
+    let n1 = read_all("/session/greetd.conf.example", &buf[0], 4096)
+    test_expect(n1 > 0 && contains(&buf[0], "lopix-session-launcher"), "greetd example runs launcher")
+    test_expect(n1 > 0 && !contains(&buf[0], "--server-mode headless"), "greetd example does not force headless")
+    let n2 = read_all("/session/lopix.desktop", &buf[0], 4096)
+    test_expect(n2 > 0 && contains(&buf[0], "Exec=/opt/lopix/bin/lopix-session-launcher"), "desktop entry runs launcher")
+    test_expect(n2 > 0 && !contains(&buf[0], "--server-mode headless"), "desktop entry does not force headless")
+    return true
+}
+
+fn test_lock_before_server() -> bool {
+    clean_files()
+    let _ = fs_unlink("/tmp/sl-server-argv.txt")
+    let _ = fs_mkdir_p("/tmp/sl-runtime-lock1", 448)
+    let _ = fs_mkdir_p("/tmp/sl-runtime-lock2", 448)
+    cleanup_runtime("/tmp/sl-runtime-lock1")
+    cleanup_runtime("/tmp/sl-runtime-lock2")
+    let argv1: [10]*const u8 = [LAUNCHER, "--session-bin", FAKE_SESSION, "--server-bin", FAKE_SERVER, "--server-mode", "headless", "--lock-path", "/tmp/sl-shared.lock", "--no-activation-env"]
+    let envs1 = no_display_envs("/tmp/sl-runtime-lock1")
+    var opts1 = ProcOpts { stdout_mode: PROC_STDIO_NULL, stderr_mode: PROC_STDIO_NULL, env_overrides: envs1[..] }
+    let p1 = proc_spawn(argv1[..], &opts1)
+    test_expect(p1 != null, "spawn first launcher with fake server")
+    var buf: [2048]u8
+    test_expect(wait_env_file(&buf[0], 2048, 200), "first launcher session started")
+    let argv2: [10]*const u8 = [LAUNCHER, "--session-bin", FAKE_SESSION, "--server-bin", FAKE_SERVER, "--server-mode", "headless", "--lock-path", "/tmp/sl-shared.lock", "--no-activation-env"]
+    let envs2 = no_display_envs("/tmp/sl-runtime-lock2")
+    var opts2 = ProcOpts { stdout_mode: PROC_STDIO_NULL, stderr_mode: PROC_STDIO_NULL, env_overrides: envs2[..] }
+    let p2 = proc_spawn(argv2[..], &opts2)
+    var st2 = ProcStatus {}
+    test_expect(p2 != null && proc_wait(p2, &st2) == 0 && st2.exited && st2.exit_code == 2, "second launcher with same lock exits 2")
+    var argv_buf: [2048]u8
+    let n = read_all("/tmp/sl-server-argv.txt", &argv_buf[0], 2048)
+    var lines: i64 = 0
+    for k in 0..n { if argv_buf[k] == '\n' { lines += 1 } }
+    test_expect(lines <= 6, "second launcher did not spawn a second server")
+    if p1 != null { let _ = kill(proc_pid(p1) as i32, 15) }
+    var st1 = ProcStatus {}
+    if p1 != null { test_expect(proc_wait(p1, &st1) == 0 && st1.exited && st1.exit_code == 0, "first launcher logout exits 0") }
+    return true
+}
+
+fn test_lock_not_leaked_to_autostart() -> bool {
+    clean_files()
+    let _ = fs_mkdir_p("/tmp/sl-lock-user", 448)
+    let _ = fs_mkdir_p("/tmp/sl-lock-sys", 448)
+    let _ = write_file("/tmp/sl-lock-user/10-hold.desktop", "[Desktop Entry]\nType=Application\nName=Hold\nExec=/build/sl-auto-helper hold --hold\nX-Lopix-Autostart-Phase=0\n")
+    let _ = fs_mkdir_p("/tmp/sl-runtime-lockleak", 448)
+    cleanup_runtime("/tmp/sl-runtime-lockleak")
+    let argv: [14]*const u8 = [LAUNCHER, "--session-bin", FAKE_SESSION, "--server-bin", FAKE_SERVER, "--server-mode", "headless", "--autostart-user", "/tmp/sl-lock-user", "--autostart-sys", "/tmp/sl-lock-sys", "--lock-path", "/tmp/sl-leak.lock", "--no-activation-env"]
+    let envs = no_display_envs("/tmp/sl-runtime-lockleak")
+    var opts = ProcOpts { stdout_mode: PROC_STDIO_NULL, stderr_mode: PROC_STDIO_NULL, env_overrides: envs[..] }
+    let p = proc_spawn(argv[..], &opts)
+    test_expect(p != null, "spawn launcher with holding autostart")
+    var buf: [2048]u8
+    test_expect(wait_env_file(&buf[0], 2048, 200), "session started with holding autostart")
+    var sess_pid: i64 = -1
+    for _ in 0..40 { sess_pid = find_pid_by_cmdline("/build/sl-fake-session"); if sess_pid >= 0 { break } os_sleep_ms(25) }
+    test_expect(sess_pid >= 0, "fake session pid found")
+    if sess_pid >= 0 { test_expect(!child_has_claim_fd(sess_pid), "claim fd not leaked into session") }
+    var auto_buf: [512]u8
+    for _ in 0..80 { if read_all(AUTO_LOG, &auto_buf[0], 512) > 0 && contains(&auto_buf[0], "hold") { break } os_sleep_ms(25) }
+    test_expect(contains(&auto_buf[0], "hold"), "holding autostart spawned before SIGKILL")
+    if p != null { let _ = kill(proc_pid(p) as i32, 9); var _st = ProcStatus {}; let _ = proc_wait(p, &_st) }
+    if sess_pid >= 0 { let _ = kill(sess_pid as i32, 9) }
+    var helper_pid: i64 = -1
+    for _ in 0..40 { helper_pid = find_pid_by_cmdline("/build/sl-auto-helper"); if helper_pid >= 0 { break } os_sleep_ms(25) }
+    test_expect(helper_pid >= 0, "autostart helper still alive after SIGKILL")
+    let _ = fs_unlink(ENV_OUT)
+    let argv2: [14]*const u8 = [LAUNCHER, "--session-bin", FAKE_SESSION, "--server-bin", FAKE_SERVER, "--server-mode", "headless", "--autostart-user", "/tmp/sl-lock-user", "--autostart-sys", "/tmp/sl-lock-sys", "--lock-path", "/tmp/sl-leak.lock", "--no-activation-env"]
+    let p2 = proc_spawn(argv2[..], &opts)
+    test_expect(p2 != null, "relaunch after SIGKILL")
+    var buf2: [2048]u8
+    test_expect(wait_env_file(&buf2[0], 2048, 200), "relaunch succeeds despite surviving helper")
+    if p2 != null { let _ = kill(proc_pid(p2) as i32, 15) }
+    var st = ProcStatus {}
+    if p2 != null { test_expect(proc_wait(p2, &st) == 0 && st.exited && st.exit_code == 0, "relaunch logout exits 0") }
+    if helper_pid >= 0 { let _ = kill(helper_pid as i32, 15) }
+    return true
+}
+
+fn test_crash_reuses_display() -> bool {
+    clean_files()
+    let _ = fs_unlink("/tmp/sl-server-argv.txt")
+    let _ = fs_mkdir_p("/tmp/sl-runtime-crash", 448)
+    cleanup_runtime("/tmp/sl-runtime-crash")
+    let argv: [10]*const u8 = [LAUNCHER, "--session-bin", FAKE_SESSION, "--server-bin", FAKE_SERVER, "--server-mode", "headless", "--lock-path", "/tmp/sl-crash.lock", "--no-activation-env"]
+    let envs = no_display_envs("/tmp/sl-runtime-crash")
+    var opts = ProcOpts { stdout_mode: PROC_STDIO_NULL, stderr_mode: PROC_STDIO_NULL, env_overrides: envs[..] }
+    let p = proc_spawn(argv[..], &opts)
+    test_expect(p != null, "spawn launcher before crash")
+    var buf: [2048]u8
+    test_expect(wait_env_file(&buf[0], 2048, 200), "session started before crash")
+    let first_disp = runtime_auth_display("/tmp/sl-runtime-crash")
+    test_expect(first_disp >= 0, "first display recorded")
+    var srv_pid: i64 = -1
+    for _ in 0..40 { srv_pid = find_pid_by_cmdline("/build/sl-fake-server"); if srv_pid >= 0 { break } os_sleep_ms(25) }
+    var sess_pid: i64 = -1
+    for _ in 0..40 { sess_pid = find_pid_by_cmdline("/build/sl-fake-session"); if sess_pid >= 0 { break } os_sleep_ms(25) }
+    if p != null { let _ = kill(proc_pid(p) as i32, 9); var _st = ProcStatus {}; let _ = proc_wait(p, &_st) }
+    if srv_pid >= 0 { let _ = kill(srv_pid as i32, 9) }
+    if sess_pid >= 0 { let _ = kill(sess_pid as i32, 9) }
+    let _ = fs_unlink(ENV_OUT)
+    let p2 = proc_spawn(argv[..], &opts)
+    test_expect(p2 != null, "relaunch after crash")
+    var buf2: [2048]u8
+    test_expect(wait_env_file(&buf2[0], 2048, 200), "session started after crash")
+    test_expect(runtime_auth_display("/tmp/sl-runtime-crash") == first_disp, "same display number reused after crash")
+    if p2 != null { let _ = kill(proc_pid(p2) as i32, 15) }
+    var st = ProcStatus {}
+    if p2 != null { test_expect(proc_wait(p2, &st) == 0 && st.exited && st.exit_code == 0, "crash relaunch logout exits 0") }
+    return true
+}
+
+// A server that outlives a killed launcher is still in use: the next
+// launcher must leave its socket alone and take another display.
+fn test_live_server_socket_kept() -> bool {
+    clean_files()
+    let _ = fs_mkdir_p("/tmp/sl-runtime-live", 448)
+    cleanup_runtime("/tmp/sl-runtime-live")
+    let argv: [12]*const u8 = [LAUNCHER, "--session-bin", FAKE_SESSION, "--server-bin", SERVER_BIN, "--server-mode", "headless", "--server-arg", "--software", "--lock-path", "/tmp/sl-live.lock", "--no-activation-env"]
+    let envs = no_display_envs("/tmp/sl-runtime-live")
+    var opts = ProcOpts { stdout_mode: PROC_STDIO_NULL, stderr_mode: PROC_STDIO_NULL, env_overrides: envs[..] }
+    let p = proc_spawn(argv[..], &opts)
+    test_expect(p != null, "spawn launcher with real server before kill")
+    if p == null { return false }
+    var buf: [2048]u8
+    test_expect(wait_env_file(&buf[0], 2048, 200), "session started before kill")
+    let first = runtime_auth_display("/tmp/sl-runtime-live")
+    let srv = find_server_pid()
+    test_expect(first >= 0 && srv > 1, "first display and server known")
+    let _ = kill(proc_pid(p) as i32, 9)
+    var st = ProcStatus {}
+    let _ = proc_wait(p, &st)
+    let sess = find_pid_by_cmdline("/build/sl-fake-session")
+    if sess > 1 { let _ = kill(sess as i32, 9) }
+    var sock: [32]u8
+    mem_copy_bytes(&sock[0], "/tmp/.X11-unix/X", 16)
+    sock[16] = 48 + first as u8
+    sock[17] = 0
+    test_expect(fs_exists(&sock[0]), "orphaned server socket present")
+    let _ = fs_unlink(ENV_OUT)
+    let p2 = proc_spawn(argv[..], &opts)
+    test_expect(p2 != null, "relaunch beside live server")
+    var buf2: [2048]u8
+    test_expect(wait_env_file(&buf2[0], 2048, 200), "session starts beside live server")
+    var old_disp: [16]u8
+    mem_copy_bytes(&old_disp[0], "DISPLAY=:", 9)
+    old_disp[9] = 48 + first as u8
+    old_disp[10] = 0
+    test_expect(!contains(&buf2[0], &old_disp[0]), "relaunch uses another display")
+    test_expect(fs_exists(&sock[0]), "live server socket not removed")
+    if p2 != null {
+        let _ = kill(proc_pid(p2) as i32, 15)
+        test_expect(proc_wait(p2, &st) == 0 && st.exited && st.exit_code == 0, "relaunch beside live server exits 0")
+    }
+    test_expect(fs_exists(&sock[0]), "live server socket kept after logout")
+    if srv > 1 { let _ = kill(srv as i32, 9) }
+    os_sleep_ms(100)
+    let _ = fs_unlink(&sock[0])
+    return true
+}
+
 fn main() -> i64 {
-    test_expect(fs_exists(LAUNCHER) && fs_exists(FAKE_SESSION) && fs_exists(AUTO_HELPER), "test binaries present")
+    test_expect(fs_exists(LAUNCHER) && fs_exists(FAKE_SESSION) && fs_exists(AUTO_HELPER) && fs_exists(FAKE_SERVER), "test binaries present")
     test_expect(test_reject_unsafe_env(), "reject unsafe env")
     test_expect(test_early_session_failure_skips_autostart(), "early session exit skips autostart")
     test_expect(test_full_lifecycle_duplicate_and_logout(), "full lifecycle, duplicate guard, graceful logout")
+    test_expect(test_server_missing(), "missing server error")
+    test_expect(test_no_free_display(), "no free display error")
+    test_expect(test_server_not_ready(), "server not ready error")
+    test_expect(test_failed_server_log_tail(), "failed server log tail")
+    test_expect(test_native_card_permission(), "native card permission error")
+    test_expect(test_display_set_unchanged(), "DISPLAY set unchanged")
+    test_expect(test_real_server_fake_session(), "real server with fake session, cleanup")
+    test_expect(test_kill_server_stops_session(), "killing server stops session")
+    test_expect(test_two_launchers_different_displays(), "two launchers different displays")
+    test_expect(test_real_session_paints(), "real session paints on launcher-started server")
+    test_expect(test_native_card_selection(), "native card selection with fixtures")
+    test_expect(test_examples_select_native(), "login examples select native mode")
+    test_expect(test_lock_before_server(), "second launcher with same lock exits 2 without server")
+    test_expect(test_lock_not_leaked_to_autostart(), "lock not leaked to surviving autostart")
+    test_expect(test_crash_reuses_display(), "crash reuses same display number")
+    test_expect(test_live_server_socket_kept(), "live server socket kept")
     return test_finish()
 }

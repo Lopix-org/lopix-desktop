@@ -34,22 +34,26 @@ build/fake_polkitd: $(POLKIT_DIR)/fake_polkitd.fsc $(SHARED_INPUTS) polkit-agent
 build/polkit-agent-test: $(POLKIT_DIR)/run.fsc $(POLKIT_INPUTS) polkit-agent.mk | build
 	$(COMPILE) -I tests $< -o $@
 
+build/polkit-agent-bus.conf: $(POLKIT_DIR)/bus.conf polkit-agent.mk | build
+	cp $< $@
+
 build/session-noagent/.ready: build/lopix-session build/lopix-wm build/lopix-shell | build
 	mkdir -p build/session-noagent
 	cp build/lopix-session build/lopix-wm build/lopix-shell build/session-noagent/
 	touch $@
 
-POLKIT_TEST_DEPS = build/polkit-agent-test build/fake_helper build/fake_logind \
-	build/fake_polkitd build/lopix-polkit-agent build/lopix-locker \
+POLKIT_TEST_DEPS = build/polkit-agent-test build/polkit-agent-bus.conf build/fake_helper \
+	build/fake_logind build/fake_polkitd build/lopix-polkit-agent build/lopix-locker \
 	build/lopix-session build/lopix-wm build/lopix-shell build/lopix-screenshot build/session-noagent/.ready
 
 POLKIT_PRIVATE_EXTRA = --bind "$(CURDIR)/build/polkit-shots" /out --ro-bind "$(CURDIR)/build/session-noagent" /session-noagent
 polkit-agent-test: PRIVATE_EXTRA = $(POLKIT_PRIVATE_EXTRA)
 polkit-agent-test: polkit-agent-check $(POLKIT_TEST_DEPS)
 	mkdir -p build/polkit-shots
-	$(PRIVATE) timeout 120 dbus-run-session -- /build/polkit-agent-test
+	$(PRIVATE) timeout 240 /build/polkit-agent-test
 
 polkit-agent-shots: PRIVATE_EXTRA = $(POLKIT_PRIVATE_EXTRA)
 polkit-agent-shots: polkit-agent-check $(POLKIT_TEST_DEPS)
 	mkdir -p build/polkit-shots
-	$(PRIVATE) timeout 120 dbus-run-session -- /build/polkit-agent-test shots
+	rm -f build/polkit-shots/*.png
+	$(PRIVATE) timeout 240 /build/polkit-agent-test shots

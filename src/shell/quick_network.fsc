@@ -1,0 +1,704 @@
+import shared.network as nm
+import shared.quick_preferences as qp
+import shell.quick_view as qv
+import lopix.service.client as svc
+import std.env as env
+import std.fs
+import std.mem
+import std.os as os
+import std.sync
+
+extern "libc.so.6" fn eventfd(initial: u32, flags: i32) -> i32
+@link_name("close")
+extern "libc.so.6" fn fd_close(fd: i32) -> i32
+extern "libc.so.6" fn poll(fds: *PollFd, n: i64, timeout: i32) -> i32
+
+struct PollFd { fd: i32, events: i16, ready: i16 }
+
+const CMD_NONE = 0
+const CMD_REFRESH = 1
+const CMD_TOGGLE = 2
+const CMD_CONNECT = 3
+const CMD_DISCONNECT = 4
+const CMD_CANCEL = 5
+
+enum Status {
+    Idle = 0,
+    Reading = 1,
+    Absent = 2,
+    Ready = 3,
+    Applying = 4,
+    Denied = 5,
+    Failed = 6,
+}
+
+struct Snapshot {
+    generation: u64,
+    revision: u64,
+    token: u64,
+    status: i64,
+    has_network: bool,
+    network: nm.Snapshot,
+    captive_portal: bool,
+    has_active: bool,
+    active_path: [256]u8,
+    active_label: [256]u8,
+    has_target: bool,
+    target_conn: [256]u8,
+    target_dev: [256]u8,
+    target_label: [256]u8,
+    pending: bool,
+    reading: bool,
+    recoverable: bool,
+}
+
+struct Controller {
+    mutex: Mutex,
+    wake: i32,
+    notify: i32,
+    worker: Thread,
+    started: bool,
+    stopping: bool,
+    done: bool,
+    use_system_bus: bool,
+    cmd_active: bool,
+    cmd_kind: i64,
+    cmd_token: u64,
+    cmd_conn: [256]u8,
+    cmd_dev: [256]u8,
+    pub: Snapshot,
+    publish_count: u64,
+}
+
+struct Worker {
+    adapter: nm.Adapter,
+    dead: bool,
+    has_snap: bool,
+    snap: nm.Snapshot,
+    generation: u64,
+    prev_gen: u64,
+    revision: u64,
+    revision_auth: u64,
+    token: u64,
+    token_auth: u64,
+    applying: bool,
+    bad_status: i64,
+}
+
+var qnet_token_counter: AtomicU64 = AtomicU64 { val: 0 }
+
+fn qnet_next_token() -> u64 {
+    if au64_load(&qnet_token_counter) == 0 {
+        var seed = ((os.os_clock_ns() as u64) ^ (@rdtsc())) * 1099511628211u64
+        seed = seed ^ 0x9E3779B97F4A7C15u64
+        if seed == 0 { seed = 1 }
+        var expected: u64 = 0
+        au64_cas(&qnet_token_counter, &expected, seed)
+    }
+    var value = au64_fetch_add(&qnet_token_counter, 1u64) + 1
+    if value == 0 { value = au64_fetch_add(&qnet_token_counter, 1u64) + 1 }
+    return value
+}
+
+fn qnet_signal_wake(c: *Controller) {
+    let one = 1i64
+    if c.wake >= 0 { os.os_write(c.wake as i64, &one as *const u8, 8) }
+}
+
+fn qnet_notify_host(c: *Controller) {
+    let one = 1i64
+    if c.notify >= 0 { os.os_write(c.notify as i64, &one as *const u8, 8) }
+}
+
+fn qnet_drain_fd(fd: i32) {
+    var value: i64 = 0
+    if fd >= 0 { os.os_read(fd as i64, &value as *u8, 8) }
+}
+
+fn qnet_clear_command(c: *Controller) {
+    c.cmd_active = false
+    c.cmd_kind = CMD_NONE
+    c.cmd_token = 0
+    c.cmd_conn[0] = 0
+    c.cmd_dev[0] = 0
+}
+
+fn qnet_set_text(dst: *u8, cap: i64, s: *const u8) {
+    if dst == null || cap <= 0 { return }
+    if s == null { dst[0] = 0; return }
+    var n = str_len(s)
+    if n > cap - 1 { n = cap - 1 }
+    if n > 0 { mem_copy_bytes(dst, s, n) }
+    dst[n] = 0
+}
+
+fn qnet_append(dst: *u8, cap: i64, pos: *i64, s: *const u8) {
+    if s == null { return }
+    var n = str_len(s)
+    if *pos + n > cap - 1 { n = cap - 1 - *pos }
+    if n > 0 { mem_copy_bytes(dst + *pos, s, n); *pos += n }
+}
+
+fn qnet_bus_present(system: bool) -> bool {
+    if system { return fs_exists("/run/dbus/system_bus_socket") }
+    return env.env_has("DBUS_SESSION_BUS_ADDRESS")
+}
+
+fn qnet_kind_for_type(ptype: *const u8) -> nm.DeviceKind {
+    if str_equal(ptype, "ethernet") || str_equal(ptype, "802-3-ethernet") { return nm.DeviceKind.Ethernet }
+    if str_equal(ptype, "wifi") || str_equal(ptype, "802-11-wireless") { return nm.DeviceKind.Wifi }
+    if str_equal(ptype, "vpn") || str_equal(ptype, "wireguard") { return nm.DeviceKind.Vpn }
+    return nm.DeviceKind.Other
+}
+
+fn qnet_find_profile_label(s: *const nm.Snapshot, conn_path: *const u8, out: *u8) {
+    out[0] = 0
+    for i in 0..s.profile_count {
+        if str_equal(&s.profiles[i].path[0], conn_path) {
+            qnet_set_text(out, 256, &s.profiles[i].id[0])
+            return
+        }
+    }
+}
+
+fn qnet_pick_active_and_target(s: *const nm.Snapshot, pub: *Snapshot) {
+    pub.has_active = false
+    pub.active_path[0] = 0
+    pub.active_label[0] = 0
+    pub.has_target = false
+    pub.target_conn[0] = 0
+    pub.target_dev[0] = 0
+    pub.target_label[0] = 0
+    for i in 0..s.active_count {
+        let act = &s.actives[i]
+        if act.state == nm.ActiveState.Activated || act.state == nm.ActiveState.Activating {
+            pub.has_active = true
+            mem_copy_bytes(&pub.active_path[0], &act.path[0], 256)
+            qnet_find_profile_label(s, &act.connection_path[0], &pub.active_label[0])
+            break
+        }
+    }
+    for i in 0..s.profile_count {
+        let p = &s.profiles[i]
+        let want = qnet_kind_for_type(&p.conn_type[0])
+        if want == nm.DeviceKind.Other { continue }
+        var already = false
+        for a in 0..s.active_count {
+            if (s.actives[a].state == nm.ActiveState.Activated || s.actives[a].state == nm.ActiveState.Activating) &&
+                str_equal(&s.actives[a].connection_path[0], &p.path[0]) {
+                already = true
+                break
+            }
+        }
+        if already { continue }
+        if want == nm.DeviceKind.Vpn {
+            pub.has_target = true
+            mem_copy_bytes(&pub.target_conn[0], &p.path[0], 256)
+            qnet_set_text(&pub.target_dev[0], 256, "/")
+            qnet_set_text(&pub.target_label[0], 256, &p.id[0])
+            return
+        }
+        for d in 0..s.device_count {
+            let dev = &s.devices[d]
+            if dev.available && dev.managed && dev.kind == want {
+                pub.has_target = true
+                mem_copy_bytes(&pub.target_conn[0], &p.path[0], 256)
+                mem_copy_bytes(&pub.target_dev[0], &dev.path[0], 256)
+                qnet_set_text(&pub.target_label[0], 256, &p.id[0])
+                return
+            }
+        }
+    }
+}
+
+fn qnet_pub_eq(a: *const Snapshot, b: *const Snapshot) -> bool {
+    if a.generation != b.generation || a.revision != b.revision || a.token != b.token ||
+        a.status != b.status || a.has_network != b.has_network ||
+        a.captive_portal != b.captive_portal || a.has_active != b.has_active ||
+        a.has_target != b.has_target || a.pending != b.pending ||
+        a.reading != b.reading || a.recoverable != b.recoverable {
+        return false
+    }
+    if a.has_network && (a.network.authority != b.network.authority ||
+        a.network.generation != b.network.generation ||
+        a.network.state != b.network.state ||
+        a.network.connectivity != b.network.connectivity ||
+        a.network.device_count != b.network.device_count ||
+        a.network.profile_count != b.network.profile_count ||
+        a.network.active_count != b.network.active_count) { return false }
+    if a.has_active && mem_cmp_bytes(&a.active_path, &b.active_path, 256) != 0 { return false }
+    if a.has_target && (mem_cmp_bytes(&a.target_conn, &b.target_conn, 256) != 0 ||
+        mem_cmp_bytes(&a.target_dev, &b.target_dev, 256) != 0) { return false }
+    return true
+}
+
+fn qnet_publish(c: *Controller, w: *Worker) {
+    if w.adapter.has_snapshot {
+        if !w.has_snap || w.snap.authority != w.adapter.snapshot.authority ||
+            w.snap.generation != w.adapter.snapshot.generation {
+            w.snap = w.adapter.snapshot
+            w.revision = qnet_next_token()
+            w.revision_auth = w.snap.authority
+            w.token = qnet_next_token()
+            w.token_auth = w.snap.authority
+        }
+        w.has_snap = true
+    } else {
+        w.has_snap = false
+        if w.revision == 0 || w.revision_auth != 0 {
+            w.revision = qnet_next_token()
+            w.revision_auth = 0
+        }
+        w.token = 0
+        w.token_auth = 0
+    }
+    if !nm.pending(&w.adapter) { w.applying = false }
+    let obs_cur = w.has_snap && nm.current(&w.adapter, &w.adapter.observation)
+    var next = Snapshot {
+        generation: w.generation,
+        revision: w.revision,
+        has_network: w.has_snap,
+        pending: w.applying || w.adapter.phase == nm.Phase.Activating || w.adapter.phase == nm.Phase.Deactivating,
+    }
+    if w.has_snap {
+        next.network = w.snap
+        next.captive_portal = nm.captive_portal(&w.snap)
+        qnet_pick_active_and_target(&w.snap, &next)
+    }
+    if w.bad_status >= 0 {
+        next.status = w.bad_status
+        next.recoverable = true
+        next.pending = false
+    } else if next.pending {
+        next.status = Status.Applying
+    } else if w.adapter.error == nm.Err.Denied {
+        next.status = Status.Denied
+        next.recoverable = true
+    } else if w.adapter.error == nm.Err.Absent || w.dead || w.adapter.status == nm.Status.Absent {
+        next.status = Status.Absent
+    } else if w.adapter.error != nm.Err.None {
+        next.status = Status.Failed
+        next.recoverable = true
+    } else if obs_cur {
+        next.status = Status.Ready
+        next.token = w.token
+    } else {
+        next.status = Status.Reading
+        next.reading = true
+    }
+    mutex_lock(&c.mutex)
+    if c.stopping { mutex_unlock(&c.mutex); return }
+    let changed = !qnet_pub_eq(&c.pub, &next)
+    c.pub = next
+    if changed { c.publish_count += 1 }
+    mutex_unlock(&c.mutex)
+    if changed { qnet_notify_host(c) }
+}
+
+fn qnet_do_command(c: *Controller, w: *Worker, kind: i64, token: u64, conn: *const u8, dev: *const u8) {
+    if kind == CMD_CANCEL {
+        if nm.pending(&w.adapter) { nm.cancel(&w.adapter) }
+        w.applying = false
+        w.bad_status = -1
+        if !w.dead && nm.available(&w.adapter) && !nm.pending(&w.adapter) {
+            nm.refresh(&w.adapter)
+        }
+        qnet_publish(c, w)
+        return
+    }
+    if kind == CMD_REFRESH {
+        w.bad_status = -1
+        if w.dead {
+            nm.close(&w.adapter)
+            if nm.open(&w.adapter, c.use_system_bus) { w.dead = false }
+        }
+        if !w.dead && !nm.pending(&w.adapter) && nm.available(&w.adapter) {
+            nm.refresh(&w.adapter)
+        }
+        qnet_publish(c, w)
+        return
+    }
+    if token == 0 || token != w.token || !w.has_snap || !nm.current(&w.adapter, &w.adapter.observation) {
+        w.bad_status = Status.Failed
+        qnet_publish(c, w)
+        return
+    }
+    var ok = false
+    if kind == CMD_DISCONNECT || (kind == CMD_TOGGLE && c.pub.has_active) {
+        var target = conn
+        if target == null || target[0] == 0 {
+            for i in 0..w.snap.active_count {
+                let act = &w.snap.actives[i]
+                if act.state == nm.ActiveState.Activated || act.state == nm.ActiveState.Activating {
+                    target = &act.path[0]
+                    break
+                }
+            }
+        }
+        ok = nm.deactivate_connection(&w.adapter, &w.adapter.observation, target)
+    } else if kind == CMD_CONNECT || kind == CMD_TOGGLE {
+        var cp = conn
+        var dp = dev
+        if cp == null || cp[0] == 0 {
+            var tmp = Snapshot {}
+            qnet_pick_active_and_target(&w.snap, &tmp)
+            if tmp.has_target {
+                ok = nm.activate_connection(&w.adapter, &w.adapter.observation, &tmp.target_conn[0], &tmp.target_dev[0])
+            }
+        } else {
+            ok = nm.activate_connection(&w.adapter, &w.adapter.observation, cp, dp)
+        }
+    }
+    if ok {
+        w.applying = true
+        w.bad_status = -1
+    } else if w.adapter.error == nm.Err.Denied {
+        w.bad_status = Status.Denied
+    } else if w.adapter.error == nm.Err.Absent {
+        w.bad_status = Status.Absent
+    } else {
+        w.bad_status = Status.Failed
+    }
+    qnet_publish(c, w)
+}
+
+fn qnet_worker(ctx: *Controller) {
+    let c = ctx
+    var w: Worker
+    w.bad_status = -1
+    if !qnet_bus_present(c.use_system_bus) || !nm.open(&w.adapter, c.use_system_bus) {
+        w.dead = true
+        mutex_lock(&c.mutex)
+        c.pub.status = Status.Absent
+        c.done = true
+        mutex_unlock(&c.mutex)
+        qnet_notify_host(c)
+        return
+    }
+    loop {
+        mutex_lock(&c.mutex)
+        let stop = c.stopping
+        var have = false
+        var kind: i64 = CMD_NONE
+        var token: u64 = 0
+        var conn: [256]u8
+        var dev: [256]u8
+        if !stop && c.cmd_active {
+            have = true
+            kind = c.cmd_kind
+            token = c.cmd_token
+            conn = c.cmd_conn
+            dev = c.cmd_dev
+            qnet_clear_command(c)
+        }
+        mutex_unlock(&c.mutex)
+        if stop { break }
+        if !w.dead {
+            if nm.dispatch(&w.adapter) < 0 {
+                w.dead = true
+                w.has_snap = false
+            } else {
+                while nm.pending(&w.adapter) && w.adapter.client.state == svc.State.Complete {
+                    nm.complete(&w.adapter)
+                }
+            }
+        }
+        if have {
+            qnet_do_command(c, &w, kind, token, &conn[0], &dev[0])
+            continue
+        }
+        if w.adapter.client.generation != w.prev_gen {
+            w.prev_gen = w.adapter.client.generation
+            w.generation += 1
+        }
+        if !w.dead && !nm.pending(&w.adapter) && w.adapter.error == nm.Err.None &&
+            (w.adapter.need_refresh || !w.adapter.has_snapshot) && nm.available(&w.adapter) {
+            nm.refresh(&w.adapter)
+        }
+        qnet_publish(c, &w)
+        var fds: [2]PollFd
+        var n: i64 = 1
+        fds[0] = PollFd { fd: c.wake, events: 1 }
+        var timeout: i32 = 500
+        if !w.dead {
+            var ni: svc.Interest
+            if nm.interest(&w.adapter, &ni) {
+                fds[n] = PollFd { fd: ni.fd, events: ni.events }
+                n += 1
+                if ni.deadline_us != 0xffffffffffffffffu64 {
+                    let now_us = (os.os_clock_ns() / 1000) as u64
+                    if ni.deadline_us <= now_us { timeout = 0 }
+                    else {
+                        let ms = ((ni.deadline_us - now_us + 999) / 1000) as i32
+                        if ms < timeout { timeout = ms }
+                    }
+                }
+            } else {
+                w.dead = true
+            }
+        }
+        let rc = poll(&fds[0], n, timeout)
+        if rc >= 0 && (fds[0].ready & 1) != 0 { qnet_drain_fd(c.wake) }
+    }
+    nm.close(&w.adapter)
+    mutex_lock(&c.mutex)
+    c.done = true
+    mutex_unlock(&c.mutex)
+}
+
+fn open_with_bus(c: *Controller, system: bool) -> bool {
+    if c == null { return false }
+    if c.started { return true }
+    *c = Controller {}
+    c.wake = eventfd(0, 0x80800)
+    if c.wake < 0 { c.wake = -1; return false }
+    c.notify = eventfd(0, 0x80800)
+    if c.notify < 0 { fd_close(c.wake); c.wake = -1; return false }
+    c.use_system_bus = system
+    if qnet_bus_present(system) {
+        c.pub = Snapshot { status: Status.Reading, reading: true }
+    } else {
+        c.pub = Snapshot { status: Status.Absent }
+    }
+    c.worker = thread_spawn(qnet_worker, c)
+    if !thread_valid(c.worker) {
+        fd_close(c.wake)
+        fd_close(c.notify)
+        *c = Controller {}
+        return false
+    }
+    c.started = true
+    return true
+}
+
+fn open(c: *Controller) -> bool {
+    return open_with_bus(c, true)
+}
+
+fn request_stop(c: *Controller) {
+    if c == null || !c.started { return }
+    mutex_lock(&c.mutex)
+    if !c.stopping {
+        c.stopping = true
+        qnet_clear_command(c)
+    }
+    mutex_unlock(&c.mutex)
+    qnet_signal_wake(c)
+}
+
+fn finished(c: *Controller) -> bool {
+    if c == null || !c.started { return true }
+    mutex_lock(&c.mutex)
+    let done = c.done
+    mutex_unlock(&c.mutex)
+    return done
+}
+
+fn close(c: *Controller) {
+    if c == null || !c.started { return }
+    request_stop(c)
+    if thread_valid(c.worker) { thread_join(&c.worker) }
+    if c.wake >= 0 { fd_close(c.wake) }
+    if c.notify >= 0 { fd_close(c.notify) }
+    *c = Controller {}
+}
+
+fn enqueue(c: *Controller, kind: i64, conn: *const u8, dev: *const u8, require_ready: bool) -> bool {
+    if c == null || !c.started { return false }
+    mutex_lock(&c.mutex)
+    if c.stopping { mutex_unlock(&c.mutex); return false }
+    if kind != CMD_CANCEL && (c.cmd_active || c.pub.pending) { mutex_unlock(&c.mutex); return false }
+    if require_ready && (c.pub.status != Status.Ready || c.pub.token == 0) { mutex_unlock(&c.mutex); return false }
+    c.cmd_active = true
+    c.cmd_kind = kind
+    c.cmd_token = c.pub.token
+    c.cmd_conn[0] = 0
+    c.cmd_dev[0] = 0
+    if conn != null { qnet_set_text(&c.cmd_conn[0], 256, conn) }
+    if dev != null { qnet_set_text(&c.cmd_dev[0], 256, dev) }
+    if kind == CMD_REFRESH {
+        c.pub.status = Status.Reading
+        c.pub.reading = true
+        c.pub.recoverable = false
+    } else if kind != CMD_CANCEL {
+        c.pub.status = Status.Applying
+        c.pub.pending = true
+        c.pub.recoverable = false
+        c.pub.token = qnet_next_token()
+    }
+    c.publish_count += 1
+    mutex_unlock(&c.mutex)
+    qnet_signal_wake(c)
+    qnet_notify_host(c)
+    return true
+}
+
+fn refresh(c: *Controller) -> bool { return enqueue(c, CMD_REFRESH, null, null, false) }
+fn request_connect(c: *Controller, conn_path: *const u8, device_path: *const u8) -> bool {
+    if conn_path == null || conn_path[0] == 0 || device_path == null || device_path[0] == 0 { return false }
+    return enqueue(c, CMD_CONNECT, conn_path, device_path, true)
+}
+fn request_disconnect(c: *Controller, active_path: *const u8) -> bool {
+    if active_path == null || active_path[0] == 0 { return false }
+    return enqueue(c, CMD_DISCONNECT, active_path, null, true)
+}
+fn request_cancel(c: *Controller) -> bool { return enqueue(c, CMD_CANCEL, null, null, false) }
+
+fn snapshot(c: *Controller, out: *Snapshot) -> bool {
+    if c == null || out == null || !c.started { return false }
+    mutex_lock(&c.mutex)
+    *out = c.pub
+    mutex_unlock(&c.mutex)
+    return true
+}
+
+fn event_fd(c: *Controller) -> i32 {
+    if c == null || !c.started { return -1 }
+    return c.notify
+}
+
+fn take_event(c: *Controller) {
+    if c == null || !c.started { return }
+    qnet_drain_fd(c.notify)
+}
+
+fn qnet_format_state(s: *const Snapshot, dst: *u8, cap: i64) {
+    var pos: i64 = 0
+    if s.has_network {
+        if s.network.device_count == 0 {
+            qnet_append(dst, cap, &pos, "No adapters")
+        } else if s.captive_portal {
+            qnet_append(dst, cap, &pos, "Captive portal")
+            if s.has_active && s.active_label[0] != 0 {
+                qnet_append(dst, cap, &pos, " · ")
+                qnet_append(dst, cap, &pos, &s.active_label[0])
+            }
+            qnet_append(dst, cap, &pos, " · Sign-in required")
+        } else if s.network.state == nm.NmState.ConnectedGlobal || s.network.state == nm.NmState.ConnectedSite {
+            qnet_append(dst, cap, &pos, "Connected")
+            if s.has_active && s.active_label[0] != 0 {
+                qnet_append(dst, cap, &pos, " · ")
+                qnet_append(dst, cap, &pos, &s.active_label[0])
+            }
+        } else if s.network.state == nm.NmState.ConnectedLocal {
+            qnet_append(dst, cap, &pos, "Local only")
+        } else if s.network.state == nm.NmState.Connecting {
+            qnet_append(dst, cap, &pos, "Connecting")
+        } else if s.network.state == nm.NmState.Disconnecting {
+            qnet_append(dst, cap, &pos, "Disconnecting")
+        } else if s.network.state == nm.NmState.Asleep {
+            qnet_append(dst, cap, &pos, "Asleep")
+        } else {
+            qnet_append(dst, cap, &pos, "Disconnected")
+        }
+    } else {
+        qnet_append(dst, cap, &pos, "Network")
+    }
+    dst[pos] = 0
+}
+
+fn observe(c: *Controller, out: *qv.QuickObservation) -> bool {
+    if c == null || out == null || !c.started { return false }
+    mutex_lock(&c.mutex)
+    if c.stopping { mutex_unlock(&c.mutex); return false }
+    let s = c.pub
+    mutex_unlock(&c.mutex)
+    *out = qv.QuickObservation {}
+    out.control = qp.NETWORK
+    out.owner_generation = s.generation
+    out.owner_revision = s.revision
+    if s.status == Status.Absent {
+        out.availability = qv.QuickAvailability.Absent
+        return true
+    }
+    if s.status == Status.Reading || s.status == Status.Idle {
+        out.availability = qv.QuickAvailability.Unavailable
+        qnet_set_text(&out.state[0], qv.QV_TEXT_MAX, "Checking network")
+        return true
+    }
+    if s.status == Status.Applying {
+        out.availability = qv.QuickAvailability.Unavailable
+        qnet_set_text(&out.state[0], qv.QV_TEXT_MAX, "Updating network")
+        return true
+    }
+    if s.status == Status.Ready && s.has_network {
+        out.availability = qv.QuickAvailability.Available
+        qnet_format_state(&s, &out.state[0], qv.QV_TEXT_MAX)
+        if s.token != 0 {
+            if s.has_active {
+                out.enabled_actions = qv.QA_TOGGLE
+                qnet_set_text(&out.action_label[0], qv.QV_LABEL_MAX, "Disconnect")
+            } else if s.has_target {
+                out.enabled_actions = qv.QA_TOGGLE
+                var label: [48]u8
+                var pos: i64 = 0
+                qnet_append(&label[0], 48, &pos, "Connect ")
+                qnet_append(&label[0], 48, &pos, &s.target_label[0])
+                label[pos] = 0
+                qnet_set_text(&out.action_label[0], qv.QV_LABEL_MAX, &label[0])
+            }
+        }
+        return true
+    }
+    out.availability = qv.QuickAvailability.Error
+    if s.recoverable { out.enabled_actions = qv.QA_RECOVER }
+    qnet_set_text(&out.state[0], qv.QV_TEXT_MAX, "Network")
+    if s.status == Status.Denied {
+        qnet_set_text(&out.error[0], qv.QV_TEXT_MAX, "Network permission denied. Retry.")
+    } else {
+        qnet_set_text(&out.error[0], qv.QV_TEXT_MAX, "Network unavailable. Retry.")
+    }
+    return true
+}
+
+fn apply_proposal(c: *Controller, p: *const qv.QuickProposal) -> bool {
+    if c == null || p == null || !c.started || p.control != qp.NETWORK { return false }
+    mutex_lock(&c.mutex)
+    if c.stopping || c.cmd_active || c.pub.pending ||
+        p.owner_generation != c.pub.generation || p.owner_revision != c.pub.revision {
+        mutex_unlock(&c.mutex)
+        return false
+    }
+    if p.action == qv.QuickViewAction.Primary {
+        if p.token == 0 || c.pub.status != Status.Ready || c.pub.token == 0 ||
+            (!c.pub.has_active && !c.pub.has_target) {
+            mutex_unlock(&c.mutex)
+            return false
+        }
+        c.cmd_active = true
+        c.cmd_kind = CMD_TOGGLE
+        c.cmd_token = c.pub.token
+        c.cmd_conn[0] = 0
+        c.cmd_dev[0] = 0
+        c.pub.status = Status.Applying
+        c.pub.pending = true
+        c.pub.recoverable = false
+        c.pub.token = qnet_next_token()
+        c.publish_count += 1
+        mutex_unlock(&c.mutex)
+        qnet_signal_wake(c)
+        qnet_notify_host(c)
+        return true
+    }
+    if p.action == qv.QuickViewAction.Recover {
+        if p.token == 0 || c.pub.status == Status.Ready || c.pub.status == Status.Reading ||
+            c.pub.status == Status.Applying || !c.pub.recoverable {
+            mutex_unlock(&c.mutex)
+            return false
+        }
+        c.cmd_active = true
+        c.cmd_kind = CMD_REFRESH
+        c.pub.status = Status.Reading
+        c.pub.reading = true
+        c.pub.recoverable = false
+        c.pub.token = qnet_next_token()
+        c.pub.revision = qnet_next_token()
+        c.publish_count += 1
+        mutex_unlock(&c.mutex)
+        qnet_signal_wake(c)
+        qnet_notify_host(c)
+        return true
+    }
+    mutex_unlock(&c.mutex)
+    return false
+}

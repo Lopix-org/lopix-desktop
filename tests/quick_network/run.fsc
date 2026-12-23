@@ -1,0 +1,187 @@
+import shared.network as nm
+import shared.quick_preferences as qp
+import shell.quick_network as qnet
+import shell.quick_view as qv
+import lopix.service.bus as sd
+import std.fs
+import std.io
+import std.mem
+import std.os
+import std.process
+import std.testing
+
+extern "libsystemd.so.0" fn sd_bus_open_user(ret: **void) -> i32
+extern "libsystemd.so.0" fn sd_bus_flush_close_unref(bus: *void) -> *void
+extern "libsystemd.so.0" fn sd_bus_call(bus: *void, m: *void, us: u64, err: *void, reply: **void) -> i32
+
+const SERVICE = "org.freedesktop.NetworkManager"
+const CTRL_PATH = "/org/freedesktop/NetworkManager/Fixture"
+const CONTROL = "org.lopix.NetworkFixture"
+const FIXTURE = "/build/qn-fixture"
+const ETH = "/org/freedesktop/NetworkManager/Devices/1"
+const WIFI = "/org/freedesktop/NetworkManager/Devices/2"
+const ETH_CONN = "/org/freedesktop/NetworkManager/Settings/Connection/1"
+const WIFI_CONN = "/org/freedesktop/NetworkManager/Settings/Connection/2"
+const VPN_CONN = "/org/freedesktop/NetworkManager/Settings/Connection/3"
+
+fn has_sub(hay: *const u8, needle: *const u8) -> bool {
+    let hlen = str_len(hay)
+    let nlen = str_len(needle)
+    if nlen == 0 || nlen > hlen { return false }
+    for i in 0..(hlen - nlen + 1) {
+        if mem_cmp_bytes(hay + i, needle, nlen) == 0 { return true }
+    }
+    return false
+}
+
+fn ctrl(bus: *void, member: *const u8) -> bool {
+    var m: *void = null
+    if sd.sd_bus_message_new_method_call(bus, &m, SERVICE, CTRL_PATH, CONTROL, member) < 0 { return false }
+    defer sd.sd_bus_message_unref(m)
+    var reply: *void = null
+    if sd_bus_call(bus, m, 2000000, null, &reply) < 0 || reply == null { return false }
+    sd.sd_bus_message_unref(reply)
+    return true
+}
+
+fn ctrl_u32(bus: *void, member: *const u8, v: u32) -> bool {
+    var m: *void = null
+    if sd.sd_bus_message_new_method_call(bus, &m, SERVICE, CTRL_PATH, CONTROL, member) < 0 { return false }
+    defer sd.sd_bus_message_unref(m)
+    if sd.sd_bus_message_append_basic(m, 'u', &v) < 0 { return false }
+    var reply: *void = null
+    if sd_bus_call(bus, m, 2000000, null, &reply) < 0 || reply == null { return false }
+    sd.sd_bus_message_unref(reply)
+    return true
+}
+
+fn wait_status(c: *qnet.Controller, want: i64, out: *qnet.Snapshot) -> bool {
+    let deadline = os_clock_ns() + 4000000000
+    while os_clock_ns() < deadline {
+        if qnet.snapshot(c, out) && out.status == want { return true }
+        os_sleep_ms(10)
+    }
+    return false
+}
+
+fn wait_active_state(c: *qnet.Controller, want_active: bool, out: *qnet.Snapshot) -> bool {
+    let deadline = os_clock_ns() + 4000000000
+    while os_clock_ns() < deadline {
+        if qnet.snapshot(c, out) && out.status == qnet.Status.Ready && out.has_active == want_active { return true }
+        os_sleep_ms(10)
+    }
+    return false
+}
+
+fn test_absent_system_bus() -> bool {
+    var c: qnet.Controller
+    test_expect(qnet.open(&c), "open default without system bus")
+    defer qnet.close(&c)
+    var s: qnet.Snapshot
+    var obs: qv.QuickObservation
+    test_expect(wait_status(&c, qnet.Status.Absent, &s), "absent status without system bus")
+    test_expect(qnet.observe(&c, &obs) && obs.availability == qv.QuickAvailability.Absent, "QuickAvailability.Absent omits network")
+    return true
+}
+
+fn test_nm_lifecycle() -> bool {
+    let argv = [FIXTURE]
+    let fproc = proc_spawn(argv[..], null)
+    test_expect(fproc != null, "spawn network fixture")
+    defer { proc_kill(fproc); proc_wait(fproc, null) }
+
+    var bus: *void = null
+    test_expect(sd_bus_open_user(&bus) >= 0 && bus != null, "open session bus")
+    defer sd_bus_flush_close_unref(bus)
+    var up = false
+    for _ in 0..100 {
+        if ctrl(bus, "RestoreDevices") { up = true; break }
+        os_sleep_ms(20)
+    }
+    test_expect(up, "network fixture ready")
+
+    var c: qnet.Controller
+    test_expect(qnet.open_with_bus(&c, false), "open quick_network on private bus")
+    defer qnet.close(&c)
+
+    var s: qnet.Snapshot
+    test_expect(wait_status(&c, qnet.Status.Ready, &s) && s.has_network &&
+        s.network.device_count == 2 && s.network.profile_count == 3, "NM discovery ready")
+    var obs: qv.QuickObservation
+    test_expect(qnet.observe(&c, &obs) && obs.availability == qv.QuickAvailability.Available &&
+        obs.enabled_actions == qv.QA_TOGGLE, "observe ready toggle")
+
+    // Connect Ethernet via Quick Settings Primary proposal.
+    var p = qv.QuickProposal {
+        action: qv.QuickViewAction.Primary, control: qp.NETWORK, token: 77,
+        owner_generation: obs.owner_generation, owner_revision: obs.owner_revision,
+    }
+    test_expect(qnet.apply_proposal(&c, &p), "apply connect proposal")
+    test_expect(wait_active_state(&c, true, &s), "ethernet active")
+    test_expect(!qnet.apply_proposal(&c, &p), "stale proposal rejected")
+    test_expect(qnet.observe(&c, &obs) && str_equal(&obs.action_label[0], "Disconnect"), "shows Disconnect")
+
+    // Captive portal state surfaces cleanly.
+    test_expect(ctrl_u32(bus, "SetConnectivity", 2), "set captive portal")
+    test_expect(qnet.refresh(&c), "refresh for captive portal")
+    var saw_portal = false
+    let deadline = os_clock_ns() + 3000000000
+    while os_clock_ns() < deadline {
+        if qnet.snapshot(&c, &s) && s.status == qnet.Status.Ready && s.captive_portal {
+            saw_portal = true; break
+        }
+        os_sleep_ms(10)
+    }
+    test_expect(saw_portal && qnet.observe(&c, &obs) &&
+        has_sub(&obs.state[0], "Captive portal") && has_sub(&obs.state[0], "Sign-in required"), "captive portal shown")
+
+    // Disconnect via Primary.
+    p = qv.QuickProposal {
+        action: qv.QuickViewAction.Primary, control: qp.NETWORK, token: 78,
+        owner_generation: obs.owner_generation, owner_revision: obs.owner_revision,
+    }
+    test_expect(qnet.apply_proposal(&c, &p), "apply disconnect proposal")
+    test_expect(wait_active_state(&c, false, &s), "disconnected")
+
+    // Explicit Wi-Fi connect + cancel + reconnect.
+    test_expect(qnet.request_connect(&c, WIFI_CONN, WIFI), "connect wifi")
+    test_expect(wait_active_state(&c, true, &s), "wifi active")
+    var act_path = s.active_path
+    test_expect(qnet.request_disconnect(&c, &act_path[0]), "disconnect wifi")
+    test_expect(wait_active_state(&c, false, &s), "wifi disconnected")
+    test_expect(ctrl(bus, "HoldActivate"), "hold activate for cancel")
+    test_expect(qnet.request_connect(&c, WIFI_CONN, WIFI), "start held wifi connect")
+    os_sleep_ms(50)
+    test_expect(qnet.request_cancel(&c), "cancel held connect")
+    test_expect(ctrl(bus, "ReleaseHeldActivate"), "release held activate")
+    test_expect(wait_status(&c, qnet.Status.Ready, &s), "recovered after cancel")
+
+    // Unavailable / unmanaged adapters handled cleanly.
+    test_expect(ctrl(bus, "SetEthUnavailable") && ctrl(bus, "SetWifiUnmanaged"), "make adapters unavailable")
+    test_expect(qnet.refresh(&c), "refresh unavailable adapters")
+    test_expect(wait_status(&c, qnet.Status.Ready, &s), "ready with unavailable adapters")
+    test_expect(ctrl(bus, "RestoreDevices"), "restore adapters")
+    test_expect(qnet.refresh(&c), "refresh restored adapters")
+    test_expect(wait_status(&c, qnet.Status.Ready, &s), "ready with restored adapters")
+
+    // Denied error maps cleanly to Error + QA_RECOVER.
+    test_expect(ctrl(bus, "DenyNext"), "deny next activate")
+    test_expect(qnet.request_connect(&c, ETH_CONN, ETH), "denied connect attempt")
+    test_expect(wait_status(&c, qnet.Status.Denied, &s), "denied status surfaced")
+    test_expect(qnet.observe(&c, &obs) && obs.availability == qv.QuickAvailability.Error &&
+        obs.enabled_actions == qv.QA_RECOVER, "denied shows Error + Retry")
+    test_expect(qnet.refresh(&c), "recover via refresh")
+    test_expect(wait_status(&c, qnet.Status.Ready, &s), "ready after retry")
+
+    // Deviceless VPN connect ("/").
+    test_expect(qnet.request_connect(&c, VPN_CONN, "/"), "connect deviceless vpn")
+    test_expect(wait_active_state(&c, true, &s), "vpn active")
+    return true
+}
+
+fn main() -> i64 {
+    test_expect(fs_exists(FIXTURE), "network fixture present")
+    test_expect(test_absent_system_bus(), "absent system bus case")
+    test_expect(test_nm_lifecycle(), "NM connect/disconnect/portal/cancel/deny/vpn")
+    return test_finish()
+}

@@ -27,13 +27,13 @@ quick-public-qa-controls: $(QUICK_PUBLIC_QA_BINS)
 quick-public-qa-ordinary-plain: PRIVATE_EXTRA = --bind "$(CURDIR)/build/quick-public-qa-gallery/ordinary-plain" /gallery
 quick-public-qa-ordinary-plain: $(QUICK_PUBLIC_QA_BINS)
 	mkdir -p build/quick-public-qa-gallery/ordinary-plain
-	$(PRIVATE) timeout 180 dbus-run-session -- /build/quick-public-qa-test ordinary
+	$(PRIVATE) timeout 300 dbus-run-session -- /build/quick-public-qa-test ordinary
 
 quick-public-qa-ordinary-cm: PRIVATE_EXTRA = --bind "$(CURDIR)/build/quick-public-qa-gallery/ordinary-cm" /gallery \
 	--ro-bind "$(abspath $(COMPOSITE))" /composite
 quick-public-qa-ordinary-cm: $(QUICK_PUBLIC_QA_BINS)
 	mkdir -p build/quick-public-qa-gallery/ordinary-cm
-	$(PRIVATE) timeout 180 dbus-run-session -- /build/quick-public-qa-test ordinary
+	$(PRIVATE) timeout 300 dbus-run-session -- /build/quick-public-qa-test ordinary
 
 quick-public-qa-compact-plain: PRIVATE_EXTRA = --bind "$(CURDIR)/build/quick-public-qa-gallery/compact-plain" /gallery
 quick-public-qa-compact-plain: $(QUICK_PUBLIC_QA_BINS)

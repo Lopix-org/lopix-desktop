@@ -1,19 +1,26 @@
 import lopix.x11.core as x
 import lopix.x11.properties as xp
+import notifications.client as app
 import shared.bus
 import shared.notification_bus
 import std.env
 import std.fs
+import std.io
 import std.mem
 import std.os
 import std.process
 import std.testing
 
 extern "libc.so.6" fn kill(pid: i32, sig: i32) -> i32
+extern "libc.so.6" fn chmod(path: *const u8, mode: u32) -> i32
 extern "libxcb.so.1" fn xcb_kill_client_checked(c: *void, resource: u32) -> u32
 
 const AUTH = "/tmp/auth"
 const STABLE_MS = 2500
+const WATCH_MS = 3200
+const COMP_SAFE_MSG = "Repeated crashes detected; switched to opaque safe mode."
+const POW_SAFE_MSG = "Repeated crashes detected; power daemon disabled for this session."
+const RESTART_MSG = "Component exited unexpectedly; restarting."
 
 struct Health {
     comp_active: bool,
@@ -21,6 +28,14 @@ struct Health {
     comp_safe: bool,
     pow_active: bool,
     pow_restarts: u32,
+}
+
+struct Notices {
+    comp_safe: i64,
+    comp_restart: i64,
+    pow_safe: i64,
+    pow_restart: i64,
+    other: i64,
 }
 
 fn wait_owner(c: *void, name: *const u8, ms: i64) -> i64 {
@@ -31,6 +46,25 @@ fn wait_owner(c: *void, name: *const u8, ms: i64) -> i64 {
         os_sleep_ms(15)
     }
     return 0
+}
+
+fn wait_bus_pid_change(c: *void, name: *const u8, old: i64, ms: i64) -> i64 {
+    let end = os_clock_ns() + ms * 1000000
+    while os_clock_ns() < end {
+        let pid = bus_pid(c, name)
+        if pid > 1 && pid != old { return pid }
+        os_sleep_ms(10)
+    }
+    return 0
+}
+
+fn wait_name_gone(c: *void, name: *const u8, ms: i64) -> bool {
+    let end = os_clock_ns() + ms * 1000000
+    while os_clock_ns() < end {
+        if bus_pid(c, name) == 0 { return true }
+        os_sleep_ms(10)
+    }
+    return false
 }
 
 fn get_health(c: *void, out: *Health) -> bool {
@@ -66,18 +100,24 @@ fn wait_health(c: *void, h: *Health, comp: bool, pow: bool, ms: i64) -> bool {
     return false
 }
 
-fn panel(d: *x.Display, depth: u32) -> u32 {
+fn panel_once(d: *x.Display, depth: u32) -> u32 {
     let clients = xp.atom(d, "_NET_CLIENT_LIST"[..])
     let strut = xp.atom(d, "_NET_WM_STRUT_PARTIAL"[..])
     var ids: [16]u32
     var margins: [12]u32
     var name: [12]u8
+    let n = xp.get32(d, d.screen.root, clients, 33, ids[..])
+    for j in 0..n {
+        if xp.get8(d, ids[j], 39, 31, name[..11]) == 11 && str_equal(&name, "Lopix Panel") &&
+            xp.get32(d, ids[j], strut, 6, margins[..]) == 12 && margins[3] == depth { return ids[j] }
+    }
+    return 0
+}
+
+fn panel(d: *x.Display, depth: u32) -> u32 {
     for _ in 0..300 {
-        let n = xp.get32(d, d.screen.root, clients, 33, ids[..])
-        for j in 0..n {
-            if xp.get8(d, ids[j], 39, 31, name[..11]) == 11 && str_equal(&name, "Lopix Panel") &&
-                xp.get32(d, ids[j], strut, 6, margins[..]) == 12 && margins[3] == depth { return ids[j] }
-        }
+        let id = panel_once(d, depth)
+        if id != 0 { return id }
         os_sleep_ms(10)
     }
     return 0
@@ -116,6 +156,35 @@ fn find_pid(name: *const u8) -> i64 {
     return 0
 }
 
+fn wait_new_pid(name: *const u8, old: i64, ms: i64) -> i64 {
+    let end = os_clock_ns() + ms * 1000000
+    while os_clock_ns() < end {
+        let pid = find_pid(name)
+        if pid > 1 && pid != old { return pid }
+        os_sleep_ms(10)
+    }
+    return 0
+}
+
+fn wait_pid_gone(name: *const u8, ms: i64) -> bool {
+    let end = os_clock_ns() + ms * 1000000
+    while os_clock_ns() < end {
+        if find_pid(name) == 0 { return true }
+        os_sleep_ms(20)
+    }
+    return false
+}
+
+fn wait_wm(d: *x.Display, old: i64, ms: i64) -> i64 {
+    let end = os_clock_ns() + ms * 1000000
+    while os_clock_ns() < end {
+        let pid = find_pid("lopix-wm")
+        if pid > 1 && pid != old && wm_owner(d) != 0 { return pid }
+        os_sleep_ms(10)
+    }
+    return 0
+}
+
 fn kill_pid(pid: i64) -> bool {
     return pid > 1 && kill(pid as i32, 9) == 0
 }
@@ -123,12 +192,582 @@ fn kill_pid(pid: i64) -> bool {
 fn stop_proc(p: *Process) {
     let _ = kill(proc_pid(p) as i32, 15)
     var st: ProcStatus
-    for _ in 0..100 {
+    for _ in 0..150 {
         if proc_try_wait(p, &st) != 0 { proc_close(p); return }
         os_sleep_ms(20)
     }
     proc_kill(p)
     let _ = proc_wait(p, null)
+}
+
+fn wait_exit(p: *Process, st: *ProcStatus, ms: i64) -> bool {
+    let end = os_clock_ns() + ms * 1000000
+    while os_clock_ns() < end {
+        if proc_try_wait(p, st) != 0 { return true }
+        os_sleep_ms(10)
+    }
+    return false
+}
+
+fn no_children() -> bool {
+    return find_pid("lopix-wm") == 0 && find_pid("lopix-shell") == 0 &&
+        find_pid("lopix-composite") == 0 && find_pid("lopix-powerd") == 0 &&
+        find_pid("lopix-notifications") == 0
+}
+
+fn wait_no_children(ms: i64) -> bool {
+    let end = os_clock_ns() + ms * 1000000
+    while os_clock_ns() < end {
+        if no_children() { return true }
+        os_sleep_ms(20)
+    }
+    return false
+}
+
+// Stop a live session or reap one that already exited, then assert that the
+// bus names are gone and no supervised child survived.
+fn finish_session(p: *Process, c: *void, label: *const u8) {
+    var st: ProcStatus
+    if proc_try_wait(p, &st) == 0 { stop_proc(p) } else { proc_close(p) }
+    let names = wait_name_gone(c, SERVICE, 2000) && wait_name_gone(c, NOTIFICATIONS, 2000)
+    let gone = wait_no_children(3000)
+    test_expect(names && gone, label)
+}
+
+fn open_monitor() -> *void {
+    let mon = open_bus()
+    if mon == null { return null }
+    dbus_bus_add_match(mon, "eavesdrop='true',type='method_call',interface='org.freedesktop.Notifications',member='Notify'", null)
+    dbus_connection_flush(mon)
+    return mon
+}
+
+fn read_string(it: *Iter) -> *const u8 {
+    var s: *const u8 = null
+    dbus_message_iter_get_basic(it, &s as *void)
+    let _ = dbus_message_iter_next(it)
+    return s
+}
+
+fn skip_u32(it: *Iter) {
+    var v: u32 = 0
+    dbus_message_iter_get_basic(it, &v as *void)
+    let _ = dbus_message_iter_next(it)
+}
+
+// Count session notices seen on the bus. The real notifications daemon
+// receives them too; the monitor only observes the same method calls.
+fn drain_notices(mon: *void, n: *Notices) {
+    let _ = dbus_connection_read_write(mon, 0)
+    loop {
+        let m = dbus_connection_pop_message(mon)
+        if m == null { break }
+        defer dbus_message_unref(m)
+        if dbus_message_is_method_call(m, NOTIFICATIONS, "Notify") == 0 { continue }
+        if dbus_message_has_signature(m, "susssasa{sv}i") == 0 { continue }
+        var it: Iter
+        if dbus_message_iter_init(m, &it) == 0 { continue }
+        let from = read_string(&it)
+        skip_u32(&it)
+        let _ = read_string(&it)
+        let summary = read_string(&it)
+        let body = read_string(&it)
+        if from == null || summary == null || body == null { continue }
+        if !str_equal(from, "Lopix Session") { continue }
+        if str_equal(summary, "Compositor") {
+            if str_equal(body, COMP_SAFE_MSG) { n.comp_safe += 1 }
+            else if str_equal(body, RESTART_MSG) { n.comp_restart += 1 }
+            else { n.other += 1 }
+        } else if str_equal(summary, "Power manager") {
+            if str_equal(body, POW_SAFE_MSG) { n.pow_safe += 1 }
+            else if str_equal(body, RESTART_MSG) { n.pow_restart += 1 }
+            else { n.other += 1 }
+        } else { n.other += 1 }
+    }
+}
+
+fn copy_bin(src: *const u8, dst: *const u8) -> bool {
+    let fd_in = os_open(src, OS_O_RDONLY, 0)
+    if fd_in < 0 { return false }
+    let fd_out = os_open(dst, OS_O_WRONLY_CREAT_TRUNC, 493)
+    if fd_out < 0 { let _ = os_close(fd_in); return false }
+    var buf: [65536]u8
+    var ok = true
+    loop {
+        let nr = os_read(fd_in, &buf[0], 65536)
+        if nr < 0 { ok = false; break }
+        if nr == 0 { break }
+        var off: i64 = 0
+        while off < nr {
+            let nw = os_write(fd_out, &buf[off], nr - off)
+            if nw <= 0 { ok = false; break }
+            off += nw
+        }
+        if !ok { break }
+    }
+    let _ = os_close(fd_in)
+    let _ = os_close(fd_out)
+    return ok && chmod(dst, 493) == 0
+}
+
+fn spread(d: *x.Display, c: *void) {
+    let args = ["/build/lopix-session-short"]
+    let p = proc_spawn(args[..], null)
+    test_expect(p != null, "spawn spread session")
+    if p == null { return }
+    defer finish_session(p, c, "no child process left after spread and tight shell session")
+    test_expect(wait_owner(c, SERVICE, 6000) == proc_pid(p), "spread session owns Session1")
+    test_expect(wait_owner(c, NOTIFICATIONS, 6000) > 1, "notification service online in spread session")
+    var h: Health
+    test_expect(wait_health(c, &h, true, true, 6000), "real compositor and powerd started")
+    test_expect(panel_once(d, 48) != 0 && wm_owner(d) != 0, "panel and WM up in spread session")
+    test_expect(!fs_exists("/tmp/ss-comp-seen") && !fs_exists("/tmp/ss-powerd-seen"),
+        "real compositor and powerd binaries ran, not supervision fakes")
+    os_sleep_ms(STABLE_MS)
+
+    // Shell: five spread kills, new shell pid and panel each time.
+    for round in 0..5 {
+        let dock = panel(d, 48)
+        let old_shell = find_pid("lopix-shell")
+        test_expect(dock != 0 && old_shell > 1, "panel and shell present before spread kill")
+        if dock == 0 || old_shell <= 1 { return }
+        test_expect(check(d, xcb_kill_client_checked(d.conn, dock)) == 0, "kill shell panel")
+        let new_shell = wait_new_pid("lopix-shell", old_shell, 5000)
+        let new_panel = panel(d, 48)
+        test_expect(new_shell > 1 && new_shell != old_shell && new_panel != 0,
+            "shell restarted with a new pid after spread kill")
+        if new_shell <= 1 || new_panel == 0 { return }
+        test_expect(bus_pid(c, SERVICE) == proc_pid(p), "session alive after shell spread kill")
+        if round < 4 { os_sleep_ms(STABLE_MS) }
+    }
+
+    // Compositor: five spread kills with a fresh running process each time.
+    for round in 0..5 {
+        let old = find_pid("lopix-composite")
+        test_expect(old > 1, "compositor pid found before spread kill")
+        if old <= 1 { return }
+        test_expect(kill_pid(old), "kill real compositor")
+        let newp = wait_new_pid("lopix-composite", old, 5000)
+        let back = wait_health(c, &h, true, true, 5000)
+        test_expect(newp > 1 && newp != old && back,
+            "compositor restarted with a new pid after spread kill")
+        test_expect(!h.comp_safe && h.comp_active, "compositor not in safe mode after spread kill")
+        test_expect(panel_once(d, 48) != 0 && wm_owner(d) != 0,
+            "panel and WM present after compositor spread kill")
+        test_expect(bus_pid(c, SERVICE) == proc_pid(p), "session alive after compositor spread kill")
+        if round < 4 { os_sleep_ms(STABLE_MS) }
+    }
+    test_expect(h.comp_restarts == 5 && h.pow_restarts == 0, "compositor restart count across spread kills")
+
+    // Powerd: five spread kills with a fresh running process each time.
+    for round in 0..5 {
+        let old = find_pid("lopix-powerd")
+        test_expect(old > 1, "powerd pid found before spread kill")
+        if old <= 1 { return }
+        test_expect(kill_pid(old), "kill real powerd")
+        let newp = wait_new_pid("lopix-powerd", old, 5000)
+        let back = wait_health(c, &h, true, true, 5000)
+        test_expect(newp > 1 && newp != old && back,
+            "powerd restarted with a new pid after spread kill")
+        test_expect(h.pow_active && h.comp_active, "powerd active after spread kill")
+        test_expect(panel_once(d, 48) != 0 && wm_owner(d) != 0,
+            "panel and WM present after powerd spread kill")
+        test_expect(bus_pid(c, SERVICE) == proc_pid(p), "session alive after powerd spread kill")
+        if round < 4 { os_sleep_ms(STABLE_MS) }
+    }
+    test_expect(h.pow_restarts == 5 && h.comp_restarts == 5, "powerd restart count across spread kills")
+
+    // Notification service: five spread kills, new owner pid and accepted Notify.
+    for round in 0..5 {
+        let old = bus_pid(c, NOTIFICATIONS)
+        test_expect(old > 1, "notification service pid found before spread kill")
+        if old <= 1 { return }
+        test_expect(kill_pid(old), "kill real notification service")
+        let newp = wait_bus_pid_change(c, NOTIFICATIONS, old, 5000)
+        test_expect(newp > 1 && newp != old, "notification name owned by a new pid after spread kill")
+        if newp <= 1 { return }
+        test_expect(find_pid("lopix-notifications") == newp, "new notification service process running")
+        let id = app.post(c, 0, 0, 1)
+        test_expect(id != 0, "notification accepted after notification spread kill")
+        test_expect(bus_pid(c, SERVICE) == proc_pid(p), "session alive after notification spread kill")
+        if round < 4 { os_sleep_ms(STABLE_MS) }
+    }
+
+    // Window manager: five spread kills, new process pid each time.
+    for round in 0..5 {
+        let old = find_pid("lopix-wm")
+        let mgr = wm_owner(d)
+        test_expect(old > 1 && mgr != 0 && panel_once(d, 48) != 0, "WM owner and panel present before spread kill")
+        if old <= 1 || mgr == 0 { return }
+        test_expect(check(d, xcb_kill_client_checked(d.conn, mgr)) == 0, "kill WM")
+        let newp = wait_wm(d, old, 5000)
+        test_expect(newp > 1 && newp != old, "WM restarted with a new process after spread kill")
+        if newp <= 1 { return }
+        test_expect(panel(d, 48) != 0 && wm_owner(d) != 0, "panel present after WM spread kill")
+        test_expect(bus_pid(c, SERVICE) == proc_pid(p), "session alive after WM spread kill")
+        if round < 4 { os_sleep_ms(STABLE_MS) }
+    }
+
+    // Tight shell loop: first kill follows a stable run and resets the
+    // budget; the next four exhaust it and end the session with status 3.
+    for round in 0..5 {
+        let dock = panel(d, 48)
+        test_expect(dock != 0, "panel present before tight shell kill")
+        if dock == 0 { break }
+        let old_shell = find_pid("lopix-shell")
+        test_expect(check(d, xcb_kill_client_checked(d.conn, dock)) == 0, "kill shell in tight loop")
+        if round < 4 {
+            let new_shell = wait_new_pid("lopix-shell", old_shell, 5000)
+            let new_panel = panel(d, 48)
+            test_expect(new_shell > 1 && new_shell != old_shell && new_panel != 0,
+                "shell restarted in tight loop")
+            if new_shell <= 1 || new_panel == 0 { break }
+        }
+    }
+    var st: ProcStatus
+    let ended = wait_exit(p, &st, 6000)
+    test_expect(ended && st.exited && st.exit_code == 3, "tight shell loop ends session with status 3")
+}
+
+fn wm_tight(d: *x.Display, c: *void) {
+    let args = ["/build/lopix-session-short"]
+    let p = proc_spawn(args[..], null)
+    test_expect(p != null, "spawn tight WM session")
+    if p == null { return }
+    defer finish_session(p, c, "no child process left after tight WM session")
+    test_expect(wait_owner(c, SERVICE, 6000) == proc_pid(p), "tight WM session owns Session1")
+    var h: Health
+    test_expect(wait_health(c, &h, true, true, 6000), "compositor and powerd started for WM tight test")
+    test_expect(panel_once(d, 48) != 0 && wm_owner(d) != 0, "panel and WM up before WM tight loop")
+    os_sleep_ms(STABLE_MS)
+
+    for round in 0..5 {
+        let old = find_pid("lopix-wm")
+        let mgr = wm_owner(d)
+        test_expect(old > 1 && mgr != 0, "WM owner present before tight kill")
+        if old <= 1 || mgr == 0 { break }
+        test_expect(check(d, xcb_kill_client_checked(d.conn, mgr)) == 0, "kill WM in tight loop")
+        if round < 4 {
+            let newp = wait_wm(d, old, 5000)
+            test_expect(newp > 1 && newp != old, "WM restarted with a new pid in tight loop")
+            if newp <= 1 { break }
+            test_expect(panel(d, 48) != 0 && bus_pid(c, SERVICE) == proc_pid(p),
+                "panel and session alive during WM tight loop")
+        }
+    }
+    var st: ProcStatus
+    let ended = wait_exit(p, &st, 6000)
+    test_expect(ended && st.exited && st.exit_code == 3, "tight WM loop ends session with status 3")
+}
+
+// Drive one optional daemon into safe mode with a tight crash loop, then
+// watch for three seconds and count the session's user notices on the bus.
+fn optional_safe(d: *x.Display, c: *void, comp: bool) {
+    let mon = open_monitor()
+    test_expect(mon != null, "open notice monitor for safe mode test")
+    if mon == null { return }
+    defer close_bus(mon)
+    let args = ["/build/lopix-session-short"]
+    let p = proc_spawn(args[..], null)
+    if comp { test_expect(p != null, "spawn compositor safe-mode session") }
+    else { test_expect(p != null, "spawn powerd safe-mode session") }
+    if p == null { return }
+    defer {
+        if comp { finish_session(p, c, "no child process left after compositor safe-mode session") }
+        else { finish_session(p, c, "no child process left after powerd safe-mode session") }
+    }
+    test_expect(wait_owner(c, SERVICE, 6000) == proc_pid(p), "safe-mode session owns Session1")
+    var h: Health
+    test_expect(wait_health(c, &h, true, true, 6000), "real compositor and powerd started for safe-mode test")
+    test_expect(panel_once(d, 48) != 0 && wm_owner(d) != 0, "panel and WM up for safe-mode test")
+    test_expect(!fs_exists("/tmp/ss-comp-seen") && !fs_exists("/tmp/ss-powerd-seen"),
+        "real daemon binaries ran for safe-mode test")
+
+    var counts = Notices {}
+    var kills: i64 = 0
+    var reached = false
+    var name: *const u8 = "lopix-powerd"
+    if comp { name = "lopix-composite" }
+    for _ in 0..6 {
+        drain_notices(mon, &counts)
+        if comp {
+            if get_health(c, &h) && h.comp_safe { reached = true; break }
+        } else {
+            if counts.pow_safe > 0 { reached = true; break }
+        }
+        let pid = find_pid(name)
+        if pid <= 1 { break }
+        if !kill_pid(pid) { break }
+        kills += 1
+        let wait_start = os_clock_ns()
+        let end = wait_start + 4000000000
+        var next_seen = false
+        while os_clock_ns() < end {
+            drain_notices(mon, &counts)
+            if comp {
+                if get_health(c, &h) && h.comp_safe && !h.comp_active {
+                    reached = true; next_seen = true; break
+                }
+            } else {
+                if counts.pow_safe > 0 {
+                    reached = true; next_seen = true; break
+                }
+                if get_health(c, &h) && !h.pow_active && h.pow_restarts == (kills as u32) &&
+                   os_clock_ns() - wait_start >= 1500000000 {
+                    reached = true; next_seen = true; break
+                }
+            }
+            let next = find_pid(name)
+            if next > 1 && next != pid { next_seen = true; break }
+            os_sleep_ms(10)
+        }
+        if reached { break }
+        if !next_seen { break }
+    }
+
+    let expected_restarts = kills as u32
+    if reached {
+        let end = os_clock_ns() + 1500000000
+        loop {
+            drain_notices(mon, &counts)
+            var safe_notices = counts.pow_safe
+            if comp { safe_notices = counts.comp_safe }
+            if safe_notices >= 1 || os_clock_ns() >= end { break }
+            os_sleep_ms(20)
+        }
+    }
+    var h2: Health
+    let health_ok = get_health(c, &h2)
+    var state_ok = false
+    var restarts_ok = false
+    if comp {
+        state_ok = health_ok && h2.comp_safe && !h2.comp_active && h2.pow_active
+        restarts_ok = health_ok && h2.comp_restarts == expected_restarts
+        test_expect(reached, "compositor reaches safe mode in tight crash loop")
+        test_expect(state_ok, "compositor safe mode health state with powerd unaffected")
+        test_expect(restarts_ok, "compositor restart count matches its crashes")
+    } else {
+        state_ok = health_ok && !h2.pow_active && h2.comp_active && !h2.comp_safe
+        restarts_ok = health_ok && h2.pow_restarts == expected_restarts
+        test_expect(reached, "powerd reaches safe mode in tight crash loop")
+        test_expect(state_ok, "powerd safe mode health state with compositor unaffected")
+        test_expect(restarts_ok, "powerd restart count matches its crashes")
+    }
+
+    let watch_end = os_clock_ns() + WATCH_MS * 1000000
+    var stayed = true
+    var alive = true
+    while os_clock_ns() < watch_end {
+        drain_notices(mon, &counts)
+        var hv: Health
+        if !get_health(c, &hv) { stayed = false; alive = false }
+        else {
+            if comp {
+                if !hv.comp_safe || hv.comp_active || hv.comp_restarts != expected_restarts { stayed = false }
+                if !hv.pow_active { alive = false }
+            } else {
+                if hv.pow_active || hv.pow_restarts != expected_restarts { stayed = false }
+                if !hv.comp_active || hv.comp_safe { alive = false }
+            }
+        }
+        if find_pid(name) > 1 { stayed = false }
+        if bus_pid(c, SERVICE) != proc_pid(p) || wm_owner(d) == 0 || panel_once(d, 48) == 0 { alive = false }
+        os_sleep_ms(50)
+    }
+    drain_notices(mon, &counts)
+    var safe_notices = counts.pow_safe
+    var restart_notices = counts.pow_restart
+    if comp { safe_notices = counts.comp_safe; restart_notices = counts.comp_restart }
+    if comp {
+        test_expect(stayed, "compositor stays in safe mode without restart for 3s")
+        test_expect(alive, "session, WM and panel stay alive while compositor is in safe mode")
+        test_expect(safe_notices == 1, "compositor safe-mode notice sent once")
+        test_expect(safe_notices + restart_notices == kills,
+            "compositor safe-mode session sends one notice per crash")
+    } else {
+        test_expect(stayed, "powerd stays disabled without restart for 3s")
+        test_expect(alive, "session, WM and panel stay alive while powerd is in safe mode")
+        test_expect(safe_notices == 1, "powerd safe-mode notice sent once")
+        test_expect(safe_notices + restart_notices == kills,
+            "powerd safe-mode session sends one notice per crash")
+    }
+}
+
+// Notification service supervision uses children.maintain. A stable run
+// restores its budget, so five spread kills survive; a tight loop of kill,
+// respawn, kill exhausts the initial start plus three retries. On exhaustion
+// maintain returns false: Session clears supervisor and the Shell
+// destination, sends no safe-mode notice, and keeps serving the session
+// without a notification owner. This test checks exactly that.
+fn notification_tight(d: *x.Display, c: *void) {
+    let args = ["/build/lopix-session-short"]
+    let p = proc_spawn(args[..], null)
+    test_expect(p != null, "spawn notification tight session")
+    if p == null { return }
+    defer finish_session(p, c, "no child process left after notification tight session")
+    test_expect(wait_owner(c, SERVICE, 6000) == proc_pid(p), "notification tight session owns Session1")
+    var h: Health
+    test_expect(wait_health(c, &h, true, true, 6000), "real compositor and powerd started for notification tight test")
+    test_expect(panel_once(d, 48) != 0 && wm_owner(d) != 0, "panel and WM up for notification tight test")
+    test_expect(wait_owner(c, NOTIFICATIONS, 6000) > 1, "notification service online before tight loop")
+    os_sleep_ms(STABLE_MS)
+
+    for round in 0..5 {
+        let old = bus_pid(c, NOTIFICATIONS)
+        test_expect(old > 1, "notification service pid found before tight kill")
+        if old <= 1 { return }
+        test_expect(kill_pid(old), "kill notification service in tight loop")
+        if round < 4 {
+            let newp = wait_bus_pid_change(c, NOTIFICATIONS, old, 5000)
+            test_expect(newp > 1 && newp != old, "notification service restarted in tight loop")
+            if newp <= 1 { break }
+        }
+    }
+    test_expect(wait_name_gone(c, NOTIFICATIONS, 3000), "notification name released after budget exhausted")
+    test_expect(wait_pid_gone("lopix-notifications", 3000), "notification process gone after budget exhausted")
+
+    let end = os_clock_ns() + WATCH_MS * 1000000
+    var stayed_off = true
+    var serving = true
+    while os_clock_ns() < end {
+        if bus_pid(c, NOTIFICATIONS) != 0 || find_pid("lopix-notifications") > 1 { stayed_off = false }
+        var hv: Health
+        if !get_health(c, &hv) || !hv.comp_active || !hv.pow_active { serving = false }
+        if bus_pid(c, SERVICE) != proc_pid(p) { serving = false }
+        os_sleep_ms(50)
+    }
+    test_expect(stayed_off, "notification service is not restarted for 3s after budget exhausted")
+    test_expect(serving, "session stays alive and serving after notification budget exhausted")
+}
+
+// Failed starts on private program folders. The session resolves siblings
+// relative to /proc/self/exe, so each copy has its own directory.
+fn failed_starts(d: *x.Display, c: *void) {
+    // 1. Missing required WM binary: retries must exhaust the budget and end
+    // the session with status 3 instead of looping forever.
+    let dir1 = "/tmp/qa13-wm-missing"
+    let sess1 = "/tmp/qa13-wm-missing/lopix-session-short"
+    let shell1 = "/tmp/qa13-wm-missing/lopix-shell"
+    test_expect(fs_mkdir_p(dir1, 448) == 0 &&
+        copy_bin("/build/lopix-session-short", sess1) &&
+        copy_bin("/build/lopix-shell", shell1), "prepare private folder with missing WM")
+    let args1 = [sess1, "--no-notifications"]
+    let t1 = os_clock_ns()
+    let p1 = proc_spawn(args1[..], null)
+    test_expect(p1 != null, "spawn session from private folder with missing WM")
+    if p1 != null {
+        var st: ProcStatus
+        let ended = wait_exit(p1, &st, 8000)
+        let elapsed = (os_clock_ns() - t1) / 1000000
+        test_expect(ended && st.exited && st.exit_code == 3,
+            "missing WM failed start exhausts budget and ends session with status 3")
+        test_expect(ended && elapsed >= 1500 && elapsed < 4500,
+            "missing WM failed start runs through the retry budget, not the startup deadline")
+        if ended { proc_close(p1) } else { stop_proc(p1) }
+        test_expect(wait_name_gone(c, SERVICE, 2000) && wait_no_children(3000),
+            "no child process left after missing WM failed start")
+    }
+
+    // 2. Non-executable required Shell: same budget exhaustion with status 3
+    // while the real WM started; WM must be shut down on exit.
+    let dir2 = "/tmp/qa13-shell-noexec"
+    let sess2 = "/tmp/qa13-shell-noexec/lopix-session-short"
+    let wm2 = "/tmp/qa13-shell-noexec/lopix-wm"
+    let shell2 = "/tmp/qa13-shell-noexec/lopix-shell"
+    test_expect(fs_mkdir_p(dir2, 448) == 0 &&
+        copy_bin("/build/lopix-session-short", sess2) &&
+        copy_bin("/build/lopix-wm", wm2) &&
+        copy_bin("/build/lopix-shell", shell2) &&
+        chmod(shell2, 420) == 0, "prepare private folder with non-executable Shell")
+    let args2 = [sess2, "--no-notifications"]
+    let t2 = os_clock_ns()
+    let p2 = proc_spawn(args2[..], null)
+    test_expect(p2 != null, "spawn session from private folder with non-executable Shell")
+    if p2 != null {
+        var st: ProcStatus
+        let ended = wait_exit(p2, &st, 8000)
+        let elapsed = (os_clock_ns() - t2) / 1000000
+        test_expect(ended && st.exited && st.exit_code == 3,
+            "non-executable Shell failed start ends session with status 3")
+        test_expect(ended && elapsed >= 1500 && elapsed < 4500,
+            "non-executable Shell failed start runs through the retry budget, not the startup deadline")
+        if ended { proc_close(p2) } else { stop_proc(p2) }
+        test_expect(wait_name_gone(c, SERVICE, 2000) && wait_no_children(3000),
+            "no child process left after non-executable Shell failed start")
+    }
+
+    // 3. Non-executable optional compositor: failed starts use the budget and
+    // enter safe mode; the session, WM and panel stay up.
+    let dir3 = "/tmp/qa13-comp-noexec"
+    let sess3 = "/tmp/qa13-comp-noexec/lopix-session-short"
+    let wm3 = "/tmp/qa13-comp-noexec/lopix-wm"
+    let shell3 = "/tmp/qa13-comp-noexec/lopix-shell"
+    let comp3 = "/tmp/qa13-comp-noexec/lopix-composite"
+    test_expect(fs_mkdir_p(dir3, 448) == 0 &&
+        copy_bin("/build/lopix-session-short", sess3) &&
+        copy_bin("/build/lopix-wm", wm3) &&
+        copy_bin("/build/lopix-shell", shell3) &&
+        copy_bin("/build/lopix-composite", comp3) &&
+        chmod(comp3, 420) == 0, "prepare private folder with non-executable compositor")
+    let args3 = [sess3, "--no-notifications"]
+    let t3 = os_clock_ns()
+    let p3 = proc_spawn(args3[..], null)
+    test_expect(p3 != null, "spawn session from private folder with non-executable compositor")
+    if p3 != null {
+        defer finish_session(p3, c, "no child process left after non-executable compositor session")
+        test_expect(wait_owner(c, SERVICE, 6000) == proc_pid(p3), "non-executable compositor session owns Session1")
+        test_expect(panel(d, 48) != 0 && wm_owner(d) != 0,
+            "WM and panel up with non-executable compositor")
+        var safe = false
+        var h: Health
+        let deadline = os_clock_ns() + 6000000000
+        while os_clock_ns() < deadline {
+            if get_health(c, &h) && h.comp_safe && !h.comp_active { safe = true; break }
+            os_sleep_ms(25)
+        }
+        let elapsed = (os_clock_ns() - t3) / 1000000
+        test_expect(safe, "non-executable compositor exhausts budget into safe mode")
+        test_expect(safe && elapsed >= 1000 && elapsed < 4000,
+            "non-executable compositor failed start runs through the retry budget")
+        var stayed = true
+        var alive = true
+        let watch = os_clock_ns() + 2000000000
+        while os_clock_ns() < watch {
+            var hv: Health
+            if !get_health(c, &hv) || !hv.comp_safe || hv.comp_active || hv.comp_restarts != 0 { stayed = false }
+            if bus_pid(c, SERVICE) != proc_pid(p3) || wm_owner(d) == 0 || panel_once(d, 48) == 0 { alive = false }
+            if find_pid("lopix-composite") > 1 { stayed = false }
+            os_sleep_ms(50)
+        }
+        test_expect(stayed, "non-executable compositor stays in safe mode without a start loop")
+        test_expect(alive, "session, WM and panel stay alive with non-executable compositor")
+    }
+
+    // 4. Missing optional daemon is treated as disabled up front (init_slot
+    // checks fs_exists) and creates no retry loop or safe-mode state.
+    let dir4 = "/tmp/qa13-pow-missing"
+    let sess4 = "/tmp/qa13-pow-missing/lopix-session-short"
+    let wm4 = "/tmp/qa13-pow-missing/lopix-wm"
+    let shell4 = "/tmp/qa13-pow-missing/lopix-shell"
+    let comp4 = "/tmp/qa13-pow-missing/lopix-composite"
+    test_expect(fs_mkdir_p(dir4, 448) == 0 &&
+        copy_bin("/build/lopix-session-short", sess4) &&
+        copy_bin("/build/lopix-wm", wm4) &&
+        copy_bin("/build/lopix-shell", shell4) &&
+        copy_bin("/build/lopix-composite", comp4) &&
+        chmod(comp4, 493) == 0, "prepare private folder with missing powerd")
+    let args4 = [sess4, "--no-notifications"]
+    let p4 = proc_spawn(args4[..], null)
+    test_expect(p4 != null, "spawn session from private folder with missing powerd")
+    if p4 != null {
+        defer finish_session(p4, c, "no child process left after missing powerd session")
+        test_expect(wait_owner(c, SERVICE, 6000) == proc_pid(p4), "missing powerd session owns Session1")
+        test_expect(panel(d, 48) != 0 && wm_owner(d) != 0, "WM and panel up with missing powerd")
+        var h: Health
+        test_expect(wait_health(c, &h, true, false, 6000) && !h.comp_safe && h.pow_restarts == 0,
+            "missing powerd is disabled without retries or safe mode")
+        test_expect(find_pid("lopix-powerd") == 0, "missing powerd has no process")
+    }
 }
 
 fn main() -> i64 {
@@ -151,85 +790,11 @@ fn main() -> i64 {
     if c == null { return test_finish() }
     defer close_bus(c)
 
-    // Session built with the 2s overlay period; real WM, Shell,
-    // compositor and powerd in /build.
-    let sargs = ["/build/lopix-session-short"]
-    let p = proc_spawn(sargs[..], null)
-    test_expect(p != null, "spawn short-period session")
-    if p == null { return test_finish() }
-    defer proc_close(p)
-    test_expect(wait_owner(c, SERVICE, 5000) == proc_pid(p), "Session1 owned")
-    var h: Health
-    test_expect(wait_health(c, &h, true, true, 5000), "real compositor and powerd started")
-    test_expect(panel(&d, 48) != 0 && wm_owner(&d) != 0, "panel and WM up")
-
-    // Spread kills: each component runs stably past the 2s period
-    // between crashes, so the budget resets and the session survives.
-    for round in 0..5 {
-        let dock = panel(&d, 48)
-        test_expect(dock != 0, "panel present before shell kill")
-        if dock == 0 { return test_finish() }
-        test_expect(check(&d, xcb_kill_client_checked(d.conn, dock)) == 0, "kill shell panel")
-        test_expect(panel(&d, 48) != 0, "shell restarted after spread kill")
-        test_expect(bus_pid(c, SERVICE) == proc_pid(p), "session alive after shell spread kill")
-        os_sleep_ms(STABLE_MS)
-    }
-    for round in 0..5 {
-        let pid = find_pid("lopix-composite")
-        test_expect(pid > 1, "compositor pid found")
-        if pid <= 1 { return test_finish() }
-        test_expect(kill_pid(pid), "kill real compositor")
-        test_expect(wait_health(c, &h, true, true, 5000), "compositor restarted after spread kill")
-        test_expect(!h.comp_safe, "compositor not in safe mode after spread kills")
-        test_expect(bus_pid(c, SERVICE) == proc_pid(p), "session alive after compositor spread kill")
-        os_sleep_ms(STABLE_MS)
-    }
-    for round in 0..5 {
-        let pid = find_pid("lopix-powerd")
-        test_expect(pid > 1, "powerd pid found")
-        if pid <= 1 { return test_finish() }
-        test_expect(kill_pid(pid), "kill real powerd")
-        test_expect(wait_health(c, &h, true, true, 5000), "powerd restarted after spread kill")
-        test_expect(bus_pid(c, SERVICE) == proc_pid(p), "session alive after powerd spread kill")
-        os_sleep_ms(STABLE_MS)
-    }
-    for round in 0..2 {
-        let mgr = wm_owner(&d)
-        test_expect(mgr != 0, "WM owner present before kill")
-        if mgr == 0 { return test_finish() }
-        test_expect(check(&d, xcb_kill_client_checked(d.conn, mgr)) == 0, "kill WM")
-        var restored = false
-        for _ in 0..300 {
-            if wm_owner(&d) != 0 && panel(&d, 48) != 0 { restored = true; break }
-            os_sleep_ms(10)
-        }
-        test_expect(restored, "WM restarted after spread kill")
-        test_expect(bus_pid(c, SERVICE) == proc_pid(p), "session alive after WM spread kill")
-        os_sleep_ms(STABLE_MS)
-    }
-
-    // Tight loop: five shell crashes with no stable run between them
-    // ends the session (the first kill follows a stable run, so it
-    // resets the budget; the next four exhaust it).
-    for round in 0..5 {
-        let dock = panel(&d, 48)
-        if dock == 0 { break }
-        let _ = check(&d, xcb_kill_client_checked(d.conn, dock))
-        if round < 4 {
-            var back = false
-            for _ in 0..300 {
-                if panel(&d, 48) != 0 { back = true; break }
-                os_sleep_ms(10)
-            }
-            test_expect(back, "shell restarted in tight loop")
-        }
-    }
-    var st: ProcStatus
-    var ended = false
-    for _ in 0..300 {
-        if proc_try_wait(p, &st) != 0 { ended = true; break }
-        os_sleep_ms(10)
-    }
-    test_expect(ended && st.exited && st.exit_code == 3, "tight loop ends session with status 3")
+    spread(&d, c)
+    wm_tight(&d, c)
+    optional_safe(&d, c, true)
+    optional_safe(&d, c, false)
+    notification_tight(&d, c)
+    failed_starts(&d, c)
     return test_finish()
 }

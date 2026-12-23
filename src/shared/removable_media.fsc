@@ -1,0 +1,605 @@
+import lopix.service.client as svc
+import lopix.service.bus as sd
+import std.mem
+import std.os as os
+import std.sync
+
+// Clean-room watched-service UDisks2 adapter. Published service
+// org.freedesktop.UDisks2 at /org/freedesktop/UDisks2, interfaces
+// org.freedesktop.UDisks2.Drive, org.freedesktop.UDisks2.Filesystem and
+// org.freedesktop.DBus.ObjectManager. One svc.Client on the caller-selected
+// bus (use_system_bus) watches the unique owner; every call is directed by
+// svc to that owner, never to the well-known name. Discovery is one bounded
+// GetManagedObjects() reread. PropertiesChanged, InterfacesAdded and
+// InterfacesRemoved only set dirty flags; no request is issued from a
+// callback and no signal payload is trusted. Every published snapshot carries
+// a non-reused authority; actions accept only a current Observation whose
+// authority, generation, owner, exact object path and mounted/ejectable
+// state still match. There is no automount and no implicit write on
+// open, refresh or close. A successful action is confirmed by a fresh
+// GetManagedObjects reread. Actions are never replayed after busy, denial,
+// error, owner loss or disappearance.
+const SERVICE = "org.freedesktop.UDisks2"
+const ROOT_PATH = "/org/freedesktop/UDisks2"
+const PREFIX = "/org/freedesktop/UDisks2/"
+const OM_IFACE = "org.freedesktop.DBus.ObjectManager"
+const PROPS_IFACE = "org.freedesktop.DBus.Properties"
+const DRIVE_IFACE = "org.freedesktop.UDisks2.Drive"
+const FS_IFACE = "org.freedesktop.UDisks2.Filesystem"
+const REQUEST_TIMEOUT_MS = 1000
+const NO_DEADLINE = 0xffffffffffffffffu64
+const MAX_DRIVES = 16
+const MAX_VOLUMES = 16
+const CHANGED_RULE = "type='signal',sender='org.freedesktop.UDisks2',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged'"
+const ADDED_RULE = "type='signal',sender='org.freedesktop.UDisks2',interface='org.freedesktop.DBus.ObjectManager',member='InterfacesAdded'"
+const REMOVED_RULE = "type='signal',sender='org.freedesktop.UDisks2',interface='org.freedesktop.DBus.ObjectManager',member='InterfacesRemoved'"
+
+extern "libsystemd.so.0" fn sd_bus_message_get_path(m: *void) -> *const u8
+extern "libsystemd.so.0" fn sd_bus_message_skip(m: *void, types: *const u8) -> i32
+
+enum Status { Closed, Absent, Ready, Busy, Denied, Failed, Malformed }
+enum Phase { Idle, Refreshing, Acting, Confirming }
+enum ActionKind { None, Mount, Unmount, Eject }
+
+struct Drive {
+    path: [256]u8, id: [128]u8, vendor: [64]u8, model: [64]u8,
+    removable: bool, ejectable: bool, media_available: bool,
+}
+struct Volume {
+    path: [256]u8, drive_path: [256]u8, label: [128]u8, fs_type: [32]u8,
+    size_bytes: u64, mounted: bool, mount_point: [256]u8, id_usage_fs: bool,
+}
+struct Observation {
+    generation: u64, authority: u64, owner: [256]u8,
+    path: [256]u8, is_drive: bool,
+    removable: bool, ejectable: bool, media_available: bool,
+    mounted: bool, mount_point: [256]u8, drive_path: [256]u8,
+}
+struct Snapshot {
+    generation: u64, authority: u64, owner: [256]u8,
+    drives: [16]Drive, drive_count: i64,
+    volumes: [16]Volume, volume_count: i64,
+}
+struct Adapter {
+    client: svc.Client, status: Status,
+    match_slots: [3]*void, match_failed: bool,
+    observed_generation: u64, has_snapshot: bool, snapshot: Snapshot,
+    phase: Phase, pending_generation: u64, pending_action: ActionKind,
+    pending_path: [256]u8, dirty: bool, dirty_during: bool,
+    current_authority: u64, need_refresh: bool,
+}
+
+var rm_authority_counter: AtomicU64 = AtomicU64 { val: 0 }
+
+fn next_authority() -> u64 {
+    if au64_load(&rm_authority_counter) == 0 {
+        var seed = ((os.os_clock_ns() as u64) ^ (@rdtsc())) * 1099511628211u64
+        seed = seed ^ 0x9E3779B97F4A7C15u64
+        if seed == 0 { seed = 1 }
+        var expected: u64 = 0
+        au64_cas(&rm_authority_counter, &expected, seed)
+    }
+    var value = au64_fetch_add(&rm_authority_counter, 1u64) + 1
+    if value == 0 { value = au64_fetch_add(&rm_authority_counter, 1u64) + 1 }
+    return value
+}
+
+fn has_prefix(src: *const u8, prefix: *const u8) -> bool {
+    if src == null { return false }
+    let plen = str_len(prefix)
+    if str_len(src) < plen { return false }
+    for i in 0..plen { if src[i] != prefix[i] { return false } }
+    return true
+}
+
+fn valid_utf8(src: *const u8) -> bool {
+    if src == null { return false }
+    let n = str_len(src)
+    var i: i64 = 0
+    while i < n {
+        let c = src[i]
+        if c < 0x80 { i += 1; continue }
+        if c >= 0xc2 && c <= 0xdf {
+            if i + 1 >= n || src[i + 1] < 0x80 || src[i + 1] > 0xbf { return false }
+            i += 2; continue
+        }
+        if c >= 0xe0 && c <= 0xef {
+            if i + 2 >= n { return false }
+            let c1 = src[i + 1]
+            if c == 0xe0 && (c1 < 0xa0 || c1 > 0xbf) { return false }
+            if c == 0xed && (c1 < 0x80 || c1 > 0x9f) { return false }
+            if c1 < 0x80 || c1 > 0xbf || src[i + 2] < 0x80 || src[i + 2] > 0xbf { return false }
+            i += 3; continue
+        }
+        if c >= 0xf0 && c <= 0xf4 {
+            if i + 3 >= n { return false }
+            let c1 = src[i + 1]
+            if c == 0xf0 && (c1 < 0x90 || c1 > 0xbf) { return false }
+            if c == 0xf4 && (c1 < 0x80 || c1 > 0x8f) { return false }
+            if c1 < 0x80 || c1 > 0xbf || src[i + 2] < 0x80 || src[i + 2] > 0xbf ||
+                src[i + 3] < 0x80 || src[i + 3] > 0xbf { return false }
+            i += 4; continue
+        }
+        return false
+    }
+    return true
+}
+
+fn no_control(src: *const u8) -> bool {
+    if src == null { return false }
+    for i in 0..str_len(src) {
+        if src[i] < 0x20 || src[i] == 0x7f { return false }
+    }
+    return true
+}
+
+fn copy_bounded(dst: *u8, src: *const u8, cap: i64) -> bool {
+    if src == null || !valid_utf8(src) || !no_control(src) || str_len(src) >= cap { return false }
+    mem_set_bytes(dst, 0, cap)
+    mem_copy_bytes(dst, src, str_len(src) + 1)
+    return true
+}
+
+fn copy_path(dst: *u8, src: *const u8) -> bool {
+    if src == null || !has_prefix(src, PREFIX) || !valid_utf8(src) || !no_control(src) ||
+        str_len(src) >= 256 { return false }
+    mem_set_bytes(dst, 0, 256)
+    mem_copy_bytes(dst, src, str_len(src) + 1)
+    return true
+}
+
+fn copy_mount_point(dst: *u8, src: *const u8) -> bool {
+    if src == null || src[0] != '/' || !valid_utf8(src) || !no_control(src) ||
+        str_len(src) >= 256 { return false }
+    mem_set_bytes(dst, 0, 256)
+    mem_copy_bytes(dst, src, str_len(src) + 1)
+    return true
+}
+
+fn invalidate(a: *Adapter) { a.current_authority = 0 }
+
+fn retire(a: *Adapter, st: Status) {
+    a.current_authority = 0
+    a.phase = Phase.Idle
+    a.pending_generation = 0
+    a.pending_action = ActionKind.None
+    a.pending_path[0] = 0
+    a.dirty = false
+    a.dirty_during = false
+    a.status = st
+    a.need_refresh = false
+}
+
+fn signal_dirty(m: *void, data: *void, err: *void) -> i32 {
+    if m == null || data == null { return 0 }
+    let a = data as *Adapter
+    if a.client.bus == null || a.client.state == svc.State.Failed { return 0 }
+    let sender = sd.sd_bus_message_get_sender(m)
+    if sender == null || !str_equal(sender, &a.client.owner) { return 0 }
+    let path = sd_bus_message_get_path(m)
+    if path == null || !(has_prefix(path, PREFIX) || str_equal(path, ROOT_PATH)) { return 0 }
+    a.dirty = true
+    if a.phase != Phase.Idle { a.dirty_during = true }
+    return 0
+}
+
+fn match_installed(m: *void, data: *void, err: *void) -> i32 {
+    if data != null && sd.sd_bus_message_get_error(m) != null {
+        (data as *Adapter).match_failed = true
+    }
+    return 1
+}
+
+fn open(a: *Adapter, use_system_bus: bool) -> bool {
+    if a.client.bus != null { return false }
+    *a = Adapter {}
+    if svc.open(&a.client, SERVICE, use_system_bus) != svc.Error.None { return false }
+    let rules = [CHANGED_RULE, ADDED_RULE, REMOVED_RULE]
+    for i in 0..3 {
+        if sd.sd_bus_add_match_async(a.client.bus, &a.match_slots[i], rules[i],
+            signal_dirty, match_installed, a) < 0 { close(a); return false }
+    }
+    a.status = Status.Absent
+    return true
+}
+
+fn close(a: *Adapter) {
+    for i in 0..3 { if a.match_slots[i] != null { a.match_slots[i] = sd.sd_bus_slot_unref(a.match_slots[i]) } }
+    svc.close(&a.client)
+    *a = Adapter {}
+    a.status = Status.Closed
+}
+
+fn dispatch(a: *Adapter) -> i32 {
+    let rc = svc.dispatch(&a.client)
+    if rc < 0 { retire(a, Status.Failed); return -1 }
+    if a.match_failed {
+        svc.fail(&a.client, svc.Error.Transport)
+        retire(a, Status.Failed)
+        return -1
+    }
+    if a.client.generation != a.observed_generation {
+        let was = a.phase
+        a.observed_generation = a.client.generation
+        a.has_snapshot = false
+        a.snapshot = Snapshot {}
+        a.phase = Phase.Idle
+        a.pending_generation = 0
+        a.pending_action = ActionKind.None
+        a.pending_path[0] = 0
+        a.dirty = false
+        a.dirty_during = false
+        a.current_authority = 0
+        if was != Phase.Idle { a.status = Status.Failed }
+        else if !svc.available(&a.client) { a.status = Status.Absent }
+        else { a.status = Status.Absent }
+        a.need_refresh = svc.available(&a.client)
+    } else if a.dirty && a.phase == Phase.Idle {
+        a.dirty = false
+        a.need_refresh = true
+        a.current_authority = 0
+        if a.status == Status.Ready { a.status = Status.Absent }
+    }
+    return rc
+}
+
+fn interest(a: *Adapter, out: *svc.Interest) -> bool {
+    if a.match_failed { retire(a, Status.Failed); return false }
+    if !svc.interest(&a.client, out) { retire(a, Status.Failed); return false }
+    return true
+}
+
+fn available(a: *const Adapter) -> bool { return svc.available(&a.client) }
+fn pending(a: *const Adapter) -> bool { return a.phase != Phase.Idle }
+
+fn snapshot(a: *const Adapter, out: *Snapshot) -> bool {
+    if out == null || !a.has_snapshot || a.status != Status.Ready || !svc.available(&a.client) ||
+        a.client.generation != a.snapshot.generation || a.current_authority == 0 { return false }
+    mem_copy_bytes(out as *u8, &a.snapshot as *const u8, sizeof(Snapshot))
+    return true
+}
+
+fn observe_drive(a: *const Adapter, idx: i64, out: *Observation) -> bool {
+    if out == null || !a.has_snapshot || a.status != Status.Ready || !svc.available(&a.client) ||
+        a.client.generation != a.snapshot.generation || a.current_authority == 0 ||
+        idx < 0 || idx >= a.snapshot.drive_count { return false }
+    let d = &a.snapshot.drives[idx]
+    *out = Observation {}
+    out.generation = a.snapshot.generation
+    out.authority = a.snapshot.authority
+    mem_copy_bytes(&out.owner, &a.snapshot.owner, 256)
+    mem_copy_bytes(&out.path, &d.path, 256)
+    out.is_drive = true
+    out.removable = d.removable
+    out.ejectable = d.ejectable
+    out.media_available = d.media_available
+    out.mounted = false
+    return true
+}
+
+fn observe_volume(a: *const Adapter, idx: i64, out: *Observation) -> bool {
+    if out == null || !a.has_snapshot || a.status != Status.Ready || !svc.available(&a.client) ||
+        a.client.generation != a.snapshot.generation || a.current_authority == 0 ||
+        idx < 0 || idx >= a.snapshot.volume_count { return false }
+    let v = &a.snapshot.volumes[idx]
+    *out = Observation { generation: a.snapshot.generation, authority: a.snapshot.authority,
+        owner: a.snapshot.owner, path: v.path, is_drive: false,
+        removable: false, ejectable: false, media_available: false,
+        mounted: v.mounted, mount_point: v.mount_point, drive_path: v.drive_path }
+    return true
+}
+
+fn current(a: *const Adapter, obs: *const Observation) -> bool {
+    if !svc.available(&a.client) || a.phase != Phase.Idle || a.need_refresh || a.dirty || a.dirty_during { return false }
+    if !a.has_snapshot || obs == null || a.current_authority == 0 || obs.authority != a.current_authority || obs.authority == 0 { return false }
+    if obs.generation != a.client.generation || obs.generation != a.observed_generation { return false }
+    if mem_cmp_bytes(&obs.owner, &a.client.owner, 256) != 0 { return false }
+    if obs.is_drive {
+        for i in 0..a.snapshot.drive_count {
+            let d = &a.snapshot.drives[i]
+            if mem_cmp_bytes(&d.path, &obs.path, 256) == 0 {
+                return d.removable == obs.removable && d.ejectable == obs.ejectable &&
+                    d.media_available == obs.media_available
+            }
+        }
+        return false
+    }
+    for i in 0..a.snapshot.volume_count {
+        let v = &a.snapshot.volumes[i]
+        if mem_cmp_bytes(&v.path, &obs.path, 256) == 0 {
+            return v.mounted == obs.mounted && mem_cmp_bytes(&v.mount_point, &obs.mount_point, 256) == 0 &&
+                mem_cmp_bytes(&v.drive_path, &obs.drive_path, 256) == 0
+        }
+    }
+    return false
+}
+
+fn encode_empty(m: *void, data: *void) -> bool {
+    return sd.sd_bus_message_open_container(m, 'a', "{sv}") >= 0 &&
+        sd.sd_bus_message_close_container(m) >= 0
+}
+
+fn start_discovery(a: *Adapter, phase: Phase) -> bool {
+    if !svc.available(&a.client) { a.status = Status.Absent; return false }
+    let method = svc.Method { path: ROOT_PATH, interface: OM_IFACE, member: "GetManagedObjects",
+        signature: "a{oa{sv}}", encode: null, data: null }
+    let rc = svc.request(&a.client, method, REQUEST_TIMEOUT_MS)
+    if rc != svc.Error.None {
+        if rc == svc.Error.Unavailable { a.status = Status.Absent }
+        else { a.status = Status.Failed }
+        return false
+    }
+    a.phase = phase
+    a.pending_generation = a.client.generation
+    a.pending_action = ActionKind.None
+    a.pending_path[0] = 0
+    a.dirty_during = false
+    a.status = Status.Absent
+    return true
+}
+
+fn refresh(a: *Adapter) -> bool {
+    if a.phase != Phase.Idle { return false }
+    return start_discovery(a, Phase.Refreshing)
+}
+
+fn read_variant_bool(m: *void, out: *bool) -> bool {
+    var v: i32
+    if sd.sd_bus_message_enter_container(m, 'v', "b") <= 0 ||
+        sd.sd_bus_message_read_basic(m, 'b', &v) <= 0 ||
+        sd.sd_bus_message_exit_container(m) < 0 { return false }
+    *out = v != 0
+    return true
+}
+fn read_variant_string(m: *void, out: *u8, cap: i64) -> bool {
+    var value: *const u8
+    if sd.sd_bus_message_enter_container(m, 'v', "s") <= 0 ||
+        sd.sd_bus_message_read_basic(m, 's', &value) <= 0 ||
+        !copy_bounded(out, value, cap) ||
+        sd.sd_bus_message_exit_container(m) < 0 { return false }
+    return true
+}
+fn read_variant_u64(m: *void, out: *u64) -> bool {
+    if sd.sd_bus_message_enter_container(m, 'v', "t") <= 0 ||
+        sd.sd_bus_message_read_basic(m, 't', out) <= 0 ||
+        sd.sd_bus_message_exit_container(m) < 0 { return false }
+    return true
+}
+fn read_variant_path(m: *void, out: *u8) -> bool {
+    var value: *const u8
+    if sd.sd_bus_message_enter_container(m, 'v', "o") <= 0 ||
+        sd.sd_bus_message_read_basic(m, 'o', &value) <= 0 ||
+        !copy_path(out, value) ||
+        sd.sd_bus_message_exit_container(m) < 0 { return false }
+    return true
+}
+
+fn decode_discovery(m: *void, out: *Snapshot) -> bool {
+    if m == null || sd.sd_bus_message_enter_container(m, 'a', "{oa{sv}}") <= 0 { return false }
+    *out = Snapshot {}
+    var ended = false
+    for _ in 0..65 {
+        if sd.sd_bus_message_enter_container(m, 'e', "oa{sv}") <= 0 { ended = true; break }
+        var path: *const u8
+        if sd.sd_bus_message_read_basic(m, 'o', &path) <= 0 { return false }
+        var obj_path: [256]u8
+        if !copy_path(&obj_path[0], path) { return false }
+        var drive: Drive
+        var volume: Volume
+        mem_copy_bytes(&drive.path, &obj_path, 256)
+        mem_copy_bytes(&volume.path, &obj_path, 256)
+        var is_drive = false
+        var is_volume = false
+        var seen_drive = false
+        var seen_vol = false
+        if sd.sd_bus_message_enter_container(m, 'a', "{sv}") <= 0 { return false }
+        var props_ended = false
+        for _ in 0..65 {
+            if sd.sd_bus_message_enter_container(m, 'e', "sv") <= 0 { props_ended = true; break }
+            var key: *const u8
+            if sd.sd_bus_message_read_basic(m, 's', &key) <= 0 || key == null || !valid_utf8(key) { return false }
+            if str_equal(key, "IdVendor") {
+                if !read_variant_string(m, &drive.vendor[0], 64) { return false }
+                is_drive = true
+            } else if str_equal(key, "IdModel") {
+                if !read_variant_string(m, &drive.model[0], 64) { return false }
+                is_drive = true
+            } else if str_equal(key, "Id") {
+                if !read_variant_string(m, &drive.id[0], 128) { return false }
+                is_drive = true
+            } else if str_equal(key, "Removable") {
+                if !read_variant_bool(m, &drive.removable) { return false }
+                is_drive = true
+            } else if str_equal(key, "Ejectable") {
+                if !read_variant_bool(m, &drive.ejectable) { return false }
+                is_drive = true
+            } else if str_equal(key, "MediaAvailable") {
+                if !read_variant_bool(m, &drive.media_available) { return false }
+                is_drive = true
+            } else if str_equal(key, "Drive") {
+                if !read_variant_path(m, &volume.drive_path[0]) { return false }
+                is_volume = true
+            } else if str_equal(key, "Label") {
+                if !read_variant_string(m, &volume.label[0], 128) { return false }
+                is_volume = true
+            } else if str_equal(key, "FsType") {
+                if !read_variant_string(m, &volume.fs_type[0], 32) { return false }
+                is_volume = true
+            } else if str_equal(key, "Size") {
+                if !read_variant_u64(m, &volume.size_bytes) { return false }
+                is_volume = true
+            } else if str_equal(key, "Mounted") {
+                if !read_variant_bool(m, &volume.mounted) { return false }
+                is_volume = true
+            } else if str_equal(key, "MountPoint") {
+                var mp: *const u8
+                if sd.sd_bus_message_enter_container(m, 'v', "s") <= 0 ||
+                    sd.sd_bus_message_read_basic(m, 's', &mp) <= 0 ||
+                    sd.sd_bus_message_exit_container(m) < 0 { return false }
+                if mp != null && mp[0] != 0 {
+                    if !copy_mount_point(&volume.mount_point[0], mp) { return false }
+                } else if mp != null && mp[0] == 0 {
+                    volume.mount_point[0] = 0
+                } else { return false }
+                is_volume = true
+            } else if str_equal(key, "IdUsage") {
+                var usage: *const u8
+                if sd.sd_bus_message_enter_container(m, 'v', "s") <= 0 ||
+                    sd.sd_bus_message_read_basic(m, 's', &usage) <= 0 ||
+                    sd.sd_bus_message_exit_container(m) < 0 || usage == null { return false }
+                volume.id_usage_fs = str_equal(usage, "fs")
+                is_volume = true
+            } else if sd_bus_message_skip(m, "v") < 0 { return false }
+            if sd.sd_bus_message_exit_container(m) < 0 { return false }
+        }
+        if !props_ended || sd.sd_bus_message_exit_container(m) < 0 { return false }
+        if sd.sd_bus_message_exit_container(m) < 0 { return false }
+        if is_drive && !seen_drive {
+            if out.drive_count >= MAX_DRIVES { return false }
+            out.drives[out.drive_count] = drive
+            out.drive_count += 1
+            seen_drive = true
+        }
+        if is_volume && !seen_vol {
+            if out.volume_count >= MAX_VOLUMES { return false }
+            out.volumes[out.volume_count] = volume
+            out.volume_count += 1
+            seen_vol = true
+        }
+    }
+    if !ended || sd.sd_bus_message_exit_container(m) < 0 { return false }
+    return true
+}
+
+fn complete(a: *Adapter) -> bool {
+    if a.phase == Phase.Idle || a.client.state != svc.State.Complete { return false }
+    let phase = a.phase
+    let gen = a.pending_generation
+    let act = a.pending_action
+    var target: [256]u8
+    mem_copy_bytes(&target, &a.pending_path, 256)
+    a.phase = Phase.Idle
+    a.pending_generation = 0
+    a.pending_action = ActionKind.None
+    a.pending_path[0] = 0
+    if gen != a.client.generation || a.client.generation != a.observed_generation {
+        retire(a, Status.Failed)
+        a.need_refresh = svc.available(&a.client)
+        return true
+    }
+    if a.client.error != svc.Error.None {
+        if phase == Phase.Acting {
+            var err: *const sd.BusError = null
+            if a.client.reply != null { err = sd.sd_bus_message_get_error(a.client.reply) }
+            if err != null && err.name != null && str_equal(err.name, "org.freedesktop.UDisks2.Error.DeviceBusy") {
+                retire(a, Status.Busy)
+            } else if err != null && err.name != null && has_prefix(err.name, "org.freedesktop.UDisks2.Error.NotAuthorized") {
+                retire(a, Status.Denied)
+            } else if a.client.error == svc.Error.Denied { retire(a, Status.Denied) }
+            else if a.client.error == svc.Error.Busy { retire(a, Status.Busy) }
+            else { retire(a, Status.Failed) }
+        } else { retire(a, Status.Failed) }
+        a.need_refresh = svc.available(&a.client)
+        return true
+    }
+    if phase == Phase.Acting {
+        if !start_discovery(a, Phase.Confirming) { retire(a, Status.Failed); return true }
+        a.pending_action = act
+        mem_copy_bytes(&a.pending_path, &target, 256)
+        return true
+    }
+    var next: Snapshot
+    if !decode_discovery(a.client.reply, &next) {
+        retire(a, Status.Malformed)
+        a.need_refresh = true
+        return true
+    }
+    if a.dirty || a.dirty_during {
+        a.dirty = false
+        a.dirty_during = false
+        if !start_discovery(a, phase) {
+            if !svc.available(&a.client) { retire(a, Status.Absent) } else { retire(a, Status.Failed) }
+            return true
+        }
+        if phase == Phase.Confirming { a.pending_action = act; mem_copy_bytes(&a.pending_path, &target, 256) }
+        return true
+    }
+    if phase == Phase.Confirming {
+        var ok = false
+        if act == ActionKind.Mount {
+            for i in 0..next.volume_count {
+                if mem_cmp_bytes(&next.volumes[i].path, &target, 256) == 0 && next.volumes[i].mounted { ok = true }
+            }
+        } else if act == ActionKind.Unmount {
+            for i in 0..next.volume_count {
+                if mem_cmp_bytes(&next.volumes[i].path, &target, 256) == 0 && !next.volumes[i].mounted { ok = true }
+            }
+        } else if act == ActionKind.Eject {
+            ok = true
+            for i in 0..next.drive_count {
+                if mem_cmp_bytes(&next.drives[i].path, &target, 256) == 0 { ok = false }
+            }
+        }
+        if !ok { retire(a, Status.Failed); a.need_refresh = true; return true }
+    }
+    a.snapshot = next
+    a.snapshot.generation = a.client.generation
+    mem_copy_bytes(&a.snapshot.owner, &a.client.owner, 256)
+    a.snapshot.authority = next_authority()
+    a.has_snapshot = true
+    a.current_authority = a.snapshot.authority
+    a.status = Status.Ready
+    a.need_refresh = false
+    return true
+}
+
+fn start_action(a: *Adapter, obs: *const Observation, kind: ActionKind, iface: *const u8, member: *const u8, sig: *const u8) -> bool {
+    if a.phase != Phase.Idle { a.status = Status.Busy; return false }
+    if !current(a, obs) { a.status = Status.Failed; return false }
+    if !svc.available(&a.client) { a.status = Status.Absent; return false }
+    let method = svc.Method { path: &obs.path[0], interface: iface, member: member,
+        signature: sig, encode: encode_empty, data: null }
+    let rc = svc.request(&a.client, method, REQUEST_TIMEOUT_MS)
+    if rc != svc.Error.None {
+        if rc == svc.Error.Unavailable { a.status = Status.Absent }
+        else if rc == svc.Error.Denied { a.status = Status.Denied }
+        else if rc == svc.Error.Busy { a.status = Status.Busy }
+        else { a.status = Status.Failed }
+        return false
+    }
+    a.phase = Phase.Acting
+    a.pending_generation = a.client.generation
+    a.pending_action = kind
+    mem_copy_bytes(&a.pending_path, &obs.path, 256)
+    a.dirty_during = false
+    a.status = Status.Absent
+    return true
+}
+
+fn mount(a: *Adapter, obs: *const Observation) -> bool {
+    if obs == null || obs.is_drive || obs.mounted { a.status = Status.Failed; return false }
+    return start_action(a, obs, ActionKind.Mount, FS_IFACE, "Mount", "s")
+}
+
+fn unmount(a: *Adapter, obs: *const Observation) -> bool {
+    if obs == null || obs.is_drive || !obs.mounted { a.status = Status.Failed; return false }
+    return start_action(a, obs, ActionKind.Unmount, FS_IFACE, "Unmount", "")
+}
+
+fn eject(a: *Adapter, obs: *const Observation) -> bool {
+    if obs == null || !obs.is_drive || !obs.ejectable { a.status = Status.Failed; return false }
+    if !current(a, obs) { a.status = Status.Failed; return false }
+    for i in 0..a.snapshot.volume_count {
+        if mem_cmp_bytes(&a.snapshot.volumes[i].drive_path, &obs.path, 256) == 0 &&
+            a.snapshot.volumes[i].mounted { a.status = Status.Failed; return false }
+    }
+    return start_action(a, obs, ActionKind.Eject, DRIVE_IFACE, "Eject", "")
+}
+
+fn cancel(a: *Adapter) -> bool {
+    if a.phase == Phase.Idle { return false }
+    svc.cancel(&a.client)
+    retire(a, Status.Failed)
+    a.need_refresh = svc.available(&a.client)
+    return true
+}

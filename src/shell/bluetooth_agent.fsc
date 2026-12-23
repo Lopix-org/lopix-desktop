@@ -19,12 +19,15 @@ const CAPABILITY = "KeyboardDisplay"
 const DBUS_ERR_ACCESS = "org.freedesktop.DBus.Error.AccessDenied"
 const DBUS_ERR_INVALID = "org.freedesktop.DBus.Error.InvalidArgs"
 const DBUS_ERR_UNKNOWN = "org.freedesktop.DBus.Error.UnknownMethod"
+const DBUS_ERR_OBJECT = "org.freedesktop.DBus.Error.UnknownObject"
 const BT_ERR_REJECTED = "org.bluez.Error.Rejected"
 const BT_ERR_CANCELED = "org.bluez.Error.Canceled"
 const BT_ERR_INPROGRESS = "org.bluez.Error.InProgress"
 const MAX_PIN = 32
 const MAX_INPUT = 32
-const MAX_PROMPT_NO = 64
+const NO_OWNER = "org.freedesktop.DBus.Error.NameHasNoOwner"
+const RETRY_NS = 1000000000u64
+const MAX_REGISTER_TRIES = 5
 
 enum PromptKind {
     None = 0,
@@ -55,20 +58,17 @@ struct Agent {
     bus: *void,
     owner: [256]u8,
     has_owner: bool,
-    attempt_owner: [256]u8,
-    attempted: bool,
+    // Registration tries with this owner, and when to look or try again.
+    tries: i64,
+    register_at_ns: u64,
+    lookup_at_ns: u64,
     registered: bool,
-    reg_failed: bool,
     released: bool,
     owner_slot: *void,
     owner_dirty: bool,
     prompt: Prompt,
     prompt_timeout_ms: i64,
     next_id: u64,
-    register_ok_count: u64,
-    register_calls: u64,
-    default_calls: u64,
-    last_error_name: [96]u8,
 }
 
 extern "libsystemd.so.0" fn sd_bus_open_system(bus: **void) -> i32
@@ -83,6 +83,7 @@ extern "libsystemd.so.0" fn sd_bus_message_new_method_call(bus: *void, out: **vo
     path: *const u8, iface: *const u8, member: *const u8) -> i32
 extern "libsystemd.so.0" fn sd_bus_message_new_method_return(m: *void, out: **void) -> i32
 extern "libsystemd.so.0" fn sd_bus_reply_method_error(m: *void, e: *const sb.BusError) -> i32
+extern "libsystemd.so.0" fn sd_bus_error_free(e: *sb.BusError)
 extern "libsystemd.so.0" fn sd_bus_message_ref(m: *void) -> *void
 extern "libsystemd.so.0" fn sd_bus_message_unref(m: *void) -> *void
 extern "libsystemd.so.0" fn sd_bus_message_get_sender(m: *void) -> *const u8
@@ -210,17 +211,23 @@ fn is_display(kind: i64) -> bool {
     return kind == PromptKind.DisplayPinCode || kind == PromptKind.DisplayPasskey
 }
 
-// A display request is already answered, so refusing it means telling BlueZ
-// to stop pairing. Not used when BlueZ itself ends the prompt.
-fn stop_displayed_pairing(a: *Agent) {
-    if a == null || a.bus == null || !a.has_owner || !a.prompt.active || !is_display(a.prompt.kind) { return }
+// Tell BlueZ to stop a Pair started over D-Bus. Harmless when none is running.
+fn cancel_pairing(a: *Agent, device_path: *const u8) {
+    if a == null || a.bus == null || !a.has_owner || device_path == null || device_path[0] == 0 { return }
     var m: *void
-    if sd_bus_message_new_method_call(a.bus, &m, &a.owner[0], &a.prompt.device_path[0],
+    if sd_bus_message_new_method_call(a.bus, &m, &a.owner[0], device_path,
             "org.bluez.Device1", "CancelPairing") < 0 { return }
     defer sd_bus_message_unref(m)
     let _ = sd_bus_message_set_expect_reply(m, 0)
     let _ = sd_bus_send(a.bus, m, null)
     let _ = sd_bus_flush(a.bus)
+}
+
+// A display request is already answered, so refusing it means telling BlueZ
+// to stop pairing. Not used when BlueZ itself ends the prompt.
+fn stop_displayed_pairing(a: *Agent) {
+    if a == null || !a.prompt.active || !is_display(a.prompt.kind) { return }
+    cancel_pairing(a, &a.prompt.device_path[0])
 }
 
 fn agent_reject(a: *Agent, id: u64, error_name: *const u8, text: *const u8) -> bool {
@@ -441,12 +448,15 @@ fn handle_agent_request(a: *Agent, m: *void) {
 
 fn agent_message(a: *Agent, m: *void) {
     if a == null || m == null { return }
-    let path = sd_bus_message_get_path(m)
-    if path == null || !str_equal(path, AGENT_PATH) { return }
     if sd_bus_message_is_method_call(m, null, null) <= 0 { return }
     let sender = sd_bus_message_get_sender(m)
     if sender == null || !a.has_owner || !same_string(sender, &a.owner[0]) {
         let _ = reply_error(a, m, DBUS_ERR_ACCESS, "Only the current org.bluez owner may call the pairing agent")
+        return
+    }
+    let path = sd_bus_message_get_path(m)
+    if path == null || !str_equal(path, AGENT_PATH) {
+        let _ = reply_error(a, m, DBUS_ERR_OBJECT, "Unknown object")
         return
     }
     handle_agent_request(a, m)
@@ -456,6 +466,7 @@ fn owner_changed(m: *void, data: *void, err: *void) -> i32 {
     let a = data as *Agent
     if a == null { return 0 }
     a.owner_dirty = true
+    a.lookup_at_ns = 0
     return 0
 }
 
@@ -463,59 +474,52 @@ fn match_installed(m: *void, data: *void, err: *void) -> i32 {
     let a = data as *Agent
     if a == null { return 0 }
     a.owner_dirty = true
+    a.lookup_at_ns = 0
     return 0
 }
 
-fn attempt_register(a: *Agent) -> bool {
-    if a == null || a.bus == null || !a.has_owner { return false }
-    if a.registered || a.reg_failed || a.released { return false }
-    if a.attempted && same_string(&a.attempt_owner[0], &a.owner[0]) { return false }
-    a.attempted = true
-    clear_text(&a.attempt_owner[0], 256)
-    mem_copy_bytes(&a.attempt_owner[0], &a.owner[0], str_len(&a.owner[0]) + 1)
-    a.register_calls += 1
+// One AgentManager1 call. BlueZ may answer late while it starts, so a call
+// that timed out can still have worked: already_ok accepts AlreadyExists.
+fn manager_call(a: *Agent, member: *const u8, capability: *const u8, already_ok: bool) -> bool {
     var m: *void
-    if sd_bus_message_new_method_call(a.bus, &m, &a.owner[0], MANAGER_PATH, MANAGER_IFACE, "RegisterAgent") < 0 {
-        a.reg_failed = true; copy_text(&a.last_error_name[0], 96, "Transport"); return false
-    }
-    var ok = sb.sd_bus_message_append_basic(m, 'o', AGENT_PATH) >= 0 &&
-        sb.sd_bus_message_append_basic(m, 's', CAPABILITY) >= 0
+    if sd_bus_message_new_method_call(a.bus, &m, &a.owner[0], MANAGER_PATH, MANAGER_IFACE, member) < 0 { return false }
+    defer sd_bus_message_unref(m)
+    if sb.sd_bus_message_append_basic(m, 'o', AGENT_PATH) < 0 { return false }
+    if capability != null && sb.sd_bus_message_append_basic(m, 's', capability) < 0 { return false }
+    var err: sb.BusError
+    defer sd_bus_error_free(&err)
     var reply: *void = null
-    if ok { ok = sd_bus_call(a.bus, m, 1000000, null, &reply) >= 0 }
+    var ok = sd_bus_call(a.bus, m, 1000000, &err, &reply) >= 0
     if reply != null { reply = sd_bus_message_unref(reply) }
-    let _ = sd_bus_message_unref(m)
-    if !ok {
-        a.reg_failed = true; copy_text(&a.last_error_name[0], 96, "RegisterAgent failed"); return false
-    }
-    a.default_calls += 1
-    var dm: *void
-    if sd_bus_message_new_method_call(a.bus, &dm, &a.owner[0], MANAGER_PATH, MANAGER_IFACE, "RequestDefaultAgent") < 0 {
-        a.reg_failed = true; copy_text(&a.last_error_name[0], 96, "Transport"); return false
-    }
-    ok = sb.sd_bus_message_append_basic(dm, 'o', AGENT_PATH) >= 0
-    var dreply: *void = null
-    if ok { ok = sd_bus_call(a.bus, dm, 1000000, null, &dreply) >= 0 }
-    if dreply != null { dreply = sd_bus_message_unref(dreply) }
-    let _ = sd_bus_message_unref(dm)
-    if !ok {
-        a.reg_failed = true; copy_text(&a.last_error_name[0], 96, "RequestDefaultAgent failed"); return false
+    if !ok && already_ok && same_string(err.name, "org.bluez.Error.AlreadyExists") { ok = true }
+    return ok
+}
+
+fn attempt_register(a: *Agent) -> bool {
+    if a == null || a.bus == null || !a.has_owner || a.registered || a.released { return false }
+    if a.tries >= MAX_REGISTER_TRIES { return false }
+    a.tries += 1
+    a.register_at_ns = 0
+    if !manager_call(a, "RegisterAgent", CAPABILITY, true) || !manager_call(a, "RequestDefaultAgent", null, false) {
+        if a.tries < MAX_REGISTER_TRIES { a.register_at_ns = os.os_clock_ns() as u64 + RETRY_NS }
+        return false
     }
     a.registered = true
-    a.reg_failed = false
-    a.last_error_name[0] = 0
-    a.register_ok_count += 1
     return true
 }
 
 fn refresh_owner(a: *Agent) -> bool {
     if a == null || a.bus == null { return false }
     a.owner_dirty = false
+    a.lookup_at_ns = 0
     var m: *void
     if sd_bus_message_new_method_call(a.bus, &m, "org.freedesktop.DBus", "/org/freedesktop/DBus",
             "org.freedesktop.DBus", "GetNameOwner") < 0 { return false }
     var ok = sb.sd_bus_message_append_basic(m, 's', SERVICE) >= 0
     var reply: *void = null
-    if ok { ok = sd_bus_call(a.bus, m, 500000, null, &reply) >= 0 }
+    var err: sb.BusError
+    defer sd_bus_error_free(&err)
+    if ok { ok = sd_bus_call(a.bus, m, 500000, &err, &reply) >= 0 }
     var new_owner: [256]u8
     var has_new = false
     if ok && reply != null {
@@ -527,13 +531,18 @@ fn refresh_owner(a: *Agent) -> bool {
     }
     if reply != null { reply = sd_bus_message_unref(reply) }
     let _ = sd_bus_message_unref(m)
+    if !has_new && !same_string(err.name, NO_OWNER) {
+        // No answer is not "nobody owns it". Keep what is known, ask again.
+        a.owner_dirty = true
+        a.lookup_at_ns = os.os_clock_ns() as u64 + RETRY_NS
+        return false
+    }
     if has_new && a.has_owner && same_string(&new_owner[0], &a.owner[0]) { return false }
     if !has_new && !a.has_owner { return false }
     if a.prompt.active { reject_prompt(a, BT_ERR_REJECTED, "Bluetooth service restarted") }
     a.registered = false
-    a.reg_failed = false
-    a.attempted = false
-    clear_text(&a.attempt_owner[0], 256)
+    a.tries = 0
+    a.register_at_ns = 0
     a.owner[0] = 0
     if has_new {
         mem_copy_bytes(&a.owner[0], &new_owner[0], str_len(&new_owner[0]) + 1)
@@ -578,7 +587,8 @@ fn close(a: *Agent) {
 
 fn tick(a: *Agent) -> bool {
     if a == null || a.bus == null { return false }
-    if a.owner_dirty { let _ = refresh_owner(a) }
+    if a.owner_dirty && (os.os_clock_ns() as u64) >= a.lookup_at_ns { let _ = refresh_owner(a) }
+    if a.register_at_ns != 0 && (os.os_clock_ns() as u64) >= a.register_at_ns { let _ = attempt_register(a) }
     if a.prompt.active && (os.os_clock_ns() as u64) >= a.prompt.deadline_ns {
         let _ = agent_reject(a, a.prompt.id, BT_ERR_REJECTED, "Pairing prompt timed out")
         return true
@@ -596,6 +606,8 @@ fn interest(a: *const Agent, out_fd: *i32, out_events: *i16, out_deadline: *u64)
         let prompt_us = a.prompt.deadline_ns / 1000u64
         if prompt_us < dl { dl = prompt_us }
     }
+    if a.owner_dirty && a.lookup_at_ns / 1000u64 < dl { dl = a.lookup_at_ns / 1000u64 }
+    if a.register_at_ns != 0 && a.register_at_ns / 1000u64 < dl { dl = a.register_at_ns / 1000u64 }
     out_fd[0] = fd
     out_events[0] = ev as i16
     out_deadline[0] = dl
@@ -614,7 +626,6 @@ fn pump(a: *Agent) -> i32 {
         }
         if rc == 0 { break }
     }
-    if a.owner_dirty { let _ = refresh_owner(a) }
     let _ = tick(a)
     return 0
 }

@@ -1,0 +1,568 @@
+import std.mem
+
+// Pure clean-room per-application window rules: model, matcher,
+// precedence/exclusion resolver, preview diff descriptor, and strict
+// versioned v1 codec. No host UI, WM wiring, X11, D-Bus, or startup
+// changes. Belongs to parent .
+//
+// Precedence: higher priority wins; tie-breaker 1 is higher specificity
+// (Exact=3, Prefix=2, Substring=1 summed across active clauses);
+// tie-breaker 2 is earlier index in rules[] (stable order). Each action
+// field resolves independently, so a lower-priority rule still supplies
+// fields the winner leaves unset (has_* false or enum Unset).
+//
+// Exclusion: an enabled matching exclude rule never contributes actions.
+// The highest-precedence matching exclude rule (same ranking) sets
+// excluded=true and excluded_by_rule_id. It suppresses every non-exclude
+// matching rule whose priority is <= the exclude rule's priority.
+// Non-exclude rules with strictly higher priority still apply. If no
+// non-exclude rule outranks the exclude, the preview has no overrides.
+// matched_count counts all enabled matching rules (including excludes
+// and suppressed rules). When RuleSet.rules_enabled is false,
+// resolve_rules returns an empty preview (matched_count == 0,
+// excluded == false, no overrides) regardless of matches.
+
+const MAX_RULES = 32
+const MAX_PAT_LEN = 63
+const MAX_MON_LEN = 31
+const MAX_DESKTOPS = 8
+const FORMAT_VERSION = 1
+const MAX_DOCUMENT = 32768
+const MAX_ID = 4294967295
+const MAX_PRIORITY = 100
+const MIN_POS = -16384
+const MAX_POS = 16384
+const MIN_SIZE = 64
+const MAX_SIZE = 16384
+
+enum MatchMode { Any = 0, Exact = 1, Prefix = 2, Substring = 3 }
+enum DecorMode { Unset = 0, Server = 1, Client = 2, None = 3 }
+enum StackMode { Unset = 0, Normal = 1, Above = 2, Below = 3 }
+enum StartState { Unset = 0, Normal = 1, Minimized = 2, Maximized = 3 }
+
+struct WindowIdentity {
+    wm_class: [64]u8, wm_class_len: i64,
+    app_id: [64]u8, app_id_len: i64,
+    title: [96]u8, title_len: i64,
+}
+
+struct Rule {
+    id: u32, enabled: bool, exclude: bool, priority: i64,
+    class_mode: i64, class_pat: [64]u8, class_len: i64,
+    app_mode: i64, app_pat: [64]u8, app_len: i64,
+    title_mode: i64, title_pat: [64]u8, title_len: i64,
+    case_insensitive: bool,
+    has_pos: bool, x: i64, y: i64,
+    has_size: bool, w: i64, h: i64,
+    has_monitor: bool, monitor_name: [32]u8, monitor_len: i64,
+    has_desktop: bool, desktop: i64,
+    decor: i64, stack: i64, start_state: i64,
+}
+
+struct RuleSet {
+    rules: [MAX_RULES]Rule, count: i64, rules_enabled: bool,
+}
+
+struct RulePreview {
+    has_pos: bool, x: i64, y: i64, pos_rule_id: u32,
+    has_size: bool, w: i64, h: i64, size_rule_id: u32,
+    has_monitor: bool, monitor_name: [32]u8, monitor_len: i64, monitor_rule_id: u32,
+    has_desktop: bool, desktop: i64, desktop_rule_id: u32,
+    has_decor: bool, decor: i64, decor_rule_id: u32,
+    has_stack: bool, stack: i64, stack_rule_id: u32,
+    has_start_state: bool, start_state: i64, start_state_rule_id: u32,
+    matched_count: i64, excluded: bool, excluded_by_rule_id: u32,
+}
+
+struct Document {
+    data: [MAX_DOCUMENT+1]u8, len: i64,
+}
+
+fn fold_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { return (b + 32) as u8 }
+    return b
+}
+
+fn utf8_valid(buf: *const u8, len: i64) -> bool {
+    if buf == null || len < 0 { return false }
+    var i: i64
+    while i < len {
+        let b = buf[i]
+        if b < 32 || b == 127 { return false }
+        if b < 128 { i += 1; continue }
+        if b >= 194 && b <= 223 {
+            if i + 1 >= len || buf[i + 1] < 128 || buf[i + 1] > 191 { return false }
+            i += 2
+        } else if b >= 224 && b <= 239 {
+            if i + 2 >= len || buf[i + 1] < 128 || buf[i + 1] > 191 ||
+                buf[i + 2] < 128 || buf[i + 2] > 191 { return false }
+            if b == 224 && buf[i + 1] < 160 { return false }
+            if b == 237 && buf[i + 1] > 159 { return false }
+            i += 3
+        } else if b >= 240 && b <= 244 {
+            if i + 3 >= len || buf[i + 1] < 128 || buf[i + 1] > 191 ||
+                buf[i + 2] < 128 || buf[i + 2] > 191 ||
+                buf[i + 3] < 128 || buf[i + 3] > 191 { return false }
+            if b == 240 && buf[i + 1] < 144 { return false }
+            if b == 244 && buf[i + 1] > 143 { return false }
+            i += 4
+        } else { return false }
+    }
+    return true
+}
+
+fn pattern_valid(buf: *const u8, len: i64) -> bool {
+    if len < 1 || len > MAX_PAT_LEN || !utf8_valid(buf, len) { return false }
+    for i in 0..len { if buf[i] == 61 { return false } }
+    return true
+}
+
+fn monitor_valid(buf: *const u8, len: i64) -> bool {
+    if len < 1 || len > MAX_MON_LEN { return false }
+    if buf[0] == 46 { return false }
+    for i in 0..len {
+        let b = buf[i]
+        if !((b >= 65 && b <= 90) || (b >= 97 && b <= 122) ||
+            (b >= 48 && b <= 57) || b == 46 || b == 95 || b == 45) { return false }
+    }
+    for i in 1..len { if buf[i] == 46 && buf[i - 1] == 46 { return false } }
+    return true
+}
+
+fn clause_valid(mode: i64, buf: *const u8, len: i64) -> bool {
+    if mode < MatchMode.Any || mode > MatchMode.Substring { return false }
+    if mode == MatchMode.Any { return len == 0 }
+    return pattern_valid(buf, len)
+}
+
+fn valid_identity(w: *const WindowIdentity) -> bool {
+    if w == null { return false }
+    if w.wm_class_len < 0 || w.wm_class_len > 63 ||
+        w.app_id_len < 0 || w.app_id_len > 63 ||
+        w.title_len < 0 || w.title_len > 95 { return false }
+    if !utf8_valid(&w.wm_class[0], w.wm_class_len) ||
+        !utf8_valid(&w.app_id[0], w.app_id_len) ||
+        !utf8_valid(&w.title[0], w.title_len) { return false }
+    return true
+}
+
+fn valid_rule(r: *const Rule) -> bool {
+    if r == null || r.id == 0 || r.priority < 0 || r.priority > MAX_PRIORITY { return false }
+    if !clause_valid(r.class_mode, &r.class_pat[0], r.class_len) ||
+        !clause_valid(r.app_mode, &r.app_pat[0], r.app_len) ||
+        !clause_valid(r.title_mode, &r.title_pat[0], r.title_len) { return false }
+    if r.class_mode == MatchMode.Any && r.app_mode == MatchMode.Any &&
+        r.title_mode == MatchMode.Any { return false }
+    if r.x < MIN_POS || r.x > MAX_POS || r.y < MIN_POS || r.y > MAX_POS { return false }
+    if r.has_size {
+        if r.w < MIN_SIZE || r.w > MAX_SIZE || r.h < MIN_SIZE || r.h > MAX_SIZE { return false }
+    } else if (r.w != 0 && (r.w < MIN_SIZE || r.w > MAX_SIZE)) ||
+        (r.h != 0 && (r.h < MIN_SIZE || r.h > MAX_SIZE)) { return false }
+    if r.desktop < 0 || r.desktop > MAX_DESKTOPS - 1 { return false }
+    if r.decor < DecorMode.Unset || r.decor > DecorMode.None ||
+        r.stack < StackMode.Unset || r.stack > StackMode.Below ||
+        r.start_state < StartState.Unset || r.start_state > StartState.Maximized { return false }
+    if r.has_monitor {
+        if !monitor_valid(&r.monitor_name[0], r.monitor_len) { return false }
+    } else if r.monitor_len != 0 { return false }
+    return true
+}
+
+fn valid_rule_set(s: *const RuleSet) -> bool {
+    if s == null || s.count < 0 || s.count > MAX_RULES { return false }
+    for i in 0..s.count {
+        if !valid_rule(&s.rules[i]) { return false }
+        for j in 0..i { if s.rules[j].id == s.rules[i].id { return false } }
+    }
+    return true
+}
+
+fn empty_rule_set() -> RuleSet {
+    var s = RuleSet {}
+    s.rules_enabled = true
+    return s
+}
+
+fn add_rule(s: *RuleSet, r: *const Rule) -> bool {
+    if s == null || r == null || !valid_rule(r) || s.count < 0 || s.count >= MAX_RULES { return false }
+    for i in 0..s.count { if s.rules[i].id == r.id { return false } }
+    s.rules[s.count] = *r
+    s.count += 1
+    return true
+}
+
+fn specificity(r: *const Rule) -> i64 {
+    var n: i64
+    if r.class_mode == MatchMode.Exact { n += 3 }
+    else if r.class_mode == MatchMode.Prefix { n += 2 }
+    else if r.class_mode == MatchMode.Substring { n += 1 }
+    if r.app_mode == MatchMode.Exact { n += 3 }
+    else if r.app_mode == MatchMode.Prefix { n += 2 }
+    else if r.app_mode == MatchMode.Substring { n += 1 }
+    if r.title_mode == MatchMode.Exact { n += 3 }
+    else if r.title_mode == MatchMode.Prefix { n += 2 }
+    else if r.title_mode == MatchMode.Substring { n += 1 }
+    return n
+}
+
+fn bytes_equal_ci(a: *const u8, a_len: i64, b: *const u8, b_len: i64, ci: bool) -> bool {
+    if a_len != b_len { return false }
+    for i in 0..a_len {
+        var x = a[i]
+        var y = b[i]
+        if ci { x = fold_byte(x); y = fold_byte(y) }
+        if x != y { return false }
+    }
+    return true
+}
+
+fn clause_matches(mode: i64, field: *const u8, field_len: i64,
+                  pat: *const u8, pat_len: i64, ci: bool) -> bool {
+    if mode == MatchMode.Any { return true }
+    if pat_len < 1 || field_len < pat_len { return false }
+    if mode == MatchMode.Exact {
+        return bytes_equal_ci(field, field_len, pat, pat_len, ci)
+    }
+    if mode == MatchMode.Prefix {
+        return bytes_equal_ci(field, pat_len, pat, pat_len, ci)
+    }
+    for off in 0..field_len - pat_len + 1 {
+        if bytes_equal_ci(field + off, pat_len, pat, pat_len, ci) { return true }
+    }
+    return false
+}
+
+fn rule_matches(r: *const Rule, w: *const WindowIdentity) -> bool {
+    if r == null || w == null || !r.enabled { return false }
+    if !clause_matches(r.class_mode, &w.wm_class[0], w.wm_class_len,
+                       &r.class_pat[0], r.class_len, r.case_insensitive) { return false }
+    if !clause_matches(r.app_mode, &w.app_id[0], w.app_id_len,
+                       &r.app_pat[0], r.app_len, r.case_insensitive) { return false }
+    if !clause_matches(r.title_mode, &w.title[0], w.title_len,
+                       &r.title_pat[0], r.title_len, r.case_insensitive) { return false }
+    return true
+}
+
+fn beats(s: *const RuleSet, a: i64, b: i64) -> bool {
+    if s.rules[a].priority != s.rules[b].priority {
+        return s.rules[a].priority > s.rules[b].priority
+    }
+    let sa = specificity(&s.rules[a])
+    let sb = specificity(&s.rules[b])
+    if sa != sb { return sa > sb }
+    return a < b
+}
+
+fn empty_preview() -> RulePreview {
+    return RulePreview {}
+}
+
+fn resolve_rules(s: *const RuleSet, w: *const WindowIdentity, out: *RulePreview) -> bool {
+    if s == null || w == null || out == null || !valid_rule_set(s) || !valid_identity(w) { return false }
+    if !s.rules_enabled {
+        *out = empty_preview()
+        return true
+    }
+    var pv = empty_preview()
+    var exclude_idx = -1
+    for i in 0..s.count {
+        if !rule_matches(&s.rules[i], w) { continue }
+        pv.matched_count += 1
+        if s.rules[i].exclude && (exclude_idx < 0 || beats(s, i, exclude_idx)) {
+            exclude_idx = i
+        }
+    }
+    if exclude_idx >= 0 {
+        pv.excluded = true
+        pv.excluded_by_rule_id = s.rules[exclude_idx].id
+    }
+    var pos_idx = -1
+    var size_idx = -1
+    var mon_idx = -1
+    var desk_idx = -1
+    var decor_idx = -1
+    var stack_idx = -1
+    var start_idx = -1
+    for i in 0..s.count {
+        if !rule_matches(&s.rules[i], w) || s.rules[i].exclude { continue }
+        if exclude_idx >= 0 && s.rules[i].priority <= s.rules[exclude_idx].priority { continue }
+        let r = &s.rules[i]
+        if r.has_pos && (pos_idx < 0 || beats(s, i, pos_idx)) {
+            pos_idx = i; pv.has_pos = true; pv.x = r.x; pv.y = r.y; pv.pos_rule_id = r.id
+        }
+        if r.has_size && (size_idx < 0 || beats(s, i, size_idx)) {
+            size_idx = i; pv.has_size = true; pv.w = r.w; pv.h = r.h; pv.size_rule_id = r.id
+        }
+        if r.has_monitor && (mon_idx < 0 || beats(s, i, mon_idx)) {
+            mon_idx = i; pv.has_monitor = true; pv.monitor_len = r.monitor_len; pv.monitor_rule_id = r.id
+            for j in 0..r.monitor_len { pv.monitor_name[j] = r.monitor_name[j] }
+        }
+        if r.has_desktop && (desk_idx < 0 || beats(s, i, desk_idx)) {
+            desk_idx = i; pv.has_desktop = true; pv.desktop = r.desktop; pv.desktop_rule_id = r.id
+        }
+        if r.decor != DecorMode.Unset && (decor_idx < 0 || beats(s, i, decor_idx)) {
+            decor_idx = i; pv.has_decor = true; pv.decor = r.decor; pv.decor_rule_id = r.id
+        }
+        if r.stack != StackMode.Unset && (stack_idx < 0 || beats(s, i, stack_idx)) {
+            stack_idx = i; pv.has_stack = true; pv.stack = r.stack; pv.stack_rule_id = r.id
+        }
+        if r.start_state != StartState.Unset && (start_idx < 0 || beats(s, i, start_idx)) {
+            start_idx = i; pv.has_start_state = true; pv.start_state = r.start_state; pv.start_state_rule_id = r.id
+        }
+    }
+    *out = pv
+    return true
+}
+
+fn same_rule(a: *const Rule, b: *const Rule) -> bool {
+    if a == null || b == null { return false }
+    if a.id != b.id || a.enabled != b.enabled || a.exclude != b.exclude ||
+        a.priority != b.priority || a.class_mode != b.class_mode ||
+        a.class_len != b.class_len || a.app_mode != b.app_mode ||
+        a.app_len != b.app_len || a.title_mode != b.title_mode ||
+        a.title_len != b.title_len || a.case_insensitive != b.case_insensitive ||
+        a.has_pos != b.has_pos || a.x != b.x || a.y != b.y ||
+        a.has_size != b.has_size || a.w != b.w || a.h != b.h ||
+        a.has_monitor != b.has_monitor || a.monitor_len != b.monitor_len ||
+        a.has_desktop != b.has_desktop || a.desktop != b.desktop ||
+        a.decor != b.decor || a.stack != b.stack || a.start_state != b.start_state { return false }
+    for i in 0..a.class_len { if a.class_pat[i] != b.class_pat[i] { return false } }
+    for i in 0..a.app_len { if a.app_pat[i] != b.app_pat[i] { return false } }
+    for i in 0..a.title_len { if a.title_pat[i] != b.title_pat[i] { return false } }
+    for i in 0..a.monitor_len { if a.monitor_name[i] != b.monitor_name[i] { return false } }
+    return true
+}
+
+fn same_rule_set(a: *const RuleSet, b: *const RuleSet) -> bool {
+    if a == null || b == null { return false }
+    if a.count != b.count || a.rules_enabled != b.rules_enabled { return false }
+    for i in 0..a.count { if !same_rule(&a.rules[i], &b.rules[i]) { return false } }
+    return true
+}
+
+fn doc_byte(d: *Document, b: u8) -> bool {
+    if d.len >= MAX_DOCUMENT { return false }
+    d.data[d.len] = b
+    d.len += 1
+    return true
+}
+
+fn doc_text(d: *Document, text: *const u8) -> bool {
+    for b in text[0..str_len(text)] { if !doc_byte(d, b) { return false } }
+    return true
+}
+
+fn doc_number(d: *Document, n: i64) -> bool {
+    if n >= 10 { if !doc_number(d, n / 10) { return false } }
+    return doc_byte(d, (48 + n % 10) as u8)
+}
+
+fn doc_signed(d: *Document, n: i64) -> bool {
+    if n < 0 {
+        if !doc_byte(d, 45) { return false }
+        return doc_number(d, -n)
+    }
+    return doc_number(d, n)
+}
+
+fn doc_field(d: *Document, key: *const u8, n: i64) -> bool {
+    if !doc_text(d, key) || !doc_number(d, n) || !doc_byte(d, 10) { return false }
+    return true
+}
+
+fn doc_field_signed(d: *Document, key: *const u8, n: i64) -> bool {
+    if !doc_text(d, key) || !doc_signed(d, n) || !doc_byte(d, 10) { return false }
+    return true
+}
+
+fn doc_bool(d: *Document, key: *const u8, v: bool) -> bool {
+    if !doc_text(d, key) { return false }
+    if v { if !doc_text(d, "true") { return false } } else { if !doc_text(d, "false") { return false } }
+    return doc_byte(d, 10)
+}
+
+fn doc_raw(d: *Document, buf: *const u8, len: i64) -> bool {
+    for i in 0..len { if !doc_byte(d, buf[i]) { return false } }
+    return true
+}
+
+fn doc_pat(d: *Document, key: *const u8, buf: *const u8, len: i64) -> bool {
+    if !doc_text(d, key) || !doc_raw(d, buf, len) || !doc_byte(d, 10) { return false }
+    return true
+}
+
+fn encode(s: *const RuleSet, out: *Document) -> bool {
+    if s == null || out == null || !valid_rule_set(s) { return false }
+    var d = Document {}
+    if !doc_field(&d, "version=", FORMAT_VERSION) ||
+        !doc_bool(&d, "rules_enabled=", s.rules_enabled) ||
+        !doc_field(&d, "count=", s.count) { return false }
+    for i in 0..s.count {
+        let r = &s.rules[i]
+        if !doc_field(&d, "id=", r.id as i64) ||
+            !doc_bool(&d, "enabled=", r.enabled) ||
+            !doc_bool(&d, "exclude=", r.exclude) ||
+            !doc_field(&d, "priority=", r.priority) ||
+            !doc_field(&d, "class_mode=", r.class_mode) ||
+            !doc_field(&d, "class_len=", r.class_len) { return false }
+        if r.class_len > 0 && !doc_pat(&d, "class_pat=", &r.class_pat[0], r.class_len) { return false }
+        if !doc_field(&d, "app_mode=", r.app_mode) ||
+            !doc_field(&d, "app_len=", r.app_len) { return false }
+        if r.app_len > 0 && !doc_pat(&d, "app_pat=", &r.app_pat[0], r.app_len) { return false }
+        if !doc_field(&d, "title_mode=", r.title_mode) ||
+            !doc_field(&d, "title_len=", r.title_len) { return false }
+        if r.title_len > 0 && !doc_pat(&d, "title_pat=", &r.title_pat[0], r.title_len) { return false }
+        if !doc_bool(&d, "case_insensitive=", r.case_insensitive) ||
+            !doc_bool(&d, "has_pos=", r.has_pos) ||
+            !doc_field_signed(&d, "x=", r.x) ||
+            !doc_field_signed(&d, "y=", r.y) ||
+            !doc_bool(&d, "has_size=", r.has_size) ||
+            !doc_field(&d, "w=", r.w) ||
+            !doc_field(&d, "h=", r.h) ||
+            !doc_bool(&d, "has_monitor=", r.has_monitor) ||
+            !doc_field(&d, "monitor_len=", r.monitor_len) { return false }
+        if r.monitor_len > 0 && !doc_pat(&d, "monitor_name=", &r.monitor_name[0], r.monitor_len) { return false }
+        if !doc_bool(&d, "has_desktop=", r.has_desktop) ||
+            !doc_field(&d, "desktop=", r.desktop) ||
+            !doc_field(&d, "decor=", r.decor) ||
+            !doc_field(&d, "stack=", r.stack) ||
+            !doc_field(&d, "start_state=", r.start_state) { return false }
+    }
+    if !doc_text(&d, "end\n") { return false }
+    d.data[d.len] = 0
+    *out = d
+    return true
+}
+
+fn expect_literal(data: []const u8, pos: *i64, text: *const u8) -> bool {
+    let n = str_len(text)
+    if *pos + n > data.len || mem_cmp_bytes(data.ptr + *pos, text, n) != 0 { return false }
+    *pos += n
+    return true
+}
+
+fn parse_number(data: []const u8, pos: *i64, max: i64, out: *i64) -> bool {
+    if *pos >= data.len || data[*pos] < 48 || data[*pos] > 57 { return false }
+    if data[*pos] == 48 && *pos + 1 < data.len && data[*pos + 1] >= 48 && data[*pos + 1] <= 57 { return false }
+    var value: i64
+    while *pos < data.len && data[*pos] >= 48 && data[*pos] <= 57 {
+        let digit = (data[*pos] - 48) as i64
+        if digit > max || value > (max - digit) / 10 { return false }
+        value = value * 10 + digit
+        *pos += 1
+    }
+    *out = value
+    return true
+}
+
+fn parse_signed_number(data: []const u8, pos: *i64, max_abs: i64, out: *i64) -> bool {
+    if *pos >= data.len { return false }
+    if data[*pos] == 45 {
+        *pos += 1
+        if *pos >= data.len || data[*pos] < 48 || data[*pos] > 57 { return false }
+        if data[*pos] == 48 && *pos + 1 < data.len && data[*pos + 1] >= 48 && data[*pos + 1] <= 57 { return false }
+        var mag: i64
+        while *pos < data.len && data[*pos] >= 48 && data[*pos] <= 57 {
+            let digit = (data[*pos] - 48) as i64
+            if digit > max_abs || mag > (max_abs - digit) / 10 { return false }
+            mag = mag * 10 + digit
+            *pos += 1
+        }
+        if mag == 0 { return false }
+        *out = -mag
+        return true
+    }
+    return parse_number(data, pos, max_abs, out)
+}
+
+fn parse_line_num(data: []const u8, pos: *i64, key: *const u8, max: i64, out: *i64) -> bool {
+    if !expect_literal(data, pos, key) || !parse_number(data, pos, max, out) { return false }
+    if *pos >= data.len || data[*pos] != 10 { return false }
+    *pos += 1
+    return true
+}
+
+fn parse_line_signed(data: []const u8, pos: *i64, key: *const u8, max_abs: i64, out: *i64) -> bool {
+    if !expect_literal(data, pos, key) || !parse_signed_number(data, pos, max_abs, out) { return false }
+    if *pos >= data.len || data[*pos] != 10 { return false }
+    *pos += 1
+    return true
+}
+
+fn parse_bool_line(data: []const u8, pos: *i64, key: *const u8, out: *bool) -> bool {
+    if !expect_literal(data, pos, key) { return false }
+    if expect_literal(data, pos, "true") {
+        if *pos >= data.len || data[*pos] != 10 { return false }
+        *pos += 1; *out = true; return true
+    }
+    if expect_literal(data, pos, "false") {
+        if *pos >= data.len || data[*pos] != 10 { return false }
+        *pos += 1; *out = false; return true
+    }
+    return false
+}
+
+fn parse_string_line(data: []const u8, pos: *i64, key: *const u8,
+                    expected_len: i64, dst: *u8, out_len: *i64) -> bool {
+    if !expect_literal(data, pos, key) { return false }
+    var end = *pos
+    while end < data.len && data[end] != 10 { end += 1 }
+    if end == data.len || end - *pos != expected_len { return false }
+    for i in *pos..end { if data[i] == 61 { return false } }
+    for i in *pos..end { dst[i - *pos] = data[i] }
+    *out_len = expected_len
+    *pos = end + 1
+    return true
+}
+
+fn decode(data: []const u8, out: *RuleSet) -> bool {
+    if out == null || data.len > MAX_DOCUMENT { return false }
+    for i in 0..data.len {
+        if data[i] == 0 || (data[i] < 32 && data[i] != 10) || data[i] == 127 { return false }
+    }
+    var tmp = RuleSet {}
+    var pos: i64
+    var version: i64
+    if !parse_line_num(data, &pos, "version=", 1000000, &version) || version != FORMAT_VERSION { return false }
+    if !parse_bool_line(data, &pos, "rules_enabled=", &tmp.rules_enabled) ||
+        !parse_line_num(data, &pos, "count=", MAX_RULES, &tmp.count) { return false }
+    for i in 0..tmp.count {
+        let r = &tmp.rules[i]
+        var id: i64
+        if !parse_line_num(data, &pos, "id=", MAX_ID, &id) ||
+            !parse_bool_line(data, &pos, "enabled=", &r.enabled) ||
+            !parse_bool_line(data, &pos, "exclude=", &r.exclude) ||
+            !parse_line_num(data, &pos, "priority=", MAX_PRIORITY, &r.priority) ||
+            !parse_line_num(data, &pos, "class_mode=", MatchMode.Substring, &r.class_mode) ||
+            !parse_line_num(data, &pos, "class_len=", MAX_PAT_LEN, &r.class_len) { return false }
+        if r.class_len > 0 && !parse_string_line(data, &pos, "class_pat=", r.class_len, &r.class_pat[0], &r.class_len) { return false }
+        if !parse_line_num(data, &pos, "app_mode=", MatchMode.Substring, &r.app_mode) ||
+            !parse_line_num(data, &pos, "app_len=", MAX_PAT_LEN, &r.app_len) { return false }
+        if r.app_len > 0 && !parse_string_line(data, &pos, "app_pat=", r.app_len, &r.app_pat[0], &r.app_len) { return false }
+        if !parse_line_num(data, &pos, "title_mode=", MatchMode.Substring, &r.title_mode) ||
+            !parse_line_num(data, &pos, "title_len=", MAX_PAT_LEN, &r.title_len) { return false }
+        if r.title_len > 0 && !parse_string_line(data, &pos, "title_pat=", r.title_len, &r.title_pat[0], &r.title_len) { return false }
+        if !parse_bool_line(data, &pos, "case_insensitive=", &r.case_insensitive) ||
+            !parse_bool_line(data, &pos, "has_pos=", &r.has_pos) ||
+            !parse_line_signed(data, &pos, "x=", MAX_POS, &r.x) ||
+            !parse_line_signed(data, &pos, "y=", MAX_POS, &r.y) ||
+            !parse_bool_line(data, &pos, "has_size=", &r.has_size) ||
+            !parse_line_num(data, &pos, "w=", MAX_SIZE, &r.w) ||
+            !parse_line_num(data, &pos, "h=", MAX_SIZE, &r.h) ||
+            !parse_bool_line(data, &pos, "has_monitor=", &r.has_monitor) ||
+            !parse_line_num(data, &pos, "monitor_len=", MAX_MON_LEN, &r.monitor_len) { return false }
+        if r.monitor_len > 0 && !parse_string_line(data, &pos, "monitor_name=", r.monitor_len, &r.monitor_name[0], &r.monitor_len) { return false }
+        if !parse_bool_line(data, &pos, "has_desktop=", &r.has_desktop) ||
+            !parse_line_num(data, &pos, "desktop=", MAX_DESKTOPS - 1, &r.desktop) ||
+            !parse_line_num(data, &pos, "decor=", DecorMode.None, &r.decor) ||
+            !parse_line_num(data, &pos, "stack=", StackMode.Below, &r.stack) ||
+            !parse_line_num(data, &pos, "start_state=", StartState.Maximized, &r.start_state) { return false }
+        r.id = id as u32
+        if !valid_rule(r) { return false }
+        for j in 0..i { if tmp.rules[j].id == r.id { return false } }
+    }
+    if pos + 4 != data.len || mem_cmp_bytes(data.ptr + pos, "end\n", 4) != 0 { return false }
+    if !valid_rule_set(&tmp) { return false }
+    *out = tmp
+    return true
+}

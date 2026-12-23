@@ -1,8 +1,10 @@
 #!/bin/sh
-#  packaging: build three versioned tarballs from fresh git archive
+# / packaging: build three versioned tarballs from fresh git archive
 # exports only. Never mutates any working tree. Desktop binaries are built
 # only against the unpacked lopix-libs tarball (LOPIX_LIBS), never a sibling
-# checkout. No host/developer paths are written into tarballs or manifests.
+# checkout. The pinned compiler is copied into a relative .pkg-toolchain inside
+# each export so compiled binaries embed only relative source paths. No host or
+# developer paths are written into tarballs, manifests, or binaries.
 set -eu
 
 OUT=${OUT:-build/pkg}
@@ -33,14 +35,29 @@ COMPOSITE_REPO=$(abs "$COMPOSITE_REPO")
 DESKTOP_REPO=$(abs "$DESKTOP_REPO")
 
 fail() { printf 'package: %s\n' "$1" >&2; exit 1; }
+is_git() { git -C "$1" rev-parse --is-inside-work-tree >/dev/null 2>&1; }
 
 command -v git >/dev/null 2>&1 || fail "git not found"
 command -v tar >/dev/null 2>&1 || fail "tar not found"
 command -v sha256sum >/dev/null 2>&1 || fail "sha256sum not found"
+command -v cp >/dev/null 2>&1 || fail "cp not found"
 [ -f "$DESKTOP_REPO/dependencies.lock" ] || fail "dependencies.lock not found in $DESKTOP_REPO"
-[ -d "$LOPIX_LIBS_REPO/.git" ] || fail "LOPIX_LIBS_REPO is not a git checkout"
-[ -d "$COMPOSITE_REPO/.git" ] || fail "COMPOSITE_REPO is not a git checkout"
-[ -x "$FICSHC" ] || [ "$FICSHC" = "ficshc" ] || fail "FICSHC not executable: $FICSHC"
+is_git "$LOPIX_LIBS_REPO" || fail "LOPIX_LIBS_REPO is not a git checkout"
+is_git "$COMPOSITE_REPO" || fail "COMPOSITE_REPO is not a git checkout"
+if [ "$FICSHC" = "ficshc" ]; then
+    FICSHC_BIN=$(command -v ficshc) || fail "ficshc not found in PATH"
+else
+    FICSHC_BIN=$FICSHC
+fi
+[ -x "$FICSHC_BIN" ] || fail "FICSHC not executable: $FICSHC"
+FICSHC_BIN=$(abs "$FICSHC_BIN")
+if [ -d "$FICSH_ROOT/std" ]; then
+    FICSH_STD="$FICSH_ROOT/std"
+elif [ -d "$(dirname "$FICSHC_BIN")/../std" ]; then
+    FICSH_STD="$(dirname "$FICSHC_BIN")/../std"
+else
+    fail "compiler stdlib not found under FICSH_ROOT/std"
+fi
 
 # Pinned libs revision (full SHA) from dependencies.lock.
 PINNED=$(sed -n 's/^LOPIX_LIBS_REV[[:space:]]*:= *//p' "$DESKTOP_REPO/dependencies.lock" | head -n 1)
@@ -55,6 +72,15 @@ case "$OUT" in
 esac
 rm -rf "$OUT"
 mkdir -p "$OUT" "$STAGE"
+
+copy_toolchain() {
+    dest=$1
+    rm -rf "$dest"
+    mkdir -p "$dest"
+    cp "$FICSHC_BIN" "$dest/ficshc"
+    chmod +x "$dest/ficshc"
+    cp -R "$FICSH_STD" "$dest/std"
+}
 
 # --- lopix-libs: pinned revision export, source only -------------------------
 mkdir -p "$STAGE/libs-src"
@@ -89,11 +115,12 @@ COMP_TAR="lopix-composite-$COMP_VER-$COMP_REV7.tar.gz"
 
 rm -rf "$STAGE/composite-src/build"
 mkdir -p "$STAGE/composite-src/build"
+copy_toolchain "$STAGE/composite-src/.pkg-toolchain"
 # Mirror composite Makefile flags (audit flags + FLAGS); FLAGS carries
 # -O2 --memory=fast|strict|full.
-"$FICSHC" -I "$STAGE/composite-src/src" --mem-warnings-as-errors \
-    --mem-strict-static -Wmem-unchecked-alloc $FLAGS \
-    "$STAGE/composite-src/src/main.fsc" -o "$STAGE/composite-src/build/lopix-composite"
+(cd "$STAGE/composite-src" && ./.pkg-toolchain/ficshc -I src -I .pkg-toolchain \
+    --mem-warnings-as-errors --mem-strict-static -Wmem-unchecked-alloc $FLAGS \
+    src/main.fsc -o build/lopix-composite)
 [ -x "$STAGE/composite-src/build/lopix-composite" ] || fail "composite build failed"
 
 mkdir -p "$STAGE/composite-pkg/bin" "$STAGE/composite-pkg/share/lopix-composite"
@@ -103,13 +130,13 @@ cp "$STAGE/composite-src/VERSION" "$STAGE/composite-src/manifest.toml" \
 tar --sort=name --owner=0 --group=0 --mtime='1970-01-01 00:00:00' -czf "$OUT/$COMP_TAR" \
     -C "$STAGE/composite-pkg" bin share
 
-# --- lopix-desktop: fresh export, built only against unpacked libs ---------
+# --- lopix-desktop: fresh HEAD export, built only against unpacked libs -----
 mkdir -p "$STAGE/desktop-src"
-if [ -d "$DESKTOP_REPO/.git" ]; then
+if is_git "$DESKTOP_REPO"; then
     git -C "$DESKTOP_REPO" archive --format=tar HEAD | tar -xf - -C "$STAGE/desktop-src"
     DESKTOP_REV7=$(git -C "$DESKTOP_REPO" rev-parse --short=7 HEAD)
 else
-    # Already a git archive export (no .git): copy it, excluding build/.
+    # Already a git archive export (no git metadata): copy it, excluding build/.
     tar --exclude=build --exclude=.git -cf - -C "$DESKTOP_REPO" . \
         | tar -xf - -C "$STAGE/desktop-src"
     DESKTOP_REV7=${DESKTOP_REV:-unknown}
@@ -123,27 +150,40 @@ DESKTOP_VER=$(head -n 1 "$STAGE/desktop-src/VERSION" | tr -d '[:space:]')
 DESKTOP_TAR="lopix-desktop-$DESKTOP_VER-$DESKTOP_REV7.tar.gz"
 
 rm -rf "$STAGE/desktop-src/build"
+copy_toolchain "$STAGE/desktop-src/.pkg-toolchain"
 make -C "$STAGE/desktop-src" -B -f Makefile \
-    FICSH_ROOT="$FICSH_ROOT" FICSHC="$FICSHC" \
-    LOPIX_LIBS="$STAGE/libs-unpacked" FLAGS="$FLAGS" \
+    FICSH_ROOT=".pkg-toolchain" FICSHC=".pkg-toolchain/ficshc" \
+    LOPIX_LIBS="../libs-unpacked" FLAGS="$FLAGS" \
     build/lopix-wm build/lopix-session build/lopix-settings build/lopix-shell build/lopix-open-with
 make -C "$STAGE/desktop-src" -f notifications.mk \
-    FICSH_ROOT="$FICSH_ROOT" FICSHC="$FICSHC" \
-    LOPIX_LIBS="$STAGE/libs-unpacked" FLAGS="$FLAGS" \
+    FICSH_ROOT=".pkg-toolchain" FICSHC=".pkg-toolchain/ficshc" \
+    LOPIX_LIBS="../libs-unpacked" FLAGS="$FLAGS" \
     build/lopix-notifications
 make -C "$STAGE/desktop-src" -f session-launcher.mk \
-    FICSH_ROOT="$FICSH_ROOT" FICSHC="$FICSHC" \
-    LOPIX_LIBS="$STAGE/libs-unpacked" FLAGS="$FLAGS" \
+    FICSH_ROOT=".pkg-toolchain" FICSHC=".pkg-toolchain/ficshc" \
+    LOPIX_LIBS="../libs-unpacked" FLAGS="$FLAGS" \
     build/lopix-session-launcher
 make -C "$STAGE/desktop-src" -f power-daemon.mk \
-    FICSH_ROOT="$FICSH_ROOT" FICSHC="$FICSHC" \
-    LOPIX_LIBS="$STAGE/libs-unpacked" FLAGS="$FLAGS" \
+    FICSH_ROOT=".pkg-toolchain" FICSHC=".pkg-toolchain/ficshc" \
+    LOPIX_LIBS="../libs-unpacked" FLAGS="$FLAGS" \
     build/lopix-powerd
 make -C "$STAGE/desktop-src" -f screenshot-tool.mk \
-    FICSH_ROOT="$FICSH_ROOT" FICSHC="$FICSHC" \
-    LOPIX_LIBS="$STAGE/libs-unpacked" FLAGS="$FLAGS" \
+    FICSH_ROOT=".pkg-toolchain" FICSHC=".pkg-toolchain/ficshc" \
+    LOPIX_LIBS="../libs-unpacked" FLAGS="$FLAGS" \
     build/lopix-screenshot
-DESKTOP_BINS="lopix-wm lopix-session lopix-settings lopix-shell lopix-open-with lopix-notifications lopix-session-launcher lopix-powerd lopix-screenshot"
+make -C "$STAGE/desktop-src" -f ses05.mk \
+    FICSH_ROOT=".pkg-toolchain" FICSHC=".pkg-toolchain/ficshc" \
+    LOPIX_LIBS="../libs-unpacked" FLAGS="$FLAGS" \
+    build/lopix-locker build/lopix-polkit-agent
+make -C "$STAGE/desktop-src" -f screenshot-overlay.mk \
+    FICSH_ROOT=".pkg-toolchain" FICSHC=".pkg-toolchain/ficshc" \
+    LOPIX_LIBS="../libs-unpacked" FLAGS="$FLAGS" \
+    build/lopix-screenshot-overlay
+make -C "$STAGE/desktop-src" -f screen-share.mk \
+    FICSH_ROOT=".pkg-toolchain" FICSHC=".pkg-toolchain/ficshc" \
+    LOPIX_LIBS="../libs-unpacked" FLAGS="$FLAGS" \
+    build/lopix-screen-share
+DESKTOP_BINS="lopix-wm lopix-session lopix-settings lopix-shell lopix-open-with lopix-notifications lopix-session-launcher lopix-powerd lopix-screenshot lopix-locker lopix-polkit-agent lopix-screenshot-overlay lopix-screen-share"
 for b in $DESKTOP_BINS; do
     [ -x "$STAGE/desktop-src/build/$b" ] || fail "desktop build missing $b"
 done
@@ -161,6 +201,29 @@ fi
 if [ -d "$STAGE/desktop-src/session" ]; then
     cp -r "$STAGE/desktop-src/session" "$STAGE/desktop-pkg/share/lopix-desktop/session"
 fi
+
+PROGRAM_SOURCES='lopix-wm src/main.fsc
+lopix-session src/session/main.fsc
+lopix-settings src/settings/candidate.fsc
+lopix-shell src/shell/main.fsc
+lopix-open-with src/shell/open_with/main.fsc
+lopix-notifications src/notifications/main.fsc
+lopix-session-launcher src/session/launcher.fsc
+lopix-powerd src/session/power_daemon.fsc
+lopix-screenshot src/shell/screenshot_tool.fsc
+lopix-locker src/session/locker.fsc
+lopix-polkit-agent src/session/polkit_agent.fsc
+lopix-screenshot-overlay src/shell/screenshot_overlay.fsc
+lopix-screen-share src/session/screen_share_cli.fsc'
+: > "$STAGE/desktop-pkg/share/lopix-desktop/programs.txt"
+printf '%s\n' "$PROGRAM_SOURCES" | while read -r name src; do
+    [ -n "$name" ] || continue
+    [ -x "$STAGE/desktop-pkg/bin/$name" ] || fail "program manifest references unbuilt binary $name"
+    sha=$(sha256sum "$STAGE/desktop-pkg/bin/$name" | cut -d' ' -f1)
+    printf '%s %s %s\n' "$name" "$src" "$sha" >> "$STAGE/desktop-pkg/share/lopix-desktop/programs.txt"
+done
+[ -s "$STAGE/desktop-pkg/share/lopix-desktop/programs.txt" ] || fail "empty programs manifest"
+
 tar --sort=name --owner=0 --group=0 --mtime='1970-01-01 00:00:00' -czf "$OUT/$DESKTOP_TAR" \
     -C "$STAGE/desktop-pkg" bin share
 
@@ -174,6 +237,9 @@ sha256sum "$LIBS_TAR" "$COMP_TAR" "$DESKTOP_TAR" > SHA256SUMS
         "$COMP_VER" "$COMP_REV7" "$COMP_TAR" "$(sha256sum "$COMP_TAR" | cut -d' ' -f1)"
     printf 'lopix-desktop version=%s revision=%s file=%s sha256=%s\n' \
         "$DESKTOP_VER" "$DESKTOP_REV7" "$DESKTOP_TAR" "$(sha256sum "$DESKTOP_TAR" | cut -d' ' -f1)"
+    while read -r name src sha; do
+        printf 'program name=%s source=%s file=bin/%s sha256=%s\n' "$name" "$src" "$name" "$sha"
+    done < "$STAGE/desktop-pkg/share/lopix-desktop/programs.txt"
 } > version-manifest.txt
 
 printf 'built: %s\nbuilt: %s\nbuilt: %s\n' "$LIBS_TAR" "$COMP_TAR" "$DESKTOP_TAR"

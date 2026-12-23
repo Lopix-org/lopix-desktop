@@ -1,0 +1,235 @@
+import lopix.x11.core as x
+import lopix.x11.properties as xp
+import shared.bus
+import shared.notification_bus
+import std.env
+import std.fs
+import std.mem
+import std.os
+import std.process
+import std.testing
+
+extern "libc.so.6" fn kill(pid: i32, sig: i32) -> i32
+extern "libxcb.so.1" fn xcb_kill_client_checked(c: *void, resource: u32) -> u32
+
+const AUTH = "/tmp/auth"
+const STABLE_MS = 2500
+
+struct Health {
+    comp_active: bool,
+    comp_restarts: u32,
+    comp_safe: bool,
+    pow_active: bool,
+    pow_restarts: u32,
+}
+
+fn wait_owner(c: *void, name: *const u8, ms: i64) -> i64 {
+    let end = os_clock_ns() + ms * 1000000
+    while os_clock_ns() < end {
+        let pid = bus_pid(c, name)
+        if pid > 1 { return pid }
+        os_sleep_ms(15)
+    }
+    return 0
+}
+
+fn get_health(c: *void, out: *Health) -> bool {
+    let m = dbus_message_new_method_call(SERVICE, OBJECT, SERVICE, "GetSessionHealth")
+    if m == null { return false }
+    defer dbus_message_unref(m)
+    let r = dbus_connection_send_with_reply_and_block(c, m, 2000, null)
+    if r == null { return false }
+    defer dbus_message_unref(r)
+    if dbus_message_has_signature(r, "bubbu") == 0 { return false }
+    var it: Iter
+    if dbus_message_iter_init(r, &it) == 0 { return false }
+    var ca: u32 = 0
+    var cs: u32 = 0
+    var pa: u32 = 0
+    dbus_message_iter_get_basic(&it, &ca as *void); dbus_message_iter_next(&it)
+    dbus_message_iter_get_basic(&it, &out.comp_restarts as *void); dbus_message_iter_next(&it)
+    dbus_message_iter_get_basic(&it, &cs as *void); dbus_message_iter_next(&it)
+    dbus_message_iter_get_basic(&it, &pa as *void); dbus_message_iter_next(&it)
+    dbus_message_iter_get_basic(&it, &out.pow_restarts as *void)
+    out.comp_active = ca != 0
+    out.comp_safe = cs != 0
+    out.pow_active = pa != 0
+    return true
+}
+
+fn wait_health(c: *void, h: *Health, comp: bool, pow: bool, ms: i64) -> bool {
+    let end = os_clock_ns() + ms * 1000000
+    while os_clock_ns() < end {
+        if get_health(c, h) && h.comp_active == comp && h.pow_active == pow { return true }
+        os_sleep_ms(25)
+    }
+    return false
+}
+
+fn panel(d: *x.Display, depth: u32) -> u32 {
+    let clients = xp.atom(d, "_NET_CLIENT_LIST"[..])
+    let strut = xp.atom(d, "_NET_WM_STRUT_PARTIAL"[..])
+    var ids: [16]u32
+    var margins: [12]u32
+    var name: [12]u8
+    for _ in 0..300 {
+        let n = xp.get32(d, d.screen.root, clients, 33, ids[..])
+        for j in 0..n {
+            if xp.get8(d, ids[j], 39, 31, name[..11]) == 11 && str_equal(&name, "Lopix Panel") &&
+                xp.get32(d, ids[j], strut, 6, margins[..]) == 12 && margins[3] == depth { return ids[j] }
+        }
+        os_sleep_ms(10)
+    }
+    return 0
+}
+
+fn wm_owner(d: *x.Display) -> u32 {
+    var id: u32
+    if !xp.owner(d, xp.atom(d, "WM_S0"[..]), &id) { return 0 }
+    return id
+}
+
+// Find a sandbox pid by its /proc cmdline, exact match on the binary name.
+fn find_pid(name: *const u8) -> i64 {
+    for pid in 1..4096 {
+        var path: [32]u8
+        mem_copy_bytes(&path[0], "/proc/", 6)
+        var n: i64 = 6
+        var v: i64 = pid
+        var digits: [8]u8
+        var dc: i64 = 0
+        while v > 0 { digits[dc] = (v % 10) as u8 + '0'; v /= 10; dc += 1 }
+        for i in 0..dc { path[n] = digits[dc - 1 - i]; n += 1 }
+        mem_copy_bytes(&path[n], "/cmdline", 9)
+        let fd = os_open(&path[0], OS_O_RDONLY, 0)
+        if fd < 0 { continue }
+        var buf: [64]u8
+        let n = os_read(fd, &buf[0], 64)
+        let _ = os_close(fd)
+        let want = str_len(name)
+        if n >= want {
+            for off in 0..(n - want + 1) {
+                if mem_cmp_bytes(&buf[off], name, want) == 0 { return pid }
+            }
+        }
+    }
+    return 0
+}
+
+fn kill_pid(pid: i64) -> bool {
+    return pid > 1 && kill(pid as i32, 9) == 0
+}
+
+fn stop_proc(p: *Process) {
+    let _ = kill(proc_pid(p) as i32, 15)
+    var st: ProcStatus
+    for _ in 0..100 {
+        if proc_try_wait(p, &st) != 0 { proc_close(p); return }
+        os_sleep_ms(20)
+    }
+    proc_kill(p)
+    let _ = proc_wait(p, null)
+}
+
+fn main() -> i64 {
+    let sargv = ["/server", ":91", "--headless", "--software", "--no-reset", "--width", "800", "--height", "600", "--auth-out", AUTH]
+    let srv = proc_spawn(sargv[..], null)
+    test_expect(srv != null, "spawn headless server")
+    if srv == null { return test_finish() }
+    defer { proc_kill(srv); let _ = proc_wait(srv, null) }
+    var d: x.Display
+    var ready = false
+    for _ in 0..100 {
+        if fs_exists(AUTH) && x.connect(null, &d) { ready = true; break }
+        os_sleep_ms(20)
+    }
+    test_expect(ready, "connect private display")
+    if !ready { return test_finish() }
+    defer x.disconnect(&d)
+    let c = open_bus()
+    test_expect(c != null, "open private session bus")
+    if c == null { return test_finish() }
+    defer close_bus(c)
+
+    // Session built with the 2s overlay period; real WM, Shell,
+    // compositor and powerd in /build.
+    let sargs = ["/build/lopix-session-short"]
+    let p = proc_spawn(sargs[..], null)
+    test_expect(p != null, "spawn short-period session")
+    if p == null { return test_finish() }
+    defer proc_close(p)
+    test_expect(wait_owner(c, SERVICE, 5000) == proc_pid(p), "Session1 owned")
+    var h: Health
+    test_expect(wait_health(c, &h, true, true, 5000), "real compositor and powerd started")
+    test_expect(panel(&d, 48) != 0 && wm_owner(&d) != 0, "panel and WM up")
+
+    // Spread kills: each component runs stably past the 2s period
+    // between crashes, so the budget resets and the session survives.
+    for round in 0..5 {
+        let dock = panel(&d, 48)
+        test_expect(dock != 0, "panel present before shell kill")
+        if dock == 0 { return test_finish() }
+        test_expect(check(&d, xcb_kill_client_checked(d.conn, dock)) == 0, "kill shell panel")
+        test_expect(panel(&d, 48) != 0, "shell restarted after spread kill")
+        test_expect(bus_pid(c, SERVICE) == proc_pid(p), "session alive after shell spread kill")
+        os_sleep_ms(STABLE_MS)
+    }
+    for round in 0..5 {
+        let pid = find_pid("lopix-composite")
+        test_expect(pid > 1, "compositor pid found")
+        if pid <= 1 { return test_finish() }
+        test_expect(kill_pid(pid), "kill real compositor")
+        test_expect(wait_health(c, &h, true, true, 5000), "compositor restarted after spread kill")
+        test_expect(!h.comp_safe, "compositor not in safe mode after spread kills")
+        test_expect(bus_pid(c, SERVICE) == proc_pid(p), "session alive after compositor spread kill")
+        os_sleep_ms(STABLE_MS)
+    }
+    for round in 0..5 {
+        let pid = find_pid("lopix-powerd")
+        test_expect(pid > 1, "powerd pid found")
+        if pid <= 1 { return test_finish() }
+        test_expect(kill_pid(pid), "kill real powerd")
+        test_expect(wait_health(c, &h, true, true, 5000), "powerd restarted after spread kill")
+        test_expect(bus_pid(c, SERVICE) == proc_pid(p), "session alive after powerd spread kill")
+        os_sleep_ms(STABLE_MS)
+    }
+    for round in 0..2 {
+        let mgr = wm_owner(&d)
+        test_expect(mgr != 0, "WM owner present before kill")
+        if mgr == 0 { return test_finish() }
+        test_expect(check(&d, xcb_kill_client_checked(d.conn, mgr)) == 0, "kill WM")
+        var restored = false
+        for _ in 0..300 {
+            if wm_owner(&d) != 0 && panel(&d, 48) != 0 { restored = true; break }
+            os_sleep_ms(10)
+        }
+        test_expect(restored, "WM restarted after spread kill")
+        test_expect(bus_pid(c, SERVICE) == proc_pid(p), "session alive after WM spread kill")
+        os_sleep_ms(STABLE_MS)
+    }
+
+    // Tight loop: five shell crashes with no stable run between them
+    // ends the session (the first kill follows a stable run, so it
+    // resets the budget; the next four exhaust it).
+    for round in 0..5 {
+        let dock = panel(&d, 48)
+        if dock == 0 { break }
+        let _ = check(&d, xcb_kill_client_checked(d.conn, dock))
+        if round < 4 {
+            var back = false
+            for _ in 0..300 {
+                if panel(&d, 48) != 0 { back = true; break }
+                os_sleep_ms(10)
+            }
+            test_expect(back, "shell restarted in tight loop")
+        }
+    }
+    var st: ProcStatus
+    var ended = false
+    for _ in 0..300 {
+        if proc_try_wait(p, &st) != 0 { ended = true; break }
+        os_sleep_ms(10)
+    }
+    test_expect(ended && st.exited && st.exit_code == 3, "tight loop ends session with status 3")
+    return test_finish()
+}

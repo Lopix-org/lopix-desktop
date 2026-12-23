@@ -36,6 +36,8 @@ package:
 
 package-test: package
 	OUT="$(abspath $(OUT))" SERVER="$(SERVER)" FLAGS="$(FLAGS)" \
+	FICSH_ROOT="$(FICSH_ROOT)" FICSHC="$(FICSHC)" \
+	DESKTOP_REPO="$(abspath $(DESKTOP_REPO))" \
 	./tests/packaging/verify.sh
 
 package-clean:

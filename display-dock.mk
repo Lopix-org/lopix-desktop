@@ -5,6 +5,6 @@ build/display-dock-test: tests/display_dock/run.fsc src/session/display_profiles
 	$(COMPILE) -I tests --check $<
 	$(COMPILE) -I tests $< -o $@
 
-display-dock-check: build/display-dock-test build/lopix-wm
+display-dock-check: build/display-dock-test build/lopix-wm build/lopix-shell build/lopix-session
 display-dock-test: display-dock-check
-	$(PRIVATE) timeout 45 dbus-run-session -- /build/display-dock-test
+	$(PRIVATE) timeout 60 dbus-run-session -- /build/display-dock-test

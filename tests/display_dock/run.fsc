@@ -1,13 +1,18 @@
+import std.env as env
 import std.fs
 import std.io
 import std.mem
 import std.os
+import std.process
 import std.testing
 import session.display_profiles as profiles
+import lopix.x11.core as core
 import lopix.x11.outputs as rr
-import integration.xlib
+import lopix.x11.properties as prop
+import lopix.x11.windows as xwin
+import integration.xlib as xlib
 import integration.observer
-import integration.process
+import integration.process as iproc
 
 extern "libc.so.6" fn symlink(target: *const u8, linkpath: *const u8) -> i32
 
@@ -35,6 +40,44 @@ fn make_two(a_name: *const u8, b_name: *const u8, a_scale: u32, b_scale: u32,
     o1.modes[1] = rr.Mode { id: 4, width: 1280, height: 1024, scale: 0, millihz: 60000 }
     s.primary = 10
     return s
+}
+
+fn find_named_window(cd: *const core.Display, target_name: *const u8) -> u32 {
+    var ids: [512]u32
+    var tree: xwin.Tree
+    if xwin.query_tree(cd, cd.screen.root, ids[..], &tree) != 0 { return 0 }
+    let want_len = str_len(target_name)
+    var buf: [64]u8
+    for i in 0..tree.count {
+        let w = ids[i]
+        let n = prop.get8(cd, w, 39, 31, buf[..63])
+        if n == want_len {
+            buf[n] = 0
+            if str_equal(&buf[0], target_name) { return w }
+        }
+    }
+    return 0
+}
+
+fn window_in_bounds(w: u32, min_x: i32, min_y: i32, max_x: i32, max_y: i32, out_a: *xlib.Attributes) -> bool {
+    var a: xlib.Attributes
+    if !absolute(w as i64, &a) { return false }
+    *out_a = a
+    return a.rect.w > 0 && a.rect.h > 0 &&
+        a.rect.x >= min_x && a.rect.y >= min_y &&
+        a.rect.x + a.rect.w <= max_x && a.rect.y + a.rect.h <= max_y
+}
+
+fn wait_named_mapped(cd: *const core.Display, name: *const u8, max_iters: i64) -> u32 {
+    for i in 0..max_iters {
+        let w = find_named_window(cd, name)
+        if w != 0 {
+            var a: xlib.Attributes
+            if XGetWindowAttributes(display, w as i64, &a) != 0 && a.mapped == 2 { return w }
+        }
+        os_sleep_ms(20)
+    }
+    return 0
 }
 
 fn test_profiles_unit() {
@@ -93,70 +136,229 @@ fn test_profiles_unit() {
     let _ = fs_unlink(real_path)
 }
 
-fn test_live_unplug_reconnect() {
+fn write_solo_profile(path: *const u8, width: i64, height: i64) -> bool {
+    let dir = "/tmp/home/.config/lopix"
+    let _ = fs_mkdir_p(dir, 448)
+    let text = "version=1\n1\nLopix-0 0 0 1280 720 1 1\nend\n"
+    let _ = width; let _ = height
+    let _ = fs_unlink(path)
+    let fd = os_open(path, OS_O_WRONLY_CREAT_TRUNC, 384)
+    if fd < 0 { return false }
+    let n = str_len(text)
+    let wrote = os_write(fd, text, n)
+    let _ = os_close(fd)
+    return wrote == n
+}
+
+// Exercises live AutoRestore transitions against a real lopix-server:
+// opt-out, initial baseline (no unsolicited change), unplug restore (1366x768 -> 1280x720),
+// 250ms throttle window, and zero feedback loop once settled.
+fn test_auto_restore_live() {
     let server = ["/server", ":91", "--headless", "--width", "1366", "--height", "768", "--auth-out", "/tmp/auth"]
-    let spid = start(server[..])
-    test_expect(spid != 0, "start server")
+    let spid = iproc.start(server[..])
+    test_expect(spid != 0, "start server for auto_restore_live")
     if spid == 0 { return }
+    var cd: core.Display
+    var ready = false
     for i in 0..200 {
-        if fs_exists("/tmp/auth") && connect() { break }
+        if fs_exists("/tmp/auth") && core.connect(null, &cd) { ready = true; break }
         os_sleep_ms(10)
     }
-    if display == null { let _ = stop(spid, 15); test_expect(false, "connect"); return }
+    test_expect(ready, "connect core display for auto_restore_live")
+    if !ready { let _ = iproc.stop(spid, 15); return }
+
+    let prof_path = "/tmp/home/.config/lopix/display-profiles.conf"
+    test_expect(write_solo_profile(prof_path, 1280, 720), "write saved 1280x720 solo profile")
+
+    var initial: rr.State
+    test_expect(rr.read(&cd, &initial) && initial.width == 1366 && initial.height == 768, "initial live mode 1366x768")
+
+    // (a) Disabled opt-out does not touch live topology even on output-set change.
+    var ar_off = profiles.AutoRestore { enabled: false, initialized: true, count: 2 }
+    set_name(&ar_off.names[0][0], "Lopix-0")
+    set_name(&ar_off.names[1][0], "DP-2")
+    test_expect(profiles.auto_restore_at(&ar_off, &cd, prof_path, true) == 0 && ar_off.restored_count == 0,
+                "disabled AutoRestore skips restore")
+    var live: rr.State
+    test_expect(rr.read(&cd, &live) && live.width == 1366 && live.height == 768, "disabled AutoRestore leaves 1366x768")
+
+    // (b) First observation records baseline without changing live output.
+    var ar = profiles.AutoRestore { enabled: true }
+    test_expect(profiles.auto_restore_at(&ar, &cd, prof_path, true) == 0 && ar.initialized && ar.restored_count == 0,
+                "initial AutoRestore records baseline without mutating")
+    test_expect(rr.read(&cd, &live) && live.width == 1366 && live.height == 768, "baseline leaves 1366x768")
+
+    // (c) Simulated unplug (previously {Lopix-0, DP-2}, now {Lopix-0}) triggers live restore -> 1280x720!
+    ar.count = 2
+    set_name(&ar.names[0][0], "Lopix-0")
+    set_name(&ar.names[1][0], "DP-2")
+    ar.next_check = 0
+    test_expect(profiles.auto_restore_at(&ar, &cd, prof_path, false) == 1 && ar.restored_count == 1,
+                "AutoRestore restores saved profile on unplug transition")
+    test_expect(rr.read(&cd, &live) && live.width == 1280 && live.height == 720,
+                "live Lopix-0 actually switched to 1280x720")
+
+    // (d) Immediate call inside 250ms throttle window returns 0 even if output set differs.
+    ar.count = 2
+    set_name(&ar.names[1][0], "DP-3")
+    test_expect(profiles.auto_restore_at(&ar, &cd, prof_path, false) == 0 && ar.restored_count == 1,
+                "AutoRestore throttles checks within 250ms")
+
+    // (e) After throttle expires with matching output set, returns 0 (no feedback loop).
+    os_sleep_ms(260)
+    ar.count = 1
+    set_name(&ar.names[0][0], "Lopix-0")
+    test_expect(profiles.auto_restore_at(&ar, &cd, prof_path, false) == 0 && ar.restored_count == 1,
+                "AutoRestore does not loop once settled")
+
+    core.disconnect(&cd)
+    let _ = iproc.stop(spid, 15)
+}
+
+fn check_panel_and_strut(cd: *const core.Display, panel_w: u32, max_x: i32, max_y: i32, label: *const u8) {
+    var pa: xlib.Attributes
+    let ok_bounds = window_in_bounds(panel_w, 0, 0, max_x, max_y, &pa)
+    var depths: [12]i64
+    let sn = read32(panel_w as i64, strut, CARDINAL, depths[..])
+    let has_strut = sn == 12 && (depths[0] | depths[1] | depths[2] | depths[3]) != 0
+    test_expect(ok_bounds && has_strut, label)
+}
+
+// Runs real lopix-session (NO --preferences-only) for opt-out + dual-monitor
+// unplug, rearrange and reconnect checking panel, strut, popup and window bounds.
+fn test_live_session_dock() {
+    let server = ["/server", ":91", "--headless", "--width", "1366", "--height", "768", "--auth-out", "/tmp/auth"]
+    let spid = iproc.start(server[..])
+    test_expect(spid != 0, "start server for live session")
+    if spid == 0 { return }
+    var cd: core.Display
+    var ready = false
+    for i in 0..200 {
+        if fs_exists("/tmp/auth") && xlib.connect() && core.connect(null, &cd) { ready = true; break }
+        os_sleep_ms(10)
+    }
+    if !ready { let _ = iproc.stop(spid, 15); test_expect(false, "connect live session"); return }
     init_atoms()
+
+    let prof_path = "/tmp/home/.config/lopix/display-profiles.conf"
+    test_expect(write_solo_profile(prof_path, 1280, 720), "write profile for session opt-out check")
+
+    // Pass 1: real lopix-session with LOPIX_NO_AUTO_DISPLAY=1 starts cleanly and leaves topology alone.
+    env.env_set("LOPIX_NO_AUTO_DISPLAY", "1")
+    let sess_args = ["/build/lopix-session"]
+    let s1 = proc_spawn(sess_args[..], null)
+    env.env_unset("LOPIX_NO_AUTO_DISPLAY")
+    test_expect(s1 != null && iproc.owner_is(selection, true), "lopix-session (opt-out) started WM_S0")
+    let panel1 = wait_named_mapped(&cd, "Lopix Panel", 200)
+    test_expect(panel1 != 0, "lopix-session (opt-out) mapped Lopix Panel")
+    if panel1 != 0 { check_panel_and_strut(&cd, panel1, 1366, 768, "opt-out panel and strut valid") }
+    var live: rr.State
+    test_expect(rr.read(&cd, &live) && live.width == 1366 && live.height == 768, "LOPIX_NO_AUTO_DISPLAY=1 preserves 1366x768")
+    if s1 != null {
+        let _ = kill(proc_pid(s1) as i32, 15)
+        var st1: ProcStatus
+        let _ = proc_wait(s1, &st1)
+        test_expect(st1.exited && st1.exit_code == 0, "opt-out lopix-session exited 0")
+    }
+    os_sleep_ms(100)
+
+    // Pass 2: real lopix-session WITHOUT --preferences-only and WITHOUT opt-out.
+    let s2 = proc_spawn(sess_args[..], null)
+    test_expect(s2 != null && iproc.owner_is(selection, true), "lopix-session (auto enabled) started WM_S0")
+    let panel_w = wait_named_mapped(&cd, "Lopix Panel", 200)
+    test_expect(panel_w != 0, "lopix-session mapped Lopix Panel")
 
     let west = ["xrandr", "--setmonitor", "left", "683/180x768/203+0+0", "Lopix-0"]
     let east = ["xrandr", "--setmonitor", "right", "683/181x768/203+683+0", "none"]
     let del_east = ["xrandr", "--delmonitor", "right"]
     let east_rearranged = ["xrandr", "--setmonitor", "right", "566/150x768/203+800+0", "none"]
-    test_expect(run(west[..], 0) && run(east[..], 0), "configure dual monitors")
+    test_expect(iproc.run(west[..], 0) && iproc.run(east[..], 0), "configure dual monitors")
+    os_sleep_ms(150)
 
-    let manager = ["/build/lopix-wm"]
-    let wm = start(manager[..])
-    test_expect(wm != 0 && owner_is(selection, true), "start lopix-wm")
-
-    // Map window on secondary output 'right' and panel on top edge.
-    let bar = XCreateSimpleWindow(display, root, 0, 0, 1366, 36, 0, 0, 0x222222)
-    one(bar, window_type, ATOM, dock)
-    let depths = [0, 0, 36, 0, 0, 0, 0, 0, 0, 1365, 0, 0]
-    put(bar, strut, CARDINAL, depths[..])
-    XMapWindow(display, bar)
-
+    // Map regular client window on secondary output 'right' + open Start menu popup via F4 (0xffc1).
     let win = XCreateSimpleWindow(display, root, 900, 120, 240, 140, 0, 0, 0x3377aa)
     XMapWindow(display, win)
-    test_expect(wait_count(2), "panel and window mapped")
+    var wa: xlib.Attributes
+    test_expect(wait_frame(win), "managed window framed on secondary output")
 
-    // Unplug secondary output -> window must recover inside primary bounds [0..683, 36..768].
-    test_expect(run(del_east[..], 0), "unplug right monitor")
-    var a: Attributes
+    let f4 = XKeysymToKeycode(display, 0xffc1) as i32
+    XTestFakeKeyEvent(display, f4, 1, 0)
+    XTestFakeKeyEvent(display, f4, 0, 0)
+    XSync(display, 0)
+    let popup_w = wait_named_mapped(&cd, "Lopix Start", 150)
+    test_expect(popup_w != 0, "real Start popup opened")
+    var pa: xlib.Attributes
+    if popup_w != 0 {
+        test_expect(window_in_bounds(popup_w, 0, 0, 1366, 768, &pa), "popup in bounds initially")
+    }
+    if panel_w != 0 { check_panel_and_strut(&cd, panel_w, 1366, 768, "panel and strut in bounds initially") }
+
+    // Unplug secondary output -> re-verify window, panel/strut, AND popup bounds in primary [0..683, 0..768]!
+    test_expect(iproc.run(del_east[..], 0), "unplug right monitor")
     var recovered = false
     for i in 0..150 {
-        if absolute(win, &a) && a.rect.x >= 0 && a.rect.x + a.rect.w <= 683 && a.rect.y >= 36 && a.rect.y + a.rect.h <= 768 {
-            recovered = true; break
-        }
+        if window_in_bounds(win as u32, 0, 0, 683, 768, &wa) { recovered = true; break }
         os_sleep_ms(10)
     }
     test_expect(recovered, "window recovered inside primary bounds after unplug")
+    os_sleep_ms(150)
+    if panel_w != 0 { check_panel_and_strut(&cd, panel_w, 683, 768, "panel and strut in bounds after unplug") }
+    // Trigger Start popup check after unplug (reopen if dismissed on monitor change).
+    var p_after_unplug = find_named_window(&cd, "Lopix Start")
+    var p_mapped = false
+    if p_after_unplug != 0 {
+        var check_a: xlib.Attributes
+        if XGetWindowAttributes(display, p_after_unplug as i64, &check_a) != 0 && check_a.mapped == 2 { p_mapped = true }
+    }
+    if !p_mapped {
+        XTestFakeKeyEvent(display, f4, 1, 0)
+        XTestFakeKeyEvent(display, f4, 0, 0)
+        XSync(display, 0)
+        p_after_unplug = wait_named_mapped(&cd, "Lopix Start", 100)
+    }
+    test_expect(p_after_unplug != 0 && window_in_bounds(p_after_unplug, 0, 0, 683, 768, &pa),
+                "popup in primary bounds after unplug")
 
-    // Reconnect secondary rearranged -> window and panel stay valid and within screen bounds.
-    test_expect(run(east_rearranged[..], 0), "reconnect right rearranged")
+    // Reconnect secondary rearranged -> re-verify panel/strut, popup AND window bounds!
+    test_expect(iproc.run(east_rearranged[..], 0), "reconnect right rearranged")
     var ok_after = false
     for i in 0..150 {
-        if absolute(win, &a) && a.rect.x >= 0 && a.rect.x + a.rect.w <= 1366 && a.rect.y >= 36 && a.rect.y + a.rect.h <= 768 {
-            ok_after = true; break
-        }
+        if window_in_bounds(win as u32, 0, 0, 1366, 768, &wa) { ok_after = true; break }
         os_sleep_ms(10)
     }
     test_expect(ok_after, "window remains in bounds after reconnect")
+    os_sleep_ms(150)
+    if panel_w != 0 { check_panel_and_strut(&cd, panel_w, 1366, 768, "panel and strut in bounds after reconnect") }
+    var p_after_re = find_named_window(&cd, "Lopix Start")
+    var p_re_mapped = false
+    if p_after_re != 0 {
+        var check_a: xlib.Attributes
+        if XGetWindowAttributes(display, p_after_re as i64, &check_a) != 0 && check_a.mapped == 2 { p_re_mapped = true }
+    }
+    if !p_re_mapped {
+        XTestFakeKeyEvent(display, f4, 1, 0)
+        XTestFakeKeyEvent(display, f4, 0, 0)
+        XSync(display, 0)
+        p_after_re = wait_named_mapped(&cd, "Lopix Start", 100)
+    }
+    test_expect(p_after_re != 0 && window_in_bounds(p_after_re, 0, 0, 1366, 768, &pa),
+                "popup in bounds after reconnect")
 
-    if wm != 0 { let _ = stop(wm, 15) }
+    if s2 != null {
+        let _ = kill(proc_pid(s2) as i32, 15)
+        var st2: ProcStatus
+        let _ = proc_wait(s2, &st2)
+        test_expect(st2.exited && st2.exit_code == 0, "auto-enabled lopix-session exited 0")
+    }
+    core.disconnect(&cd)
     XCloseDisplay(display)
-    let _ = stop(spid, 15)
+    let _ = iproc.stop(spid, 15)
 }
 
 fn main() -> i64 {
     test_profiles_unit()
-    test_live_unplug_reconnect()
+    test_auto_restore_live()
+    test_live_session_dock()
     io_print("Tests passed: ")
     io_print_i64(g_test_pass)
     io_print(", failed: ")

@@ -1,6 +1,6 @@
 include Makefile
 
-POWER_COORD_INPUTS = src/session/power_coordinator.fsc src/session/idle_source.fsc src/session/power_idle.fsc src/shared/idle_preferences.fsc src/shared/power_inhibitors.fsc src/shared/brightness.fsc src/shared/backlight.fsc tests/power_coordinator/run.fsc tests/power_inhibitors/fixture.fsc tests/backlight/mock.fsc power-coordinator.mk $(SHARED_INPUTS)
+POWER_COORD_INPUTS = src/session/power_coordinator.fsc src/session/idle_source.fsc src/session/power_idle.fsc src/shared/idle_preferences.fsc src/shared/power_inhibitors.fsc src/shared/brightness.fsc src/shared/backlight.fsc tests/power_coordinator/run.fsc tests/power_inhibitors/fixture.fsc tests/backlight/mock.fsc tests/backlight/login.fsc power-coordinator.mk $(SHARED_INPUTS)
 
 build/power-coord-inhibitors: tests/power_inhibitors/fixture.fsc $(POWER_COORD_INPUTS) | build
 	$(COMPILE) -I tests $< -o $@

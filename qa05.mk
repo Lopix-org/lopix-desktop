@@ -28,6 +28,9 @@ build/qa05-bt-fixture: tests/bluetooth/fixture.fsc qa05.mk $(SHARED_INPUTS) | bu
 build/qa05-rm-fixture: tests/removable_media/fixture.fsc qa05.mk $(SHARED_INPUTS) | build
 	$(COMPILE) -I tests $< -o $@
 
+build/power-bus.conf: tests/power_inhibitors/bus.conf | build
+	cp $< $@
+
 build/qa05-inhibitors-fixture: tests/power_inhibitors/fixture.fsc qa05.mk $(SHARED_INPUTS) | build
 	$(COMPILE) -I tests $< -o $@
 
@@ -40,5 +43,5 @@ build/qa05-notifications: src/notifications/main.fsc $(wildcard src/notification
 build/qa05-run: tests/qa05/run.fsc $(QA05_INPUTS) | build
 	$(COMPILE) -I tests $< -o $@
 
-qa05-test: qa05-check build/qa05-qn-fixture build/qa05-audio-fixture build/qa05-bt-fixture build/qa05-rm-fixture build/qa05-inhibitors-fixture build/qa05-mock-locker build/qa05-notifications build/qa05-run
+qa05-test: build/power-bus.conf qa05-check build/qa05-qn-fixture build/qa05-audio-fixture build/qa05-bt-fixture build/qa05-rm-fixture build/qa05-inhibitors-fixture build/qa05-mock-locker build/qa05-notifications build/qa05-run
 	$(PRIVATE) timeout 90 dbus-run-session -- /build/qa05-run

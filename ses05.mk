@@ -1,6 +1,6 @@
 include Makefile
 
-SES05_INPUTS = src/session/locker.fsc src/session/polkit_agent.fsc src/session/lock_ctl.fsc src/session/lock_coordinator.fsc tests/ses05/run.fsc ses05.mk $(SHARED_INPUTS)
+SES05_INPUTS = src/session/locker.fsc src/session/polkit_agent.fsc src/session/lock_ctl.fsc src/session/lock_coordinator.fsc tests/ses05/run.fsc tests/ses05/polkit_helper.fsc ses05.mk $(SHARED_INPUTS)
 
 .PHONY: ses05-check ses05-test
 ses05-check: $(LIB_INPUTS)
@@ -18,5 +18,8 @@ build/lopix-polkit-agent: src/session/polkit_agent.fsc $(SES05_INPUTS) | build
 build/ses05-test: tests/ses05/run.fsc $(SES05_INPUTS) | build
 	$(COMPILE) -I tests $< -o $@
 
-ses05-test: ses05-check build/lopix-locker build/lopix-polkit-agent build/ses05-test
+build/ses05-polkit-helper: tests/ses05/polkit_helper.fsc ses05.mk | build
+	$(COMPILE) $< -o $@
+
+ses05-test: ses05-check build/lopix-locker build/lopix-polkit-agent build/ses05-test build/ses05-polkit-helper
 	$(PRIVATE) timeout 60 dbus-run-session -- /build/ses05-test

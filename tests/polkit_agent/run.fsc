@@ -1,0 +1,2179 @@
+//  private-bus integration tests for lopix-polkit-agent.
+// Runs in Bubblewrap with a private X server and private D-Bus. Fake polkitd,
+// fake logind and the fake polkit helper are FicshScript fixtures; the password
+// is a distinctive constant used only in memory by the agent/helper and in
+// this test for comparison and leak scanning.
+import integration.process as iproc
+import lopix.service.bus as sb
+import std.env
+import std.fs
+import std.io
+import std.mem
+import std.os
+import std.process
+
+extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
+extern "libX11.so.6" fn XCloseDisplay(d: *void) -> i32
+extern "libX11.so.6" fn XFlush(d: *void) -> i32
+extern "libX11.so.6" fn XSync(d: *void, discard: i32) -> i32
+extern "libX11.so.6" fn XSetErrorHandler(handler: fn(*void, *void) -> i32) -> *void
+extern "libX11.so.6" fn XInternAtom(d: *void, name: *const u8, only_if_exists: i32) -> u64
+extern "libX11.so.6" fn XChangeProperty(d: *void, w: u64, prop: u64, kind: u64, format: i32,
+    mode: i32, data: *const u8, nelements: i32) -> i32
+extern "libX11.so.6" fn XKeysymToKeycode(d: *void, sym: u64) -> u8
+extern "libX11.so.6" fn XDefaultRootWindow(d: *void) -> u64
+extern "libX11.so.6" fn XQueryTree(d: *void, w: u64, root_ret: *u64, parent_ret: *u64,
+    children: **u64, nchildren: *u32) -> i32
+extern "libX11.so.6" fn XFree(data: *void) -> i32
+extern "libX11.so.6" fn XGetGeometry(d: *void, drawable: u64, root: *u64, x: *i32, y: *i32,
+    w: *u32, h: *u32, bw: *u32, depth: *u32) -> i32
+extern "libX11.so.6" fn XDestroyWindow(d: *void, w: u64) -> i32
+extern "libX11.so.6" fn XGrabKeyboard(d: *void, w: u64, owner_events: i32, pmode: i32,
+    kmode: i32, time: u64) -> i32
+extern "libX11.so.6" fn XUngrabKeyboard(d: *void, time: u64) -> i32
+extern "libXtst.so.6" fn XTestFakeKeyEvent(d: *void, code: u32, press: i32, delay: u64) -> i32
+extern "libXtst.so.6" fn XTestFakeMotionEvent(d: *void, screen: i32, x: i32, y: i32, delay: u64) -> i32
+extern "libXtst.so.6" fn XTestFakeButtonEvent(d: *void, button: u32, press: i32, delay: u64) -> i32
+extern "libsystemd.so.0" fn sd_bus_call(bus: *void, m: *void, usec: u64, err: *sb.BusError, reply: **void) -> i32
+extern "libsystemd.so.0" fn sd_bus_flush(bus: *void) -> i32
+extern "libsystemd.so.0" fn sd_bus_request_name(bus: *void, name: *const u8, flags: u64) -> i32
+extern "libsystemd.so.0" fn sd_bus_message_new_method_return(m: *void, out: **void) -> i32
+extern "libsystemd.so.0" fn sd_bus_message_is_method_call(m: *void, iface: *const u8, member: *const u8) -> i32
+extern "libsystemd.so.0" fn sd_bus_message_get_error(m: *void) -> *const sb.BusError
+extern "libsystemd.so.0" fn sd_bus_message_is_signal(m: *void, iface: *const u8, member: *const u8) -> i32
+extern "libc.so.6" fn getuid() -> u32
+extern "libc.so.6" fn getpwuid(uid: u32) -> *const Passwd
+extern "libc.so.6" fn kill(pid: i32, sig: i32) -> i32
+extern "libc.so.6" fn fsync(fd: i32) -> i32
+@link_name("read")
+extern "libc.so.6" fn raw_read(fd: i32, buf: *u8, count: u64) -> i64
+
+struct Passwd { pw_name: *const u8, pw_passwd: *const u8, pw_uid: u32, pw_gid: u32 }
+struct CallState {
+    done: bool,
+    error: bool,
+    err_name: [128]u8,
+    err_msg: [256]u8,
+    slot: *void,
+    handle: i64,
+    direct: bool,
+}
+
+const TEST_PW = "lopix-ses10-secret-9f3c7a"
+const AGENT_BUS_NAME = "org.lopix.PolkitAgentTest"
+const AGENT_PATH = "/org/lopix/PolkitAgent"
+const AGENT_IFACE = "org.freedesktop.PolicyKit1.AuthenticationAgent"
+const HELPER_SOCK = "/tmp/pk-helper-sock"
+const HELPER_SOCK_MISSING = "/tmp/pk-no-helper-sock"
+const HELPER_PATH = "/build/fake_helper"
+const HELPER_MODE = "/tmp/pk-helper-mode"
+const HELPER_ATTEMPTS = "/tmp/pk-helper-attempts"
+const HELPER_COOKIE = "/tmp/pk-helper-cookie"
+const HELPER_LOG = "/tmp/pk-helper-log"
+const HELPER_LEN = "/tmp/pk-helper-len"
+const HELPER_READY = "/tmp/pk-helper-ready"
+const POLKITD_LOG = "/tmp/pk-polkitd-log"
+const LOGIND_LOG = "/tmp/pk-logind-log"
+const LOGIND_LOCKED = "/tmp/pk-logind-locked"
+const DBUS_LOG = "/tmp/pk-dbus-traffic.log"
+const PLANT_FILE = "/tmp/pk-planted-secret.txt"
+
+var g_pass: i64
+var g_fail: i64
+var g_agent_out: [80]u8
+var g_agent_err: [80]u8
+var g_sess_out: [80]u8
+var g_sess_err: [80]u8
+var g_app_rev: u32
+
+struct Env {
+    bus: *void,
+    xd: *void,
+    root: u64,
+    srv_pid: i32,
+    logind: *Process,
+    polkitd: *Process,
+    helper_sock: *Process,
+    monitor: *Process,
+    agent: *Process,
+    pid: i64,
+    polkitd_deny: *Process,
+    dbus: *Process,
+    dbus_sess: *Process,
+    agent_dest: [128]u8,
+}
+
+fn ignore_x_error(d: *void, e: *void) -> i32 {
+    let _ = d
+    let _ = e
+    return 0
+}
+
+fn expect(cond: bool, msg: *const u8) {
+    if cond { g_pass += 1 }
+    else { g_fail += 1; io_print("FAIL: "); io_println(msg) }
+}
+
+fn slen(s: *const u8) -> i64 {
+    var n: i64 = 0
+    while s[n] != 0 { n += 1 }
+    return n
+}
+
+fn eq(a: *const u8, b: *const u8) -> bool {
+    let na = slen(a)
+    let nb = slen(b)
+    if na != nb { return false }
+    for i in 0..na { if a[i] != b[i] { return false } }
+    return true
+}
+
+fn copy_str(dst: *u8, cap: i64, src: *const u8) {
+    if dst == null || cap <= 0 { return }
+    dst[0] = 0
+    if src == null { return }
+    let n = slen(src)
+    var k = n
+    if k >= cap { k = cap - 1 }
+    for i in 0..k { dst[i] = src[i] }
+    dst[k] = 0
+}
+
+fn build_path(dst: *u8, cap: i64, a: *const u8, b: *const u8, c: *const u8) {
+    var p: i64 = 0
+    let na = slen(a)
+    let nb = slen(b)
+    let nc = slen(c)
+    if na + nb + nc >= cap { dst[0] = 0; return }
+    for i in 0..na { dst[p] = a[i]; p += 1 }
+    for i in 0..nb { dst[p] = b[i]; p += 1 }
+    for i in 0..nc { dst[p] = c[i]; p += 1 }
+    dst[p] = 0
+}
+
+fn contains_bytes(buf: *const u8, len: i64, needle: *const u8) -> bool {
+    let nn = slen(needle)
+    if nn <= 0 || len < nn { return false }
+    var i: i64 = 0
+    while i + nn <= len {
+        var ok = true
+        for j in 0..nn {
+            if buf[i + j] != needle[j] { ok = false; break }
+        }
+        if ok { return true }
+        i += 1
+    }
+    return false
+}
+
+fn contains_str(hay: *const u8, needle: *const u8) -> bool {
+    return contains_bytes(hay, slen(hay), needle)
+}
+
+fn read_text(path: *const u8, dst: *u8, cap: i64) -> i64 {
+    if dst == null || cap <= 0 { return 0 }
+    dst[0] = 0
+    let fd = os_open(path, 0, 0)
+    if fd < 0 { return 0 }
+    var n: i64 = 0
+    while n < cap - 1 {
+        let r = os_read(fd, dst + n, cap - 1 - n)
+        if r <= 0 { break }
+        n += r
+    }
+    let _ = os_close(fd)
+    dst[n] = 0
+    return n
+}
+
+fn count_needle(path: *const u8, needle: *const u8) -> i64 {
+    var buf: [32768]u8
+    let n = read_text(path, &buf[0], 32768)
+    let nn = slen(needle)
+    if nn <= 0 { return 0 }
+    var count: i64 = 0
+    var i: i64 = 0
+    while i + nn <= n {
+        var ok = true
+        for j in 0..nn {
+            if buf[i + j] != needle[j] { ok = false; break }
+        }
+        if ok { count += 1; i += nn } else { i += 1 }
+    }
+    return count
+}
+
+fn write_text(path: *const u8, data: *const u8) -> bool {
+    let fd = os_open(path, 0x241, 0x1a4)
+    if fd < 0 { return false }
+    let n = slen(data)
+    var off: i64 = 0
+    while off < n {
+        let w = os_write(fd, data + off, n - off)
+        if w <= 0 { let _ = os_close(fd); return false }
+        off += w
+    }
+    let _ = os_close(fd)
+    return true
+}
+
+fn spawn_logged(args: []const *const u8, out_path: *const u8, err_path: *const u8,
+                env_pairs: []const ProcEnvPair) -> *Process {
+    let ofd = os_open(out_path, 0x241, 0x1a4)
+    let efd = os_open(err_path, 0x241, 0x1a4)
+    if ofd < 0 || efd < 0 {
+        if ofd >= 0 { let _ = os_close(ofd) }
+        if efd >= 0 { let _ = os_close(efd) }
+        return null
+    }
+    var opts = ProcOpts {
+        env_overrides: env_pairs,
+        stdout_mode: PROC_STDIO_FD,
+        stdout_fd: ofd,
+        stderr_mode: PROC_STDIO_FD,
+        stderr_fd: efd,
+    }
+    let p = proc_spawn(args, &opts)
+    let _ = os_close(ofd)
+    let _ = os_close(efd)
+    return p
+}
+
+fn spawn_null(args: []const *const u8, env_pairs: []const ProcEnvPair) -> *Process {
+    var opts = ProcOpts {
+        env_overrides: env_pairs,
+        stdout_mode: PROC_STDIO_NULL,
+        stderr_mode: PROC_STDIO_NULL,
+    }
+    return proc_spawn(args, &opts)
+}
+
+fn stop_proc(p: *Process, sig: i32) -> ProcStatus {
+    var st = ProcStatus { exited: true, exit_code: 0, signal: 0 }
+    if p == null { return st }
+    let pid = proc_pid(p) as i32
+    let _ = kill(pid, sig)
+    var rounds: i64 = 0
+    while rounds < 100 {
+        if proc_try_wait(p, &st) != 0 { break }
+        os_sleep_ms(10)
+        rounds += 1
+    }
+    if proc_try_wait(p, null) == 0 {
+        let _ = proc_kill(p)
+    }
+    let _ = proc_wait(p, &st)
+    return st
+}
+
+fn pump(bus: *void) {
+    if bus == null { return }
+    var m: *void
+    loop {
+        let rc = sb.sd_bus_process(bus, &m)
+        if rc <= 0 { break }
+        if m != null { let _ = sb.sd_bus_message_unref(m) }
+    }
+}
+
+fn wait_bus_name(bus: *void, name: *const u8) -> bool {
+    for _ in 0..200 {
+        var m: *void
+        if sb.sd_bus_message_new_method_call(bus, &m, "org.freedesktop.DBus", "/",
+                "org.freedesktop.DBus", "GetNameOwner") >= 0 {
+            let _ = sb.sd_bus_message_append_basic(m, 's', name)
+            var reply: *void
+            let rc = sd_bus_call(bus, m, 200000, null, &reply)
+            let _ = sb.sd_bus_message_unref(m)
+            if rc >= 0 && reply != null {
+                let _ = sb.sd_bus_message_unref(reply)
+                return true
+            }
+            if reply != null { let _ = sb.sd_bus_message_unref(reply) }
+        }
+        os_sleep_ms(20)
+    }
+    return false
+}
+
+fn wait_log(env: *Env, path: *const u8, needle: *const u8, timeout_ms: i64) -> bool {
+    let end = os_clock_ns() + timeout_ms * 1000000
+    var buf: [32768]u8
+    while os_clock_ns() < end {
+        pump(env.bus)
+        let n = read_text(path, &buf[0], 32768)
+        if n > 0 && contains_bytes(&buf[0], n, needle) { return true }
+        os_sleep_ms(10)
+    }
+    return false
+}
+
+fn wait_count(env: *Env, path: *const u8, needle: *const u8, min_count: i64, timeout_ms: i64) -> bool {
+    let end = os_clock_ns() + timeout_ms * 1000000
+    while os_clock_ns() < end {
+        pump(env.bus)
+        if count_needle(path, needle) >= min_count { return true }
+        os_sleep_ms(10)
+    }
+    return false
+}
+
+fn wait_helper_ready(env: *Env, min_cookie: i64, timeout_ms: i64) -> bool {
+    if !wait_count(env, HELPER_LOG, "COOKIE_OK", min_cookie, timeout_ms) { return false }
+    os_sleep_ms(140)
+    return true
+}
+
+fn wait_helper_len(env: *Env, want: i64, timeout_ms: i64) -> bool {
+    let end = os_clock_ns() + timeout_ms * 1000000
+    while os_clock_ns() < end {
+        pump(env.bus)
+        if helper_len() == want { return true }
+        os_sleep_ms(10)
+    }
+    return helper_len() == want
+}
+
+fn ctl_result(env: *Env, handle: i64, st: *CallState) -> bool {
+    var m: *void
+    if sb.sd_bus_message_new_method_call(env.bus, &m, "org.freedesktop.PolicyKit1",
+            "/org/lopix/TestControl", "org.lopix.PolkitTest.Control", "GetResult") < 0 { return false }
+    var h: i32 = handle as i32
+    if sb.sd_bus_message_append_basic(m, 'i', &h as *const void) < 0 {
+        let _ = sb.sd_bus_message_unref(m)
+        return false
+    }
+    var reply: *void
+    let rc = sd_bus_call(env.bus, m, 3000000, null, &reply)
+    let _ = sb.sd_bus_message_unref(m)
+    if rc < 0 || reply == null { return false }
+    var done: i32 = 0
+    var err: i32 = 0
+    var nbuf: *const u8
+    var mbuf: *const u8
+    let ok = sb.sd_bus_message_read_basic(reply, 'i', &done as *void) > 0 &&
+        sb.sd_bus_message_read_basic(reply, 'i', &err as *void) > 0 &&
+        sb.sd_bus_message_read_basic(reply, 's', &nbuf) > 0 &&
+        sb.sd_bus_message_read_basic(reply, 's', &mbuf) > 0
+    if ok && done != 0 {
+        st.done = true
+        st.error = err != 0
+        if err != 0 {
+            copy_str(&st.err_name[0], 128, nbuf)
+            copy_str(&st.err_msg[0], 256, mbuf)
+        } else {
+            st.err_name[0] = 0
+            st.err_msg[0] = 0
+        }
+    }
+    let _ = sb.sd_bus_message_unref(reply)
+    return ok
+}
+
+fn wait_call(env: *Env, st: *CallState, timeout_ms: i64) -> bool {
+    let end = os_clock_ns() + timeout_ms * 1000000
+    while os_clock_ns() < end {
+        pump(env.bus)
+        if !st.direct && !st.done && st.handle > 0 {
+            let _ = ctl_result(env, st.handle, st)
+        }
+        if st.done { return true }
+        os_sleep_ms(5)
+    }
+    pump(env.bus)
+    return st.done
+}
+
+fn on_call_done(m: *void, data: *void, err: *void) -> i32 {
+    let st = data as *CallState
+    st.slot = sb.sd_bus_slot_unref(st.slot)
+    let e = sd_bus_message_get_error(m)
+    if e != null {
+        st.error = true
+        if e.name != null { copy_str(&st.err_name[0], 128, e.name) }
+        if e.message != null { copy_str(&st.err_msg[0], 256, e.message) }
+    } else {
+        st.error = false
+    }
+    st.done = true
+    return 1
+}
+
+fn uid_current() -> u32 { return getuid() }
+fn user_name_for(uid: u32, out: *u8, cap: i64) -> bool {
+    let pw = getpwuid(uid)
+    if pw == null || pw.pw_name == null { out[0] = 0; return false }
+    copy_str(out, cap, pw.pw_name)
+    return out[0] != 0
+}
+
+fn append_user_identity(m: *void, uid: u32) -> bool {
+    return sb.sd_bus_message_open_container(m, 'r', "sa{sv}") >= 0 &&
+        sb.sd_bus_message_append_basic(m, 's', "unix-user") >= 0 &&
+        sb.sd_bus_message_open_container(m, 'a', "{sv}") >= 0 &&
+        sb.sd_bus_message_open_container(m, 'e', "sv") >= 0 &&
+        sb.sd_bus_message_append_basic(m, 's', "uid") >= 0 &&
+        sb.sd_bus_message_open_container(m, 'v', "u") >= 0 &&
+        sb.sd_bus_message_append_basic(m, 'u', &uid as *const void) >= 0 &&
+        sb.sd_bus_message_close_container(m) >= 0 &&
+        sb.sd_bus_message_close_container(m) >= 0 &&
+        sb.sd_bus_message_close_container(m) >= 0 &&
+        sb.sd_bus_message_close_container(m) >= 0
+}
+
+fn append_other_identity(m: *void) -> bool {
+    var gid: u32 = 100
+    return sb.sd_bus_message_open_container(m, 'r', "sa{sv}") >= 0 &&
+        sb.sd_bus_message_append_basic(m, 's', "unix-group") >= 0 &&
+        sb.sd_bus_message_open_container(m, 'a', "{sv}") >= 0 &&
+        sb.sd_bus_message_open_container(m, 'e', "sv") >= 0 &&
+        sb.sd_bus_message_append_basic(m, 's', "gid") >= 0 &&
+        sb.sd_bus_message_open_container(m, 'v', "u") >= 0 &&
+        sb.sd_bus_message_append_basic(m, 'u', &gid as *const void) >= 0 &&
+        sb.sd_bus_message_close_container(m) >= 0 &&
+        sb.sd_bus_message_close_container(m) >= 0 &&
+        sb.sd_bus_message_close_container(m) >= 0 &&
+        sb.sd_bus_message_close_container(m) >= 0
+}
+
+fn refresh_agent_dest(env: *Env) {
+    env.agent_dest[0] = 0
+    var buf: [65536]u8
+    let n = read_text(POLKITD_LOG, &buf[0], 65536)
+    let key = "REGISTER_SENDER="
+    let kn = slen(key)
+    var last: i64 = -1
+    var i: i64 = 0
+    while i + kn <= n {
+        var ok = true
+        for j in 0..kn {
+            if buf[i + j] != key[j] { ok = false; break }
+        }
+        if ok { last = i }
+        i += 1
+    }
+    if last < 0 { return }
+    let start = last + kn
+    var end = start
+    while end < n && buf[end] != 10 && buf[end] != 13 { end += 1 }
+    var k = end - start
+    if k <= 0 { return }
+    if k >= 128 { k = 127 }
+    for j in 0..k { env.agent_dest[j] = buf[start + j] }
+    env.agent_dest[k] = 0
+}
+
+fn ctl_begin(env: *Env, cookie: *const u8, msg: *const u8, identity_mode: i64, out_handle: *i64) -> bool {
+    var m: *void
+    if sb.sd_bus_message_new_method_call(env.bus, &m, "org.freedesktop.PolicyKit1",
+            "/org/lopix/TestControl", "org.lopix.PolkitTest.Control", "Begin") < 0 { return false }
+    var mode: i32 = identity_mode as i32
+    let ok = sb.sd_bus_message_append_basic(m, 's', &env.agent_dest[0]) >= 0 &&
+        sb.sd_bus_message_append_basic(m, 's', "org.lopix.polkit.test") >= 0 &&
+        sb.sd_bus_message_append_basic(m, 's', msg) >= 0 &&
+        sb.sd_bus_message_append_basic(m, 's', "dialog-password") >= 0 &&
+        sb.sd_bus_message_append_basic(m, 's', cookie) >= 0 &&
+        sb.sd_bus_message_append_basic(m, 'i', &mode as *const void) >= 0
+    if !ok { let _ = sb.sd_bus_message_unref(m); return false }
+    var reply: *void
+    let rc = sd_bus_call(env.bus, m, 3000000, null, &reply)
+    let _ = sb.sd_bus_message_unref(m)
+    if rc < 0 || reply == null { return false }
+    var h: i32 = 0
+    let readok = sb.sd_bus_message_read_basic(reply, 'i', &h as *void) > 0
+    let _ = sb.sd_bus_message_unref(reply)
+    if !readok || h <= 0 { return false }
+    *out_handle = h as i64
+    return true
+}
+
+fn ctl_cancel(env: *Env, cookie: *const u8, out_handle: *i64) -> bool {
+    var m: *void
+    if sb.sd_bus_message_new_method_call(env.bus, &m, "org.freedesktop.PolicyKit1",
+            "/org/lopix/TestControl", "org.lopix.PolkitTest.Control", "Cancel") < 0 { return false }
+    let ok = sb.sd_bus_message_append_basic(m, 's', &env.agent_dest[0]) >= 0 &&
+        sb.sd_bus_message_append_basic(m, 's', cookie) >= 0
+    if !ok { let _ = sb.sd_bus_message_unref(m); return false }
+    var reply: *void
+    let rc = sd_bus_call(env.bus, m, 3000000, null, &reply)
+    let _ = sb.sd_bus_message_unref(m)
+    if rc < 0 || reply == null { return false }
+    var h: i32 = 0
+    let readok = sb.sd_bus_message_read_basic(reply, 'i', &h as *void) > 0
+    let _ = sb.sd_bus_message_unref(reply)
+    if !readok || h <= 0 { return false }
+    *out_handle = h as i64
+    return true
+}
+
+fn begin_auth(env: *Env, st: *CallState, cookie: *const u8, msg: *const u8, identity_mode: i64) -> bool {
+    *st = CallState {}
+    refresh_agent_dest(env)
+    var handle: i64 = 0
+    if !ctl_begin(env, cookie, msg, identity_mode, &handle) {
+        st.done = true
+        st.error = true
+        copy_str(&st.err_name[0], 128, "org.freedesktop.DBus.Error.Failed")
+        copy_str(&st.err_msg[0], 256, "test could not ask fake polkitd to begin")
+        return false
+    }
+    st.handle = handle
+    st.direct = false
+    return true
+}
+
+fn cancel_auth(env: *Env, st: *CallState, cookie: *const u8) -> bool {
+    *st = CallState {}
+    refresh_agent_dest(env)
+    var handle: i64 = 0
+    if !ctl_cancel(env, cookie, &handle) {
+        st.done = true
+        st.error = true
+        copy_str(&st.err_name[0], 128, "org.freedesktop.DBus.Error.Failed")
+        copy_str(&st.err_msg[0], 256, "test could not ask fake polkitd to cancel")
+        return false
+    }
+    st.handle = handle
+    st.direct = false
+    return true
+}
+
+fn begin_auth_direct(env: *Env, st: *CallState, cookie: *const u8, msg: *const u8, identity_mode: i64) -> bool {
+    *st = CallState {}
+    refresh_agent_dest(env)
+    if env.agent_dest[0] == 0 { return false }
+    var m: *void
+    if sb.sd_bus_message_new_method_call(env.bus, &m, &env.agent_dest[0], AGENT_PATH,
+            AGENT_IFACE, "BeginAuthentication") < 0 { return false }
+    let my = uid_current()
+    var ok = sb.sd_bus_message_append_basic(m, 's', "org.lopix.polkit.test") >= 0 &&
+        sb.sd_bus_message_append_basic(m, 's', msg) >= 0 &&
+        sb.sd_bus_message_append_basic(m, 's', "dialog-password") >= 0 &&
+        sb.sd_bus_message_open_container(m, 'a', "{ss}") >= 0 &&
+        sb.sd_bus_message_close_container(m) >= 0 &&
+        sb.sd_bus_message_append_basic(m, 's', cookie) >= 0 &&
+        sb.sd_bus_message_open_container(m, 'a', "(sa{sv})") >= 0
+    if ok {
+        if identity_mode == 1 { ok = append_user_identity(m, 0) }
+        if ok && (identity_mode == 0 || identity_mode == 1) { ok = append_user_identity(m, my) }
+        if ok && identity_mode == 2 { ok = append_user_identity(m, 0) }
+        if ok && identity_mode == 4 {
+            ok = append_other_identity(m) && append_user_identity(m, 0)
+        }
+        ok = ok && sb.sd_bus_message_close_container(m) >= 0
+    }
+    if !ok { let _ = sb.sd_bus_message_unref(m); return false }
+    st.direct = true
+    let rc = sb.sd_bus_call_async(env.bus, &st.slot, m, on_call_done, st as *void, 10000000)
+    let _ = sb.sd_bus_message_unref(m)
+    let _ = sd_bus_flush(env.bus)
+    return rc >= 0
+}
+
+fn cancel_auth_direct(env: *Env, st: *CallState, cookie: *const u8) -> bool {
+    *st = CallState {}
+    refresh_agent_dest(env)
+    if env.agent_dest[0] == 0 { return false }
+    var m: *void
+    if sb.sd_bus_message_new_method_call(env.bus, &m, &env.agent_dest[0], AGENT_PATH,
+            AGENT_IFACE, "CancelAuthentication") < 0 { return false }
+    if sb.sd_bus_message_append_basic(m, 's', cookie) < 0 {
+        let _ = sb.sd_bus_message_unref(m)
+        return false
+    }
+    st.direct = true
+    let rc = sb.sd_bus_call_async(env.bus, &st.slot, m, on_call_done, st as *void, 5000000)
+    let _ = sb.sd_bus_message_unref(m)
+    let _ = sd_bus_flush(env.bus)
+    return rc >= 0
+}
+
+fn spawn_agent(env: *Env, tag: *const u8, sock_ok: bool) -> bool {
+    build_path(&g_agent_out[0], 80, "/tmp/pk-agent-", tag, "-out.log")
+    build_path(&g_agent_err[0], 80, "/tmp/pk-agent-", tag, "-err.log")
+    var sock: *const u8 = HELPER_SOCK
+    if !sock_ok { sock = HELPER_SOCK_MISSING }
+    let args = ["/build/lopix-polkit-agent", "--system-bus",
+        "--helper-socket", sock, "--helper", HELPER_PATH]
+    let empty: [1]ProcEnvPair = [ProcEnvPair { key: null, val: null }]
+    let p = spawn_logged(args[..], &g_agent_out[0], &g_agent_err[0], empty[..0])
+    if p == null { return false }
+    env.agent = p
+    env.pid = proc_pid(p)
+    return true
+}
+
+fn stop_agent_clean(env: *Env, expect_zero: bool) -> i32 {
+    if env.agent == null { return 0 }
+    let st = stop_proc(env.agent, 15)
+    env.agent = null
+    if expect_zero {
+        expect(st.exited && st.exit_code == 0, "agent exits cleanly on SIGTERM")
+    }
+    return st.exit_code as i32
+}
+
+fn find_window(env: *Env, want_w: u32, want_h: u32) -> u64 {
+    var root_ret: u64
+    var parent_ret: u64
+    var children: *u64
+    var n: u32 = 0
+    if XQueryTree(env.xd, env.root, &root_ret, &parent_ret, &children, &n) == 0 { return 0 }
+    var found: u64 = 0
+    if children != null && n > 0 {
+        let arr = children as *const u64
+        for i in 0..n as i64 {
+            let w = arr[i]
+            var r: u64
+            var x: i32
+            var y: i32
+            var cw: u32
+            var ch: u32
+            var bw: u32
+            var dep: u32
+            if XGetGeometry(env.xd, w, &r, &x, &y, &cw, &ch, &bw, &dep) != 0 {
+                if cw == want_w && ch == want_h {
+                    found = w
+                    break
+                }
+            }
+        }
+        let _ = XFree(children as *void)
+    }
+    return found
+}
+
+fn wait_window(env: *Env, w: u32, h: u32, timeout_ms: i64) -> u64 {
+    let end = os_clock_ns() + timeout_ms * 1000000
+    while os_clock_ns() < end {
+        pump(env.bus)
+        let wid = find_window(env, w, h)
+        if wid != 0 { return wid }
+        os_sleep_ms(10)
+    }
+    return 0
+}
+
+fn wait_no_window(env: *Env, w: u32, h: u32, timeout_ms: i64) -> bool {
+    let end = os_clock_ns() + timeout_ms * 1000000
+    while os_clock_ns() < end {
+        pump(env.bus)
+        if find_window(env, w, h) == 0 { return true }
+        os_sleep_ms(10)
+    }
+    return find_window(env, w, h) == 0
+}
+
+fn window_origin(env: *Env, wid: u64, ox: *i32, oy: *i32) {
+    var r: u64
+    var x: i32
+    var y: i32
+    var w: u32
+    var h: u32
+    var bw: u32
+    var dep: u32
+    let _ = XGetGeometry(env.xd, wid, &r, &x, &y, &w, &h, &bw, &dep)
+    *ox = x
+    *oy = y
+}
+
+fn tap_key(xd: *void, sym: u64) {
+    let kc = XKeysymToKeycode(xd, sym) as u32
+    if kc == 0 { return }
+    let _ = XTestFakeKeyEvent(xd, kc, 1, 0)
+    let _ = XTestFakeKeyEvent(xd, kc, 0, 0)
+}
+
+fn type_text(xd: *void, s: *const u8) {
+    let n = slen(s)
+    for i in 0..n { tap_key(xd, s[i] as u64) }
+    let _ = XFlush(xd)
+    let _ = XSync(xd, 0)
+    os_sleep_ms(60)
+}
+
+fn type_repeat(xd: *void, ch: u8, count: i64) {
+    for i in 0..count {
+        tap_key(xd, ch as u64)
+        if i % 50 == 49 { let _ = XFlush(xd) }
+    }
+    let _ = XFlush(xd)
+    let _ = XSync(xd, 0)
+    os_sleep_ms(60)
+}
+
+fn press_enter(xd: *void) {
+    tap_key(xd, 0xff0d)
+    let _ = XFlush(xd)
+    let _ = XSync(xd, 0)
+    os_sleep_ms(60)
+}
+
+fn press_escape(xd: *void) {
+    tap_key(xd, 0xff1b)
+    let _ = XFlush(xd)
+    let _ = XSync(xd, 0)
+    os_sleep_ms(60)
+}
+
+fn move_pointer(env: *Env, x: i32, y: i32) {
+    let _ = XTestFakeMotionEvent(env.xd, 0, x, y, 0)
+    let _ = XFlush(env.xd)
+    let _ = XSync(env.xd, 0)
+    os_sleep_ms(60)
+}
+
+fn press_tab(xd: *void, shift: bool) {
+    if !shift {
+        tap_key(xd, 0xff09)
+    } else {
+        let ks = XKeysymToKeycode(xd, 0xffe1) as u32
+        let kt = XKeysymToKeycode(xd, 0xff09) as u32
+        if ks != 0 && kt != 0 {
+            let _ = XTestFakeKeyEvent(xd, ks, 1, 0)
+            let _ = XTestFakeKeyEvent(xd, kt, 1, 0)
+            let _ = XTestFakeKeyEvent(xd, kt, 0, 0)
+            let _ = XTestFakeKeyEvent(xd, ks, 0, 0)
+        }
+    }
+    let _ = XFlush(xd)
+    let _ = XSync(xd, 0)
+    os_sleep_ms(80)
+}
+
+fn press_space(xd: *void) {
+    tap_key(xd, 0x20)
+    let _ = XFlush(xd)
+    let _ = XSync(xd, 0)
+    os_sleep_ms(80)
+}
+
+fn click_at(env: *Env, x: i32, y: i32) {
+    let _ = XTestFakeMotionEvent(env.xd, 0, x, y, 0)
+    let _ = XTestFakeButtonEvent(env.xd, 1, 1, 0)
+    let _ = XTestFakeButtonEvent(env.xd, 1, 0, 0)
+    let _ = XFlush(env.xd)
+    let _ = XSync(env.xd, 0)
+    os_sleep_ms(80)
+}
+
+fn helper_config(mode: *const u8, cookie: *const u8) {
+    let _ = write_text(HELPER_MODE, mode)
+    let _ = write_text(HELPER_ATTEMPTS, "0")
+    let _ = write_text(HELPER_COOKIE, cookie)
+    let _ = fs_unlink(HELPER_LEN)
+}
+
+fn helper_len() -> i64 {
+    var b: [32]u8
+    let n = read_text(HELPER_LEN, &b[0], 32)
+    if n <= 0 { return 0 }
+    var v: i64 = 0
+    for i in 0..n {
+        if b[i] < '0' || b[i] > '9' { break }
+        v = v * 10 + (b[i] - '0') as i64
+    }
+    return v
+}
+
+fn reset_case(mode: *const u8, cookie: *const u8) -> i64 {
+    helper_config(mode, cookie)
+    let _ = fs_unlink(LOGIND_LOCKED)
+    return 0
+}
+
+fn start_polkitd(env: *Env, deny: bool) -> *Process {
+    var pairs: [1]ProcEnvPair = [ProcEnvPair { key: "POLKIT_FIXTURE_DENY", val: "1" }]
+    var p: *Process
+    if deny {
+        let args = ["/build/fake_polkitd"]
+        p = spawn_null(args[..], pairs[..1])
+    } else {
+        let empty: [1]ProcEnvPair = [ProcEnvPair { key: null, val: null }]
+        let args = ["/build/fake_polkitd"]
+        p = spawn_null(args[..], empty[..0])
+    }
+    if p == null { return null }
+    if !wait_bus_name(env.bus, "org.freedesktop.PolicyKit1") {
+        let _ = stop_proc(p, 15)
+        return null
+    }
+    return p
+}
+
+fn start_logind(env: *Env) -> *Process {
+    let empty: [1]ProcEnvPair = [ProcEnvPair { key: null, val: null }]
+    let args = ["/build/fake_logind"]
+    let p = spawn_null(args[..], empty[..0])
+    if p == null { return null }
+    if !wait_bus_name(env.bus, "org.freedesktop.login1") {
+        let _ = stop_proc(p, 15)
+        return null
+    }
+    return p
+}
+
+fn start_helper_listener(env: *Env) -> *Process {
+    let _ = fs_unlink(HELPER_READY)
+    let _ = fs_unlink(HELPER_SOCK)
+    let empty: [1]ProcEnvPair = [ProcEnvPair { key: null, val: null }]
+    let args = ["/build/fake_helper", "--listen", HELPER_SOCK]
+    let p = spawn_null(args[..], empty[..0])
+    if p == null { return null }
+    env.helper_sock = p
+    for _ in 0..200 {
+        if fs_exists(HELPER_READY) { return p }
+        if proc_try_wait(p, null) != 0 { break }
+        os_sleep_ms(10)
+    }
+    return p
+}
+
+fn start_monitor(env: *Env) -> *Process {
+    let _ = fs_unlink(DBUS_LOG);
+    let ofd = os_open(DBUS_LOG, 0x241, 0x1a4)
+    if ofd < 0 { return null }
+    var opts = ProcOpts {
+        stdout_mode: PROC_STDIO_FD,
+        stdout_fd: ofd,
+        stderr_mode: PROC_STDIO_NULL,
+    }
+    let args = ["/usr/bin/stdbuf", "-oL", "/usr/bin/dbus-monitor", "--system"]
+    let p = proc_spawn(args[..], &opts)
+    let _ = os_close(ofd)
+    env.monitor = p
+    os_sleep_ms(150)
+    return p
+}
+
+fn read_proc_line(p: *Process, out: *u8, cap: i64) -> bool {
+    var n: i64 = 0
+    while n < cap - 1 {
+        var b: u8
+        let r = raw_read(p.stdout_fd as i32, &b, 1u64)
+        if r <= 0 { break }
+        if b == 10 { break }
+        out[n] = b
+        n += 1
+    }
+    out[n] = 0
+    return n > 0
+}
+
+fn start_private_bus(env: *Env) -> bool {
+    let sys_args = ["/usr/bin/dbus-daemon", "--config-file=/build/polkit-agent-bus.conf",
+        "--nofork", "--print-address=1"]
+    let sess_args = ["/usr/bin/dbus-daemon", "--session", "--nofork", "--print-address=1"]
+    var opts = ProcOpts {
+        stdout_mode: PROC_STDIO_PIPE,
+        stderr_mode: PROC_STDIO_NULL,
+    }
+    let sys = proc_spawn(sys_args[..], &opts)
+    if sys == null { return false }
+    env.dbus = sys
+    var sys_addr: [512]u8
+    if !read_proc_line(sys, &sys_addr[0], 512) { return false }
+    let sess = proc_spawn(sess_args[..], &opts)
+    if sess == null { return false }
+    env.dbus_sess = sess
+    var sess_addr: [512]u8
+    if !read_proc_line(sess, &sess_addr[0], 512) { return false }
+    let _ = env_set("DBUS_SYSTEM_BUS_ADDRESS", &sys_addr[0])
+    let _ = env_set("DBUS_SESSION_BUS_ADDRESS", &sess_addr[0])
+    return true
+}
+
+fn set_appearance(env: *Env, light: i32, compact: i32, accent: i32, scale: i32,
+                  motion: i32, contrast: i32, text: i32) {
+    g_app_rev += 1
+    let words: [9]i64 = [1i64, g_app_rev as i64, light as i64, compact as i64,
+        accent as i64, scale as i64, motion as i64, contrast as i64, text as i64]
+    let aid = XInternAtom(env.xd, "_LOPIX_APPEARANCE_V1", 0)
+    let _ = XChangeProperty(env.xd, env.root, aid, 6u64, 32, 0,
+        &words[0] as *const u8, 9)
+    let _ = XFlush(env.xd)
+    let _ = XSync(env.xd, 0)
+    os_sleep_ms(30)
+}
+
+fn setup_base(env: *Env) -> bool {
+    // Server
+    let srv_args = ["/server", ":91", "--headless", "--width", "1024", "--height", "768",
+        "--auth-out", "/tmp/auth", "--no-reset"]
+    let srv_pid = iproc.start(srv_args[..])
+    if srv_pid <= 0 { return false }
+    env.srv_pid = srv_pid
+    var d: *void = null
+    for _ in 0..100 {
+        d = XOpenDisplay(null)
+        if d != null { break }
+        os_sleep_ms(50)
+    }
+    if d == null { return false }
+    env.xd = d
+    let _ = XSetErrorHandler(ignore_x_error)
+    env.root = XDefaultRootWindow(d)
+    set_appearance(env, 0, 0, 0, 100, 0, 0, 0)
+    let _ = env_set("XDG_SESSION_ID", "bogus-env-session-id")
+    // Bus client for test.
+    var bus: *void
+    if sb.sd_bus_open_system(&bus) < 0 || bus == null { return false }
+    env.bus = bus
+    env.monitor = start_monitor(env)
+    env.logind = start_logind(env)
+    env.polkitd = start_polkitd(env, false)
+    env.helper_sock = start_helper_listener(env)
+    return env.logind != null && env.polkitd != null && env.helper_sock != null && env.monitor != null
+}
+
+fn teardown_base(env: *Env) {
+    if env.agent != null {
+        let _ = stop_proc(env.agent, 15)
+        env.agent = null
+    }
+    if env.polkitd != null {
+        let _ = stop_proc(env.polkitd, 15)
+        env.polkitd = null
+    }
+    if env.logind != null {
+        let _ = stop_proc(env.logind, 15)
+        env.logind = null
+    }
+    if env.helper_sock != null {
+        let _ = stop_proc(env.helper_sock, 15)
+        env.helper_sock = null
+    }
+    if env.monitor != null {
+        // Let dbus-monitor flush a final line, then terminate.
+        os_sleep_ms(150)
+        let _ = stop_proc(env.monitor, 15)
+        env.monitor = null
+    }
+    if env.bus != null {
+        sb.sd_bus_close_unref(env.bus)
+        env.bus = null
+    }
+    if env.dbus != null {
+        let _ = stop_proc(env.dbus, 15)
+        env.dbus = null
+    }
+    if env.dbus_sess != null {
+        let _ = stop_proc(env.dbus_sess, 15)
+        env.dbus_sess = null
+    }
+    if env.xd != null {
+        let _ = XCloseDisplay(env.xd)
+        env.xd = null
+    }
+    if env.srv_pid > 0 {
+        let _ = iproc.stop(env.srv_pid, 15)
+        env.srv_pid = 0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Leak scanning
+// ---------------------------------------------------------------------------
+
+fn stream_contains(path: *const u8, needle: *const u8) -> bool {
+    let fd = os_open(path, 0, 0)
+    if fd < 0 { return false }
+    var buf: [8192]u8
+    var have: i64 = 0
+    var found = false
+    let nn = slen(needle)
+    let keep = nn - 1
+    loop {
+        if have >= 8192 {
+            have = 0
+        }
+        let r = os_read(fd, &buf[have], 8192 - have)
+        if r < 0 {
+            let ep = null as *i32
+            let _ = ep
+            break
+        }
+        if r == 0 {
+            if contains_bytes(&buf[0], have, needle) { found = true }
+            break
+        }
+        have += r
+        if contains_bytes(&buf[0], have, needle) { found = true; break }
+        if keep > 0 && have > keep {
+            let start = have - keep
+            for i in 0..keep { buf[i] = buf[start + i] }
+            have = keep
+        }
+    }
+    let _ = os_close(fd)
+    return found
+}
+
+fn is_digits(s: *const u8) -> bool {
+    if s == null || s[0] == 0 { return false }
+    var i: i64 = 0
+    while s[i] != 0 {
+        if s[i] < '0' || s[i] > '9' { return false }
+        i += 1
+    }
+    return true
+}
+
+fn leak_scan(verbose: bool) -> bool {
+    var found = false
+    let dir = fs_dir_open("/tmp")
+    if dir != null {
+        var ent: FsDirEntry
+        var path: [512]u8
+        while fs_dir_next(dir, &ent) {
+            if ent.kind == FS_KIND_FILE {
+                copy_str(&path[0], 512, "/tmp/")
+                var l = slen(&path[0])
+                let nl = ent.name_len
+                if l + nl < 512 {
+                    for i in 0..nl { path[l + i] = ent.name[i] }
+                    path[l + nl] = 0
+                    if stream_contains(&path[0], TEST_PW) {
+                        found = true
+                        if verbose { io_print("LEAK in "); io_println(&path[0]) }
+                    }
+                }
+            }
+        }
+        fs_dir_close(dir)
+    }
+    let pdir = fs_dir_open("/proc")
+    if pdir != null {
+        var ent: FsDirEntry
+        var base: [128]u8
+        var path: [256]u8
+        while fs_dir_next(pdir, &ent) {
+            if ent.kind == FS_KIND_DIR && is_digits(&ent.name[0]) {
+                copy_str(&base[0], 128, "/proc/")
+                var l = slen(&base[0])
+                for i in 0..ent.name_len { base[l + i] = ent.name[i] }
+                base[l + ent.name_len] = 0
+                copy_str(&path[0], 256, &base[0])
+                var pl = slen(&path[0])
+                copy_str(&path[pl], 256 - pl, "/cmdline")
+                if stream_contains(&path[0], TEST_PW) {
+                    found = true
+                    if verbose { io_print("LEAK in "); io_println(&path[0]) }
+                }
+                copy_str(&path[0], 256, &base[0])
+                pl = slen(&path[0])
+                copy_str(&path[pl], 256 - pl, "/environ")
+                if stream_contains(&path[0], TEST_PW) {
+                    found = true
+                    if verbose { io_print("LEAK in "); io_println(&path[0]) }
+                }
+            }
+        }
+        fs_dir_close(pdir)
+    }
+    return found
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+fn test_registration(env: *Env) {
+    reset_case("ok", "cookie-reg")
+    let _ = fs_unlink(POLKITD_LOG)
+    let _ = fs_unlink(LOGIND_LOG)
+    expect(spawn_agent(env, "reg", true), "spawn agent for registration")
+    let ready = wait_log(env, &g_agent_out[0], "POLKIT_AGENT_READY", 5000)
+    expect(ready, "agent reports ready after registration")
+    var buf: [32768]u8
+    read_text(POLKITD_LOG, &buf[0], 32768)
+    expect(contains_str(&buf[0], "REGISTER_KIND=unix-session"), "registration subject kind unix-session")
+    expect(contains_str(&buf[0], "REGISTER_SESSION=ses10-logind-session"), "registration uses logind session id")
+    expect(!contains_str(&buf[0], "bogus-env-session-id"), "registration ignores XDG_SESSION_ID")
+    expect(contains_str(&buf[0], "REGISTER_LOCALE=C.UTF-8"), "registration sends locale")
+    expect(contains_str(&buf[0], "REGISTER_PATH=/org/lopix/PolkitAgent"), "registration sends agent object path")
+    expect(contains_str(&buf[0], "REGISTER_OK"), "polkitd accepted registration")
+    read_text(LOGIND_LOG, &buf[0], 32768)
+    expect(contains_str(&buf[0], "GETSESSION"), "agent queried logind GetSessionByPID")
+    expect(contains_str(&buf[0], "GETID"), "agent queried logind session Id")
+    stop_agent_clean(env, true)
+    read_text(POLKITD_LOG, &buf[0], 32768)
+    expect(contains_str(&buf[0], "UNREGISTER_KIND=unix-session"), "clean exit unregisters subject")
+    expect(contains_str(&buf[0], "UNREGISTER_SESSION=ses10-logind-session"), "unregister uses session id")
+    expect(contains_str(&buf[0], "UNREGISTER_PATH=/org/lopix/PolkitAgent"), "unregister uses object path")
+    expect(contains_str(&buf[0], "UNREGISTER_OK"), "polkitd received unregister")
+
+    // Registration failure (deny + missing polkitd) says why and exits nonzero.
+    let _ = stop_proc(env.polkitd, 15)
+    env.polkitd = start_polkitd(env, true)
+    expect(env.polkitd != null, "start denying fake polkitd")
+    expect(spawn_agent(env, "deny", true), "spawn agent against denying polkitd")
+    var end = os_clock_ns() + 5000000000
+    var exited = false
+    var st = ProcStatus {}
+    while os_clock_ns() < end {
+        pump(env.bus)
+        if proc_try_wait(env.agent, &st) != 0 { exited = true; break }
+        os_sleep_ms(10)
+    }
+    expect(exited && !(st.exited && st.exit_code == 0), "denied registration exits nonzero")
+    read_text(&g_agent_err[0], &buf[0], 32768)
+    expect(contains_str(&buf[0], "registration failed"), "denied registration explains failure")
+    expect(contains_str(&buf[0], "denied"), "denied registration includes D-Bus reason")
+    let _ = proc_wait(env.agent, &st)
+    env.agent = null
+    let _ = stop_proc(env.polkitd, 15)
+    env.polkitd = null
+    // Missing polkitd -> registration fails with a clear error and exit nonzero.
+    expect(spawn_agent(env, "nopolkit", true), "spawn agent without polkitd")
+    end = os_clock_ns() + 6000000000
+    exited = false
+    while os_clock_ns() < end {
+        pump(env.bus)
+        if proc_try_wait(env.agent, &st) != 0 { exited = true; break }
+        os_sleep_ms(10)
+    }
+    expect(exited && !(st.exited && st.exit_code == 0), "missing polkitd exits nonzero")
+    read_text(&g_agent_err[0], &buf[0], 32768)
+    expect(contains_str(&buf[0], "registration failed"), "missing polkitd registration error message")
+    let _ = proc_wait(env.agent, &st)
+    env.agent = null
+    env.polkitd = start_polkitd(env, false)
+    expect(env.polkitd != null, "restart normal fake polkitd")
+}
+
+fn test_success_and_secret(env: *Env) {
+    let _ = reset_case("ok", "cookie-success")
+    // identity_mode 1: root first, current user second -> current must win.
+    var cur: [128]u8
+    expect(user_name_for(uid_current(), &cur[0], 128), "resolve current user name")
+    expect(spawn_agent(env, "ok", true), "spawn agent for success case")
+    expect(wait_log(env, &g_agent_out[0], "POLKIT_AGENT_READY", 5000), "agent ready for success")
+    var st: CallState
+    expect(begin_auth(env, &st, "cookie-success", "Authentication is required to run the test", 1),
+        "send BeginAuthentication")
+    expect(wait_log(env, &g_agent_out[0], "POLKIT_DIALOG_OPEN", 5000), "dialog opens")
+    let wid = wait_window(env, 500, 312, 3000)
+    expect(wid != 0, "dialog window mapped at 100 percent")
+    pump(env.bus)
+    expect(!st.done, "BeginAuthentication reply waits for attempt to finish")
+    expect(wait_helper_ready(env, 1, 3000), "helper connected and sent prompt")
+    var hbuf: [32768]u8
+    read_text(HELPER_LOG, &hbuf[0], 32768)
+    expect(contains_str(&hbuf[0], "COOKIE_OK"), "helper received exact cookie")
+    var want_user: [160]u8
+    build_path(&want_user[0], 160, "SOCKET_USER=", &cur[0], "")
+    expect(contains_str(&hbuf[0], &want_user[0]), "current user identity preferred when listed")
+    // Secret in memory while dialog open, but not in argv/environ or dumpable.
+    type_text(env.xd, TEST_PW)
+    let pidx = env.pid
+    var mempath: [128]u8
+    copy_str(&mempath[0], 128, "/proc/")
+    var mlen = slen(&mempath[0])
+    var pbuf: [32]u8
+    // format pid manually
+    {
+        var tmp: [24]u8
+        var pos: i64 = 24
+        var v = pidx
+        if v == 0 { pos -= 1; tmp[pos] = '0' }
+        while v > 0 { pos -= 1; tmp[pos] = ('0' as i64 + v % 10) as u8; v /= 10 }
+        for i in pos..24 { mempath[mlen] = tmp[i]; mlen += 1 }
+        mempath[mlen] = 0
+    }
+    copy_str(&mempath[mlen], 128 - mlen, "/mem")
+    let mfd = os_open(&mempath[0], 0, 0)
+    expect(mfd < 0, "PR_SET_DUMPABLE 0 blocks /proc/pid/mem")
+    if mfd >= 0 { let _ = os_close(mfd) }
+    expect(!leak_scan(true), "no test password in /tmp files or /proc cmdline/environ while dialog open")
+    press_enter(env.xd)
+    expect(wait_log(env, &g_agent_out[0], "POLKIT_AUTH_OK", 5000), "helper SUCCESS completes authentication")
+    expect(wait_call(env, &st, 3000), "BeginAuthentication reply sent after finish")
+    expect(!st.error, "successful BeginAuthentication reply is empty (no error)")
+    expect(wait_no_window(env, 500, 312, 3000), "dialog closes after success")
+    expect(helper_len() == slen(TEST_PW), "helper received full password length")
+    stop_agent_clean(env, true)
+
+    // Program helper fallback (socket path missing).
+    let _ = reset_case("ok", "cookie-program");
+    let log_before = count_needle(HELPER_LOG, "PROGRAM_USER=")
+    expect(spawn_agent(env, "prog", false), "spawn agent for program helper fallback")
+    expect(wait_log(env, &g_agent_out[0], "POLKIT_AGENT_READY", 5000), "agent ready for program fallback")
+    var st2: CallState
+    expect(begin_auth(env, &st2, "cookie-program", "Authenticate with helper program", 0),
+        "begin program fallback auth")
+    expect(wait_log(env, &g_agent_out[0], "POLKIT_DIALOG_OPEN", 5000), "program fallback dialog opens")
+    expect(wait_count(env, HELPER_LOG, "PROGRAM_USER=", log_before + 1, 3000),
+        "helper program invoked with username argv")
+    expect(wait_helper_ready(env, 2, 3000), "program helper connected and sent prompt")
+    read_text(HELPER_LOG, &hbuf[0], 32768)
+    var want_prog: [160]u8
+    build_path(&want_prog[0], 160, "PROGRAM_USER=", &cur[0], "")
+    expect(contains_str(&hbuf[0], &want_prog[0]), "program helper argv username matches current user")
+    type_text(env.xd, TEST_PW)
+    press_enter(env.xd)
+    expect(wait_log(env, &g_agent_out[0], "POLKIT_AUTH_OK", 5000), "program helper success")
+    expect(wait_call(env, &st2, 3000) && !st2.error, "program helper BeginAuthentication reply")
+    stop_agent_clean(env, true)
+
+    // First supported unix-user fallback (only root offered, with a non-user
+    // identity ahead of it).
+    let _ = reset_case("ok", "cookie-root");
+    let sock_before = count_needle(HELPER_LOG, "SOCKET_USER=")
+    expect(spawn_agent(env, "root", true), "spawn agent for root identity case")
+    expect(wait_log(env, &g_agent_out[0], "POLKIT_AGENT_READY", 5000), "agent ready root identity")
+    var st3: CallState
+    expect(begin_auth(env, &st3, "cookie-root", "Authenticate as first supported user", 4),
+        "begin root identity auth")
+    expect(wait_log(env, &g_agent_out[0], "POLKIT_DIALOG_OPEN", 5000), "root dialog opens")
+    expect(wait_count(env, HELPER_LOG, "SOCKET_USER=", sock_before + 1, 3000),
+        "helper connected for root identity")
+    expect(wait_helper_ready(env, 3, 3000), "root helper sent prompt")
+    read_text(HELPER_LOG, &hbuf[0], 32768)
+    expect(contains_str(&hbuf[0], "SOCKET_USER=root"), "first supported unix-user chosen")
+    type_text(env.xd, TEST_PW)
+    press_enter(env.xd)
+    expect(wait_log(env, &g_agent_out[0], "POLKIT_AUTH_OK", 5000), "root identity helper success")
+    expect(wait_call(env, &st3, 3000) && !st3.error, "root identity reply")
+    stop_agent_clean(env, true)
+
+    // No supported identity -> clean error, no dialog.
+    expect(spawn_agent(env, "noident", true), "spawn agent for empty identity case")
+    expect(wait_log(env, &g_agent_out[0], "POLKIT_AGENT_READY", 5000), "agent ready no identity")
+    var st4: CallState
+    expect(begin_auth(env, &st4, "cookie-noident", "No identity", 3), "begin empty identity auth")
+    expect(wait_call(env, &st4, 3000), "empty identity rejected promptly")
+    expect(st4.error, "empty identity returns D-Bus error")
+    expect(find_window(env, 500, 312) == 0, "no dialog for empty identity")
+    stop_agent_clean(env, true)
+}
+
+fn test_wrong_then_success(env: *Env) {
+    let _ = reset_case("ok", "cookie-wrongok")
+    let _ = fs_unlink(HELPER_LOG)
+    expect(spawn_agent(env, "wrongok", true), "spawn agent wrong-then-success")
+    expect(wait_log(env, &g_agent_out[0], "POLKIT_AGENT_READY", 5000), "ready wrong-then-success")
+    var st: CallState
+    expect(begin_auth(env, &st, "cookie-wrongok", "Wrong then right password", 0), "begin wrong-then-success")
+    expect(wait_log(env, &g_agent_out[0], "POLKIT_DIALOG_OPEN", 5000), "dialog opens wrong-then-success")
+    expect(wait_helper_ready(env, 1, 3000), "helper ready wrong-then-success")
+    type_text(env.xd, "wrong-password")
+    press_enter(env.xd)
+    expect(wait_count(env, HELPER_LOG, "RESULT_FAILURE", 1, 3000), "first attempt rejected by helper")
+    os_sleep_ms(200)
+    pump(env.bus)
+    expect(!st.done, "wrong password keeps request pending for retry")
+    expect(find_window(env, 500, 312) != 0, "dialog remains open with wrong-password message")
+    expect(wait_count(env, HELPER_LOG, "MODE=", 2, 3000), "helper restarted for retry")
+    expect(wait_helper_ready(env, 2, 3000), "retry helper ready")
+    type_text(env.xd, TEST_PW)
+    press_enter(env.xd)
+    expect(wait_log(env, &g_agent_out[0], "POLKIT_AUTH_OK", 5000), "second attempt succeeds")
+    expect(wait_call(env, &st, 3000) && !st.error, "reply after retry success")
+    stop_agent_clean(env, true)
+}
+
+fn test_too_many_wrong(env: *Env) {
+    let _ = reset_case("always_wrong", "cookie-allwrong")
+    let _ = fs_unlink(HELPER_LOG)
+    expect(spawn_agent(env, "allwrong", true), "spawn agent always-wrong")
+    expect(wait_log(env, &g_agent_out[0], "POLKIT_AGENT_READY", 5000), "ready always-wrong")
+    var st: CallState
+    expect(begin_auth(env, &st, "cookie-allwrong", "Always wrong password", 0), "begin always-wrong")
+    expect(wait_log(env, &g_agent_out[0], "POLKIT_DIALOG_OPEN", 5000), "dialog opens always-wrong")
+    for attempt in 1..4 {
+        if attempt > 1 {
+            expect(wait_count(env, HELPER_LOG, "MODE=", attempt, 3000), "retry helper started")
+        }
+        expect(wait_helper_ready(env, attempt, 3000), "helper ready for attempt")
+        type_text(env.xd, "bad-password")
+        press_enter(env.xd)
+        expect(wait_count(env, HELPER_LOG, "RESULT_FAILURE", attempt, 3000), "helper failure recorded")
+    }
+    expect(wait_log(env, &g_agent_out[0], "POLKIT_AUTH_FAILED", 5000), "request fails after three attempts")
+    expect(wait_call(env, &st, 3000), "failed BeginAuthentication reply arrives")
+    expect(!st.error, "failed authentication reply is normal (empty)")
+    expect(find_window(env, 500, 312) == 0, "dialog closes after final failure")
+    var hbuf: [32768]u8
+    read_text(HELPER_LOG, &hbuf[0], 32768)
+    expect(!contains_str(&hbuf[0], "RESULT_SUCCESS"), "no helper success on wrong attempts")
+    stop_agent_clean(env, true)
+}
+
+fn cancel_case(env: *Env, tag: *const u8, how: i64) {
+    let cookie = "cookie-cancel-1"
+    let _ = reset_case("ok", cookie)
+    let _ = fs_unlink(HELPER_LOG)
+    let _ = tag
+    expect(spawn_agent(env, tag, true), "spawn agent for cancel case")
+    expect(wait_log(env, &g_agent_out[0], "POLKIT_AGENT_READY", 5000), "agent ready cancel case")
+    var st: CallState
+    expect(begin_auth(env, &st, cookie, "Cancel this request", 0), "begin cancel request")
+    expect(wait_log(env, &g_agent_out[0], "POLKIT_DIALOG_OPEN", 5000), "dialog open cancel case")
+    let wid = wait_window(env, 500, 312, 3000)
+    expect(wid != 0, "dialog mapped cancel case")
+    expect(wait_helper_ready(env, 1, 3000), "helper session started cancel case")
+    if how == 0 {
+        // Cancel button center: logical (268, 234).
+        var ox: i32
+        var oy: i32
+        window_origin(env, wid, &ox, &oy)
+        click_at(env, ox + 280, oy + 281)
+    } else if how == 1 {
+        press_escape(env.xd)
+    } else if how == 2 {
+        let _ = XDestroyWindow(env.xd, wid)
+        let _ = XFlush(env.xd)
+        let _ = XSync(env.xd, 0)
+    } else {
+        var cs: CallState
+        expect(cancel_auth(env, &cs, cookie), "send CancelAuthentication")
+        expect(wait_call(env, &cs, 3000) && !cs.error, "CancelAuthentication acknowledged")
+    }
+    expect(wait_log(env, &g_agent_out[0], "POLKIT_DIALOG_CANCELLED", 5000), "request cancelled")
+    expect(wait_call(env, &st, 3000), "BeginAuthentication cancelled reply arrives")
+    expect(st.error, "cancelled BeginAuthentication replies with error")
+    expect(contains_str(&st.err_name[0], "Cancelled"), "cancel error name is PolicyKit1.Error.Cancelled")
+    expect(!contains_str(&st.err_name[0], "Failed"), "cancel does not use Error.Failed")
+    expect(contains_str(&st.err_msg[0], "cancel"), "cancel error message is clear")
+    expect(wait_no_window(env, 500, 312, 3000), "dialog closed after cancel")
+    expect(wait_count(env, HELPER_LOG, "EOF_NO_RESPONSE", 1, 3000), "helper connection closed on cancel")
+    stop_agent_clean(env, true)
+}
+
+fn test_cancel_four_ways(env: *Env) {
+    cancel_case(env, "cb", 0)
+    cancel_case(env, "esc", 1)
+    cancel_case(env, "wclose", 2)
+    cancel_case(env, "pktcancel", 3)
+}
+
+fn test_helper_failures(env: *Env) {
+    // Die midway after receiving a response.
+    let _ = reset_case("die_midway", "cookie-die");
+    let _ = fs_unlink(HELPER_LOG)
+    expect(spawn_agent(env, "die", true), "spawn agent helper die-midway")
+    expect(wait_log(env, &g_agent_out[0], "POLKIT_AGENT_READY", 5000), "ready helper die-midway")
+    var st: CallState
+    expect(begin_auth(env, &st, "cookie-die", "Helper dies midway", 0), "begin die-midway")
+    expect(wait_log(env, &g_agent_out[0], "POLKIT_DIALOG_OPEN", 5000), "dialog opens die-midway")
+    expect(wait_helper_ready(env, 1, 3000), "die-midway helper ready")
+    type_text(env.xd, TEST_PW)
+    press_enter(env.xd)
+    expect(wait_log(env, &g_agent_out[0], "POLKIT_AUTH_FAILED", 5000), "helper death ends request failed")
+    expect(wait_call(env, &st, 3000) && !st.error, "died helper reply arrives as failed")
+    expect(wait_log(env, HELPER_LOG, "DIE_MIDWAY", 3000), "helper died after response")
+    var obuf: [16384]u8
+    read_text(&g_agent_out[0], &obuf[0], 16384)
+    expect(!contains_str(&obuf[0], "POLKIT_AUTH_OK"), "helper death never grants")
+    stop_agent_clean(env, true)
+
+    // Malformed helper output.
+    let _ = reset_case("malformed", "cookie-badout");
+    expect(spawn_agent(env, "malformed", true), "spawn agent malformed helper")
+    expect(wait_log(env, &g_agent_out[0], "POLKIT_AGENT_READY", 5000), "ready malformed helper")
+    st = CallState {}
+    expect(begin_auth(env, &st, "cookie-badout", "Malformed helper output", 0), "begin malformed")
+    expect(wait_log(env, &g_agent_out[0], "POLKIT_AUTH_FAILED", 5000), "malformed output fails request")
+    expect(wait_call(env, &st, 3000), "malformed reply arrives")
+    expect(find_window(env, 500, 312) == 0, "malformed closes dialog")
+    stop_agent_clean(env, true)
+
+    // Overlong helper line (no newline) must fail safely.
+    let _ = reset_case("longline", "cookie-longline");
+    expect(spawn_agent(env, "longline", true), "spawn agent long helper line")
+    expect(wait_log(env, &g_agent_out[0], "POLKIT_AGENT_READY", 5000), "ready long helper line")
+    st = CallState {}
+    expect(begin_auth(env, &st, "cookie-longline", "Overlong helper line", 0), "begin longline")
+    expect(wait_log(env, &g_agent_out[0], "POLKIT_AUTH_FAILED", 5000), "overlong line fails request")
+    expect(wait_call(env, &st, 3000), "overlong line reply")
+    stop_agent_clean(env, true)
+}
+
+fn test_long_input_and_multi_prompt(env: *Env) {
+    let _ = reset_case("long", "cookie-long");
+    expect(spawn_agent(env, "long", true), "spawn agent long input")
+    expect(wait_log(env, &g_agent_out[0], "POLKIT_AGENT_READY", 5000), "ready long input")
+    var st: CallState
+    var long_msg: [512]u8
+    for i in 0..500 { long_msg[i] = 'm' }
+    long_msg[500] = 0
+    expect(begin_auth(env, &st, "cookie-long", &long_msg[0], 0), "begin long input")
+    expect(wait_log(env, &g_agent_out[0], "POLKIT_DIALOG_OPEN", 5000), "dialog opens long input")
+    expect(wait_helper_ready(env, 1, 3000), "long input helper ready")
+    type_repeat(env.xd, 'a', 300)
+    press_enter(env.xd)
+    expect(wait_log(env, &g_agent_out[0], "POLKIT_AUTH_OK", 5000), "long input survives and succeeds")
+    expect(helper_len() == 255, "long input capped at fixed buffer maximum 255")
+    expect(wait_call(env, &st, 3000) && !st.error, "long input reply")
+    stop_agent_clean(env, true)
+
+    // Multiple prompts including PAM_TEXT_INFO and PAM_PROMPT_ECHO_ON.
+    let _ = reset_case("multi", "cookie-multi")
+    expect(spawn_agent(env, "multi", true), "spawn agent multi prompt")
+    expect(wait_log(env, &g_agent_out[0], "POLKIT_AGENT_READY", 5000), "ready multi prompt")
+    st = CallState {}
+    expect(begin_auth(env, &st, "cookie-multi", "Multiple prompt helper", 0), "begin multi prompt")
+    expect(wait_log(env, &g_agent_out[0], "POLKIT_DIALOG_OPEN", 5000), "dialog opens multi prompt")
+    expect(wait_helper_ready(env, 1, 3000), "multi prompt helper ready")
+    type_text(env.xd, TEST_PW)
+    press_enter(env.xd)
+    expect(wait_helper_len(env, slen(TEST_PW), 3000), "multi prompt first response received")
+    os_sleep_ms(200)
+    type_text(env.xd, "code-ok")
+    press_enter(env.xd)
+    expect(wait_log(env, &g_agent_out[0], "POLKIT_AUTH_OK", 5000), "multi prompt authentication succeeds")
+    expect(wait_call(env, &st, 3000) && !st.error, "multi prompt reply")
+    stop_agent_clean(env, true)
+}
+
+fn test_polkitd_restart(env: *Env) {
+    let _ = reset_case("ok", "cookie-restart")
+    expect(spawn_agent(env, "restart", true), "spawn agent for polkitd restart")
+    expect(wait_log(env, &g_agent_out[0], "POLKIT_AGENT_READY", 5000), "ready before polkitd restart")
+    let before = count_needle(POLKITD_LOG, "REGISTER_OK")
+    let _ = stop_proc(env.polkitd, 15)
+    env.polkitd = null
+    os_sleep_ms(300)
+    env.polkitd = start_polkitd(env, false)
+    expect(env.polkitd != null, "restarted fake polkitd")
+    expect(wait_count(env, POLKITD_LOG, "REGISTER_OK", before + 1, 5000),
+        "agent re-registers after NameOwnerChanged")
+    var st: CallState
+    expect(begin_auth(env, &st, "cookie-restart", "Auth after polkitd restart", 0),
+        "begin auth after polkitd restart")
+    expect(wait_log(env, &g_agent_out[0], "POLKIT_DIALOG_OPEN", 5000), "dialog after polkitd restart")
+    expect(wait_helper_ready(env, 1, 3000), "helper ready after polkitd restart")
+    type_text(env.xd, TEST_PW)
+    press_enter(env.xd)
+    expect(wait_log(env, &g_agent_out[0], "POLKIT_AUTH_OK", 5000), "auth works after polkitd restart")
+    expect(wait_call(env, &st, 3000) && !st.error, "reply after polkitd restart")
+    stop_agent_clean(env, true)
+    var buf: [32768]u8
+    read_text(POLKITD_LOG, &buf[0], 32768)
+    expect(contains_str(&buf[0], "UNREGISTER_OK"), "re-registered agent unregisters cleanly")
+}
+
+fn test_crash_with_dialog(env: *Env) {
+    let _ = reset_case("ok", "cookie-crash")
+    let _ = fs_unlink(HELPER_LOG)
+    expect(spawn_agent(env, "crash1", true), "spawn agent for crash test")
+    expect(wait_log(env, &g_agent_out[0], "POLKIT_AGENT_READY", 5000), "ready crash test")
+    var st: CallState
+    expect(begin_auth(env, &st, "cookie-crash", "Crash while dialog open", 0), "begin crash auth")
+    expect(wait_log(env, &g_agent_out[0], "POLKIT_DIALOG_OPEN", 5000), "dialog open before crash")
+    expect(wait_helper_ready(env, 1, 3000), "helper connected before crash")
+    let _ = proc_kill(env.agent)
+    var status: ProcStatus
+    let _ = proc_wait(env.agent, &status)
+    env.agent = null
+    expect(!status.exited || status.signal != 0, "agent killed while dialog open")
+    expect(wait_call(env, &st, 4000), "pending BeginAuthentication ends when agent dies")
+    expect(st.error, "crashed agent request ends as error, not granted")
+    var obuf2: [16384]u8
+    read_text(&g_agent_out[0], &obuf2[0], 16384)
+    expect(!contains_str(&obuf2[0], "POLKIT_AUTH_OK"), "crashed agent never granted")
+    expect(wait_count(env, HELPER_LOG, "EOF_NO_RESPONSE", 1, 3000), "helper connection closed on agent crash")
+    // A later request works after restart.
+    let _ = reset_case("ok", "cookie-crash2");
+    let _ = fs_unlink(HELPER_LOG)
+    expect(spawn_agent(env, "crash2", true), "restart agent after crash")
+    expect(wait_log(env, &g_agent_out[0], "POLKIT_AGENT_READY", 5000), "restarted agent ready")
+    st = CallState {}
+    expect(begin_auth(env, &st, "cookie-crash2", "Request after agent restart", 0),
+        "begin auth after restart")
+    expect(wait_log(env, &g_agent_out[0], "POLKIT_DIALOG_OPEN", 5000), "dialog after restart")
+    expect(wait_helper_ready(env, 1, 3000), "helper ready after restart")
+    type_text(env.xd, TEST_PW)
+    press_enter(env.xd)
+    expect(wait_log(env, &g_agent_out[0], "POLKIT_AUTH_OK", 5000), "request works after restart")
+    expect(wait_call(env, &st, 3000) && !st.error, "reply after restart")
+    stop_agent_clean(env, true)
+}
+
+fn test_two_requests(env: *Env) {
+    let _ = reset_case("ok", "cookie-first")
+    let _ = fs_unlink(HELPER_LOG)
+    expect(spawn_agent(env, "tworeq", true), "spawn agent for two requests")
+    expect(wait_log(env, &g_agent_out[0], "POLKIT_AGENT_READY", 5000), "ready two requests")
+    var st1: CallState
+    expect(begin_auth(env, &st1, "cookie-first", "First request", 0), "begin first request")
+    expect(wait_log(env, &g_agent_out[0], "POLKIT_DIALOG_OPEN", 5000), "first dialog opens")
+    var st2: CallState
+    expect(begin_auth(env, &st2, "cookie-second", "Second request", 0), "begin second request")
+    expect(wait_call(env, &st2, 3000), "second request answered promptly")
+    expect(st2.error, "second concurrent request refused cleanly")
+    expect(contains_str(&st2.err_msg[0], "underway") || contains_str(&st2.err_msg[0], "already"),
+        "second request error explains busy agent")
+    pump(env.bus)
+    expect(!st1.done, "first request remains pending after second refused")
+    expect(find_window(env, 500, 312) != 0, "first dialog remains open")
+    var stc: CallState
+    expect(cancel_auth(env, &stc, "cookie-second"), "cancel wrong cookie")
+    expect(wait_call(env, &stc, 3000), "cancel wrong cookie answered")
+    expect(stc.error, "wrong cookie does not cancel the active request")
+    pump(env.bus)
+    expect(!st1.done, "active request still pending after wrong-cookie cancel")
+    expect(count_needle(HELPER_ATTEMPTS, "1") > 0 && !contains_str(&st1.err_msg[0], "cancel"),
+        "only first request has a helper")
+    expect(wait_helper_ready(env, 1, 3000), "first request helper ready")
+    type_text(env.xd, TEST_PW)
+    press_enter(env.xd)
+    expect(wait_log(env, &g_agent_out[0], "POLKIT_AUTH_OK", 5000), "first request completes normally")
+    expect(wait_call(env, &st1, 3000) && !st1.error, "first reply normal")
+    stop_agent_clean(env, true)
+}
+
+fn test_locked_and_grab(env: *Env) {
+    // LockedHint true -> refuse before creating any dialog.
+    let _ = reset_case("ok", "cookie-locked");
+    let _ = write_text(LOGIND_LOCKED, "1");
+    let _ = fs_unlink(HELPER_LOG)
+    expect(spawn_agent(env, "locked", true), "spawn agent for locked screen")
+    expect(wait_log(env, &g_agent_out[0], "POLKIT_AGENT_READY", 5000), "ready locked screen")
+    var st: CallState
+    expect(begin_auth(env, &st, "cookie-locked", "Request while locked", 0), "begin locked request")
+    expect(wait_call(env, &st, 3000), "locked request refused promptly")
+    expect(st.error, "locked request returns error")
+    expect(contains_str(&st.err_msg[0], "locked"), "locked error explains screen lock")
+    expect(find_window(env, 500, 312) == 0, "no dialog while locked")
+    expect(wait_log(env, &g_agent_out[0], "POLKIT_LOCKED_REFUSED", 2000), "locked refusal logged")
+    expect(count_needle(HELPER_LOG, "MODE=") == 0, "no helper started while locked")
+    stop_agent_clean(env, true)
+    let _ = fs_unlink(LOGIND_LOCKED)
+
+    // Keyboard grab failure (e.g. locker active) -> no dialog and no password.
+    expect(spawn_agent(env, "grab", true), "spawn agent for grab failure")
+    expect(wait_log(env, &g_agent_out[0], "POLKIT_AGENT_READY", 5000), "ready grab failure")
+    let gr = XGrabKeyboard(env.xd, env.root, 0, 1, 1, 0)
+    expect(gr == 0, "observer/foreign client grabbed keyboard")
+    st = CallState {}
+    expect(begin_auth(env, &st, "cookie-grabfail", "Request during foreign grab", 0),
+        "begin grab failure request")
+    expect(wait_call(env, &st, 5000), "grab failure answered after retry window")
+    expect(st.error, "grab failure refuses request")
+    expect(find_window(env, 500, 312) == 0, "no dialog mapped without keyboard grab")
+    expect(wait_log(env, &g_agent_out[0], "POLKIT_GRAB_FAILED", 2000), "grab failure logged")
+    let _ = XUngrabKeyboard(env.xd, 0)
+    let _ = XFlush(env.xd)
+    let _ = fs_unlink(HELPER_LOG)
+    stop_agent_clean(env, true)
+
+    // Real locker holds the keyboard grab: polkit dialog must not appear above it.
+    let empty: [1]ProcEnvPair = [ProcEnvPair { key: null, val: null }]
+    let l_args = ["/build/lopix-locker", "--pam-service", "login"]
+    let locker = spawn_null(l_args[..], empty[..0])
+    expect(locker != null, "spawn real locker for coexistence check")
+    os_sleep_ms(500)
+    expect(locker != null && proc_try_wait(locker, null) == 0, "locker is running and holding grabs")
+    expect(spawn_agent(env, "locker", true), "spawn agent while real locker active")
+    expect(wait_log(env, &g_agent_out[0], "POLKIT_AGENT_READY", 5000), "agent ready under locker")
+    st = CallState {}
+    expect(begin_auth(env, &st, "cookie-locker", "Request while locker active", 0),
+        "begin auth while locker active")
+    expect(wait_call(env, &st, 5000), "locker-coexistence request refused after retry window")
+    expect(st.error, "request refused while locker holds grab")
+    expect(find_window(env, 500, 312) == 0, "no polkit dialog above locker")
+    expect(locker != null && proc_try_wait(locker, null) == 0, "locker stays running")
+    stop_agent_clean(env, true)
+    if locker != null { let _ = stop_proc(locker, 15) }
+    os_sleep_ms(200)
+}
+
+fn test_session_supervision(env: *Env) {
+    let empty: [1]ProcEnvPair = [ProcEnvPair { key: null, val: null }]
+    let sess_env = [ProcEnvPair { key: "LOPIX_NO_COMPOSITE", val: "1" },
+        ProcEnvPair { key: "LOPIX_NO_POWERD", val: "1" }]
+    let _ = fs_unlink("/tmp/pk-session1-out.log")
+    build_path(&g_sess_out[0], 80, "/tmp/pk-session1-out.log", "", "")
+    build_path(&g_sess_err[0], 80, "/tmp/pk-session1-err.log", "", "")
+    let before = count_needle(POLKITD_LOG, "REGISTER_OK")
+    let sargs = ["/build/lopix-session"]
+    let sp = spawn_logged(sargs[..], &g_sess_out[0], &g_sess_err[0], sess_env[..])
+    expect(sp != null, "spawn real lopix-session")
+    // Wait until the session's supervised polkit agent registers.
+    let registered = wait_count(env, POLKITD_LOG, "REGISTER_OK", before + 1, 20000)
+    expect(registered, "lopix-session starts and registers real agent binary")
+    expect(sp != null && proc_try_wait(sp, null) == 0, "session stays running with agent")
+    os_sleep_ms(800)
+    expect(count_needle(POLKITD_LOG, "REGISTER_OK") == before + 1,
+        "session starts exactly one polkit agent (no autostart duplicate)")
+    // Kill the session's real agent and verify the session restarts it.
+    var agent_pid: i64 = 0
+    {
+        let pdir = fs_dir_open("/proc")
+        if pdir != null {
+            var ent: FsDirEntry
+            while fs_dir_next(pdir, &ent) {
+                if ent.kind == FS_KIND_DIR && is_digits(&ent.name[0]) {
+                    var path: [256]u8
+                    copy_str(&path[0], 256, "/proc/")
+                    var pl = slen(&path[0])
+                    for i in 0..ent.name_len { path[pl + i] = ent.name[i] }
+                    path[pl + ent.name_len] = 0
+                    let l = slen(&path[0])
+                    copy_str(&path[l], 256 - l, "/cmdline")
+                    var cbuf: [512]u8
+                    let cn = read_text(&path[0], &cbuf[0], 512)
+                    if cn > 0 && contains_bytes(&cbuf[0], cn, "/build/lopix-polkit-agent") {
+                        var v: i64 = 0
+                        for i in 0..ent.name_len {
+                            v = v * 10 + (ent.name[i] - '0') as i64
+                        }
+                        agent_pid = v
+                        break
+                    }
+                }
+            }
+            fs_dir_close(pdir)
+        }
+    }
+    expect(agent_pid > 0, "found supervised polkit agent process")
+    if agent_pid > 0 {
+        let _ = kill(agent_pid as i32, 9)
+        expect(wait_count(env, POLKITD_LOG, "REGISTER_OK", before + 2, 8000),
+            "session restarts crashed polkit agent")
+        expect(sp != null && proc_try_wait(sp, null) == 0, "session survives agent crash")
+    }
+    if sp != null {
+        let st = stop_proc(sp, 15)
+        expect(st.exited || st.signal != 0, "session terminates on SIGTERM")
+    }
+    os_sleep_ms(300)
+
+    // Session survives missing polkitd (and repeated agent crashes / safe mode).
+    let _ = stop_proc(env.polkitd, 15)
+    env.polkitd = null
+    build_path(&g_sess_out[0], 80, "/tmp/pk-session2-out.log", "", "")
+    build_path(&g_sess_err[0], 80, "/tmp/pk-session2-err.log", "", "")
+    let sp2 = spawn_logged(sargs[..], &g_sess_out[0], &g_sess_err[0], sess_env[..])
+    expect(sp2 != null, "spawn session without polkitd")
+    let safe = wait_log(env, &g_sess_out[0], "unavailable until you log in again", 9000)
+    expect(safe, "session disables repeatedly crashing agent instead of ending")
+    expect(sp2 != null && proc_try_wait(sp2, null) == 0, "session survives missing polkitd and agent crashes")
+    if sp2 != null { let _ = stop_proc(sp2, 15) }
+    os_sleep_ms(300)
+    env.polkitd = start_polkitd(env, false)
+    expect(env.polkitd != null, "restore fake polkitd after missing-polkitd session test")
+
+    // Session survives missing agent binary (sibling directory without it).
+    let noagent = ["/session-noagent/lopix-session"]
+    build_path(&g_sess_out[0], 80, "/tmp/pk-session3-out.log", "", "")
+    build_path(&g_sess_err[0], 80, "/tmp/pk-session3-err.log", "", "")
+    let before3 = count_needle(POLKITD_LOG, "REGISTER_OK")
+    let sp3 = spawn_logged(noagent[..], &g_sess_out[0], &g_sess_err[0], sess_env[..])
+    expect(sp3 != null, "spawn session copy without polkit agent binary")
+    os_sleep_ms(2500)
+    expect(sp3 != null && proc_try_wait(sp3, null) == 0, "session survives missing agent binary")
+    expect(count_needle(POLKITD_LOG, "REGISTER_OK") == before3, "missing agent starts no registration")
+    if sp3 != null { let _ = stop_proc(sp3, 15) }
+    os_sleep_ms(300)
+    let _ = empty
+}
+
+fn test_bus_policy(env: *Env) {
+    let rc = sd_bus_request_name(env.bus, "org.lopix.PolkitAgent1", 0)
+    expect(rc < 0, "private bus default-deny rejects arbitrary public name ownership")
+    var st = CallState {}
+    var m: *void
+    if sb.sd_bus_message_new_method_call(env.bus, &m, "org.freedesktop.login1",
+            "/org/freedesktop/login1", "org.freedesktop.login1.Manager", "PowerOff") >= 0 {
+        var b: i32 = 0
+        let _ = sb.sd_bus_message_append_basic(m, 'b', &b as *const void)
+        st.direct = true
+        let _ = sb.sd_bus_call_async(env.bus, &st.slot, m, on_call_done, &st as *void, 1000000)
+        let _ = sb.sd_bus_message_unref(m)
+        let _ = sd_bus_flush(env.bus)
+        expect(wait_call(env, &st, 2000), "denied login1 method answered")
+        expect(st.error && contains_str(&st.err_name[0], "AccessDenied"),
+            "private bus denies non-stock login1 method")
+    } else {
+        expect(false, "build login1 policy probe")
+    }
+}
+
+fn test_sender_auth(env: *Env) {
+    let _ = reset_case("ok", "cookie-owner1")
+    let _ = fs_unlink(HELPER_LOG)
+    expect(spawn_agent(env, "sender", true), "spawn agent for sender auth")
+    expect(wait_log(env, &g_agent_out[0], "POLKIT_AGENT_READY", 5000), "agent ready sender auth")
+    var st: CallState
+    expect(begin_auth_direct(env, &st, "cookie-owner1", "Unauthorized direct begin", 0),
+        "send direct BeginAuthentication from non-owner")
+    expect(wait_call(env, &st, 3000), "non-owner Begin answered")
+    expect(st.error && contains_str(&st.err_name[0], "AccessDenied"),
+        "non-owner BeginAuthentication gets AccessDenied")
+    expect(find_window(env, 500, 312) == 0, "no dialog for non-owner BeginAuthentication")
+    os_sleep_ms(200)
+    expect(count_needle(HELPER_LOG, "MODE=") == 0, "no helper started for non-owner request")
+    refresh_agent_dest(env)
+    expect(env.agent_dest[0] == ':', "agent registers with its unique bus name")
+    helper_config("ok", "cookie-owner2")
+    var st1: CallState
+    expect(begin_auth(env, &st1, "cookie-owner2", "Owner request", 0), "begin owner request")
+    expect(wait_log(env, &g_agent_out[0], "POLKIT_DIALOG_OPEN", 5000), "owner dialog opens")
+    expect(wait_helper_ready(env, 1, 3000), "owner helper ready")
+    var cs: CallState
+    expect(cancel_auth_direct(env, &cs, "cookie-owner2"), "send direct CancelAuthentication from non-owner")
+    expect(wait_call(env, &cs, 3000), "non-owner Cancel answered")
+    expect(cs.error && contains_str(&cs.err_name[0], "AccessDenied"),
+        "non-owner CancelAuthentication gets AccessDenied")
+    pump(env.bus)
+    expect(!st1.done, "non-owner cancel leaves owner request pending")
+    expect(find_window(env, 500, 312) != 0, "owner dialog remains open after non-owner cancel")
+    var cs2: CallState
+    expect(cancel_auth(env, &cs2, "cookie-owner2"), "owner sends CancelAuthentication")
+    expect(wait_call(env, &cs2, 3000) && !cs2.error, "owner CancelAuthentication acknowledged")
+    expect(wait_log(env, &g_agent_out[0], "POLKIT_DIALOG_CANCELLED", 3000), "owner cancel cancels dialog")
+    expect(wait_call(env, &st1, 3000) && st1.error && contains_str(&st1.err_name[0], "Cancelled"),
+        "owner cancel ends BeginAuthentication with Cancelled")
+    expect(wait_log(env, HELPER_LOG, "EOF_NO_RESPONSE", 3000), "helper closed on owner cancel")
+    stop_agent_clean(env, true)
+}
+
+fn sigpipe_case(env: *Env, tag: *const u8, sock_ok: bool) {
+    let _ = reset_case("sigpipe", "cookie-sigpipe")
+    let _ = fs_unlink(HELPER_LOG)
+    expect(spawn_agent(env, tag, sock_ok), "spawn agent for SIGPIPE case")
+    expect(wait_log(env, &g_agent_out[0], "POLKIT_AGENT_READY", 5000), "agent ready SIGPIPE case")
+    var st: CallState
+    expect(begin_auth(env, &st, "cookie-sigpipe", "Helper closes read side after prompt", 0),
+        "begin SIGPIPE request")
+    expect(wait_log(env, &g_agent_out[0], "POLKIT_DIALOG_OPEN", 5000), "dialog opens SIGPIPE case")
+    expect(wait_count(env, HELPER_LOG, "SIGPIPE_ARMED", 1, 4000), "helper armed broken pipe")
+    type_text(env.xd, TEST_PW)
+    press_enter(env.xd)
+    expect(wait_log(env, &g_agent_out[0], "POLKIT_AUTH_FAILED", 5000), "EPIPE write fails request safely")
+    expect(wait_call(env, &st, 3000) && !st.error, "EPIPE failure replies to polkitd")
+    var obuf: [16384]u8
+    read_text(&g_agent_out[0], &obuf[0], 16384)
+    expect(!contains_str(&obuf[0], "POLKIT_AUTH_OK"), "EPIPE never grants")
+    expect(env.agent != null && proc_try_wait(env.agent, null) == 0, "agent survives SIGPIPE/EPIPE")
+    let open_before = count_needle(&g_agent_out[0], "POLKIT_DIALOG_OPEN")
+    let _ = reset_case("ok", "cookie-sigpipe2")
+    var st2: CallState
+    expect(begin_auth(env, &st2, "cookie-sigpipe2", "Request after EPIPE", 0),
+        "begin request after EPIPE")
+    expect(wait_count(env, &g_agent_out[0], "POLKIT_DIALOG_OPEN", open_before + 1, 5000),
+        "dialog opens after EPIPE")
+    expect(wait_helper_ready(env, 2, 5000), "helper recovers after EPIPE")
+    type_text(env.xd, TEST_PW)
+    press_enter(env.xd)
+    expect(wait_log(env, &g_agent_out[0], "POLKIT_AUTH_OK", 5000), "request works after EPIPE")
+    expect(wait_call(env, &st2, 3000) && !st2.error, "post-EPIPE reply")
+    stop_agent_clean(env, true)
+}
+
+fn test_sigpipe(env: *Env) {
+    sigpipe_case(env, "sigpipe-s", true)
+    sigpipe_case(env, "sigpipe-p", false)
+}
+
+fn test_grab_retry(env: *Env) {
+    let _ = reset_case("ok", "cookie-grabrelease")
+    let _ = fs_unlink(HELPER_LOG)
+    expect(spawn_agent(env, "grabretry", true), "spawn agent for grab retry")
+    expect(wait_log(env, &g_agent_out[0], "POLKIT_AGENT_READY", 5000), "agent ready grab retry")
+    let gr = XGrabKeyboard(env.xd, env.root, 0, 1, 1, 0)
+    expect(gr == 0, "menu-like foreign client holds keyboard grab")
+    var st: CallState
+    expect(begin_auth(env, &st, "cookie-grabrelease", "Request while menu holds grab", 0),
+        "begin grab retry request")
+    os_sleep_ms(400)
+    pump(env.bus)
+    expect(!st.done, "request waits for grab release instead of refusing immediately")
+    expect(find_window(env, 500, 312) == 0, "no window mapped while waiting for grab")
+    let _ = XUngrabKeyboard(env.xd, 0)
+    let _ = XFlush(env.xd)
+    let _ = XSync(env.xd, 0)
+    expect(wait_log(env, &g_agent_out[0], "POLKIT_DIALOG_OPEN", 4000), "dialog opens after grab release")
+    expect(wait_helper_ready(env, 1, 3000), "helper ready after grab release")
+    type_text(env.xd, TEST_PW)
+    press_enter(env.xd)
+    expect(wait_log(env, &g_agent_out[0], "POLKIT_AUTH_OK", 5000), "auth succeeds after grab retry")
+    expect(wait_call(env, &st, 3000) && !st.error, "grab retry reply")
+    stop_agent_clean(env, true)
+}
+
+fn test_appearance_reread(env: *Env) {
+    let _ = reset_case("ok", "cookie-app1")
+    let _ = fs_unlink(HELPER_LOG)
+    set_appearance(env, 0, 0, 0, 100, 0, 0, 0)
+    expect(spawn_agent(env, "appearance", true), "spawn agent for appearance reread")
+    expect(wait_log(env, &g_agent_out[0], "POLKIT_AGENT_READY", 5000), "agent ready appearance")
+    var cancels = count_needle(&g_agent_out[0], "POLKIT_DIALOG_CANCELLED")
+    var st: CallState
+    expect(begin_auth(env, &st, "cookie-app1", "Appearance 100 dark", 0), "begin appearance request 1")
+    expect(wait_log(env, &g_agent_out[0], "POLKIT_DIALOG_OPEN", 5000), "appearance dialog 1 opens")
+    expect(wait_window(env, 500, 312, 3000) != 0, "dark 100 percent dialog size")
+    var cs: CallState
+    expect(cancel_auth(env, &cs, "cookie-app1"), "cancel appearance request 1")
+    expect(wait_count(env, &g_agent_out[0], "POLKIT_DIALOG_CANCELLED", cancels + 1, 3000),
+        "appearance request 1 cancelled")
+    expect(wait_call(env, &st, 3000) && st.error && contains_str(&st.err_name[0], "Cancelled"),
+        "appearance request 1 reply")
+    expect(wait_no_window(env, 500, 312, 3000), "appearance window 1 closed")
+
+    set_appearance(env, 1, 0, 4, 200, 0, 0, 1)
+    let _ = reset_case("ok", "cookie-app2")
+    cancels = count_needle(&g_agent_out[0], "POLKIT_DIALOG_CANCELLED")
+    st = CallState {}
+    expect(begin_auth(env, &st, "cookie-app2", "Appearance 200 light large text", 0),
+        "begin appearance request 2")
+    expect(wait_log(env, &g_agent_out[0], "POLKIT_DIALOG_OPEN", 5000), "appearance dialog 2 opens")
+    expect(wait_window(env, 1000, 624, 3000) != 0, "reread scale 200 gives 1000x624 dialog")
+    cs = CallState {}
+    expect(cancel_auth(env, &cs, "cookie-app2"), "cancel appearance request 2")
+    expect(wait_count(env, &g_agent_out[0], "POLKIT_DIALOG_CANCELLED", cancels + 1, 3000),
+        "appearance request 2 cancelled")
+    expect(wait_call(env, &st, 3000) && st.error, "appearance request 2 reply")
+    expect(wait_no_window(env, 1000, 624, 3000), "appearance window 2 closed")
+
+    set_appearance(env, 0, 0, 2, 100, 0, 1, 0)
+    let _ = reset_case("ok", "cookie-app3")
+    cancels = count_needle(&g_agent_out[0], "POLKIT_DIALOG_CANCELLED")
+    st = CallState {}
+    expect(begin_auth(env, &st, "cookie-app3", "Appearance high contrast", 0),
+        "begin appearance request 3")
+    expect(wait_log(env, &g_agent_out[0], "POLKIT_DIALOG_OPEN", 5000), "appearance dialog 3 opens")
+    expect(wait_window(env, 500, 312, 3000) != 0, "high contrast 100 percent dialog size")
+    cs = CallState {}
+    expect(cancel_auth(env, &cs, "cookie-app3"), "cancel appearance request 3")
+    expect(wait_count(env, &g_agent_out[0], "POLKIT_DIALOG_CANCELLED", cancels + 1, 3000),
+        "appearance request 3 cancelled")
+    expect(wait_call(env, &st, 3000) && st.error, "appearance request 3 reply")
+    set_appearance(env, 0, 0, 0, 100, 0, 0, 0)
+    stop_agent_clean(env, true)
+}
+
+fn test_tab_and_cookie(env: *Env) {
+    let _ = reset_case("ok", "cookie-longcookie")
+    let _ = fs_unlink(HELPER_LOG)
+    expect(spawn_agent(env, "tabcookie", true), "spawn agent for cookie and Tab")
+    expect(wait_log(env, &g_agent_out[0], "POLKIT_AGENT_READY", 5000), "agent ready cookie/Tab")
+    var long_cookie: [320]u8
+    for i in 0..300 { long_cookie[i] = 'c' }
+    long_cookie[300] = 0
+    var st: CallState
+    expect(begin_auth(env, &st, &long_cookie[0], "Overlong cookie", 0), "send overlong cookie")
+    expect(wait_call(env, &st, 3000), "overlong cookie answered")
+    expect(st.error && contains_str(&st.err_msg[0], "cookie"), "overlong cookie refused")
+    expect(find_window(env, 500, 312) == 0, "no dialog for overlong cookie")
+    os_sleep_ms(200)
+    expect(count_needle(HELPER_LOG, "MODE=") == 0, "no helper for overlong cookie")
+
+    let _ = reset_case("ok", "cookie-tab1")
+    let _ = fs_unlink(HELPER_LOG)
+    let open_before = count_needle(&g_agent_out[0], "POLKIT_DIALOG_OPEN")
+    var st1: CallState
+    expect(begin_auth(env, &st1, "cookie-tab1", "Tab to Cancel", 0), "begin Tab cancel")
+    expect(wait_count(env, &g_agent_out[0], "POLKIT_DIALOG_OPEN", open_before + 1, 5000), "dialog open Tab cancel")
+    expect(wait_helper_ready(env, 1, 3000), "helper ready Tab cancel")
+    press_tab(env.xd, false)
+    press_space(env.xd)
+    expect(wait_log(env, &g_agent_out[0], "POLKIT_DIALOG_CANCELLED", 3000), "Tab then Space activates Cancel")
+    expect(wait_call(env, &st1, 3000) && st1.error && contains_str(&st1.err_name[0], "Cancelled"),
+        "Tab cancel returns Cancelled")
+    expect(wait_no_window(env, 500, 312, 3000), "Tab cancel closes dialog")
+    expect(wait_count(env, HELPER_LOG, "EOF_NO_RESPONSE", 1, 3000), "Tab cancel closes helper")
+
+    let _ = reset_case("ok", "cookie-tab2")
+    let _ = fs_unlink(HELPER_LOG)
+    let open_before2 = count_needle(&g_agent_out[0], "POLKIT_DIALOG_OPEN")
+    var st2: CallState
+    expect(begin_auth(env, &st2, "cookie-tab2", "Focus navigation", 0), "begin focus navigation")
+    expect(wait_count(env, &g_agent_out[0], "POLKIT_DIALOG_OPEN", open_before2 + 1, 5000),
+        "dialog open focus navigation")
+    expect(wait_helper_ready(env, 1, 3000), "helper ready focus navigation")
+    press_tab(env.xd, true)
+    type_text(env.xd, "junk")
+    press_tab(env.xd, false)
+    type_text(env.xd, TEST_PW)
+    press_tab(env.xd, false)
+    press_tab(env.xd, false)
+    press_space(env.xd)
+    expect(wait_log(env, &g_agent_out[0], "POLKIT_AUTH_OK", 5000), "Space on focused Authenticate succeeds")
+    expect(wait_call(env, &st2, 3000) && !st2.error, "focus navigation reply")
+    expect(helper_len() == slen(TEST_PW), "junk typed on button focus was ignored")
+    stop_agent_clean(env, true)
+}
+
+fn test_caps(env: *Env) {
+    let _ = reset_case("caps", "cookie-caps")
+    let _ = fs_unlink(HELPER_LOG)
+    set_appearance(env, 0, 0, 0, 100, 0, 0, 0)
+    expect(spawn_agent(env, "caps", true), "spawn agent for Caps Lock")
+    expect(wait_log(env, &g_agent_out[0], "POLKIT_AGENT_READY", 5000), "agent ready Caps Lock")
+    var st: CallState
+    expect(begin_auth(env, &st, "cookie-caps", "Caps Lock test", 0), "begin Caps Lock request")
+    expect(wait_log(env, &g_agent_out[0], "POLKIT_DIALOG_OPEN", 5000), "dialog open Caps Lock")
+    expect(wait_helper_ready(env, 1, 3000), "helper ready Caps Lock")
+    tap_key(env.xd, 0xffe5)
+    let _ = XFlush(env.xd)
+    let _ = XSync(env.xd, 0)
+    os_sleep_ms(200)
+    let wid = wait_window(env, 500, 312, 2000)
+    expect(shot_capture(env, wid as u32, "caps-on-dark-100.png"), "capture Caps Lock dialog PNG")
+    type_text(env.xd, TEST_PW)
+    tap_key(env.xd, 0xffe5)
+    let _ = XFlush(env.xd)
+    let _ = XSync(env.xd, 0)
+    os_sleep_ms(120)
+    press_enter(env.xd)
+    expect(wait_log(env, &g_agent_out[0], "POLKIT_AUTH_OK", 5000), "Caps Lock maps letters to uppercase")
+    expect(wait_call(env, &st, 3000) && !st.error, "Caps Lock reply")
+    expect(helper_len() == slen(TEST_PW), "Caps Lock password length")
+    stop_agent_clean(env, true)
+}
+
+fn test_multi_monitor(env: *Env) {
+    set_appearance(env, 0, 0, 0, 100, 0, 0, 0)
+    var stp: ProcStatus
+    let left = ["xrandr", "--setmonitor", "left", "512/135x768/203+0+0", "Lopix-0"]
+    let right = ["xrandr", "--setmonitor", "right", "512/135x768/203+512+0", "none"]
+    expect(proc_run(left[..], null, &stp) == 0 && stp.exit_code == 0, "configure left monitor")
+    stp = ProcStatus {}
+    expect(proc_run(right[..], null, &stp) == 0 && stp.exit_code == 0, "configure right monitor")
+    let _ = reset_case("ok", "cookie-mm1")
+    let _ = fs_unlink(HELPER_LOG)
+    expect(spawn_agent(env, "monitors", true), "spawn agent for multi-monitor")
+    expect(wait_log(env, &g_agent_out[0], "POLKIT_AGENT_READY", 5000), "agent ready multi-monitor")
+    move_pointer(env, 800, 300)
+    var st: CallState
+    expect(begin_auth(env, &st, "cookie-mm1", "Pointer on right monitor", 0), "begin right-monitor request")
+    expect(wait_log(env, &g_agent_out[0], "POLKIT_DIALOG_OPEN", 5000), "right-monitor dialog opens")
+    let wid = wait_window(env, 500, 312, 3000)
+    expect(wid != 0, "right-monitor dialog mapped")
+    var ox: i32
+    var oy: i32
+    window_origin(env, wid, &ox, &oy)
+    expect(ox == 518 && oy == 228, "dialog centered on right monitor with pointer")
+    var cs: CallState
+    expect(cancel_auth(env, &cs, "cookie-mm1"), "cancel right-monitor request")
+    expect(wait_call(env, &st, 3000) && st.error, "right-monitor reply")
+    expect(wait_no_window(env, 500, 312, 3000), "right-monitor dialog closed")
+
+    let _ = reset_case("ok", "cookie-mm2")
+    move_pointer(env, 100, 300)
+    let open_before = count_needle(&g_agent_out[0], "POLKIT_DIALOG_OPEN")
+    st = CallState {}
+    expect(begin_auth(env, &st, "cookie-mm2", "Pointer on left monitor", 0), "begin left-monitor request")
+    expect(wait_count(env, &g_agent_out[0], "POLKIT_DIALOG_OPEN", open_before + 1, 5000),
+        "left-monitor dialog opens")
+    let wid2 = wait_window(env, 500, 312, 3000)
+    expect(wid2 != 0, "left-monitor dialog mapped")
+    window_origin(env, wid2, &ox, &oy)
+    expect(ox == 6 && oy == 228, "dialog centered on left monitor with pointer")
+    cs = CallState {}
+    expect(cancel_auth(env, &cs, "cookie-mm2"), "cancel left-monitor request")
+    expect(wait_call(env, &st, 3000) && st.error, "left-monitor reply")
+    expect(wait_no_window(env, 500, 312, 3000), "left-monitor dialog closed")
+    stop_agent_clean(env, true)
+    let del_r = ["xrandr", "--delmonitor", "right"]
+    let del_l = ["xrandr", "--delmonitor", "left"]
+    let _ = proc_run(del_r[..], null, &stp)
+    let _ = proc_run(del_l[..], null, &stp)
+}
+
+fn test_leak_scan_final(env: *Env) {
+    let _ = env
+    var dbuf: [32768]u8
+    let dn = read_text(DBUS_LOG, &dbuf[0], 32768)
+    expect(dn > 0 && contains_bytes(&dbuf[0], dn, "BeginAuthentication"),
+        "dbus-monitor captured private bus traffic")
+    // Plant the distinctive string once and prove the scanner finds it.
+    let _ = write_text(PLANT_FILE, TEST_PW)
+    let planted = leak_scan(true)
+    expect(planted, "leak scanner finds planted password string")
+    let _ = fs_unlink(PLANT_FILE)
+    expect(!leak_scan(true), "no password in /tmp logs/dbus traffic or /proc cmdline/environ")
+}
+
+// ---------------------------------------------------------------------------
+// Screenshot mode
+// ---------------------------------------------------------------------------
+
+fn shot_capture(env: *Env, wid: u32, filename: *const u8) -> bool {
+    var idbuf: [24]u8
+    var tmp: [24]u8
+    var pos: i64 = 24
+    var v: i64 = wid as i64
+    if v == 0 { pos -= 1; tmp[pos] = '0' }
+    while v > 0 { pos -= 1; tmp[pos] = ('0' as i64 + v % 10) as u8; v /= 10 }
+    var k: i64 = 0
+    for i in pos..24 { idbuf[k] = tmp[i]; k += 1 }
+    idbuf[k] = 0
+    let args = ["/build/lopix-screenshot", "--window", &idbuf[0], "--out-dir", "/out",
+        "--filename", filename]
+    let _ = env
+    let empty: [1]ProcEnvPair = [ProcEnvPair { key: null, val: null }]
+    let p = spawn_logged(args[..], "/tmp/pk-shot-out.log", "/tmp/pk-shot-err.log", empty[..0])
+    if p == null { return false }
+    var st: ProcStatus
+    let _ = proc_wait(p, &st)
+    if st.exited && st.exit_code == 0 { return true }
+    var dbg: [4096]u8
+    read_text("/tmp/pk-shot-out.log", &dbg[0], 4096)
+    io_print("shot out: "); io_println(&dbg[0])
+    read_text("/tmp/pk-shot-err.log", &dbg[0], 4096)
+    io_print("shot err: "); io_println(&dbg[0])
+    return false
+}
+
+fn append_str(dst: *u8, cap: i64, src: *const u8) {
+    if dst == null || cap <= 0 || src == null { return }
+    let cur = slen(dst)
+    let add = slen(src)
+    if cur + add >= cap { return }
+    for i in 0..add { dst[cur + i] = src[i] }
+    dst[cur + add] = 0
+}
+
+fn num_str(v: i64, out: *u8) {
+    var tmp: [24]u8
+    var pos: i64 = 24
+    var n = v
+    if n == 0 { pos -= 1; tmp[pos] = '0' }
+    while n > 0 {
+        pos -= 1
+        tmp[pos] = ('0' as i64 + n % 10) as u8
+        n /= 10
+    }
+    var k: i64 = 0
+    for i in pos..24 { out[k] = tmp[i]; k += 1 }
+    out[k] = 0
+}
+
+fn run_shots(env: *Env) -> i64 {
+    let scales = [100i64, 200i64]
+    let theme_names = ["dark", "light", "contrast"]
+    expect(spawn_agent(env, "shots", true), "spawn agent for screenshots")
+    expect(wait_log(env, &g_agent_out[0], "POLKIT_AGENT_READY", 5000), "agent ready shots")
+    for ti in 0..3 {
+        let theme = ti
+        var light: i32 = 0
+        var contrast: i32 = 0
+        if theme == 1 { light = 1 }
+        if theme == 2 { contrast = 1 }
+        for si in 0..2 {
+            let sc = scales[si]
+            set_appearance(env, light, 0, 0, sc as i32, 0, contrast, 0)
+            var scbuf: [16]u8
+            num_str(sc, &scbuf[0])
+            var cookie: [64]u8
+            cookie[0] = 0
+            append_str(&cookie[0], 64, "cookie-shot-")
+            append_str(&cookie[0], 64, theme_names[ti])
+            append_str(&cookie[0], 64, "-")
+            append_str(&cookie[0], 64, &scbuf[0])
+            let _ = reset_case("always_wrong", &cookie[0])
+            let _ = fs_unlink(HELPER_LOG)
+            let open_before = count_needle(&g_agent_out[0], "POLKIT_DIALOG_OPEN")
+            let cancel_before = count_needle(&g_agent_out[0], "POLKIT_DIALOG_CANCELLED")
+            var st: CallState
+            expect(begin_auth(env, &st, &cookie[0],
+                "Authentication is required to unlock the package manager", 0),
+                "begin auth for screenshots")
+            expect(wait_count(env, &g_agent_out[0], "POLKIT_DIALOG_OPEN", open_before + 1, 5000),
+                "dialog open shots")
+            expect(wait_helper_ready(env, 1, 3000), "shots helper ready")
+            let pw = (500 * sc + 50) / 100
+            let ph = (312 * sc + 50) / 100
+            let wid = wait_window(env, pw as u32, ph as u32, 3000)
+            expect(wid != 0, "dialog window mapped for screenshot")
+            os_sleep_ms(150)
+            type_text(env.xd, "abc123")
+            os_sleep_ms(150)
+            var fn1: [96]u8
+            fn1[0] = 0
+            append_str(&fn1[0], 96, "dialog-")
+            append_str(&fn1[0], 96, theme_names[ti])
+            append_str(&fn1[0], 96, "-normal-")
+            append_str(&fn1[0], 96, &scbuf[0])
+            append_str(&fn1[0], 96, ".png")
+            expect(shot_capture(env, wid as u32, &fn1[0]), "capture normal dialog PNG")
+            press_enter(env.xd)
+            expect(wait_count(env, HELPER_LOG, "RESULT_FAILURE", 1, 3000), "wrong password helper failure")
+            os_sleep_ms(350)
+            expect(wait_count(env, HELPER_LOG, "MODE=", 2, 3000), "retry prompt after screenshot failure")
+            expect(wait_helper_ready(env, 2, 3000), "shots retry helper ready")
+            os_sleep_ms(250)
+            var fn2: [96]u8
+            fn2[0] = 0
+            append_str(&fn2[0], 96, "dialog-")
+            append_str(&fn2[0], 96, theme_names[ti])
+            append_str(&fn2[0], 96, "-wrong-")
+            append_str(&fn2[0], 96, &scbuf[0])
+            append_str(&fn2[0], 96, ".png")
+            expect(shot_capture(env, wid as u32, &fn2[0]), "capture wrong-password dialog PNG")
+            press_escape(env.xd)
+            expect(wait_count(env, &g_agent_out[0], "POLKIT_DIALOG_CANCELLED", cancel_before + 1, 3000),
+                "cancel shots dialog")
+            expect(wait_call(env, &st, 3000) && st.error, "shots cancel reply")
+        }
+    }
+    set_appearance(env, 0, 0, 0, 100, 0, 0, 0)
+    stop_agent_clean(env, true)
+    return 0
+}
+
+fn main(argc: i64, argv: **u8) -> i64 {
+    var shots = false
+    if argc >= 2 && eq(argv[1], "shots") { shots = true }
+    let _ = fs_unlink(HELPER_LOG)
+    let _ = fs_unlink(POLKITD_LOG)
+    let _ = fs_unlink(LOGIND_LOG)
+    let _ = fs_unlink(LOGIND_LOCKED)
+    let _ = fs_unlink(DBUS_LOG)
+    let _ = fs_unlink(PLANT_FILE)
+    let _ = fs_unlink(HELPER_READY)
+    let _ = fs_unlink(HELPER_SOCK)
+    let _ = fs_unlink(HELPER_SOCK_MISSING)
+    let _ = fs_unlink(HELPER_LEN)
+    let _ = fs_unlink(HELPER_ATTEMPTS)
+    let _ = fs_unlink(HELPER_COOKIE)
+    let _ = fs_unlink(HELPER_MODE)
+    var env = Env {}
+    if !start_private_bus(&env) {
+        io_println("FAIL: private bus setup failed")
+        teardown_base(&env)
+        return 1
+    }
+    if !setup_base(&env) {
+        io_println("FAIL: test environment setup failed")
+        teardown_base(&env)
+        return 1
+    }
+    if shots {
+        let _ = run_shots(&env)
+        teardown_base(&env)
+        io_print("Screenshots passed: "); io_print_i64(g_pass)
+        io_print(", failed: "); io_print_i64(g_fail); io_println("")
+        return g_fail
+    }
+    test_bus_policy(&env)
+    test_registration(&env)
+    test_sender_auth(&env)
+    test_success_and_secret(&env)
+    test_wrong_then_success(&env)
+    test_too_many_wrong(&env)
+    test_cancel_four_ways(&env)
+    test_helper_failures(&env)
+    test_sigpipe(&env)
+    test_grab_retry(&env)
+    test_long_input_and_multi_prompt(&env)
+    test_polkitd_restart(&env)
+    test_crash_with_dialog(&env)
+    test_two_requests(&env)
+    test_appearance_reread(&env)
+    test_tab_and_cookie(&env)
+    test_caps(&env)
+    test_multi_monitor(&env)
+    test_locked_and_grab(&env)
+    test_session_supervision(&env)
+    teardown_base(&env)
+    test_leak_scan_final(&env)
+    io_print("Polkit agent tests passed: "); io_print_i64(g_pass)
+    io_print(", failed: "); io_print_i64(g_fail); io_println("")
+    return g_fail
+}

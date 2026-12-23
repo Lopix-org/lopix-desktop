@@ -1,3 +1,9 @@
+ifeq ($(SHELL_MK_INCLUDED),)
+SHELL_MK_INCLUDED := 1
+ifeq ($(COMPILE),)
+SETTINGS_HOST = legacy
+include Makefile
+endif
 LOPIX_LIBS ?= ../lopix-libs
 SHELL_COMPILE = $(COMPILE) $(if $(findstring $(LOPIX_LIBS)/src,$(COMPILE)),,-I $(LOPIX_LIBS)/src)
 SHELL_INPUTS = $(SHARED_INPUTS) $(wildcard src/shell/*.fsc themes/index/*.webp) shell.mk
@@ -46,3 +52,5 @@ shell-keyboard: build/lopix-shell build/lopix-wm build/shell-test build/lopix-se
 shell-session-test: shell-layout
 shell-layout: build/lopix-shell build/lopix-wm build/shell-test build/lopix-session
 	$(PRIVATE) timeout 35 dbus-run-session -- /build/shell-test layout
+
+endif

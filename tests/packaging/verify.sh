@@ -53,15 +53,16 @@ tar -xzf "$OUT/$COMP_TAR" -C "$STAGE"
 tar -xzf "$OUT/$DESKTOP_TAR" -C "$STAGE"
 
 # --- Expected file set (zero colliding paths across packages) ----------------
+DESKTOP_BINS="bin/lopix-wm bin/lopix-session bin/lopix-settings bin/lopix-shell bin/lopix-open-with bin/lopix-notifications bin/lopix-session-launcher bin/lopix-powerd bin/lopix-screenshot"
 for f in share/lopix-libs/src share/lopix-libs/VERSION share/lopix-libs/manifest.toml \
-         share/lopix-libs/README.md bin/lopix-composite bin/lopix-wm bin/lopix-session \
-         bin/lopix-settings bin/lopix-shell \
+         share/lopix-libs/README.md bin/lopix-composite $DESKTOP_BINS \
          share/lopix-composite/VERSION share/lopix-composite/manifest.toml share/lopix-composite/README.md \
-         share/lopix-desktop/VERSION share/lopix-desktop/manifest.toml share/lopix-desktop/dependencies.lock share/lopix-desktop/README.md; do
+         share/lopix-desktop/VERSION share/lopix-desktop/manifest.toml share/lopix-desktop/dependencies.lock share/lopix-desktop/README.md \
+         share/lopix-desktop/session/lopix.desktop share/lopix-desktop/session/lopix-portals.conf share/lopix-desktop/session/greetd.conf.example; do
     [ -e "$STAGE/$f" ] || fail "staging prefix missing $f"
 done
 [ -d "$STAGE/share/lopix-libs/src" ] || fail "libs src/ is not a directory"
-for b in bin/lopix-composite bin/lopix-wm bin/lopix-session bin/lopix-settings bin/lopix-shell; do
+for b in bin/lopix-composite $DESKTOP_BINS; do
     [ -x "$STAGE/$b" ] || fail "binary not executable: $b"
 done
 if tar -tzf "$OUT/$DESKTOP_TAR" | grep -q '^share/lopix-desktop/themes/'; then
@@ -109,7 +110,7 @@ fi
 pass "no /home/ or local-build-root strings in manifests/metadata"
 
 # --- Library / RPATH checks --------------------------------------------------
-for b in bin/lopix-composite bin/lopix-wm bin/lopix-session bin/lopix-settings bin/lopix-shell; do
+for b in bin/lopix-composite $DESKTOP_BINS; do
     if command -v readelf >/dev/null 2>&1; then
         if readelf -d "$STAGE/$b" 2>/dev/null | grep -E 'RPATH|RUNPATH' | grep -q -e '/home' -e 'Desktop' -e 'lopix-composite' -e 'lopix-libs' -e 'lopix-server'; then
             fail "$b has RPATH/RUNPATH pointing at a host/sibling path"
@@ -166,6 +167,9 @@ rc=0; /opt/lopix/bin/lopix-settings --open bogus >/dev/null 2>&1 || rc=$?
 [ "$rc" = 2 ] || fail "lopix-settings --open bogus exited $rc (expected 2)"
 rc=0; /opt/lopix/bin/lopix-session --bogus >/dev/null 2>&1 || rc=$?
 [ "$rc" = 1 ] || fail "lopix-session --bogus exited $rc (expected 1)"
+/opt/lopix/bin/lopix-powerd --help >/dev/null 2>&1 || fail "lopix-powerd --help failed"
+/opt/lopix/bin/lopix-session-launcher --help >/dev/null 2>&1 || fail "lopix-session-launcher --help failed"
+/opt/lopix/bin/lopix-screenshot --help >/dev/null 2>&1 || fail "lopix-screenshot --help failed"
 kill "$server_pid" 2>/dev/null || true
 wait "$server_pid" 2>/dev/null || true
 printf 'smoke: PASS\n'

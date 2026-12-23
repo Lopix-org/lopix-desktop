@@ -126,20 +126,40 @@ rm -rf "$STAGE/desktop-src/build"
 make -C "$STAGE/desktop-src" -B -f Makefile \
     FICSH_ROOT="$FICSH_ROOT" FICSHC="$FICSHC" \
     LOPIX_LIBS="$STAGE/libs-unpacked" FLAGS="$FLAGS" \
-    build/lopix-wm build/lopix-session build/lopix-settings build/lopix-shell
-for b in lopix-wm lopix-session lopix-settings lopix-shell; do
+    build/lopix-wm build/lopix-session build/lopix-settings build/lopix-shell build/lopix-open-with
+make -C "$STAGE/desktop-src" -f notifications.mk \
+    FICSH_ROOT="$FICSH_ROOT" FICSHC="$FICSHC" \
+    LOPIX_LIBS="$STAGE/libs-unpacked" FLAGS="$FLAGS" \
+    build/lopix-notifications
+make -C "$STAGE/desktop-src" -f session-launcher.mk \
+    FICSH_ROOT="$FICSH_ROOT" FICSHC="$FICSHC" \
+    LOPIX_LIBS="$STAGE/libs-unpacked" FLAGS="$FLAGS" \
+    build/lopix-session-launcher
+make -C "$STAGE/desktop-src" -f power-daemon.mk \
+    FICSH_ROOT="$FICSH_ROOT" FICSHC="$FICSHC" \
+    LOPIX_LIBS="$STAGE/libs-unpacked" FLAGS="$FLAGS" \
+    build/lopix-powerd
+make -C "$STAGE/desktop-src" -f screenshot-tool.mk \
+    FICSH_ROOT="$FICSH_ROOT" FICSHC="$FICSHC" \
+    LOPIX_LIBS="$STAGE/libs-unpacked" FLAGS="$FLAGS" \
+    build/lopix-screenshot
+DESKTOP_BINS="lopix-wm lopix-session lopix-settings lopix-shell lopix-open-with lopix-notifications lopix-session-launcher lopix-powerd lopix-screenshot"
+for b in $DESKTOP_BINS; do
     [ -x "$STAGE/desktop-src/build/$b" ] || fail "desktop build missing $b"
 done
 
 mkdir -p "$STAGE/desktop-pkg/bin" "$STAGE/desktop-pkg/share/lopix-desktop"
-cp "$STAGE/desktop-src/build/lopix-wm" "$STAGE/desktop-src/build/lopix-session" \
-    "$STAGE/desktop-src/build/lopix-settings" "$STAGE/desktop-src/build/lopix-shell" \
-    "$STAGE/desktop-pkg/bin/"
+for b in $DESKTOP_BINS; do
+    cp "$STAGE/desktop-src/build/$b" "$STAGE/desktop-pkg/bin/"
+done
 cp "$STAGE/desktop-src/VERSION" "$STAGE/desktop-src/manifest.toml" \
     "$STAGE/desktop-src/dependencies.lock" "$STAGE/desktop-src/README.md" \
     "$STAGE/desktop-pkg/share/lopix-desktop/"
 if [ -d "$STAGE/desktop-src/themes" ]; then
     cp -r "$STAGE/desktop-src/themes" "$STAGE/desktop-pkg/share/lopix-desktop/themes"
+fi
+if [ -d "$STAGE/desktop-src/session" ]; then
+    cp -r "$STAGE/desktop-src/session" "$STAGE/desktop-pkg/share/lopix-desktop/session"
 fi
 tar --sort=name --owner=0 --group=0 --mtime='1970-01-01 00:00:00' -czf "$OUT/$DESKTOP_TAR" \
     -C "$STAGE/desktop-pkg" bin share

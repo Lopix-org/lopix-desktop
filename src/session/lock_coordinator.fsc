@@ -1,0 +1,369 @@
+// Clean-room screen lock coordinator. Pure state machine only: no real
+// PAM, locker exec, polkit daemon, shell commands, X11 grab/overlay or
+// password storage/logging. Callers supply monotonic millisecond
+// timestamps and explicit spawn/cover callbacks. Locking is never
+// claimed on spawn failure, uncovered monitors, stale tokens or
+// deadline expiry. A locker exit during Locking/Locked fails closed
+// without auto-unlock or replay. Session switch cancels pending
+// lock/polkit work and invalidates tokens. Polkit boundary stores
+// only action_id, uid, deadline and status: zero password strings.
+import std.mem
+const MIN_LOCK_TIMEOUT_MS = 1000u64
+const MAX_LOCK_TIMEOUT_MS = 30000u64
+const MAX_MONITORS = 8
+const MAX_POLKIT_PENDING = 4
+const MAX_ACTION_ID_LEN = 127
+const MIN_POLKIT_TIMEOUT_MS = 1000u64
+const MAX_POLKIT_TIMEOUT_MS = 30000u64
+
+enum LockState { Unlocked, Locking, Locked, Failed, Switching }
+enum PolkitStatus { Unknown, Pending, Granted, Denied, Cancelled, Expired }
+
+type SpawnLockerFn = fn(*void) -> bool
+type CoverFn = fn(u32, u32, u32, *void) -> bool
+
+struct Monitor {
+    id: u32, width: u32, height: u32, covered: bool, surface_id: u32,
+}
+
+struct PolkitRequest {
+    cookie_id: u64, action_id: [MAX_ACTION_ID_LEN + 1]u8, action_len: i64,
+    uid: u32, deadline_ms: u64, status: PolkitStatus, active: bool,
+}
+
+struct LockCoordinator {
+    state: LockState, token: u64, issued_ms: u64, deadline_ms: u64,
+    last_seen_ms: u64, seen: bool, generation: u64,
+    spawn_fn: SpawnLockerFn, spawn_ctx: *void, has_spawn: bool,
+    cover_fn: CoverFn, cover_ctx: *void, has_cover: bool,
+    monitors: [MAX_MONITORS]Monitor, monitor_count: i64,
+    was_locked: bool,
+    polkit: [MAX_POLKIT_PENDING]PolkitRequest, polkit_used: i64,
+}
+
+var lock_token_counter: u64
+var polkit_cookie_counter: u64
+
+fn next_token() -> u64 {
+    var tok = @atomic_fetch_add(&lock_token_counter, 1u64, seq_cst) + 1
+    if tok == 0 { tok = @atomic_fetch_add(&lock_token_counter, 1u64, seq_cst) + 1 }
+    return tok
+}
+
+fn next_cookie() -> u64 {
+    var tok = @atomic_fetch_add(&polkit_cookie_counter, 1u64, seq_cst) + 1
+    if tok == 0 { tok = @atomic_fetch_add(&polkit_cookie_counter, 1u64, seq_cst) + 1 }
+    return tok
+}
+
+fn reset(c: *LockCoordinator) {
+    *c = LockCoordinator {}
+    c.state = LockState.Unlocked
+}
+
+fn set_spawn_fn(c: *LockCoordinator, f: SpawnLockerFn, ctx: *void) {
+    c.spawn_fn = f
+    c.spawn_ctx = ctx
+    c.has_spawn = f != null
+}
+
+fn set_cover_fn(c: *LockCoordinator, f: CoverFn, ctx: *void) {
+    c.cover_fn = f
+    c.cover_ctx = ctx
+    c.has_cover = f != null
+}
+
+fn fail_closed(c: *LockCoordinator) -> bool {
+    c.state = LockState.Failed
+    c.token = 0
+    c.generation += 1
+    return false
+}
+
+fn reset_after_failure(c: *LockCoordinator) -> bool {
+    if c.state != LockState.Failed { return false }
+    c.state = LockState.Unlocked
+    c.token = 0
+    c.generation += 1
+    return true
+}
+
+fn all_covered(c: *const LockCoordinator) -> bool {
+    if c.monitor_count <= 0 || c.monitor_count > MAX_MONITORS { return false }
+    for i in 0..c.monitor_count {
+        if !c.monitors[i].covered { return false }
+    }
+    return true
+}
+
+fn can_lock(c: *const LockCoordinator) -> bool {
+    return c.has_spawn && c.monitor_count > 0
+}
+
+fn is_lock_ready(c: *const LockCoordinator) -> bool {
+    return c.state == LockState.Locked && c.monitor_count > 0 && all_covered(c)
+}
+
+fn update_monitors(c: *LockCoordinator, monitors: []Monitor, count: i64) -> bool {
+    if count < 0 || count > MAX_MONITORS || count > monitors.len { return false }
+    for i in 0..count {
+        if monitors[i].id == 0 || monitors[i].width == 0 || monitors[i].height == 0 { return false }
+        for j in 0..i {
+            if monitors[j].id == monitors[i].id { return false }
+        }
+    }
+    var next: [MAX_MONITORS]Monitor
+    for i in 0..count {
+        var m = monitors[i]
+        m.covered = false
+        m.surface_id = 0
+        for j in 0..c.monitor_count {
+            if c.monitors[j].id == m.id && c.monitors[j].width == m.width && c.monitors[j].height == m.height {
+                m.covered = c.monitors[j].covered
+                m.surface_id = c.monitors[j].surface_id
+            }
+        }
+        next[i] = m
+    }
+    c.monitors = next
+    c.monitor_count = count
+    return true
+}
+
+fn mark_covered(c: *LockCoordinator, id: u32, surface_id: u32, width: u32, height: u32) -> bool {
+    if id == 0 || surface_id == 0 || width == 0 || height == 0 { return false }
+    if c.state != LockState.Locking && c.state != LockState.Locked { return false }
+    for i in 0..c.monitor_count {
+        if c.monitors[i].id == id {
+            if c.monitors[i].width != width || c.monitors[i].height != height { return false }
+            c.monitors[i].covered = true
+            c.monitors[i].surface_id = surface_id
+            return true
+        }
+    }
+    return false
+}
+
+fn cover_all(c: *LockCoordinator) -> bool {
+    if !c.has_cover || c.monitor_count <= 0 { return false }
+    if c.state != LockState.Locking && c.state != LockState.Locked { return false }
+    for i in 0..c.monitor_count {
+        if c.monitors[i].covered { continue }
+        let gen = c.generation
+        let id = c.monitors[i].id
+        let w = c.monitors[i].width
+        let h = c.monitors[i].height
+        if !c.cover_fn(id, w, h, c.cover_ctx) { return false }
+        if c.generation != gen || (c.state != LockState.Locking && c.state != LockState.Locked) { return false }
+        if i >= c.monitor_count || c.monitors[i].id != id || c.monitors[i].width != w || c.monitors[i].height != h { return false }
+        c.monitors[i].covered = true
+        c.monitors[i].surface_id = 0
+    }
+    return true
+}
+
+fn request_lock(c: *LockCoordinator, now_ms: u64, timeout_ms: u64, tok_out: *u64) -> bool {
+    if tok_out == null { return false }
+    *tok_out = 0
+    if timeout_ms < MIN_LOCK_TIMEOUT_MS || timeout_ms > MAX_LOCK_TIMEOUT_MS { return false }
+    if c.seen && now_ms < c.last_seen_ms { return false }
+    if c.state != LockState.Unlocked { return false }
+    if now_ms > 0xffffffffffffffffu64 - timeout_ms { return false }
+    if !c.has_spawn { return fail_closed(c) }
+    c.last_seen_ms = now_ms
+    c.seen = true
+    c.generation += 1
+    var tok = next_token()
+    c.token = tok
+    c.issued_ms = now_ms
+    c.deadline_ms = now_ms + timeout_ms
+    c.state = LockState.Locking
+    let gen = c.generation
+    let ok = c.spawn_fn(c.spawn_ctx)
+    if c.generation != gen || c.state != LockState.Locking || c.token != tok { return false }
+    if !ok { return fail_closed(c) }
+    *tok_out = tok
+    return true
+}
+
+fn complete_lock(c: *LockCoordinator, tok: u64) -> bool {
+    if c.state != LockState.Locking || tok == 0 || tok != c.token { return false }
+    if c.monitor_count <= 0 || !all_covered(c) { return false }
+    c.state = LockState.Locked
+    c.generation += 1
+    return true
+}
+
+fn on_locker_exit(c: *LockCoordinator, tok: u64, exit_code: i64) -> bool {
+    if c.state != LockState.Locking && c.state != LockState.Locked { return false }
+    if tok == 0 || tok != c.token { return false }
+    // Any exit while Locking/Locked is unexpected: locker must stay
+    // alive until explicit unlock. Fail closed, never auto-unlock.
+    c.state = LockState.Failed
+    c.token = 0
+    c.generation += 1
+    return true
+}
+
+fn unlock(c: *LockCoordinator, tok: u64) -> bool {
+    if c.state != LockState.Locked || tok == 0 || tok != c.token { return false }
+    c.state = LockState.Unlocked
+    c.token = 0
+    c.generation += 1
+    return true
+}
+
+fn cancel_pending_polkit(c: *LockCoordinator) {
+    for i in 0..c.polkit_used {
+        if c.polkit[i].status == PolkitStatus.Pending {
+            c.polkit[i].status = PolkitStatus.Cancelled
+            c.polkit[i].active = false
+        }
+    }
+}
+
+fn switch_session(c: *LockCoordinator, tok: u64) -> bool {
+    if c.state == LockState.Switching { return false }
+    if c.state == LockState.Locking || c.state == LockState.Locked {
+        if tok == 0 || tok != c.token { return false }
+    } else if tok != 0 {
+        return false
+    }
+    c.was_locked = c.state == LockState.Locked
+    cancel_pending_polkit(c)
+    c.token = 0
+    c.state = LockState.Switching
+    c.generation += 1
+    return true
+}
+
+fn finish_switch(c: *LockCoordinator, keep_locked: bool, tok_out: *u64) -> bool {
+    if tok_out == null { return false }
+    *tok_out = 0
+    if c.state != LockState.Switching { return false }
+    if keep_locked && c.was_locked {
+        c.was_locked = false
+        var tok = next_token()
+        c.token = tok
+        c.state = LockState.Locked
+        c.generation += 1
+        *tok_out = tok
+        return true
+    }
+    c.was_locked = false
+    c.state = LockState.Unlocked
+    c.token = 0
+    c.generation += 1
+    return true
+}
+
+fn tick(c: *LockCoordinator, now_ms: u64) -> bool {
+    if c.state != LockState.Locking { return false }
+    if now_ms > c.deadline_ms {
+        c.state = LockState.Failed
+        c.token = 0
+        c.generation += 1
+        return true
+    }
+    return false
+}
+
+fn valid_action_id(data: *const u8) -> bool {
+    if data == null { return false }
+    let n = str_len(data)
+    if n < 1 || n > MAX_ACTION_ID_LEN { return false }
+    for i in 0..n {
+        let ch = data[i]
+        if !((ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 95 || ch == 45 || ch == 46) { return false }
+    }
+    return true
+}
+
+fn polkit_pending_count(c: *const LockCoordinator) -> i64 {
+    var n: i64 = 0
+    for i in 0..c.polkit_used {
+        if c.polkit[i].status == PolkitStatus.Pending { n += 1 }
+    }
+    return n
+}
+
+fn polkit_status(c: *const LockCoordinator, cookie_id: u64) -> PolkitStatus {
+    if cookie_id == 0 { return PolkitStatus.Unknown }
+    for i in 0..c.polkit_used {
+        if c.polkit[i].cookie_id == cookie_id { return c.polkit[i].status }
+    }
+    return PolkitStatus.Unknown
+}
+
+fn polkit_begin(c: *LockCoordinator, action_id: *const u8, uid: u32, now_ms: u64, timeout_ms: u64, cookie_out: *u64) -> bool {
+    if cookie_out == null { return false }
+    *cookie_out = 0
+    if !valid_action_id(action_id) { return false }
+    if timeout_ms < MIN_POLKIT_TIMEOUT_MS || timeout_ms > MAX_POLKIT_TIMEOUT_MS { return false }
+    if now_ms > 0xffffffffffffffffu64 - timeout_ms { return false }
+    if polkit_pending_count(c) >= MAX_POLKIT_PENDING { return false }
+    var slot: i64 = -1
+    for i in 0..c.polkit_used {
+        if c.polkit[i].status != PolkitStatus.Pending { slot = i; break }
+    }
+    if slot < 0 {
+        if c.polkit_used >= MAX_POLKIT_PENDING { return false }
+        slot = c.polkit_used
+        c.polkit_used += 1
+    }
+    var req: PolkitRequest
+    req.cookie_id = next_cookie()
+    req.action_len = str_len(action_id)
+    for i in 0..req.action_len { req.action_id[i] = action_id[i] }
+    req.action_id[req.action_len] = 0
+    req.uid = uid
+    req.deadline_ms = now_ms + timeout_ms
+    req.status = PolkitStatus.Pending
+    req.active = true
+    c.polkit[slot] = req
+    *cookie_out = req.cookie_id
+    return true
+}
+
+fn polkit_respond(c: *LockCoordinator, cookie_id: u64, granted: bool, now_ms: u64) -> bool {
+    if cookie_id == 0 { return false }
+    for i in 0..c.polkit_used {
+        if c.polkit[i].cookie_id == cookie_id {
+            if c.polkit[i].status != PolkitStatus.Pending { return false }
+            if now_ms > c.polkit[i].deadline_ms {
+                c.polkit[i].status = PolkitStatus.Expired
+                c.polkit[i].active = false
+                return false
+            }
+            if granted { c.polkit[i].status = PolkitStatus.Granted } else { c.polkit[i].status = PolkitStatus.Denied }
+            c.polkit[i].active = false
+            return true
+        }
+    }
+    return false
+}
+
+fn polkit_cancel(c: *LockCoordinator, cookie_id: u64) -> bool {
+    if cookie_id == 0 { return false }
+    for i in 0..c.polkit_used {
+        if c.polkit[i].cookie_id == cookie_id {
+            if c.polkit[i].status != PolkitStatus.Pending { return false }
+            c.polkit[i].status = PolkitStatus.Cancelled
+            c.polkit[i].active = false
+            return true
+        }
+    }
+    return false
+}
+
+fn polkit_tick(c: *LockCoordinator, now_ms: u64) -> i64 {
+    var expired: i64 = 0
+    for i in 0..c.polkit_used {
+        if c.polkit[i].status == PolkitStatus.Pending && now_ms > c.polkit[i].deadline_ms {
+            c.polkit[i].status = PolkitStatus.Expired
+            c.polkit[i].active = false
+            expired += 1
+        }
+    }
+    return expired
+}

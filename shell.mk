@@ -14,11 +14,11 @@ build/lopix-open-with: src/shell/open_with/main.fsc src/shell/open_with/chooser.
 	$(COMPILE) $< -o $@
 build/lopix-shell: src/shell/main.fsc $(SHELL_INPUTS) | build
 	$(SHELL_COMPILE) $< -o $@
-build/shell-test: tests/shell/run.fsc tests/shell/keyboard_test.fsc $(wildcard src/settings/*.fsc) $(SHELL_INPUTS) | build
-	$(SHELL_COMPILE) $< -o $@
+build/shell-test: tests/shell/run.fsc tests/shell/keyboard_test.fsc tests/integration/layout_seed.fsc $(wildcard src/settings/*.fsc) $(SHELL_INPUTS) | build
+	$(SHELL_COMPILE) -I tests $< -o $@
 shell-check: $(LIB_INPUTS)
 	$(SHELL_COMPILE) --check src/shell/main.fsc
-	$(SHELL_COMPILE) --check tests/shell/run.fsc
+	$(SHELL_COMPILE) -I tests --check tests/shell/run.fsc
 shell-test: shell-check build/lopix-shell build/lopix-wm build/shell-test
 	$(PRIVATE) timeout 35 /build/shell-test
 

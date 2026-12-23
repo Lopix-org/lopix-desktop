@@ -1,0 +1,113 @@
+import settings.input_controller as ic
+import shared.input_preferences as ip
+import std.fs
+import std.io
+import std.mem
+import std.os
+import std.testing
+
+const CFG_PATH = "/tmp/ic-input.conf"
+const PROC_MOCK = "/tmp/ic-proc-devices"
+
+var apply_calls: i64
+var fail_next_apply: bool
+var last_applied: ip.InputPreferences
+
+fn mock_apply(p: ip.InputPreferences, ctx: *void) -> bool {
+    apply_calls += 1
+    if fail_next_apply {
+        fail_next_apply = false
+        return false
+    }
+    last_applied = p
+    return true
+}
+
+fn write_text(path: *const u8, body: *const u8) -> bool {
+    let fd = os_open(path, OS_O_WRONLY_CREAT_TRUNC, 420)
+    if fd < 0 { return false }
+    let n = str_len(body)
+    let w = os_write(fd, body, n)
+    let _ = os_close(fd)
+    return w == n
+}
+
+fn main() -> i64 {
+    fs_unlink(CFG_PATH)
+    fs_unlink(PROC_MOCK)
+
+    let proc_dump = "I: Bus=0011 Vendor=0001 Product=0001 Version=ab83\nN: Name=\"AT Translated Set 2 keyboard\"\nH: Handlers=sysrq kbd event0\n\nI: Bus=0003 Vendor=046d Product=c52b Version=0111\nN: Name=\"USB Optical Mouse\"\nH: Handlers=mouse0 event1\n\nI: Bus=0018 Vendor=06cb Product=ce78 Version=0100\nN: Name=\"ELAN Touchpad\"\nH: Handlers=mouse1 event2\n\n"
+    test_expect(write_text(PROC_MOCK, proc_dump), "write mock /proc/bus/input/devices")
+
+    // Corrupt config falls back safely to defaults.
+    test_expect(write_text(CFG_PATH, "garbage\n"), "write corrupt config")
+    var ctl: ic.Controller
+    test_expect(ic.init(&ctl, CFG_PATH, mock_apply, null), "init with corrupt config")
+    test_expect(ctl.saved.active_layout == 0 && ctl.saved.repeat_delay_ms == 500, "corrupt config defaulted safely")
+
+    // Detect keyboard, mouse, and touchpad from read-only dump.
+    test_expect(ic.detect_devices(&ctl, PROC_MOCK, 1), "detect devices")
+    test_expect(ctl.devices.count == 3, "detected 3 devices")
+    test_expect(ip.has_available(&ctl.devices, ip.DeviceKind.Keyboard), "keyboard detected")
+    test_expect(ip.has_available(&ctl.devices, ip.DeviceKind.Mouse), "mouse detected")
+    test_expect(ip.has_available(&ctl.devices, ip.DeviceKind.Touchpad), "touchpad detected")
+
+    // Confirm valid keyboard/mouse/touchpad change persists to disk.
+    var cand = ip.defaults()
+    cand.layout_count = 2
+    cand.layouts[1] = ip.layout_entry("de", "nodeadkeys")
+    cand.active_layout = 1
+    cand.repeat_delay_ms = 300
+    cand.repeat_rate_hz = 40
+    cand.mouse_speed_permille = 250
+    cand.mouse_left = true
+    cand.touchpad_natural = true
+    cand.touchpad_tap = false
+    test_expect(ic.begin_change(&ctl, &cand, 1000, 5000), "begin valid change")
+    test_expect(ctl.active.active_layout == 1, "active updated during trial")
+    let tok = ctl.tx.generation
+    test_expect(!ic.confirm(&ctl, tok + 99), "wrong token rejected")
+    test_expect(ic.confirm(&ctl, tok), "confirm with valid token")
+    test_expect(ctl.saved.mouse_speed_permille == 250 && ctl.saved.mouse_left, "saved mouse prefs updated")
+
+    // Reload verifies atomic save persisted across restart.
+    var ctl2: ic.Controller
+    test_expect(ic.init(&ctl2, CFG_PATH, mock_apply, null), "reload from disk")
+    test_expect(ctl2.saved.layout_count == 2 && ctl2.saved.repeat_rate_hz == 40 && ctl2.saved.touchpad_natural, "persisted prefs match")
+    test_expect(ic.set_devices(&ctl2, &ctl.devices), "attach snapshot to reloaded ctl")
+
+    // Timeout rollback restores prior settings cleanly without overwriting saved file.
+    var bad_trial = ctl2.saved
+    bad_trial.active_layout = 0
+    bad_trial.repeat_delay_ms = 1800
+    test_expect(ic.begin_change(&ctl2, &bad_trial, 2000, 3000), "begin trial that times out")
+    test_expect(!ic.tick(&ctl2, 4000), "before deadline no rollback")
+    test_expect(ic.tick(&ctl2, 5001), "expired trial rolls back")
+    test_expect(ctl2.active.active_layout == 1 && ctl2.saved.repeat_delay_ms == 300, "rollback restored prior settings")
+
+    // Explicit revert restores prior settings.
+    test_expect(ic.begin_change(&ctl2, &bad_trial, 6000, 3000), "begin second trial")
+    test_expect(ic.revert(&ctl2), "explicit revert")
+    test_expect(ctl2.active.repeat_delay_ms == 300, "revert restored delay")
+
+    // Backend failure leaves saved state untouched.
+    fail_next_apply = true
+    test_expect(!ic.begin_change(&ctl2, &bad_trial, 7000, 3000) && ctl2.last_error == 3, "backend failure surfaced")
+    test_expect(ctl2.active.repeat_delay_ms == 300, "active untouched on backend failure")
+
+    // Safe keyboard recovery resets keyboard to US defaults while keeping mouse & touchpad.
+    test_expect(ic.recover_keyboard(&ctl2), "recover safe keyboard")
+    test_expect(ctl2.saved.active_layout == 0 && ctl2.saved.layout_count == 1 && ctl2.saved.repeat_delay_ms == 500 && ctl2.saved.repeat_rate_hz == 30, "keyboard reset to safe defaults")
+    test_expect(ctl2.saved.mouse_speed_permille == 250 && ctl2.saved.mouse_left && ctl2.saved.touchpad_natural, "mouse & touchpad preserved on keyboard recovery")
+
+    // Device capability gating rejects touchpad edit when no touchpad is present.
+    var no_tp = ip.DeviceSnapshot { generation: 2, count: 1 }
+    no_tp.devices[0] = ip.InputDevice { id: 1, kind: ip.DeviceKind.Keyboard, available: true }
+    let _ = ic.ic_copy(&no_tp.devices[0].name[0], 64, "Keyboard")
+    test_expect(ic.set_devices(&ctl2, &no_tp), "set keyboard-only snapshot")
+    var tp_edit = ctl2.saved
+    tp_edit.touchpad_enabled = false
+    test_expect(!ic.begin_change(&ctl2, &tp_edit, 8000, 3000) && ctl2.last_error == 2, "touchpad edit rejected without touchpad device")
+
+    return test_finish()
+}

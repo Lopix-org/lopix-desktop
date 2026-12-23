@@ -1,0 +1,316 @@
+import shared.input_preferences as ip
+import std.fs
+import std.mem
+import std.os
+
+// Settings input controller wrapping shared.input_preferences .
+// Provides:
+//   - Bounded read-only device detection (/proc/bus/input/devices parser or
+//     caller-supplied snapshot), zero host input mutation.
+//   - Validated edits for keyboard layouts/repeat/options, mouse speed/accel/
+//     natural-scroll/handedness, and touchpad enable/speed/scroll/tap/dwt/
+//     handedness gated on detected device capabilities.
+//   - Transactional apply with confirmation token, timeout rollback, explicit
+//     revert, and recover_safe_keyboard (preserving mouse/touchpad).
+//   - Atomic persistence via ip.save_file / ip.load_file ONLY after confirm
+//     (or explicit safe-keyboard recovery), never on preview/unconfirmed apply.
+
+const MAX_PROC_INPUT = 16384
+
+type ApplyFn = fn(ip.InputPreferences, *void) -> bool
+
+struct Controller {
+    config_path: [4096]u8,
+    has_config_path: bool,
+    saved: ip.InputPreferences,
+    active: ip.InputPreferences,
+    devices: ip.DeviceSnapshot,
+    tx: ip.ApplyTx,
+    apply_fn: ApplyFn,
+    apply_ctx: *void,
+    last_error: i64, // 0=ok, 1=invalid, 2=device_missing, 3=backend_failed, 4=save_failed, 5=bad_token
+}
+
+fn ic_copy(dst: *u8, cap: i64, src: *const u8) -> bool {
+    if dst == null || src == null || cap <= 0 { return false }
+    let n = str_len(src)
+    if n >= cap { return false }
+    mem_copy_bytes(dst, src, n)
+    dst[n] = 0
+    return true
+}
+
+fn ic_contains_tok(hay: *const u8, hay_len: i64, needle: *const u8) -> bool {
+    let nn = str_len(needle)
+    if nn == 0 || hay_len < nn { return false }
+    for i in 0..(hay_len - nn + 1) {
+        var match_ok = true
+        for j in 0..nn {
+            if hay[i + j] != needle[j] { match_ok = false; break }
+        }
+        if !match_ok { continue }
+        let left_ok = i == 0 || hay[i - 1] == ' ' || hay[i - 1] == '=' || hay[i - 1] == '\t'
+        let right_ok = i + nn == hay_len || hay[i + nn] == ' ' || hay[i + nn] == '\t' || hay[i + nn] == '\r'
+        if left_ok && right_ok { return true }
+    }
+    return false
+}
+
+fn ic_contains_ci(hay: *const u8, hay_len: i64, needle: *const u8) -> bool {
+    let nn = str_len(needle)
+    if nn == 0 || hay_len < nn { return false }
+    for i in 0..(hay_len - nn + 1) {
+        var ok = true
+        for j in 0..nn {
+            var a = hay[i + j]
+            var b = needle[j]
+            if a >= 'A' && a <= 'Z' { a = a + 32 }
+            if b >= 'A' && b <= 'Z' { b = b + 32 }
+            if a != b { ok = false; break }
+        }
+        if ok { return true }
+    }
+    return false
+}
+
+fn ic_copy_ascii_name(dst: *u8, src: *const u8, n: i64) -> bool {
+    if n <= 0 { return false }
+    var out_n: i64 = 0
+    for i in 0..n {
+        if out_n >= 63 { break }
+        let c = src[i]
+        if c >= 0x20 && c < 0x7f {
+            dst[out_n] = c
+            out_n += 1
+        }
+    }
+    if out_n == 0 { return false }
+    dst[out_n] = 0
+    return true
+}
+
+// Parse a bounded /proc/bus/input/devices dump into a validated DeviceSnapshot.
+fn parse_input_devices(data: *const u8, len: i64, generation: u64, out: *ip.DeviceSnapshot) -> bool {
+    if out == null || generation == 0 || len < 0 || (len > 0 && data == null) || len > MAX_PROC_INPUT {
+        return false
+    }
+    var snap = ip.DeviceSnapshot { generation: generation, count: 0 }
+    var cur_name: [64]u8
+    var has_name = false
+    var is_kbd = false
+    var is_mouse = false
+    var is_touchpad = false
+    var next_id: u32 = 1
+
+    var pos: i64 = 0
+    while pos <= len {
+        var end = pos
+        while end < len && data[end] != '\n' { end += 1 }
+        let l = end - pos
+        let line = data + pos
+        if l == 0 {
+            if has_name && snap.count < 16 {
+                var kind: i64 = -1
+                var has_nat = false
+                var has_tap = false
+                var has_left = false
+                if is_touchpad {
+                    kind = ip.DeviceKind.Touchpad
+                    has_nat = true
+                    has_tap = true
+                    has_left = true
+                } else if is_mouse {
+                    kind = ip.DeviceKind.Mouse
+                    has_nat = true
+                    has_left = true
+                } else if is_kbd {
+                    kind = ip.DeviceKind.Keyboard
+                }
+                if kind >= 0 {
+                    var dev = ip.InputDevice {
+                        id: next_id,
+                        kind: kind,
+                        available: true,
+                        has_natural_scroll: has_nat,
+                        has_tap: has_tap,
+                        has_left_handed: has_left,
+                    }
+                    let _ = ic_copy(&dev.name[0], 64, &cur_name[0])
+                    snap.devices[snap.count] = dev
+                    snap.count += 1
+                    next_id += 1
+                }
+            }
+            has_name = false
+            cur_name[0] = 0
+            is_kbd = false
+            is_mouse = false
+            is_touchpad = false
+        } else if l > 9 && line[0] == 'N' && line[1] == ':' && ic_contains_ci(line, l, "Name=\"") {
+            var qs: i64 = -1
+            var qe: i64 = -1
+            for k in 0..l {
+                if line[k] == '"' {
+                    if qs < 0 { qs = k + 1 }
+                    else { qe = k; break }
+                }
+            }
+            if qs >= 0 && qe > qs {
+                has_name = ic_copy_ascii_name(&cur_name[0], line + qs, qe - qs)
+                if has_name && (ic_contains_ci(&cur_name[0], str_len(&cur_name[0]), "touchpad") ||
+                    ic_contains_ci(&cur_name[0], str_len(&cur_name[0]), "trackpad")) {
+                    is_touchpad = true
+                }
+            }
+        } else if l > 3 && line[0] == 'H' && line[1] == ':' {
+            if ic_contains_tok(line, l, "kbd") { is_kbd = true }
+            if ic_contains_ci(line, l, "mouse") { is_mouse = true }
+        }
+        if end >= len { break }
+        pos = end + 1
+    }
+    if !ip.valid_snapshot(&snap) { return false }
+    *out = snap
+    return true
+}
+
+fn detect_devices(c: *Controller, proc_path: *const u8, generation: u64) -> bool {
+    if c == null || generation == 0 { return false }
+    var path: *const u8 = proc_path
+    if path == null || path[0] == 0 { path = "/proc/bus/input/devices" }
+    var buf: [16385]u8
+    let fd = os_open(path, OS_O_RDONLY, 0)
+    if fd < 0 {
+        c.devices = ip.DeviceSnapshot { generation: generation, count: 0 }
+        return false
+    }
+    let nr = os_read(fd, &buf[0], MAX_PROC_INPUT)
+    let _ = os_close(fd)
+    if nr < 0 || nr > MAX_PROC_INPUT {
+        c.devices = ip.DeviceSnapshot { generation: generation, count: 0 }
+        return false
+    }
+    buf[nr] = 0
+    return parse_input_devices(&buf[0], nr, generation, &c.devices)
+}
+
+fn init(c: *Controller, config_path: *const u8, apply_fn: ApplyFn, apply_ctx: *void) -> bool {
+    if c == null { return false }
+    *c = Controller {
+        saved: ip.defaults(),
+        active: ip.defaults(),
+        devices: ip.DeviceSnapshot { generation: 1, count: 0 },
+        apply_fn: apply_fn,
+        apply_ctx: apply_ctx,
+    }
+    if config_path != null && config_path[0] != 0 {
+        if !ic_copy(&c.config_path[0], 4096, config_path) { return false }
+        c.has_config_path = true
+        var loaded: ip.InputPreferences
+        let rc = ip.load_file(&c.config_path[0], &loaded)
+        if rc == 0 {
+            c.saved = loaded
+            c.active = loaded
+        } else {
+            // rc == 1 (missing) or rc == -1 (corrupt): stay safely on defaults.
+            c.saved = ip.defaults()
+            c.active = ip.defaults()
+        }
+    }
+    return true
+}
+
+fn set_devices(c: *Controller, snap: *const ip.DeviceSnapshot) -> bool {
+    if c == null || snap == null || !ip.valid_snapshot(snap) { return false }
+    c.devices = *snap
+    return true
+}
+
+fn begin_change(c: *Controller, candidate: *const ip.InputPreferences, now_ms: i64, confirm_timeout_ms: i64) -> bool {
+    if c == null || candidate == null { return false }
+    if !ip.valid_values(candidate) {
+        c.last_error = 1
+        return false
+    }
+    if !ip.valid_for_snapshot(candidate, &c.devices) {
+        c.last_error = 2
+        return false
+    }
+    if !ip.begin_apply(&c.tx, &c.saved, candidate, now_ms, confirm_timeout_ms) {
+        c.last_error = 1
+        return false
+    }
+    if c.apply_fn != null && !c.apply_fn(*candidate, c.apply_ctx) {
+        var restored: ip.InputPreferences
+        let _ = ip.revert_apply(&c.tx, &restored)
+        c.active = c.saved
+        c.last_error = 3
+        return false
+    }
+    c.active = *candidate
+    c.last_error = 0
+    return true
+}
+
+fn confirm(c: *Controller, token: u64) -> bool {
+    if c == null { return false }
+    var committed: ip.InputPreferences
+    if !ip.confirm_apply(&c.tx, token, &committed) {
+        c.last_error = 5
+        return false
+    }
+    c.saved = committed
+    c.active = committed
+    if c.has_config_path && !ip.save_file(&c.config_path[0], &c.saved) {
+        c.last_error = 4
+        return false
+    }
+    c.last_error = 0
+    return true
+}
+
+fn tick(c: *Controller, now_ms: i64) -> bool {
+    if c == null { return false }
+    var restored: ip.InputPreferences
+    if !ip.tick_recovery(&c.tx, now_ms, &restored) { return false }
+    c.active = restored
+    c.saved = restored
+    if c.apply_fn != null { let _ = c.apply_fn(restored, c.apply_ctx) }
+    c.last_error = 0
+    return true
+}
+
+fn revert(c: *Controller) -> bool {
+    if c == null { return false }
+    var restored: ip.InputPreferences
+    if !ip.revert_apply(&c.tx, &restored) { return false }
+    c.active = restored
+    c.saved = restored
+    if c.apply_fn != null { let _ = c.apply_fn(restored, c.apply_ctx) }
+    c.last_error = 0
+    return true
+}
+
+// Emergency keyboard recovery: restores safe US layout + repeat defaults
+// while preserving mouse and touchpad settings.
+fn recover_keyboard(c: *Controller) -> bool {
+    if c == null { return false }
+    let safe = ip.recover_safe_keyboard(c.saved)
+    if !ip.valid_values(&safe) {
+        c.last_error = 1
+        return false
+    }
+    c.tx = ip.ApplyTx {}
+    if c.apply_fn != null && !c.apply_fn(safe, c.apply_ctx) {
+        c.last_error = 3
+        return false
+    }
+    c.saved = safe
+    c.active = safe
+    if c.has_config_path && !ip.save_file(&c.config_path[0], &c.saved) {
+        c.last_error = 4
+        return false
+    }
+    c.last_error = 0
+    return true
+}

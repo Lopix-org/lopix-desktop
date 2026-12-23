@@ -28,8 +28,9 @@ const ADAPTER_IFACE = "org.bluez.Adapter1"
 const DEVICE_IFACE = "org.bluez.Device1"
 const BATTERY_IFACE = "org.bluez.Battery1"
 const REQUEST_TIMEOUT_MS = 1000
+const PAIR_TIMEOUT_MS = 60000
 const MAX_ADAPTERS = 4
-const MAX_DEVICES = 16
+const MAX_DEVICES = 64
 const CHANGED_RULE = "type='signal',sender='org.bluez',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged'"
 const ADDED_RULE = "type='signal',sender='org.bluez',interface='org.freedesktop.DBus.ObjectManager',member='InterfacesAdded'"
 const REMOVED_RULE = "type='signal',sender='org.bluez',interface='org.freedesktop.DBus.ObjectManager',member='InterfacesRemoved'"
@@ -37,7 +38,7 @@ const REMOVED_RULE = "type='signal',sender='org.bluez',interface='org.freedeskto
 extern "libsystemd.so.0" fn sd_bus_message_get_path(m: *void) -> *const u8
 extern "libsystemd.so.0" fn sd_bus_message_skip(m: *void, types: *const u8) -> i32
 
-enum Status { Closed, Absent, Ready, Busy, Denied, Failed, Malformed }
+enum Status { Closed, Absent, Ready, Busy, Denied, Blocked, Failed, Malformed }
 enum Phase { Idle, Refreshing, Acting, Confirming }
 enum ActionKind { None, SetPowered, StartDiscovery, StopDiscovery, Pair, Connect, Disconnect, RemoveDevice }
 
@@ -60,7 +61,8 @@ struct Observation {
 struct Snapshot {
     generation: u64, authority: u64, owner: [256]u8,
     adapters: [4]AdapterInfo, adapter_count: i64,
-    devices: [16]DeviceInfo, device_count: i64,
+    devices: [64]DeviceInfo, device_count: i64,
+    device_total: i64, devices_truncated: bool,
 }
 struct PowerArgs { powered: bool }
 struct Adapter {
@@ -138,10 +140,88 @@ fn no_control(src: *const u8) -> bool {
     return true
 }
 
+fn is_bidi_or_format(cp: u32) -> bool {
+    if cp >= 0x200bu32 && cp <= 0x200fu32 { return true }
+    if cp >= 0x202au32 && cp <= 0x202eu32 { return true }
+    if cp >= 0x2066u32 && cp <= 0x2069u32 { return true }
+    if cp == 0x061cu32 || cp == 0xfeffu32 { return true }
+    return false
+}
+
+// Copies a stranger-supplied display string (device Alias/Name/Address,
+// adapter Alias) into a fixed buffer. The result is always valid UTF-8,
+// never contains control or bidirectional override/format characters, and
+// is truncated at a codepoint boundary rather than rejecting the snapshot.
 fn copy_bounded(dst: *u8, src: *const u8, cap: i64) -> bool {
-    if src == null || !valid_utf8(src) || !no_control(src) || str_len(src) >= cap { return false }
+    if dst == null || cap <= 1 { return false }
     mem_set_bytes(dst, 0, cap)
-    mem_copy_bytes(dst, src, str_len(src) + 1)
+    if src == null { return true }
+    let n = str_len(src)
+    var i: i64 = 0
+    var pos: i64 = 0
+    while i < n {
+        let c = src[i]
+        var len: i64 = 1
+        var cp: u32 = c as u32
+        var valid = true
+        if c < 0x80 {
+            len = 1
+            cp = c as u32
+        } else if c >= 0xc2 && c <= 0xdf {
+            if i + 1 >= n { valid = false }
+            else {
+                let c1 = src[i + 1]
+                if c1 < 0x80 || c1 > 0xbf { valid = false }
+                else { len = 2; cp = ((c as u32 & 0x1fu32) << 6) | (c1 as u32 & 0x3fu32) }
+            }
+        } else if c >= 0xe0 && c <= 0xef {
+            if i + 2 >= n { valid = false }
+            else {
+                let c1 = src[i + 1]
+                let c2 = src[i + 2]
+                if (c == 0xe0 && (c1 < 0xa0 || c1 > 0xbf)) ||
+                   (c == 0xed && (c1 < 0x80 || c1 > 0x9f)) ||
+                   c1 < 0x80 || c1 > 0xbf || c2 < 0x80 || c2 > 0xbf { valid = false }
+                else {
+                    len = 3
+                    cp = ((c as u32 & 0x0fu32) << 12) | ((c1 as u32 & 0x3fu32) << 6) | (c2 as u32 & 0x3fu32)
+                }
+            }
+        } else if c >= 0xf0 && c <= 0xf4 {
+            if i + 3 >= n { valid = false }
+            else {
+                let c1 = src[i + 1]
+                let c2 = src[i + 2]
+                let c3 = src[i + 3]
+                if (c == 0xf0 && (c1 < 0x90 || c1 > 0xbf)) ||
+                   (c == 0xf4 && (c1 < 0x80 || c1 > 0x8f)) ||
+                   c1 < 0x80 || c1 > 0xbf || c2 < 0x80 || c2 > 0xbf || c3 < 0x80 || c3 > 0xbf { valid = false }
+                else {
+                    len = 4
+                    cp = ((c as u32 & 0x07u32) << 18) | ((c1 as u32 & 0x3fu32) << 12) |
+                        ((c2 as u32 & 0x3fu32) << 6) | (c3 as u32 & 0x3fu32)
+                }
+            }
+        } else { valid = false }
+        if !valid {
+            i += 1
+            if pos + 1 < cap { dst[pos] = '?' as u8; pos += 1 }
+            continue
+        }
+        var repl: u8 = 0
+        if cp < 0x20u32 || cp == 0x7fu32 { repl = ' ' as u8 }
+        else if is_bidi_or_format(cp) { repl = '?' as u8 }
+        if repl != 0 {
+            i += len
+            if pos + 1 < cap { dst[pos] = repl; pos += 1 }
+            continue
+        }
+        if pos + len + 1 > cap { break }
+        for k in 0..len { dst[pos + k] = src[i + k] }
+        pos += len
+        i += len
+    }
+    dst[pos] = 0
     return true
 }
 
@@ -397,7 +477,7 @@ fn decode_discovery(m: *void, out: *Snapshot) -> bool {
     if m == null || sd.sd_bus_message_enter_container(m, 'a', "{oa{sa{sv}}}") <= 0 { return false }
     *out = Snapshot {}
     var ended = false
-    for _ in 0..65 {
+    loop {
         if sd.sd_bus_message_enter_container(m, 'e', "oa{sa{sv}}") <= 0 { ended = true; break }
         var path: *const u8
         if sd.sd_bus_message_read_basic(m, 'o', &path) <= 0 { return false }
@@ -416,11 +496,12 @@ fn decode_discovery(m: *void, out: *Snapshot) -> bool {
         var has_battery = false
         if sd.sd_bus_message_enter_container(m, 'a', "{sa{sv}}") <= 0 { return false }
         var iface_ended = false
-        for _ in 0..16 {
+        loop {
             if sd.sd_bus_message_enter_container(m, 'e', "sa{sv}") <= 0 { iface_ended = true; break }
             var iface: *const u8
-            if sd.sd_bus_message_read_basic(m, 's', &iface) <= 0 || iface == null ||
-                !valid_utf8(iface) || !no_control(iface) || str_len(iface) >= 256 { return false }
+            if sd.sd_bus_message_read_basic(m, 's', &iface) <= 0 || iface == null { return false }
+            // Unknown interfaces (GATT services, characteristics, descriptors,
+            // etc.) are skipped safely. Known interface names must be exact.
             var is_ad = str_equal(iface, ADAPTER_IFACE)
             var is_dev = str_equal(iface, DEVICE_IFACE)
             var is_bat = str_equal(iface, BATTERY_IFACE)
@@ -442,10 +523,10 @@ fn decode_discovery(m: *void, out: *Snapshot) -> bool {
             var seen_pct = false
             if sd.sd_bus_message_enter_container(m, 'a', "{sv}") <= 0 { return false }
             var props_ended = false
-            for _ in 0..65 {
+            loop {
                 if sd.sd_bus_message_enter_container(m, 'e', "sv") <= 0 { props_ended = true; break }
                 var key: *const u8
-                if sd.sd_bus_message_read_basic(m, 's', &key) <= 0 || key == null || !valid_utf8(key) || !no_control(key) { return false }
+                if sd.sd_bus_message_read_basic(m, 's', &key) <= 0 || key == null { return false }
                 if is_ad && str_equal(key, "Address") {
                     if seen_addr { return false }
                     if !read_variant_string(m, &adapter.address[0], 64) { return false }
@@ -492,8 +573,9 @@ fn decode_discovery(m: *void, out: *Snapshot) -> bool {
                     seen_icon = true
                 } else if is_bat && str_equal(key, "Percentage") {
                     if seen_pct { return false }
-                    if !read_variant_y(m, &battery_pct) { return false }
-                    if battery_pct > 100 { return false }
+                    var pct: u8
+                    if !read_variant_y(m, &pct) { return false }
+                    if pct <= 100u8 { battery_pct = pct; has_battery = true }
                     seen_pct = true
                 } else if sd_bus_message_skip(m, "v") < 0 { return false }
                 if sd.sd_bus_message_exit_container(m) < 0 { return false }
@@ -503,29 +585,42 @@ fn decode_discovery(m: *void, out: *Snapshot) -> bool {
                 if !seen_addr || !seen_alias || !seen_powered || !seen_disc { return false }
                 is_adapter = true
             } else if is_dev {
-                if !seen_adapter_prop || !seen_addr || !seen_paired || !seen_conn || !seen_trusted { return false }
+                if !seen_adapter_prop || !seen_addr || !seen_alias ||
+                   !seen_paired || !seen_conn || !seen_trusted { return false }
                 is_device = true
-            } else if is_bat {
-                if !seen_pct { return false }
-                has_battery = true
             }
             if sd.sd_bus_message_exit_container(m) < 0 { return false }
         }
         if !iface_ended || sd.sd_bus_message_exit_container(m) < 0 { return false }
         if sd.sd_bus_message_exit_container(m) < 0 { return false }
         if is_adapter {
-            if out.adapter_count >= MAX_ADAPTERS { return false }
-            out.adapters[out.adapter_count] = adapter
-            out.adapter_count += 1
+            if out.adapter_count < MAX_ADAPTERS {
+                out.adapters[out.adapter_count] = adapter
+                out.adapter_count += 1
+            }
         }
         if is_device {
-            if out.device_count >= MAX_DEVICES { return false }
             if has_battery { device.has_battery = true; device.battery_pct = battery_pct }
-            out.devices[out.device_count] = device
-            out.device_count += 1
+            out.device_total += 1
+            if out.device_count < MAX_DEVICES {
+                out.devices[out.device_count] = device
+                out.device_count += 1
+            } else {
+                out.devices_truncated = true
+                // Paired and connected devices are always kept; evict the
+                // first ordinary discovered device to make room for them.
+                if device.paired || device.connected {
+                    var slot: i64 = -1
+                    for j in 0..out.device_count {
+                        if !out.devices[j].paired && !out.devices[j].connected { slot = j; break }
+                    }
+                    if slot >= 0 { out.devices[slot] = device }
+                }
+            }
         }
     }
     if !ended || sd.sd_bus_message_exit_container(m) < 0 { return false }
+    if out.device_total > out.device_count { out.devices_truncated = true }
     return true
 }
 
@@ -556,6 +651,9 @@ fn complete(a: *Adapter) -> bool {
             if a.client.reply != null { err = sd.sd_bus_message_get_error(a.client.reply) }
             if err != null && err.name != null && (str_equal(err.name, "org.bluez.Error.InProgress") || str_equal(err.name, "org.bluez.Error.Busy")) {
                 retire(a, Status.Busy)
+            } else if err != null && err.name != null && (str_equal(err.name, "org.bluez.Error.Blocked") ||
+                str_equal(err.name, "org.bluez.Error.NotReady")) {
+                retire(a, Status.Blocked)
             } else if err != null && err.name != null && (str_equal(err.name, "org.bluez.Error.NotAuthorized") ||
                 str_equal(err.name, "org.bluez.Error.AuthenticationCanceled") ||
                 str_equal(err.name, "org.bluez.Error.AuthenticationRejected") ||
@@ -664,7 +762,9 @@ fn start_action(a: *Adapter, obs: *const Observation, kind: ActionKind, iface: *
     if !svc.available(&a.client) { a.status = Status.Absent; return false }
     let method = svc.Method { path: &obs.path[0], interface: iface, member: member,
         signature: sig, encode: encode, data: data }
-    let rc = svc.request(&a.client, method, REQUEST_TIMEOUT_MS)
+    var timeout_ms = REQUEST_TIMEOUT_MS
+    if kind == ActionKind.Pair { timeout_ms = PAIR_TIMEOUT_MS }
+    let rc = svc.request(&a.client, method, timeout_ms)
     if rc != svc.Error.None {
         if rc == svc.Error.Unavailable { a.status = Status.Absent }
         else if rc == svc.Error.Denied { a.status = Status.Denied }

@@ -1,0 +1,1059 @@
+import lopix.service.client as svc
+import lopix.service.bus as sd
+import std.mem
+import std.os as os
+import std.sync
+
+// Typed adapter for the published NetworkManager D-Bus API on the system
+// bus: org.freedesktop.NetworkManager at /org/freedesktop/NetworkManager
+// and org.freedesktop.NetworkManager.Settings at
+// /org/freedesktop/NetworkManager/Settings. Discovery is read-only:
+// Properties.GetAll, GetDevices and ListConnections only. The only
+// mutating calls are the explicit ActivateConnection and
+// DeactivateConnection, gated on a current lifetime-bound observation.
+// Requests are targeted strictly to the observed unique owner through the
+// pinned lopix.service.client; open() never requests the well-known name
+// and never activates the service. One stable Adapter on one event
+// thread accepts one in-flight call. A PropertiesChanged match only sets
+// dirty flags; it never trusts a signal payload. Every published
+// snapshot carries a non-reused authority and an expiry; activate and
+// deactivate accept only a current observation. Writes are confirmed by
+// a fresh discovery and are never replayed.
+const SERVICE = "org.freedesktop.NetworkManager"
+const ROOT_PATH = "/org/freedesktop/NetworkManager"
+const SETTINGS_PATH = "/org/freedesktop/NetworkManager/Settings"
+const PROPS_IFACE = "org.freedesktop.DBus.Properties"
+const DEVICE_IFACE = "org.freedesktop.NetworkManager.Device"
+const SETTINGS_IFACE = "org.freedesktop.NetworkManager.Settings"
+const CONNECTION_IFACE = "org.freedesktop.NetworkManager.Settings.Connection"
+const ACTIVE_IFACE = "org.freedesktop.NetworkManager.ActiveConnection"
+const CHANGED_RULE = "type='signal',sender='org.freedesktop.NetworkManager',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged'"
+const MAX_DEVICES = 16
+const MAX_PROFILES = 16
+const MAX_ACTIVES = 16
+const REQUEST_TIMEOUT_MS = 1000
+const OBSERVATION_TTL_US = 60000000u64
+const NO_DEADLINE = 0xffffffffffffffffu64
+
+extern "libsystemd.so.0" fn sd_bus_message_skip(msg: *void, types: *const u8) -> i32
+extern "libsystemd.so.0" fn sd_bus_message_get_path(m: *void) -> *const u8
+
+enum NmState { Unknown = 0, Asleep = 10, Disconnected = 20, Disconnecting = 30, Connecting = 40, ConnectedLocal = 50, ConnectedSite = 60, ConnectedGlobal = 70 }
+enum Connectivity { Unknown = 0, None = 1, Portal = 2, Limited = 3, Full = 4 }
+enum DeviceKind { Other, Ethernet, Wifi, Vpn }
+enum ActiveState { Unknown = 0, Activating = 1, Activated = 2, Deactivating = 3, Deactivated = 4 }
+enum Err { None, Absent, Unsupported, Denied, Timeout, Malformed, Cancelled, Remote, Transport, Busy, Unavailable, Stale, Recovery, Invalid }
+enum Status { Closed, Discovering, Absent, Ready, Refreshing, Activating, Deactivating, Failed }
+enum Phase { Idle, Discovering, Activating, Deactivating, Confirming }
+enum Step { Root, Devices, Device, SettingsList, Connection, Active, Done }
+
+struct DeviceInfo {
+    path: [256]u8, kind: DeviceKind, available: bool, managed: bool, state: u32,
+}
+struct ProfileInfo {
+    path: [256]u8, id: [256]u8, conn_type: [256]u8, uuid: [256]u8,
+}
+struct ActiveInfo {
+    path: [256]u8, connection_path: [256]u8, device_path: [256]u8,
+    state: ActiveState, vpn: bool, conn_type: [256]u8,
+}
+struct Snapshot {
+    generation: u64, authority: u64, owner: [256]u8,
+    state: NmState, connectivity: Connectivity,
+    device_count: i64, devices: [16]DeviceInfo,
+    profile_count: i64, profiles: [16]ProfileInfo,
+    active_count: i64, actives: [16]ActiveInfo,
+}
+struct Observation {
+    authority: u64, generation: u64, owner: [256]u8, expiry_us: u64,
+    state: NmState, connectivity: Connectivity,
+    device_count: i64, profile_count: i64, active_count: i64,
+}
+struct GetAllArgs { iface: *const u8 }
+struct ActArgs { conn: *const u8, dev: *const u8 }
+
+struct Adapter {
+    client: svc.Client, match_slot: *void, match_failed: bool,
+    observed_generation: u64, has_snapshot: bool, snapshot: Snapshot,
+    phase: Phase, pending_generation: u64,
+    error: Err, need_refresh: bool, dirty: bool, dirty_during: bool,
+    status: Status, current_authority: u64, expiry_us: u64,
+    observation: Observation,
+    step: Step, next: Snapshot,
+    dev_paths: [16][256]u8, dev_paths_count: i64, dev_idx: i64,
+    conn_paths: [16][256]u8, conn_paths_count: i64, prof_idx: i64,
+    active_list: [16][256]u8, active_list_count: i64, act_idx: i64,
+    getall_args: GetAllArgs,
+    act_conn: [256]u8, act_dev: [256]u8, act_obs: Observation,
+    deact_path: [256]u8, deact_obs: Observation,
+    confirm_target: [256]u8, confirm_deactivate: bool,
+}
+
+var nm_authority_counter: AtomicU64 = AtomicU64 { val: 0 }
+
+fn now_us() -> u64 { return (os.os_clock_ns() / 1000) as u64 }
+
+fn next_authority() -> u64 {
+    if au64_load(&nm_authority_counter) == 0 {
+        var seed = ((os.os_clock_ns() as u64) ^ (@rdtsc())) * 1099511628211u64
+        seed = seed ^ 0x9E3779B97F4A7C15u64
+        if seed == 0 { seed = 1 }
+        var expected: u64 = 0
+        au64_cas(&nm_authority_counter, &expected, seed)
+    }
+    var value = au64_fetch_add(&nm_authority_counter, 1u64) + 1
+    if value == 0 { value = au64_fetch_add(&nm_authority_counter, 1u64) + 1 }
+    return value
+}
+
+fn map_err(e: svc.Error) -> Err {
+    if e == svc.Error.None { return Err.None }
+    if e == svc.Error.Unavailable { return Err.Absent }
+    if e == svc.Error.Denied { return Err.Denied }
+    if e == svc.Error.Timeout { return Err.Timeout }
+    if e == svc.Error.Cancelled { return Err.Cancelled }
+    if e == svc.Error.Remote { return Err.Remote }
+    if e == svc.Error.Protocol { return Err.Malformed }
+    if e == svc.Error.Transport { return Err.Transport }
+    if e == svc.Error.Busy { return Err.Busy }
+    if e == svc.Error.Invalid { return Err.Malformed }
+    return Err.Unavailable
+}
+
+fn valid_str(src: *const u8) -> bool {
+    if src == null || src[0] == 0 { return false }
+    let n = str_len(src)
+    if n == 0 || n > 255 { return false }
+    for i in 0..n {
+        if src[i] < 0x21 || src[i] == 0x7f { return false }
+    }
+    return true
+}
+
+fn copy_str(dst: *u8, src: *const u8) -> bool {
+    if !valid_str(src) { return false }
+    mem_set_bytes(dst, 0, 256)
+    mem_copy_bytes(dst, src, str_len(src) + 1)
+    return true
+}
+
+// Strict D-Bus object path: starts with the NetworkManager prefix,
+// bounded, non-empty segments, only letters, digits, '-', '_' and '.'.
+// Wildcards, empty segments, trailing slashes and control bytes are
+// rejected. "/" is accepted only where callers explicitly allow it.
+fn valid_path(src: *const u8) -> bool {
+    if src == null || src[0] == 0 { return false }
+    let n = str_len(src)
+    if n == 0 || n > 255 || src[0] != '/' { return false }
+    if n > 1 && src[n - 1] == '/' { return false }
+    for i in 0..n {
+        let c = src[i]
+        if c == '/' {
+            if i + 1 < n && src[i + 1] == '/' { return false }
+            continue
+        }
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' {
+            continue
+        }
+        return false
+    }
+    return true
+}
+
+fn valid_nm_path(src: *const u8) -> bool {
+    if !valid_path(src) { return false }
+    let prefix = "/org/freedesktop/NetworkManager"
+    let plen = str_len(prefix)
+    if str_len(src) < plen { return false }
+    for i in 0..plen {
+        if src[i] != prefix[i] { return false }
+    }
+    if str_len(src) == plen { return true }
+    return src[plen] == '/'
+}
+
+fn copy_path(dst: *u8, src: *const u8) -> bool {
+    if !valid_nm_path(src) { return false }
+    mem_set_bytes(dst, 0, 256)
+    mem_copy_bytes(dst, src, str_len(src) + 1)
+    return true
+}
+
+fn copy_path_or_root(dst: *u8, src: *const u8) -> bool {
+    if src != null && str_equal(src, "/") {
+        mem_set_bytes(dst, 0, 256)
+        dst[0] = '/'
+        dst[1] = 0
+        return true
+    }
+    return copy_path(dst, src)
+}
+
+fn is_nm_state(v: u32) -> bool {
+    return v == 0 || v == 10 || v == 20 || v == 30 || v == 40 ||
+        v == 50 || v == 60 || v == 70
+}
+
+fn is_connectivity(v: u32) -> bool {
+    return v <= 4
+}
+
+fn is_active_state(v: u32) -> bool {
+    return v <= 4
+}
+
+fn kind_for_type(v: u32) -> DeviceKind {
+    if v == 1 { return DeviceKind.Ethernet }
+    if v == 2 { return DeviceKind.Wifi }
+    if v == 14 { return DeviceKind.Vpn }
+    return DeviceKind.Other
+}
+
+fn profile_index(s: *const Snapshot, path: *const u8) -> i64 {
+    for i in 0..s.profile_count {
+        if str_equal(&s.profiles[i].path[0], path) { return i }
+    }
+    return -1
+}
+
+fn device_index(s: *const Snapshot, path: *const u8) -> i64 {
+    for i in 0..s.device_count {
+        if str_equal(&s.devices[i].path[0], path) { return i }
+    }
+    return -1
+}
+
+fn active_index(s: *const Snapshot, path: *const u8) -> i64 {
+    for i in 0..s.active_count {
+        if str_equal(&s.actives[i].path[0], path) { return i }
+    }
+    return -1
+}
+
+fn invalidate(a: *Adapter) {
+    a.current_authority = 0
+    a.expiry_us = 0
+}
+
+fn retire(a: *Adapter, err: Err) {
+    a.current_authority = 0
+    a.expiry_us = 0
+    a.phase = Phase.Idle
+    a.pending_generation = 0
+    a.dirty = false
+    a.dirty_during = false
+    a.error = err
+    a.need_refresh = false
+    a.has_snapshot = false
+    a.snapshot = Snapshot {}
+    a.observation = Observation {}
+}
+
+fn props_changed(m: *void, data: *void, err: *void) -> i32 {
+    if m == null || data == null { return 0 }
+    let a = data as *Adapter
+    if a.client.bus == null || a.client.state == svc.State.Failed { return 0 }
+    let sender = sd.sd_bus_message_get_sender(m)
+    if sender == null || !str_equal(sender, &a.client.owner) { return 0 }
+    let path = sd_bus_message_get_path(m)
+    if path == null || !valid_nm_path(path) { return 0 }
+    var iface: *const u8
+    if sd.sd_bus_message_read_basic(m, 's', &iface) <= 0 || iface == null { return 0 }
+    if !str_equal(iface, SERVICE) && !str_equal(iface, DEVICE_IFACE) &&
+        !str_equal(iface, SETTINGS_IFACE) && !str_equal(iface, CONNECTION_IFACE) &&
+        !str_equal(iface, ACTIVE_IFACE) { return 0 }
+    a.dirty = true
+    if a.phase != Phase.Idle { a.dirty_during = true }
+    return 0
+}
+
+fn props_installed(m: *void, data: *void, err: *void) -> i32 {
+    if data != null && sd.sd_bus_message_get_error(m) != null {
+        (data as *Adapter).match_failed = true
+    }
+    return 1
+}
+
+fn open(a: *Adapter, system: bool) -> bool {
+    if a.client.bus != null { return false }
+    // Production uses the system bus (system=true); tests use a private
+    // user bus (system=false). Either way: GetNameOwner discovery only,
+    // no name request and no service activation.
+    if svc.open(&a.client, SERVICE, system) != svc.Error.None { return false }
+    if sd.sd_bus_add_match_async(a.client.bus, &a.match_slot, CHANGED_RULE,
+        props_changed, props_installed, a) < 0 { close(a); return false }
+    a.match_failed = false
+    a.observed_generation = 0
+    a.has_snapshot = false
+    a.snapshot = Snapshot {}
+    a.phase = Phase.Idle
+    a.pending_generation = 0
+    a.error = Err.None
+    a.need_refresh = false
+    a.dirty = false
+    a.dirty_during = false
+    a.status = Status.Discovering
+    a.current_authority = 0
+    a.expiry_us = 0
+    a.observation = Observation {}
+    a.step = Step.Root
+    a.next = Snapshot {}
+    a.dev_paths_count = 0
+    a.dev_idx = 0
+    a.conn_paths_count = 0
+    a.prof_idx = 0
+    a.active_list_count = 0
+    a.act_idx = 0
+    return true
+}
+
+fn close(a: *Adapter) {
+    if a.match_slot != null { a.match_slot = sd.sd_bus_slot_unref(a.match_slot) }
+    svc.close(&a.client)
+    *a = Adapter {}
+    a.status = Status.Closed
+}
+
+fn status(a: *const Adapter) -> Status { return a.status }
+
+fn available(a: *const Adapter) -> bool { return svc.available(&a.client) }
+
+fn pending(a: *const Adapter) -> bool { return a.phase != Phase.Idle }
+
+fn current(a: *const Adapter, obs: *const Observation) -> bool {
+    if !svc.available(&a.client) { return false }
+    if a.phase != Phase.Idle || a.need_refresh || a.dirty || a.dirty_during { return false }
+    if !a.has_snapshot || obs == null || a.current_authority == 0 || a.expiry_us == 0 { return false }
+    if obs.authority != a.current_authority || obs.authority == 0 { return false }
+    if obs.authority != a.snapshot.authority { return false }
+    if obs.generation != a.client.generation || obs.generation != a.observed_generation { return false }
+    if now_us() > a.expiry_us || now_us() > obs.expiry_us { return false }
+    if mem_cmp_bytes(&obs.owner, &a.client.owner, 256) != 0 { return false }
+    if obs.state != a.snapshot.state || obs.connectivity != a.snapshot.connectivity { return false }
+    if obs.device_count != a.snapshot.device_count ||
+        obs.profile_count != a.snapshot.profile_count ||
+        obs.active_count != a.snapshot.active_count { return false }
+    return true
+}
+
+fn observation_of(a: *Adapter, out: *Observation) -> bool {
+    if !a.has_snapshot || a.current_authority == 0 { return false }
+    *out = a.observation
+    return current(a, out)
+}
+
+fn snapshot(a: *const Adapter, out: *Snapshot) -> bool {
+    if !a.has_snapshot || a.current_authority == 0 || !svc.available(&a.client) { return false }
+    if a.client.generation != a.snapshot.generation || a.snapshot.authority != a.current_authority { return false }
+    if now_us() > a.expiry_us { return false }
+    *out = a.snapshot
+    return true
+}
+
+fn captive_portal(snap: *const Snapshot) -> bool {
+    return snap != null && snap.connectivity == Connectivity.Portal
+}
+
+fn encode_getall(m: *void, data: *void) -> bool {
+    let g = data as *GetAllArgs
+    return sd.sd_bus_message_append_basic(m, 's', g.iface) >= 0
+}
+
+fn encode_activate(m: *void, data: *void) -> bool {
+    let g = data as *ActArgs
+    return sd.sd_bus_message_append_basic(m, 'o', g.conn) >= 0 &&
+        sd.sd_bus_message_append_basic(m, 'o', g.dev) >= 0
+}
+
+fn encode_deactivate(m: *void, data: *void) -> bool {
+    return sd.sd_bus_message_append_basic(m, 'o', data as *const u8) >= 0
+}
+
+fn start_request(a: *Adapter) -> bool {
+    if !svc.available(&a.client) { a.error = Err.Absent; a.status = Status.Absent; return false }
+    var method: svc.Method
+    if a.step == Step.Root {
+        a.getall_args = GetAllArgs { iface: SERVICE }
+        method = svc.Method { path: ROOT_PATH, interface: PROPS_IFACE, member: "GetAll",
+            signature: "a{sv}", encode: encode_getall, data: &a.getall_args }
+    } else if a.step == Step.Devices {
+        method = svc.Method { path: ROOT_PATH, interface: SERVICE, member: "GetDevices",
+            signature: "ao", encode: null, data: null }
+    } else if a.step == Step.Device {
+        a.getall_args = GetAllArgs { iface: DEVICE_IFACE }
+        method = svc.Method { path: &a.dev_paths[a.dev_idx][0], interface: PROPS_IFACE,
+            member: "GetAll", signature: "a{sv}", encode: encode_getall, data: &a.getall_args }
+    } else if a.step == Step.SettingsList {
+        method = svc.Method { path: SETTINGS_PATH, interface: SETTINGS_IFACE,
+            member: "ListConnections", signature: "ao", encode: null, data: null }
+    } else if a.step == Step.Connection {
+        a.getall_args = GetAllArgs { iface: CONNECTION_IFACE }
+        method = svc.Method { path: &a.conn_paths[a.prof_idx][0], interface: PROPS_IFACE,
+            member: "GetAll", signature: "a{sv}", encode: encode_getall, data: &a.getall_args }
+    } else if a.step == Step.Active {
+        a.getall_args = GetAllArgs { iface: ACTIVE_IFACE }
+        method = svc.Method { path: &a.active_list[a.act_idx][0], interface: PROPS_IFACE,
+            member: "GetAll", signature: "a{sv}", encode: encode_getall, data: &a.getall_args }
+    } else { return false }
+    let rc = svc.request(&a.client, method, REQUEST_TIMEOUT_MS)
+    if rc != svc.Error.None {
+        a.error = map_err(rc)
+        if a.error == Err.Absent { a.status = Status.Absent }
+        return false
+    }
+    a.pending_generation = a.client.generation
+    a.dirty_during = false
+    a.error = Err.None
+    return true
+}
+
+fn start_discovery(a: *Adapter, phase: Phase) -> bool {
+    a.next = Snapshot {}
+    a.dev_paths_count = 0
+    a.dev_idx = 0
+    a.conn_paths_count = 0
+    a.prof_idx = 0
+    a.active_list_count = 0
+    a.act_idx = 0
+    a.has_snapshot = false
+    a.snapshot = Snapshot {}
+    a.current_authority = 0
+    a.expiry_us = 0
+    a.observation = Observation {}
+    a.phase = phase
+    a.step = Step.Root
+    if phase == Phase.Confirming { a.status = Status.Refreshing } else { a.status = Status.Refreshing }
+    a.need_refresh = false
+    a.dirty = false
+    a.dirty_during = false
+    return start_request(a)
+}
+
+fn refresh(a: *Adapter) -> bool {
+    if a.phase != Phase.Idle { return false }
+    if !svc.available(&a.client) { a.error = Err.Absent; a.status = Status.Absent; return false }
+    return start_discovery(a, Phase.Discovering)
+}
+
+fn read_variant_u32(m: *void, out: *u32) -> bool {
+    if sd.sd_bus_message_enter_container(m, 'v', "u") <= 0 { return false }
+    if sd.sd_bus_message_read_basic(m, 'u', out) <= 0 { return false }
+    return sd.sd_bus_message_exit_container(m) >= 0
+}
+
+fn read_variant_bool(m: *void, out: *bool) -> bool {
+    var v: i32
+    if sd.sd_bus_message_enter_container(m, 'v', "b") <= 0 { return false }
+    if sd.sd_bus_message_read_basic(m, 'b', &v) <= 0 { return false }
+    if sd.sd_bus_message_exit_container(m) < 0 { return false }
+    *out = v != 0
+    return true
+}
+
+fn read_variant_str(m: *void, dst: *u8) -> bool {
+    var v: *const u8
+    if sd.sd_bus_message_enter_container(m, 'v', "s") <= 0 { return false }
+    if sd.sd_bus_message_read_basic(m, 's', &v) <= 0 || !copy_str(dst, v) { return false }
+    return sd.sd_bus_message_exit_container(m) >= 0
+}
+
+fn read_variant_path(m: *void, dst: *u8) -> bool {
+    var v: *const u8
+    if sd.sd_bus_message_enter_container(m, 'v', "o") <= 0 { return false }
+    if sd.sd_bus_message_read_basic(m, 'o', &v) <= 0 || !copy_path(dst, v) { return false }
+    return sd.sd_bus_message_exit_container(m) >= 0
+}
+
+fn skip_variant(m: *void) -> bool { return sd_bus_message_skip(m, "v") >= 0 }
+
+// Decode one GetAll entry's key; caller handles the value.
+fn decode_root(m: *void, out: *Snapshot) -> bool {
+    if m == null || sd.sd_bus_message_enter_container(m, 'a', "{sv}") <= 0 { return false }
+    var seen_state = false
+    var seen_conn = false
+    var ended = false
+    for _ in 0..65 {
+        if sd.sd_bus_message_enter_container(m, 'e', "sv") <= 0 { ended = true; break }
+        var key: *const u8
+        if sd.sd_bus_message_read_basic(m, 's', &key) <= 0 || key == null { return false }
+        if str_equal(key, "State") {
+            if seen_state { return false }
+            var v: u32
+            if !read_variant_u32(m, &v) || !is_nm_state(v) { return false }
+            out.state = v as NmState
+            seen_state = true
+        } else if str_equal(key, "Connectivity") {
+            if seen_conn { return false }
+            var v: u32
+            if !read_variant_u32(m, &v) || !is_connectivity(v) { return false }
+            out.connectivity = v as Connectivity
+            seen_conn = true
+        } else if !skip_variant(m) { return false }
+        if sd.sd_bus_message_exit_container(m) < 0 { return false }
+    }
+    if !ended { return false }
+    if sd.sd_bus_message_exit_container(m) < 0 { return false }
+    return seen_state && seen_conn
+}
+
+fn decode_device(m: *void, path: *const u8, out: *DeviceInfo, active_path: *u8, has_active: *bool) -> bool {
+    if m == null || sd.sd_bus_message_enter_container(m, 'a', "{sv}") <= 0 { return false }
+    var seen_type = false
+    var seen_state = false
+    var seen_avail = false
+    var seen_managed = false
+    var seen_active = false
+    var ended = false
+    *has_active = false
+    mem_set_bytes(active_path, 0, 256)
+    for _ in 0..65 {
+        if sd.sd_bus_message_enter_container(m, 'e', "sv") <= 0 { ended = true; break }
+        var key: *const u8
+        if sd.sd_bus_message_read_basic(m, 's', &key) <= 0 || key == null { return false }
+        if str_equal(key, "DeviceType") {
+            if seen_type { return false }
+            var v: u32
+            if !read_variant_u32(m, &v) { return false }
+            out.kind = kind_for_type(v)
+            seen_type = true
+        } else if str_equal(key, "State") {
+            if seen_state { return false }
+            var v: u32
+            if !read_variant_u32(m, &v) || v > 100 { return false }
+            out.state = v
+            seen_state = true
+        } else if str_equal(key, "Available") {
+            if seen_avail { return false }
+            var v: bool
+            if !read_variant_bool(m, &v) { return false }
+            out.available = v
+            seen_avail = true
+        } else if str_equal(key, "Managed") {
+            if seen_managed { return false }
+            var v: bool
+            if !read_variant_bool(m, &v) { return false }
+            out.managed = v
+            seen_managed = true
+        } else if str_equal(key, "ActiveConnection") {
+            if seen_active { return false }
+            var v: *const u8
+            if sd.sd_bus_message_enter_container(m, 'v', "o") <= 0 { return false }
+            if sd.sd_bus_message_read_basic(m, 'o', &v) <= 0 ||
+                !copy_path_or_root(active_path, v) ||
+                sd.sd_bus_message_exit_container(m) < 0 { return false }
+            seen_active = true
+            *has_active = !(v != null && str_equal(v, "/"))
+        } else if !skip_variant(m) { return false }
+        if sd.sd_bus_message_exit_container(m) < 0 { return false }
+    }
+    if !ended { return false }
+    if sd.sd_bus_message_exit_container(m) < 0 { return false }
+    if !seen_type || !seen_state || !seen_avail || !seen_managed { return false }
+    if !copy_path(&out.path[0], path) { return false }
+    return true
+}
+
+fn decode_path_list(m: *void, out_paths: *u8, out_count: *i64, limit: i64) -> bool {
+    if m == null || sd.sd_bus_message_enter_container(m, 'a', "o") <= 0 { return false }
+    var count: i64 = 0
+    var ended = false
+    for _ in 0..(limit + 1) {
+        var p: *const u8
+        if sd.sd_bus_message_read_basic(m, 'o', &p) <= 0 { ended = true; break }
+        if count >= limit || !copy_path(&out_paths[count * 256], p) { return false }
+        for i in 0..count {
+            if str_equal(&out_paths[i * 256], &out_paths[count * 256]) { return false }
+        }
+        count += 1
+    }
+    if !ended { return false }
+    if sd.sd_bus_message_exit_container(m) < 0 { return false }
+    *out_count = count
+    return true
+}
+
+// Decode the Connection dict (a{sv}) of a saved profile.
+fn decode_connection_dict(m: *void, out: *ProfileInfo, path: *const u8) -> bool {
+    if sd.sd_bus_message_enter_container(m, 'v', "a{sv}") <= 0 { return false }
+    if sd.sd_bus_message_enter_container(m, 'a', "{sv}") <= 0 { return false }
+    var seen_id = false
+    var seen_type = false
+    var seen_uuid = false
+    var ended = false
+    for _ in 0..33 {
+        if sd.sd_bus_message_enter_container(m, 'e', "sv") <= 0 { ended = true; break }
+        var key: *const u8
+        if sd.sd_bus_message_read_basic(m, 's', &key) <= 0 || key == null { return false }
+        if str_equal(key, "id") {
+            if seen_id { return false }
+            if !read_variant_str(m, &out.id[0]) { return false }
+            seen_id = true
+        } else if str_equal(key, "type") {
+            if seen_type { return false }
+            if !read_variant_str(m, &out.conn_type[0]) { return false }
+            seen_type = true
+        } else if str_equal(key, "uuid") {
+            if seen_uuid { return false }
+            if !read_variant_str(m, &out.uuid[0]) { return false }
+            seen_uuid = true
+        } else if !skip_variant(m) { return false }
+        if sd.sd_bus_message_exit_container(m) < 0 { return false }
+    }
+    if !ended { return false }
+    if sd.sd_bus_message_exit_container(m) < 0 || sd.sd_bus_message_exit_container(m) < 0 { return false }
+    if !seen_id || !seen_type || !seen_uuid { return false }
+    return copy_path(&out.path[0], path)
+}
+
+fn decode_profile(m: *void, path: *const u8, out: *ProfileInfo) -> bool {
+    if m == null || sd.sd_bus_message_enter_container(m, 'a', "{sv}") <= 0 { return false }
+    var seen_conn = false
+    var ended = false
+    for _ in 0..33 {
+        if sd.sd_bus_message_enter_container(m, 'e', "sv") <= 0 { ended = true; break }
+        var key: *const u8
+        if sd.sd_bus_message_read_basic(m, 's', &key) <= 0 || key == null { return false }
+        if str_equal(key, "Connection") {
+            if seen_conn { return false }
+            if !decode_connection_dict(m, out, path) { return false }
+            seen_conn = true
+        } else if !skip_variant(m) { return false }
+        if sd.sd_bus_message_exit_container(m) < 0 { return false }
+    }
+    if !ended { return false }
+    if sd.sd_bus_message_exit_container(m) < 0 { return false }
+    return seen_conn
+}
+
+fn decode_active(m: *void, path: *const u8, out: *ActiveInfo) -> bool {
+    if m == null || sd.sd_bus_message_enter_container(m, 'a', "{sv}") <= 0 { return false }
+    var seen_conn = false
+    var seen_dev = false
+    var seen_state = false
+    var seen_type = false
+    var seen_vpn = false
+    var ended = false
+    out.conn_type[0] = 0
+    out.vpn = false
+    for _ in 0..33 {
+        if sd.sd_bus_message_enter_container(m, 'e', "sv") <= 0 { ended = true; break }
+        var key: *const u8
+        if sd.sd_bus_message_read_basic(m, 's', &key) <= 0 || key == null { return false }
+        if str_equal(key, "Connection") {
+            if seen_conn { return false }
+            if !read_variant_path(m, &out.connection_path[0]) { return false }
+            seen_conn = true
+        } else if str_equal(key, "Device") {
+            if seen_dev { return false }
+            var v: *const u8
+            if sd.sd_bus_message_enter_container(m, 'v', "o") <= 0 { return false }
+            if sd.sd_bus_message_read_basic(m, 'o', &v) <= 0 ||
+                !copy_path_or_root(&out.device_path[0], v) ||
+                sd.sd_bus_message_exit_container(m) < 0 { return false }
+            seen_dev = true
+        } else if str_equal(key, "State") {
+            if seen_state { return false }
+            var v: u32
+            if !read_variant_u32(m, &v) || !is_active_state(v) { return false }
+            out.state = v as ActiveState
+            seen_state = true
+        } else if str_equal(key, "Type") {
+            if seen_type { return false }
+            if !read_variant_str(m, &out.conn_type[0]) { return false }
+            seen_type = true
+        } else if str_equal(key, "VPN") {
+            if seen_vpn { return false }
+            var v: bool
+            if !read_variant_bool(m, &v) { return false }
+            out.vpn = v
+            seen_vpn = true
+        } else if !skip_variant(m) { return false }
+        if sd.sd_bus_message_exit_container(m) < 0 { return false }
+    }
+    if !ended { return false }
+    if sd.sd_bus_message_exit_container(m) < 0 { return false }
+    if !seen_conn || !seen_dev || !seen_state { return false }
+    return copy_path(&out.path[0], path)
+}
+
+fn publish(a: *Adapter) {
+    let confirm_phase = a.phase
+    a.next.generation = a.client.generation
+    mem_copy_bytes(&a.next.owner, &a.client.owner, 256)
+    a.next.authority = next_authority()
+    a.snapshot = a.next
+    a.has_snapshot = true
+    a.current_authority = a.next.authority
+    a.expiry_us = now_us() + OBSERVATION_TTL_US
+    a.observation = Observation {
+        authority: a.next.authority, generation: a.client.generation,
+        owner: a.snapshot.owner, expiry_us: a.expiry_us,
+        state: a.snapshot.state, connectivity: a.snapshot.connectivity,
+        device_count: a.snapshot.device_count,
+        profile_count: a.snapshot.profile_count,
+        active_count: a.snapshot.active_count,
+    }
+    a.phase = Phase.Idle
+    a.pending_generation = 0
+    a.error = Err.None
+    a.need_refresh = false
+    a.dirty = false
+    a.dirty_during = false
+    a.status = Status.Ready
+    a.step = Step.Done
+    if confirm_phase == Phase.Confirming {
+        if a.confirm_deactivate {
+            if active_index(&a.snapshot, &a.confirm_target[0]) >= 0 {
+                a.error = Err.Recovery; a.need_refresh = true; invalidate(a)
+            }
+        } else {
+            var found = active_index(&a.snapshot, &a.confirm_target[0]) >= 0
+            if !found {
+                for i in 0..a.snapshot.active_count {
+                    if str_equal(&a.snapshot.actives[i].connection_path[0], &a.act_conn[0]) { found = true }
+                }
+            }
+            if !found { a.error = Err.Recovery; a.need_refresh = true; invalidate(a) }
+        }
+    }
+}
+
+fn discovery_error(a: *Adapter, err: Err, phase: Phase) -> bool {
+    a.phase = Phase.Idle
+    a.pending_generation = 0
+    a.has_snapshot = false
+    a.snapshot = Snapshot {}
+    a.observation = Observation {}
+    a.current_authority = 0
+    a.expiry_us = 0
+    a.error = err
+    if phase == Phase.Confirming { a.error = Err.Recovery }
+    a.need_refresh = svc.available(&a.client)
+    if a.error == Err.Absent { a.status = Status.Absent } else { a.status = Status.Failed }
+    return true
+}
+
+// Advance one discovery step after a successful reply.
+fn advance_discovery(a: *Adapter) -> bool {
+    let phase = a.phase
+    if a.dirty || a.dirty_during {
+        a.dirty = false
+        a.dirty_during = false
+        return start_discovery(a, phase)
+    }
+    a.phase = phase
+    if a.step == Step.Root {
+        if !decode_root(a.client.reply, &a.next) { return discovery_error(a, Err.Malformed, phase) }
+        a.step = Step.Devices
+        return start_request(a)
+    }
+    if a.step == Step.Devices {
+        var count: i64 = 0
+        if !decode_path_list(a.client.reply, &a.dev_paths[0][0], &count, MAX_DEVICES) {
+            return discovery_error(a, Err.Malformed, phase)
+        }
+        a.dev_paths_count = count
+        a.dev_idx = 0
+        if count == 0 { a.step = Step.SettingsList; return start_request(a) }
+        a.step = Step.Device
+        return start_request(a)
+    }
+    if a.step == Step.Device {
+        var dev = DeviceInfo {}
+        var active_path: [256]u8
+        var has_active = false
+        if !decode_device(a.client.reply, &a.dev_paths[a.dev_idx][0], &dev, &active_path[0], &has_active) {
+            return discovery_error(a, Err.Malformed, phase)
+        }
+        if a.next.device_count >= MAX_DEVICES { return discovery_error(a, Err.Malformed, phase) }
+        a.next.devices[a.next.device_count] = dev
+        a.next.device_count += 1
+        if has_active && a.active_list_count < MAX_ACTIVES {
+            var dup = false
+            for i in 0..a.active_list_count {
+                if str_equal(&a.active_list[i][0], &active_path[0]) { dup = true }
+            }
+            if !dup { mem_copy_bytes(&a.active_list[a.active_list_count], &active_path, 256); a.active_list_count += 1 }
+        }
+        a.dev_idx += 1
+        if a.dev_idx < a.dev_paths_count { return start_request(a) }
+        a.step = Step.SettingsList
+        return start_request(a)
+    }
+    if a.step == Step.SettingsList {
+        var count: i64 = 0
+        if !decode_path_list(a.client.reply, &a.conn_paths[0][0], &count, MAX_PROFILES) {
+            return discovery_error(a, Err.Malformed, phase)
+        }
+        a.conn_paths_count = count
+        a.prof_idx = 0
+        if count == 0 {
+            if a.active_list_count > 0 { a.step = Step.Active; a.act_idx = 0; return start_request(a) }
+            publish(a); return true
+        }
+        a.step = Step.Connection
+        return start_request(a)
+    }
+    if a.step == Step.Connection {
+        var prof = ProfileInfo {}
+        if !decode_profile(a.client.reply, &a.conn_paths[a.prof_idx][0], &prof) {
+            return discovery_error(a, Err.Malformed, phase)
+        }
+        if a.next.profile_count >= MAX_PROFILES { return discovery_error(a, Err.Malformed, phase) }
+        for i in 0..a.next.profile_count {
+            if str_equal(&a.next.profiles[i].path[0], &prof.path[0]) { return discovery_error(a, Err.Malformed, phase) }
+        }
+        a.next.profiles[a.next.profile_count] = prof
+        a.next.profile_count += 1
+        a.prof_idx += 1
+        if a.prof_idx < a.conn_paths_count { return start_request(a) }
+        if a.active_list_count > 0 { a.step = Step.Active; a.act_idx = 0; return start_request(a) }
+        publish(a); return true
+    }
+    if a.step == Step.Active {
+        var act = ActiveInfo {}
+        if !decode_active(a.client.reply, &a.active_list[a.act_idx][0], &act) {
+            return discovery_error(a, Err.Malformed, phase)
+        }
+        if a.next.active_count >= MAX_ACTIVES { return discovery_error(a, Err.Malformed, phase) }
+        for i in 0..a.next.active_count {
+            if str_equal(&a.next.actives[i].path[0], &act.path[0]) { return discovery_error(a, Err.Malformed, phase) }
+        }
+        a.next.actives[a.next.active_count] = act
+        a.next.active_count += 1
+        a.act_idx += 1
+        if a.act_idx < a.active_list_count { return start_request(a) }
+        publish(a)
+        return true
+    }
+    return false
+}
+
+fn complete(a: *Adapter) -> bool {
+    if a.phase == Phase.Idle || a.client.state != svc.State.Complete { return false }
+    let phase = a.phase
+    let gen = a.pending_generation
+    a.phase = Phase.Idle
+    a.pending_generation = 0
+    if gen != a.client.generation || a.client.generation != a.observed_generation {
+        a.has_snapshot = false
+        a.snapshot = Snapshot {}
+        a.observation = Observation {}
+        invalidate(a)
+        if phase == Phase.Activating || phase == Phase.Deactivating || phase == Phase.Confirming {
+            a.error = Err.Recovery
+        } else { a.error = Err.Stale }
+        a.need_refresh = svc.available(&a.client)
+        if !svc.available(&a.client) { a.status = Status.Absent } else { a.status = Status.Failed }
+        return true
+    }
+    if a.client.error != svc.Error.None {
+        a.has_snapshot = false
+        a.snapshot = Snapshot {}
+        a.observation = Observation {}
+        invalidate(a)
+        if phase == Phase.Confirming { a.error = Err.Recovery }
+        else { a.error = map_err(a.client.error) }
+        a.need_refresh = true
+        if a.error == Err.Absent { a.status = Status.Absent } else { a.status = Status.Failed }
+        return true
+    }
+    if phase == Phase.Activating {
+        var target: *const u8
+        if sd.sd_bus_message_read_basic(a.client.reply, 'o', &target) <= 0 || !copy_path(&a.confirm_target[0], target) {
+            a.error = Err.Malformed
+            a.need_refresh = true
+            invalidate(a)
+            a.status = Status.Failed
+            return true
+        }
+        a.confirm_deactivate = false
+        if a.dirty || a.dirty_during {
+            a.dirty = false
+            a.dirty_during = false
+            if !start_discovery(a, Phase.Confirming) {
+                a.error = Err.Recovery
+                a.status = Status.Failed
+                return true
+            }
+            return true
+        }
+        if !start_discovery(a, Phase.Confirming) {
+            a.error = Err.Recovery
+            a.status = Status.Failed
+            return true
+        }
+        return true
+    }
+    if phase == Phase.Deactivating {
+        mem_copy_bytes(&a.confirm_target, &a.deact_path, 256)
+        a.confirm_deactivate = true
+        if a.dirty || a.dirty_during {
+            a.dirty = false
+            a.dirty_during = false
+            if !start_discovery(a, Phase.Confirming) {
+                a.error = Err.Recovery
+                a.status = Status.Failed
+                return true
+            }
+            return true
+        }
+        if !start_discovery(a, Phase.Confirming) {
+            a.error = Err.Recovery
+            a.status = Status.Failed
+            return true
+        }
+        return true
+    }
+    // Discovering or Confirming: advance one step.
+    a.phase = phase
+    return advance_discovery(a)
+}
+
+fn activate_connection(a: *Adapter, obs: *const Observation, conn_path: *const u8, device_path: *const u8) -> bool {
+    if a.phase != Phase.Idle { a.error = Err.Busy; return false }
+    if !current(a, obs) { a.error = Err.Stale; return false }
+    if conn_path == null || !valid_nm_path(conn_path) || device_path == null { a.error = Err.Unsupported; return false }
+    let pi = profile_index(&a.snapshot, conn_path)
+    if pi < 0 { a.error = Err.Unsupported; return false }
+    let ptype = &a.snapshot.profiles[pi].conn_type[0]
+    var want_kind: DeviceKind
+    if str_equal(ptype, "ethernet") { want_kind = DeviceKind.Ethernet }
+    else if str_equal(ptype, "wifi") { want_kind = DeviceKind.Wifi }
+    else if str_equal(ptype, "vpn") { want_kind = DeviceKind.Vpn }
+    else { a.error = Err.Unsupported; return false }
+    if str_equal(device_path, "/") {
+        // "/" is valid only for VPN profiles with no physical device.
+        if want_kind != DeviceKind.Vpn { a.error = Err.Unsupported; return false }
+    } else {
+        if !valid_nm_path(device_path) { a.error = Err.Unsupported; return false }
+        let di = device_index(&a.snapshot, device_path)
+        if di < 0 { a.error = Err.Unsupported; return false }
+        let dev = &a.snapshot.devices[di]
+        if !dev.available || !dev.managed || dev.kind != want_kind { a.error = Err.Unsupported; return false }
+    }
+    if !svc.available(&a.client) { a.error = Err.Absent; a.status = Status.Absent; return false }
+    if !copy_path(&a.act_conn[0], conn_path) ||
+        !copy_path_or_root(&a.act_dev[0], device_path) { a.error = Err.Unsupported; return false }
+    a.act_obs = *obs
+    var args = ActArgs { conn: &a.act_conn[0], dev: &a.act_dev[0] }
+    let method = svc.Method { path: ROOT_PATH, interface: SERVICE, member: "ActivateConnection",
+        signature: "o", encode: encode_activate, data: &args }
+    let rc = svc.request(&a.client, method, REQUEST_TIMEOUT_MS)
+    if rc != svc.Error.None { a.error = map_err(rc); return false }
+    a.phase = Phase.Activating
+    a.pending_generation = a.client.generation
+    a.dirty_during = false
+    a.error = Err.None
+    a.status = Status.Activating
+    return true
+}
+
+fn deactivate_connection(a: *Adapter, obs: *const Observation, active_path: *const u8) -> bool {
+    if a.phase != Phase.Idle { a.error = Err.Busy; return false }
+    if !current(a, obs) { a.error = Err.Stale; return false }
+    if active_path == null || !valid_nm_path(active_path) { a.error = Err.Unsupported; return false }
+    let ai = active_index(&a.snapshot, active_path)
+    if ai < 0 { a.error = Err.Unsupported; return false }
+    let st = a.snapshot.actives[ai].state
+    if st != ActiveState.Activating && st != ActiveState.Activated { a.error = Err.Unsupported; return false }
+    if !svc.available(&a.client) { a.error = Err.Absent; a.status = Status.Absent; return false }
+    if !copy_path(&a.deact_path[0], active_path) { a.error = Err.Unsupported; return false }
+    a.deact_obs = *obs
+    let method = svc.Method { path: ROOT_PATH, interface: SERVICE, member: "DeactivateConnection",
+        signature: "", encode: encode_deactivate, data: &a.deact_path }
+    let rc = svc.request(&a.client, method, REQUEST_TIMEOUT_MS)
+    if rc != svc.Error.None { a.error = map_err(rc); return false }
+    a.phase = Phase.Deactivating
+    a.pending_generation = a.client.generation
+    a.dirty_during = false
+    a.error = Err.None
+    a.status = Status.Deactivating
+    return true
+}
+
+fn cancel(a: *Adapter) -> bool {
+    if a.phase == Phase.Idle { return false }
+    svc.cancel(&a.client)
+    a.phase = Phase.Idle
+    a.pending_generation = 0
+    a.dirty_during = false
+    a.error = Err.Cancelled
+    a.need_refresh = true
+    a.has_snapshot = false
+    a.snapshot = Snapshot {}
+    a.observation = Observation {}
+    invalidate(a)
+    if svc.available(&a.client) { a.status = Status.Discovering } else { a.status = Status.Absent }
+    return true
+}
+
+fn dispatch(a: *Adapter) -> i32 {
+    let rc = svc.dispatch(&a.client)
+    if rc < 0 {
+        a.phase = Phase.Idle
+        a.pending_generation = 0
+        a.has_snapshot = false
+        a.snapshot = Snapshot {}
+        a.observation = Observation {}
+        invalidate(a)
+        a.error = map_err(a.client.error)
+        if a.error == Err.Absent { a.status = Status.Absent } else { a.status = Status.Failed }
+        return -1
+    }
+    if a.match_failed {
+        svc.fail(&a.client, svc.Error.Transport)
+        a.phase = Phase.Idle
+        a.pending_generation = 0
+        a.has_snapshot = false
+        a.snapshot = Snapshot {}
+        invalidate(a)
+        a.error = Err.Transport
+        a.status = Status.Failed
+        return -1
+    }
+    if a.client.generation != a.observed_generation {
+        let was = a.phase
+        a.observed_generation = a.client.generation
+        a.has_snapshot = false
+        a.snapshot = Snapshot {}
+        a.observation = Observation {}
+        a.phase = Phase.Idle
+        a.pending_generation = 0
+        a.dirty = false
+        a.dirty_during = false
+        invalidate(a)
+        if was != Phase.Idle { a.error = Err.Recovery }
+        else if !svc.available(&a.client) { a.error = Err.Absent }
+        else { a.error = Err.None }
+        if !svc.available(&a.client) { a.status = Status.Absent } else if was != Phase.Idle { a.status = Status.Failed } else { a.status = Status.Discovering }
+        a.need_refresh = svc.available(&a.client)
+    } else if a.dirty && a.phase == Phase.Idle {
+        a.dirty = false
+        a.need_refresh = true
+        invalidate(a)
+    }
+    if a.phase != Phase.Idle && a.client.state == svc.State.Complete {
+        complete(a)
+    }
+    return rc
+}
+
+fn deadline_us(a: *Adapter) -> u64 {
+    var watch: svc.Interest
+    if a.client.bus != null && a.status != Status.Closed && svc.interest(&a.client, &watch) {
+        return watch.deadline_us
+    }
+    return NO_DEADLINE
+}
+
+fn interest(a: *Adapter, out: *svc.Interest) -> bool {
+    if a.match_failed { a.error = Err.Transport; a.status = Status.Failed; return false }
+    if !svc.interest(&a.client, out) {
+        a.error = map_err(a.client.error)
+        if a.error == Err.Absent { a.status = Status.Absent } else { a.status = Status.Failed }
+        return false
+    }
+    return true
+}

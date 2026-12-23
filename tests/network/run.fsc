@@ -1,0 +1,328 @@
+// Independent driver for shared.network against tests/network/fixture.fsc.
+// Runs only inside the private Bubblewrap dbus-run-session. Fixture is
+// spawned per phase and driven through its test-only control interface.
+import shared.network as nm
+import lopix.service.client as svc
+import lopix.service.bus as sd
+import std.env
+import std.io
+import std.os
+import std.fs
+import std.process
+import std.mem
+
+extern "libc.so.6" fn poll(fds: *Poll, n: u64, ms: i32) -> i32
+extern "libsystemd.so.0" fn sd_bus_close(bus: *void) -> *void
+extern "libsystemd.so.0" fn sd_bus_call(bus: *void, m: *void, us: u64, err: *void, reply: **void) -> i32
+
+const SERVICE = "org.freedesktop.NetworkManager"
+const CTRL_PATH = "/org/freedesktop/NetworkManager/Fixture"
+const CONTROL = "org.lopix.NetworkFixture"
+const FIXTURE = "/build/network-fixture"
+const ETH = "/org/freedesktop/NetworkManager/Devices/1"
+const WIFI = "/org/freedesktop/NetworkManager/Devices/2"
+const ETH_CONN = "/org/freedesktop/NetworkManager/Settings/Connection/1"
+const WIFI_CONN = "/org/freedesktop/NetworkManager/Settings/Connection/2"
+const VPN_CONN = "/org/freedesktop/NetworkManager/Settings/Connection/3"
+
+struct Poll { fd: i32, events: i16, returned: i16 }
+struct Counts { activates: i64, deactivates: i64, gets: i64, holding: bool }
+
+fn fail(name: *const u8) -> bool { io_print("network: FAIL "); io_println(name); return false }
+fn check(cond: bool, name: *const u8) -> bool { if !cond { return fail(name) } return true }
+
+fn call_ctrl(bus: *void, dest: *const u8, member: *const u8) -> bool {
+    var m: *void
+    if sd_bus_message_new_method_call(bus, &m, dest, CTRL_PATH, CONTROL, member) < 0 { return false }
+    defer sd_bus_message_unref(m)
+    var reply: *void
+    if sd_bus_call(bus, m, 2000000, null, &reply) < 0 || reply == null { return false }
+    sd_bus_message_unref(reply)
+    return true
+}
+fn ctrl(member: *const u8) -> bool { return call_ctrl(bus_global, SERVICE, member) }
+var bus_global: *void
+
+fn call_ctrl_u32(bus: *void, dest: *const u8, member: *const u8, v: u32) -> bool {
+    var m: *void
+    if sd_bus_message_new_method_call(bus, &m, dest, CTRL_PATH, CONTROL, member) < 0 { return false }
+    defer sd_bus_message_unref(m)
+    if sd_bus_message_append_basic(m, 'u', &v) < 0 { return false }
+    var reply: *void
+    if sd_bus_call(bus, m, 2000000, null, &reply) < 0 || reply == null { return false }
+    sd_bus_message_unref(reply)
+    return true
+}
+fn ctrl_u32(member: *const u8, v: u32) -> bool { return call_ctrl_u32(bus_global, SERVICE, member, v) }
+
+fn counts(out: *Counts) -> bool {
+    var m: *void
+    if sd_bus_message_new_method_call(bus_global, &m, SERVICE, CTRL_PATH, CONTROL, "Counts") < 0 { return false }
+    defer sd_bus_message_unref(m)
+    var reply: *void
+    if sd_bus_call(bus_global, m, 2000000, null, &reply) < 0 || reply == null { return false }
+    defer sd_bus_message_unref(reply)
+    var a = 0u32; var d = 0u32; var g = 0u32; var h: i32
+    if sd_bus_message_read_basic(reply, 'u', &a) <= 0 || sd_bus_message_read_basic(reply, 'u', &d) <= 0 ||
+        sd_bus_message_read_basic(reply, 'u', &g) <= 0 || sd_bus_message_read_basic(reply, 'b', &h) <= 0 { return false }
+    *out = Counts { activates: a as i64, deactivates: d as i64, gets: g as i64, holding: h != 0 }
+    return true
+}
+
+fn alive(p: *Process) -> bool { return proc_try_wait(p, null) == 0 }
+fn stopped(slot: **Process) -> bool {
+    let p = *slot; *slot = null
+    var status: ProcStatus
+    return proc_wait(p, &status) == 0 && status.exited && status.exit_code == 0
+}
+fn cleanup_fixture(slot: **Process) {
+    let p = *slot
+    if p == null { return }
+    if alive(p) { proc_kill(p) }
+    proc_wait(p, null)
+}
+fn spawn_fixture(replace: bool) -> *Process {
+    let args = [FIXTURE]
+    var opts = ProcOpts { stdout_mode: PROC_STDIO_NULL, stderr_mode: PROC_STDIO_NULL }
+    if replace {
+        let envs = [ProcEnvPair { key: "NM_FIXTURE_REPLACE", val: "1" }]
+        opts.env_overrides = envs[..]
+    }
+    return proc_spawn(args[..], &opts)
+}
+
+fn wait_loop(a: *nm.Adapter, ms: i64, pred: i64) -> bool {
+    // pred: 1=available, 2=idle-stable, 3=invalidated handled by caller loops below
+    let end = os_clock_ns() + ms * 1000000
+    loop {
+        if nm.dispatch(a) < 0 { return false }
+        if a.client.state == svc.State.Complete && nm.pending(a) { nm.complete(a); continue }
+        if pred == 1 && nm.available(a) && !nm.pending(a) { return true }
+        if pred == 2 && !nm.pending(a) && (a.client.state == svc.State.Ready || a.client.state == svc.State.Absent || a.client.state == svc.State.Complete) { return true }
+        if os_clock_ns() > end { return false }
+        var w: svc.Interest
+        if !nm.interest(a, &w) { return false }
+        var wait_ms: i32 = 10
+        if w.deadline_us != 0xffffffffffffffffu64 {
+            let rem = w.deadline_us as i64 - os_clock_ns() / 1000
+            if rem <= 0 { continue }
+            wait_ms = ((rem + 999) / 1000) as i32
+            if wait_ms > 50 { wait_ms = 50 }
+        }
+        var fds = [Poll { fd: w.fd, events: w.events, returned: 0 }]
+        if poll(&fds, 1, wait_ms) < 0 { return false }
+    }
+}
+fn wait_state(a: *nm.Adapter, ms: i64) -> bool { return wait_loop(a, ms, 1) }
+fn wait_absent(a: *nm.Adapter, ms: i64) -> bool {
+    let end = os_clock_ns() + ms * 1000000
+    loop {
+        if nm.dispatch(a) < 0 { return false }
+        if !nm.available(a) { return true }
+        if os_clock_ns() > end { return false }
+        var w: svc.Interest
+        if !nm.interest(a, &w) { return false }
+        var fds = [Poll { fd: w.fd, events: w.events, returned: 0 }]
+        if poll(&fds, 1, 10) < 0 { return false }
+    }
+}
+fn settle(a: *nm.Adapter, ms: i64) -> bool { return wait_loop(a, ms, 2) }
+
+fn wait_invalidated(a: *nm.Adapter, obs: *const nm.Observation, ms: i64) -> bool {
+    let end = os_clock_ns() + ms * 1000000
+    loop {
+        if nm.dispatch(a) < 0 { return false }
+        if !nm.current(a, obs) { return true }
+        if os_clock_ns() > end { return false }
+        var w: svc.Interest
+        if !nm.interest(a, &w) { return false }
+        var fds = [Poll { fd: w.fd, events: w.events, returned: 0 }]
+        if poll(&fds, 1, 10) < 0 { return false }
+    }
+}
+fn wait_refresh_marked(a: *nm.Adapter, ms: i64) -> bool {
+    let end = os_clock_ns() + ms * 1000000
+    loop {
+        if nm.dispatch(a) < 0 { return false }
+        if a.need_refresh { return true }
+        if os_clock_ns() > end { return false }
+        var w: svc.Interest
+        if !nm.interest(a, &w) { return false }
+        var fds = [Poll { fd: w.fd, events: w.events, returned: 0 }]
+        if poll(&fds, 1, 10) < 0 { return false }
+    }
+}
+fn wait_holding(ms: i64) -> bool {
+    let end = os_clock_ns() + ms * 1000000
+    while os_clock_ns() < end {
+        var c = Counts {}
+        if !counts(&c) { return false }
+        if c.holding { return true }
+        os_sleep_ms(2)
+    }
+    return fail("activate not held")
+}
+fn wait_generation(a: *nm.Adapter, old: u64, ms: i64) -> bool {
+    let end = os_clock_ns() + ms * 1000000
+    while os_clock_ns() < end {
+        if nm.dispatch(a) < 0 { return false }
+        if a.client.state == svc.State.Complete && nm.pending(a) { nm.complete(a) }
+        if a.client.generation != old { return true }
+        os_sleep_ms(2)
+    }
+    return false
+}
+
+fn main() -> i64 {
+    if !env_has("DBUS_SESSION_BUS_ADDRESS") || !fs_exists(FIXTURE) { return 1 }
+    var bus: *void
+    if sd_bus_open_user(&bus) < 0 { return 2 }
+    bus_global = bus
+    defer sd_bus_close_unref(bus)
+    var a: nm.Adapter
+    if !nm.open(&a, false) { return 3 }
+    defer nm.close(&a)
+
+    // Absent before any owner: no activation, refresh rejected.
+    if !settle(&a, 3000) || nm.available(&a) || a.error != nm.Err.Absent { return 4 }
+    if !check(!nm.refresh(&a), "refresh while absent") { return 5 }
+
+    var peer = spawn_fixture(false)
+    if peer == null { return 6 }
+    defer cleanup_fixture(&peer)
+    if !wait_state(&a, 5000) { return 7 }
+    if !check(nm.refresh(&a), "initial refresh") { return 8 }
+    if !settle(&a, 3000) { return 9 }
+    var snap = nm.Snapshot {}
+    if !check(nm.snapshot(&a, &snap), "snapshot") { return 10 }
+    if !check(snap.state == nm.NmState.ConnectedGlobal && snap.connectivity == nm.Connectivity.Full, "root state") { return 11 }
+    if !check(snap.device_count == 2 && snap.profiles[0].conn_type[0] != 0, "counts") { return 12 }
+    if !check(snap.devices[0].kind == nm.DeviceKind.Ethernet && snap.devices[1].kind == nm.DeviceKind.Wifi, "device kinds") { return 13 }
+    if !check(snap.profile_count == 3 && snap.active_count == 0, "profile/active counts") { return 14 }
+    if !check(!nm.captive_portal(&snap), "not captive") { return 15 }
+    var obs = nm.Observation {}
+    if !check(nm.observation_of(&a, &obs) && nm.current(&a, &obs), "observation current") { return 16 }
+    var c = Counts {}
+    if !counts(&c) || !check(c.activates == 0 && c.deactivates == 0, "discovery zero writes") { return 17 }
+
+    // Captive portal transition Portal -> Full, via signal invalidation.
+    if !ctrl_u32("SetConnectivity", 2) { return 18 }
+    if !wait_invalidated(&a, &obs, 2000) { return 19 }
+    if !check(!nm.activate_connection(&a, &obs, ETH_CONN, ETH) && a.error == nm.Err.Stale, "stale after portal signal") { return 20 }
+    if !check(nm.refresh(&a), "refresh portal") { return 21 }
+    if !settle(&a, 3000) || !nm.snapshot(&a, &snap) || !check(nm.captive_portal(&snap) && snap.connectivity == nm.Connectivity.Portal, "portal") { return 22 }
+    if !ctrl_u32("SetConnectivity", 4) { return 23 }
+    if !wait_refresh_marked(&a, 2000) || !check(nm.refresh(&a), "refresh full") { return 24 }
+    if !settle(&a, 3000) || !nm.snapshot(&a, &snap) || !check(!nm.captive_portal(&snap), "full again") { return 25 }
+    if !nm.observation_of(&a, &obs) { return 26 }
+
+    // Unavailable / unmanaged rejection: zero calls.
+    if !ctrl("SetEthUnavailable") { return 27 }
+    if !wait_refresh_marked(&a, 2000) || !check(nm.refresh(&a), "refresh eth unavailable") { return 28 }
+    if !settle(&a, 3000) || !nm.observation_of(&a, &obs) { return 29 }
+    if !check(!nm.activate_connection(&a, &obs, ETH_CONN, ETH) && a.error == nm.Err.Unsupported, "unavailable rejected") { return 30 }
+    if !ctrl("SetWifiUnmanaged") { return 31 }
+    if !wait_refresh_marked(&a, 2000) || !check(nm.refresh(&a), "refresh wifi unmanaged") { return 32 }
+    if !settle(&a, 3000) || !nm.observation_of(&a, &obs) { return 33 }
+    if !check(!nm.activate_connection(&a, &obs, WIFI_CONN, WIFI) && a.error == nm.Err.Unsupported, "unmanaged rejected") { return 34 }
+    if !counts(&c) || !check(c.activates == 0, "rejections zero writes") { return 35 }
+    if !ctrl("RestoreDevices") { return 36 }
+    if !check(nm.refresh(&a), "refresh restored") { return 37 }
+    if !settle(&a, 3000) || !nm.observation_of(&a, &obs) { return 38 }
+
+    // Explicit Ethernet connect, confirmed by fresh discovery.
+    if !check(nm.activate_connection(&a, &obs, ETH_CONN, ETH), "activate ethernet") { return 39 }
+    if !settle(&a, 3000) || !nm.snapshot(&a, &snap) || !check(snap.active_count == 1, "eth active") { return 40 }
+    if !counts(&c) || !check(c.activates == 1, "one activate") { return 41 }
+    if !nm.observation_of(&a, &obs) { return 42 }
+
+    // Cancel during Activating (held), late reply ignored by adapter.
+    if !ctrl("HoldActivate") { return 43 }
+    if !check(nm.activate_connection(&a, &obs, WIFI_CONN, WIFI), "held wifi activate") { return 44 }
+    if !check(nm.pending(&a), "activating pending") || !wait_holding(2000) { return 45 }
+    if !check(nm.cancel(&a) && a.error == nm.Err.Cancelled, "cancel activating") { return 46 }
+    if !ctrl("ReleaseHeldActivate") { return 47 }
+    if !settle(&a, 1000) { return 48 }
+    if !check(nm.refresh(&a), "refresh after cancel") { return 49 }
+    if !settle(&a, 10000) || !nm.snapshot(&a, &snap) || !check(snap.active_count == 1, "late applied once") { return 50 }
+    if !counts(&c) || !check(c.activates == 2, "late activate counted once") { return 51 }
+    if !nm.observation_of(&a, &obs) { return 52 }
+
+    // Deactivate then reconnect (Ethernet).
+    var act_path = snap.actives[0].path
+    if !check(nm.deactivate_connection(&a, &obs, &act_path[0]), "deactivate") { return 53 }
+    if !settle(&a, 3000) || !nm.snapshot(&a, &snap) || !check(snap.active_count == 0, "deactivated") { return 54 }
+    if !counts(&c) || !check(c.deactivates == 1, "one deactivate") { return 55 }
+    if !nm.observation_of(&a, &obs) { return 56 }
+    if !check(nm.activate_connection(&a, &obs, ETH_CONN, ETH), "reconnect ethernet") { return 57 }
+    if !settle(&a, 3000) || !nm.snapshot(&a, &snap) || !check(snap.active_count == 1, "reconnected") { return 58 }
+    if !nm.observation_of(&a, &obs) { return 59 }
+
+    // Denial drops cleanly, zero replay.
+    if !ctrl("DenyNext") { return 60 }
+    if !check(nm.activate_connection(&a, &obs, WIFI_CONN, WIFI), "denied activate issued") { return 61 }
+    if !settle(&a, 3000) || !check(a.error == nm.Err.Denied, "denied reported") { return 62 }
+    if !counts(&c) || !check(c.activates == 3, "denial not applied") { return 63 }
+    if !check(nm.refresh(&a), "refresh after denial") { return 64 }
+    if !settle(&a, 3000) || !nm.snapshot(&a, &snap) || !check(snap.active_count == 1, "denial no replay") { return 65 }
+    if !nm.observation_of(&a, &obs) { return 66 }
+
+    // Malformed properties / paths / types.
+    if !ctrl("MalformedNext") { return 67 }
+    if !check(nm.refresh(&a), "malformed refresh") { return 68 }
+    if !settle(&a, 3000) || !check(a.error == nm.Err.Malformed, "malformed reported") { return 69 }
+    if !check(nm.refresh(&a), "recover malformed") { return 70 }
+    if !settle(&a, 3000) || !check(a.error == nm.Err.None, "recovered") { return 71 }
+    if !ctrl("BadConnectivityNext") { return 72 }
+    if !check(nm.refresh(&a), "bad connectivity refresh") { return 73 }
+    if !settle(&a, 3000) || !check(a.error == nm.Err.Malformed, "bad connectivity malformed") { return 74 }
+    if !check(nm.refresh(&a), "recover bad connectivity") { return 75 }
+    if !settle(&a, 3000) || !check(a.error == nm.Err.None, "recovered2") { return 76 }
+    if !ctrl("BadPathNext") { return 77 }
+    if !check(nm.refresh(&a), "bad path refresh") { return 78 }
+    if !settle(&a, 3000) || !check(a.error == nm.Err.Malformed, "bad path malformed") { return 79 }
+    if !check(nm.refresh(&a), "recover bad path") { return 80 }
+    if !settle(&a, 3000) || !check(a.error == nm.Err.None, "recovered3") { return 81 }
+    if !nm.observation_of(&a, &obs) { return 82 }
+
+    // VPN with "/" device.
+    if !check(nm.activate_connection(&a, &obs, VPN_CONN, "/"), "activate vpn") { return 83 }
+    if !settle(&a, 3000) || !nm.snapshot(&a, &snap) || !check(snap.active_count == 1 && snap.actives[0].vpn, "vpn active") { return 84 }
+    if !nm.observation_of(&a, &obs) { return 85 }
+
+    // Owner handover retiring stale observation + held/late reply ignored.
+    let gen_old = a.client.generation
+    var owner_old = a.client.owner
+    if !ctrl("HoldActivate") { return 86 }
+    if !check(nm.activate_connection(&a, &obs, WIFI_CONN, WIFI), "held activate before handover") { return 87 }
+    if !check(nm.pending(&a), "held pending") || !wait_holding(2000) { return 88 }
+    var peer2 = spawn_fixture(true)
+    if peer2 == null { return 89 }
+    defer cleanup_fixture(&peer2)
+    if !wait_generation(&a, gen_old, 5000) { return 90 }
+    if !check(a.error == nm.Err.Recovery, "handover recovery") { return 91 }
+    if !check(!nm.current(&a, &obs), "stale after handover") { return 92 }
+    if !check(!str_equal(&a.client.owner, &owner_old), "owner changed") { return 93 }
+    if !call_ctrl(bus, &owner_old[0], "ReleaseHeldActivate") { return 94 }
+    if !check(nm.refresh(&a), "refresh new owner") { return 95 }
+    if !settle(&a, 3000) || !nm.snapshot(&a, &snap) || !check(snap.active_count == 0, "no replay to new owner") { return 96 }
+    if !counts(&c) || !check(c.activates == 0, "new owner zero activates") { return 97 }
+    if !call_ctrl(bus, &owner_old[0], "Stop") { return 98 }
+    if !stopped(&peer) { return 99 }
+
+    // Service loss then return: fresh snapshot, zero replay.
+    if !ctrl("Stop") { return 100 }
+    if !wait_absent(&a, 5000) || !check(!nm.available(&a) && a.error == nm.Err.Absent, "absent after stop") { return 101 }
+    if !stopped(&peer2) { return 102 }
+    var peer3 = spawn_fixture(false)
+    if peer3 == null { return 103 }
+    defer cleanup_fixture(&peer3)
+    if !wait_state(&a, 5000) { return 104 }
+    if !check(nm.refresh(&a), "refresh returned") { return 105 }
+    if !settle(&a, 3000) || !nm.snapshot(&a, &snap) || !check(snap.active_count == 0 && snap.connectivity == nm.Connectivity.Full, "returned fresh") { return 106 }
+    if !counts(&c) || !check(c.activates == 0 && c.deactivates == 0, "return zero replay") { return 107 }
+    if !ctrl("Stop") { return 108 }
+    if !stopped(&peer3) { return 109 }
+    io_println("network passed")
+    return 0
+}

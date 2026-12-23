@@ -1,0 +1,295 @@
+// Clean-room XDG Autostart .desktop parser/filter, strict Exec argv
+// splitter, session environment validator and duplicate-startup lock.
+// Pure planning only: no process exec, no shell expansion, no host XDG
+// directories. Callers supply entry bytes, TryExec path lists and lock paths.
+import std.os
+import std.mem
+
+extern "libc.so.6" fn flock(fd: i32, op: i32) -> i32
+
+const DESKTOP = "LOPIX"
+const MAX_FILE = 16384
+const MAX_ARGS = 16
+const MAX_ARG = 256
+const MAX_LIST = 16
+const MAX_PLAN = 32
+const MAX_ENV = 16
+
+struct Entry {
+    id: [256]u8, name: [256]u8, argv: [16][256]u8, argc: i64,
+    try_exec: [256]u8, has_try_exec: bool, has_exec: bool, hidden: bool,
+    enabled: bool, phase: i64, only: [16][64]u8, only_count: i64,
+    not_show: [16][64]u8, not_count: i64,
+}
+struct Plan { entries: [32]Entry, count: i64 }
+struct EnvPair { key: [64]u8, value: [256]u8 }
+struct SessionLock { fd: i64, held: bool }
+
+fn utf8_valid(data: *const u8, len: i64) -> bool {
+    var i = 0
+    while i < len {
+        let c = data[i]
+        if c < 0x80 { i += 1; continue }
+        var extra = 0
+        var min = 0x80u64
+        if c >= 0xc2 && c <= 0xdf { extra = 1; min = 0x80 }
+        else if c >= 0xe0 && c <= 0xef { extra = 2; min = 0x800 }
+        else if c >= 0xf0 && c <= 0xf4 { extra = 3; min = 0x10000 }
+        else { return false }
+        if i + extra >= len { return false }
+        var mask: u64 = 0x7f
+        var cp = (c as u64) & (mask >> extra)
+        for j in 1..extra+1 {
+            let cc = data[i+j]
+            if (cc & 0xc0) != 0x80 { return false }
+            cp = (cp << 6) | ((cc & 0x3f) as u64)
+        }
+        if cp < min || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff) { return false }
+        i += extra + 1
+    }
+    return true
+}
+fn copy_str(dst: *u8, src: *const u8, len: i64, cap: i64) -> bool {
+    if len < 0 || len >= cap { return false }
+    for i in 0..len { dst[i] = src[i] }
+    dst[len] = 0
+    return true
+}
+fn cmp_str(a: *const u8, b: *const u8) -> i64 {
+    var i = 0
+    while a[i] != 0 || b[i] != 0 {
+        if a[i] != b[i] { return (a[i] as i64) - (b[i] as i64) }
+        i += 1
+    }
+    return 0
+}
+fn eq_range(a: *const u8, b: *const u8, n: i64) -> bool {
+    for i in 0..n { if a[i] != b[i] { return false } }
+    return true
+}
+fn parse_bool(v: *const u8, n: i64) -> i64 { // 1 true, 0 false, -1 invalid
+    if n == 4 && eq_range(v,"true",4) { return 1 }
+    if n == 5 && eq_range(v,"false",5) { return 0 }
+    return -1
+}
+fn parse_phase(v: *const u8, n: i64) -> i64 {
+    if n == 0 || n > 1 { return -1 }
+    if v[0] >= '0' && v[0] <= '3' { return (v[0]-'0') as i64 }
+    return -1
+}
+fn split_list(dst: *u8, src: *const u8, n: i64, out_count: *i64) -> bool {
+    var count = 0
+    var start = 0
+    var i = 0
+    while i <= n {
+        if i == n || src[i] == ';' {
+            if i > start {
+                if count >= MAX_LIST || !copy_str(&dst[count*64],&src[start],i-start,64) { return false }
+                count += 1
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    *out_count = count
+    return true
+}
+// Strict Exec tokenizer: quotes, backslash escapes, field-code stripping.
+// No shell metacharacter interpretation; argv is data only.
+fn parse_exec(out: *Entry, src: *const u8, n: i64) -> bool {
+    var argc = 0
+    var i = 0
+    while i < n {
+        while i < n && (src[i] == ' ' || src[i] == '\t') { i += 1 }
+        if i >= n { break }
+        var arg: [256]u8
+        var len = 0
+        var quoted = false
+        while i < n && (quoted || src[i] != ' ' && src[i] != '\t') {
+            let c = src[i]
+            if c == '"' {
+                if quoted { quoted = false; i += 1 }
+                else { quoted = true; i += 1 }
+                continue
+            }
+            if c == '\\' {
+                if i + 1 >= n { return false }
+                if len >= MAX_ARG-1 { return false }
+                arg[len] = src[i+1]; len += 1; i += 2; continue
+            }
+            if c == '%' {
+                if i + 1 >= n { return false }
+                if src[i+1] == '%' {
+                    if len >= MAX_ARG-1 { return false }
+                    arg[len] = '%'; len += 1
+                }
+                // Field codes %f %F %u %U %i %d %D %n %N %s %k etc: strip.
+                i += 2; continue
+            }
+            if len >= MAX_ARG-1 { return false }
+            arg[len] = c; len += 1; i += 1
+        }
+        if quoted { return false }
+        if len == 0 { continue } // token was only field codes
+        if argc >= MAX_ARGS { return false }
+        arg[len] = 0
+        mem_copy_bytes(&out.argv[argc][0], &arg[0], len + 1)
+        argc += 1
+    }
+    if argc == 0 { return false }
+    out.argc = argc
+    out.has_exec = true
+    return true
+}
+fn parse_entry(id: *const u8, data: *const u8, len: i64, out: *Entry) -> bool {
+    if id == null || (len > 0 && data == null) || len < 0 || len > MAX_FILE || !utf8_valid(data,len) { return false }
+    for i in 0..len { if data[i] == 0 { return false } }
+    var id_buf: [256]u8
+    if !copy_str(&id_buf[0], id, str_len(id), 256) || str_len(id) == 0 { return false }
+    *out = Entry { enabled: true }
+    mem_copy_bytes(&out.id, &id_buf[0], str_len(id)+1)
+    var in_desktop = false
+    var seen_desktop = false
+    var pos = 0
+    while pos <= len {
+        var end = pos
+        while end < len && data[end] != '\n' { end += 1 }
+        var line_len = end - pos
+        if line_len > 0 && data[pos+line_len-1] == '\r' { line_len -= 1 }
+        if line_len > 0 && data[pos] == '[' {
+            if line_len >= 2 && data[pos+line_len-1] == ']' {
+                in_desktop = line_len == 15 && eq_range(&data[pos+1],"Desktop Entry",13)
+                if in_desktop { seen_desktop = true }
+            } else { return false }
+        } else if in_desktop && line_len > 0 && data[pos] != '#' {
+            var eq = -1
+            for j in 0..line_len { if data[pos+j] == '=' { eq = j; break } }
+            if eq <= 0 { return false }
+            var key = &data[pos]; var val = &data[pos+eq+1]; var vn = line_len - eq - 1
+            if eq == 4 && eq_range(key,"Type",4) {
+                if !(vn == 11 && eq_range(val,"Application",11)) { return false }
+            } else if eq == 4 && eq_range(key,"Name",4) {
+                if !copy_str(&out.name, val, vn, 256) { return false }
+            } else if eq == 4 && eq_range(key,"Exec",4) {
+                if !parse_exec(out, val, vn) { return false }
+            } else if eq == 7 && eq_range(key,"TryExec",7) {
+                if vn == 0 || !copy_str(&out.try_exec, val, vn, 256) { return false }
+                out.has_try_exec = true
+            } else if eq == 6 && eq_range(key,"Hidden",6) {
+                let b = parse_bool(val,vn); if b < 0 { return false }; out.hidden = b == 1
+            } else if eq == 10 && eq_range(key,"OnlyShowIn",10) {
+                if !split_list(&out.only[0][0], val, vn, &out.only_count) { return false }
+            } else if eq == 9 && eq_range(key,"NotShowIn",9) {
+                if !split_list(&out.not_show[0][0], val, vn, &out.not_count) { return false }
+            } else if eq == 25 && eq_range(key,"X-GNOME-Autostart-enabled",25) {
+                let b = parse_bool(val,vn); if b < 0 { return false }; out.enabled = b == 1
+            } else if eq == 23 && eq_range(key,"X-Lopix-Autostart-Phase",23) {
+                let p = parse_phase(val,vn); if p < 0 { return false }; out.phase = p
+            }
+            // Unknown keys ignored safely.
+        }
+        if end >= len { break }
+        pos = end + 1
+    }
+    return seen_desktop && (out.has_exec || out.hidden)
+}
+fn list_contains(list: *const u8, count: i64, needle: *const u8) -> bool {
+    for i in 0..count { if str_equal(&list[i*64], needle) { return true } }
+    return false
+}
+fn try_exec_ok(e: *const Entry, paths: *const *const u8, count: i64) -> bool {
+    if !e.has_try_exec { return true }
+    if paths == null || count <= 0 { return false }
+    for i in 0..count { if paths[i] != null && str_equal(&e.try_exec, paths[i]) { return true } }
+    return false
+}
+fn filter_entry(e: *const Entry, try_paths: *const *const u8, try_count: i64) -> bool {
+    if e.hidden || !e.enabled || !e.has_exec || e.argc == 0 { return false }
+    if list_contains(&e.not_show[0][0], e.not_count, DESKTOP) { return false }
+    if e.only_count > 0 && !list_contains(&e.only[0][0], e.only_count, DESKTOP) { return false }
+    return try_exec_ok(e, try_paths, try_count)
+}
+fn build_plan(user: *const Entry, user_count: i64, system: *const Entry, system_count: i64,
+              try_paths: *const *const u8, try_count: i64, out: *Plan) -> bool {
+    *out = Plan {}
+    var seen: [32][256]u8
+    var seen_count = 0
+    if user_count < 0 || system_count < 0 || user_count > MAX_PLAN || system_count > MAX_PLAN { return false }
+    var total = user_count + system_count
+    if total > MAX_PLAN { return false }
+    for idx in 0..total {
+        var e: *const Entry
+        if idx < user_count { e = &user[idx] } else { e = &system[idx-user_count] }
+        var dup = false
+        for s in 0..seen_count { if str_equal(&seen[s][0], &e.id) { dup = true } }
+        if dup { continue }
+        // Record ID even if filtered, so user Hidden masks system entry.
+        if seen_count >= MAX_PLAN { return false }
+        mem_copy_bytes(&seen[seen_count][0], &e.id, str_len(&e.id)+1)
+        seen_count += 1
+        if !filter_entry(e, try_paths, try_count) { continue }
+        if out.count >= MAX_PLAN { return false }
+        out.entries[out.count] = *e
+        out.count += 1
+    }
+    // Insertion sort: phase asc, then id lexicographic asc.
+    for i in 1..out.count {
+        var key = out.entries[i]; var j = i - 1
+        while j >= 0 && (out.entries[j].phase > key.phase ||
+            (out.entries[j].phase == key.phase && cmp_str(&out.entries[j].id, &key.id) > 0)) {
+            out.entries[j+1] = out.entries[j]; j -= 1
+        }
+        out.entries[j+1] = key
+    }
+    return true
+}
+fn env_key_valid(k: *const u8) -> bool {
+    let n = str_len(k)
+    if n == 0 || n >= 64 { return false }
+    let c0 = k[0]
+    if !((c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z') || c0 == '_') { return false }
+    for i in 1..n {
+        let c = k[i]
+        if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') { return false }
+    }
+    return true
+}
+fn env_denied(k: *const u8) -> bool {
+    return str_equal(k,"LD_PRELOAD") || str_equal(k,"LD_LIBRARY_PATH") ||
+        str_equal(k,"LD_AUDIT") || str_equal(k,"LD_DEBUG") || str_equal(k,"DYLD_INSERT_LIBRARIES") ||
+        str_equal(k,"DYLD_LIBRARY_PATH") || str_equal(k,"IFS")
+}
+fn validate_env(pairs: *const EnvPair, count: i64) -> bool {
+    if count < 0 || count > MAX_ENV { return false }
+    var has_desktop = false; var has_type = false
+    for i in 0..count {
+        let p = &pairs[i]
+        if !env_key_valid(&p.key) || env_denied(&p.key) { return false }
+        let vn = str_len(&p.value)
+        if vn >= 256 || !utf8_valid(&p.value, vn) { return false }
+        for j in 0..vn { if p.value[j] == '\n' || p.value[j] == '\r' || p.value[j] == 0 { return false } }
+        if str_equal(&p.key,"XDG_CURRENT_DESKTOP") {
+            if has_desktop || !str_equal(&p.value,"LOPIX") { return false }
+            has_desktop = true
+        }
+        if str_equal(&p.key,"XDG_SESSION_TYPE") {
+            if has_type || !str_equal(&p.value,"x11") { return false }
+            has_type = true
+        }
+    }
+    return has_desktop && has_type
+}
+fn acquire_session_lock(path: *const u8, lock: *SessionLock) -> bool {
+    if lock == null || path == null || path[0] == 0 || lock.held { return false }
+    let fd = os_open(path, OS_O_RDWR | OS_O_CREAT, 384)
+    if fd < 0 { return false }
+    if flock(fd as i32, 6) != 0 { os_close(fd); return false } // LOCK_EX|LOCK_NB
+    *lock = SessionLock { fd: fd, held: true }
+    return true
+}
+fn release_session_lock(lock: *SessionLock) {
+    if lock == null || !lock.held || lock.fd < 0 { return }
+    flock(lock.fd as i32, 8) // LOCK_UN
+    os_close(lock.fd)
+    *lock = SessionLock {}
+}

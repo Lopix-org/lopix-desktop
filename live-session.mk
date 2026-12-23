@@ -55,7 +55,7 @@ $(LIVE_STAGE)/lopix-composite: $(COMPOSITE) $(LIVE_STAMP) $(LIB_INPUTS) | $(LIVE
 	cp "$(abspath $(COMPOSITE))" $@
 	test "$$(sha256sum "$(abspath $(COMPOSITE))" | cut -d' ' -f1)" = "$$(sha256sum $@ | cut -d' ' -f1)"
 
-build/live-logind: tests/live/logind.fsc live-session.mk $(SHARED_INPUTS) $(LIVE_STAMP) $(LIB_INPUTS) | build
+build/live-logind: tests/live/logind.fsc tests/backlight/login.fsc live-session.mk $(SHARED_INPUTS) $(LIVE_STAMP) $(LIB_INPUTS) | build
 	$(COMPILE) -I tests $< -o $@
 
 build/live-run: tests/live/run.fsc $(wildcard tests/live/*.fsc tests/integration/*.fsc) live-session.mk $(SHARED_INPUTS) $(LIVE_STAMP) $(LIB_INPUTS) | build

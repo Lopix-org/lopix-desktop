@@ -1,0 +1,23 @@
+include Makefile
+
+.PHONY: session-launcher-check session-launcher-test
+session-launcher-check: $(LIB_INPUTS)
+	$(COMPILE) -I tests --check src/session/launcher.fsc
+	$(COMPILE) -I tests --check tests/session_launcher/fake_session.fsc
+	$(COMPILE) -I tests --check tests/session_launcher/auto_helper.fsc
+	$(COMPILE) -I tests --check tests/session_launcher/run.fsc
+
+build/lopix-session-launcher: src/session/launcher.fsc src/session/autostart.fsc src/session/children.fsc src/shared/bus.fsc $(SHARED_INPUTS) | build
+	$(COMPILE) $< -o $@
+
+build/sl-fake-session: tests/session_launcher/fake_session.fsc src/shared/bus.fsc $(SHARED_INPUTS) | build
+	$(COMPILE) -I tests $< -o $@
+
+build/sl-auto-helper: tests/session_launcher/auto_helper.fsc | build
+	$(COMPILE) $< -o $@
+
+build/session-launcher-test: tests/session_launcher/run.fsc $(SHARED_INPUTS) | build
+	$(COMPILE) -I tests $< -o $@
+
+session-launcher-test: session-launcher-check build/lopix-session-launcher build/sl-fake-session build/sl-auto-helper build/session-launcher-test
+	$(PRIVATE) timeout 60 /build/session-launcher-test

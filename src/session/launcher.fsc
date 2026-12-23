@@ -1,0 +1,613 @@
+import session.autostart as auto
+import session.children as ch
+import shared.bus as sb
+import std.env
+import std.fs
+import std.io
+import std.mem
+import std.os
+import std.process
+
+// Clean-room session launcher for display managers and XDG autostart .
+// Owns:
+//   1. Non-blocking flock duplicate-startup guard (exit 2 on contention).
+//   2. Clean environment validation (rejects LD_*/IFS injection, sets
+//      XDG_CURRENT_DESKTOP=LOPIX, XDG_SESSION_DESKTOP=LOPIX, XDG_SESSION_TYPE=x11).
+//   3. User D-Bus session bus startup via dbus-daemon --session --nofork
+//      when DBUS_SESSION_BUS_ADDRESS is absent, and safe env propagation via
+//      dbus-update-activation-environment.
+//   4. Spawning lopix-session (argv-only) and waiting for org.lopix.Session1
+//      bus ownership before launching XDG autostart entries.
+//   5. Deterministic XDG autostart (user overrides system by ID, Hidden=true
+//      masking, OnlyShowIn/NotShowIn=LOPIX, TryExec X_OK, phase 0..3, argv-only).
+//   6. Graceful logout on SIGTERM/SIGINT/SIGHUP: TERM autostart, then
+//      lopix-session (while D-Bus is still alive), then owned dbus-daemon,
+//      bounded wait, KILL stragglers only after timeout, release lock.
+
+extern "libc.so.6" fn access(path: *const u8, mode: i32) -> i32
+extern "libdbus-1.so.3" fn dbus_bus_name_has_owner(c: *void, name: *const u8, err: *void) -> i32
+
+const DEFAULT_BUS_NAME = "org.lopix.Session1"
+const DBUS_DAEMON = "/usr/bin/dbus-daemon"
+const DBUS_UPDATE_ENV = "/usr/bin/dbus-update-activation-environment"
+const MAX_DIR_ENTRIES = 32
+const X_OK = 1i32
+
+var sl_stopping: i32
+var sl_user_entries: [32]auto.Entry
+var sl_sys_entries: [32]auto.Entry
+var sl_plan: auto.Plan
+var sl_try_buf: [64][256]u8
+var sl_try_ptrs: [64]*const u8
+var sl_file_buf: [16385]u8
+var sl_env_pairs: [16]auto.EnvPair
+var sl_auto_procs: [32]ch.Child
+
+fn sl_on_signal(sig: i32) {
+    @atomic_store(&sl_stopping, 1, relaxed)
+}
+
+fn sl_copy(dst: *u8, cap: i64, src: *const u8) -> bool {
+    if dst == null || src == null || cap <= 0 { return false }
+    let n = str_len(src)
+    if n >= cap { return false }
+    mem_copy_bytes(dst, src, n)
+    dst[n] = 0
+    return true
+}
+
+fn sl_join(dst: *u8, cap: i64, dir: *const u8, name: *const u8) -> bool {
+    if dst == null || dir == null || name == null || cap <= 0 { return false }
+    let dn = str_len(dir)
+    let nn = str_len(name)
+    let need_sep = dn > 0 && dir[dn - 1] != '/'
+    var total = dn + nn
+    if need_sep { total += 1 }
+    if total >= cap { return false }
+    mem_copy_bytes(dst, dir, dn)
+    var pos = dn
+    if need_sep { dst[pos] = '/'; pos += 1 }
+    mem_copy_bytes(dst + pos, name, nn)
+    dst[pos + nn] = 0
+    return true
+}
+
+fn sl_parent_dir(dst: *u8, cap: i64, path: *const u8) -> bool {
+    if !sl_copy(dst, cap, path) { return false }
+    var n = str_len(dst)
+    while n > 1 && dst[n - 1] != '/' { n -= 1 }
+    if n <= 1 {
+        if dst[0] == '/' { dst[1] = 0; return true }
+        return false
+    }
+    dst[n - 1] = 0
+    return true
+}
+
+fn sl_has_suffix(s: *const u8, suf: *const u8) -> bool {
+    let sn = str_len(s)
+    let fn_len = str_len(suf)
+    if sn < fn_len { return false }
+    return str_equal(s + (sn - fn_len), suf)
+}
+
+fn sl_denied_env_present() -> bool {
+    return env_has("LD_PRELOAD") || env_has("LD_LIBRARY_PATH") ||
+        env_has("LD_AUDIT") || env_has("LD_DEBUG") ||
+        env_has("DYLD_INSERT_LIBRARIES") || env_has("DYLD_LIBRARY_PATH") ||
+        env_has("IFS")
+}
+
+fn sl_push_env_pair(count: *i64, key: *const u8, val: *const u8) -> bool {
+    if *count >= auto.MAX_ENV { return false }
+    let idx = *count
+    if !sl_copy(&sl_env_pairs[idx].key[0], 64, key) { return false }
+    if !sl_copy(&sl_env_pairs[idx].value[0], 256, val) { return false }
+    *count += 1
+    return true
+}
+
+fn sl_setup_env(preferences_only: bool) -> bool {
+    if sl_denied_env_present() {
+        io_println("lopix-session-launcher: refusing unsafe inherited environment variable")
+        return false
+    }
+    env_set("XDG_CURRENT_DESKTOP", "LOPIX")
+    env_set("XDG_SESSION_DESKTOP", "LOPIX")
+    env_set("XDG_SESSION_TYPE", "x11")
+    var count: i64 = 0
+    if !sl_push_env_pair(&count, "XDG_CURRENT_DESKTOP", "LOPIX") { return false }
+    if !sl_push_env_pair(&count, "XDG_SESSION_DESKTOP", "LOPIX") { return false }
+    if !sl_push_env_pair(&count, "XDG_SESSION_TYPE", "x11") { return false }
+    var vbuf: [256]u8
+    if env_has("DISPLAY") {
+        if env_get("DISPLAY", vbuf[..]) > 0 {
+            if !sl_push_env_pair(&count, "DISPLAY", &vbuf[0]) { return false }
+        }
+    } else if !preferences_only {
+        io_println("lopix-session-launcher: DISPLAY is not set")
+        return false
+    }
+    if env_has("XAUTHORITY") && env_get("XAUTHORITY", vbuf[..]) > 0 {
+        if !sl_push_env_pair(&count, "XAUTHORITY", &vbuf[0]) { return false }
+    }
+    if env_has("XDG_RUNTIME_DIR") && env_get("XDG_RUNTIME_DIR", vbuf[..]) > 0 {
+        if !sl_push_env_pair(&count, "XDG_RUNTIME_DIR", &vbuf[0]) { return false }
+    }
+    if !auto.validate_env(&sl_env_pairs[0], count) {
+        io_println("lopix-session-launcher: invalid session environment")
+        return false
+    }
+    return true
+}
+
+fn sl_try_exec_available(name: *const u8) -> bool {
+    if name == null || name[0] == 0 { return false }
+    var has_slash = false
+    let n = str_len(name)
+    for i in 0..n { if name[i] == '/' { has_slash = true; break } }
+    if has_slash {
+        return access(name, X_OK) == 0
+    }
+    var path_env: [4096]u8
+    if env_get("PATH", path_env[..]) <= 0 { return false }
+    let plen = str_len(&path_env[0])
+    var start: i64 = 0
+    var i: i64 = 0
+    while i <= plen {
+        if i == plen || path_env[i] == ':' {
+            let seg_len = i - start
+            if seg_len > 0 && seg_len < 3800 {
+                var dir: [3840]u8
+                mem_copy_bytes(&dir[0], &path_env[start], seg_len)
+                dir[seg_len] = 0
+                var cand: [4096]u8
+                if sl_join(&cand[0], 4096, &dir[0], name) && access(&cand[0], X_OK) == 0 {
+                    return true
+                }
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    return false
+}
+
+fn sl_record_try_exec(try_count: *i64, name: *const u8) {
+    if *try_count >= 64 || name == null || name[0] == 0 { return }
+    for i in 0..*try_count {
+        if str_equal(&sl_try_buf[i][0], name) { return }
+    }
+    if sl_try_exec_available(name) {
+        let idx = *try_count
+        if sl_copy(&sl_try_buf[idx][0], 256, name) {
+            sl_try_ptrs[idx] = &sl_try_buf[idx][0]
+            *try_count += 1
+        }
+    }
+}
+
+fn sl_load_dir(dir_path: *const u8, out: *auto.Entry, count: *i64, limit: i64, try_count: *i64) {
+    if dir_path == null || dir_path[0] == 0 || *count >= limit { return }
+    let d = fs_dir_open(dir_path)
+    if d == null { return }
+    defer fs_dir_close(d)
+    var ent: FsDirEntry
+    while *count < limit && fs_dir_next(d, &ent) {
+        if ent.name[0] == '.' || !sl_has_suffix(&ent.name[0], ".desktop") { continue }
+        var full: [4096]u8
+        if !sl_join(&full[0], 4096, dir_path, &ent.name[0]) { continue }
+        var st: FsStat
+        if fs_lstat(&full[0], &st) != 0 || st.kind != FS_KIND_FILE { continue }
+        if st.size <= 0 || st.size > auto.MAX_FILE { continue }
+        let fd = os_open(&full[0], OS_O_RDONLY, 0)
+        if fd < 0 { continue }
+        let nr = os_read(fd, &sl_file_buf[0], auto.MAX_FILE)
+        let _ = os_close(fd)
+        if nr <= 0 || nr > auto.MAX_FILE { continue }
+        sl_file_buf[nr] = 0
+        var parsed: auto.Entry
+        if !auto.parse_entry(&ent.name[0], &sl_file_buf[0], nr, &parsed) { continue }
+        if parsed.has_try_exec { sl_record_try_exec(try_count, &parsed.try_exec[0]) }
+        out[*count] = parsed
+        *count += 1
+    }
+}
+
+fn sl_default_lock_path(buf: *u8, cap: i64) -> bool {
+    var base: [3900]u8
+    if env_get("XDG_RUNTIME_DIR", base[..]) > 0 {
+        return sl_join(buf, cap, &base[0], "lopix-session-launcher.lock")
+    }
+    if env_get("XDG_CONFIG_HOME", base[..]) > 0 {
+        var dir: [4000]u8
+        if sl_join(&dir[0], 4000, &base[0], "lopix") {
+            return sl_join(buf, cap, &dir[0], "session-launcher.lock")
+        }
+    }
+    if env_get("HOME", base[..]) > 0 {
+        var dir: [4000]u8
+        if sl_join(&dir[0], 4000, &base[0], ".config/lopix") {
+            return sl_join(buf, cap, &dir[0], "session-launcher.lock")
+        }
+    }
+    return false
+}
+
+fn sl_default_user_autostart(buf: *u8, cap: i64) -> bool {
+    var base: [3900]u8
+    if env_get("XDG_CONFIG_HOME", base[..]) > 0 {
+        return sl_join(buf, cap, &base[0], "autostart")
+    }
+    if env_get("HOME", base[..]) > 0 {
+        return sl_join(buf, cap, &base[0], ".config/autostart")
+    }
+    return false
+}
+
+fn sl_update_activation_env() {
+    if !fs_exists(DBUS_UPDATE_ENV) { return }
+    var argv: [6]*const u8
+    var argc: i64 = 0
+    argv[argc] = DBUS_UPDATE_ENV; argc += 1
+    if env_has("DISPLAY") { argv[argc] = "DISPLAY"; argc += 1 }
+    if env_has("XAUTHORITY") { argv[argc] = "XAUTHORITY"; argc += 1 }
+    argv[argc] = "XDG_CURRENT_DESKTOP"; argc += 1
+    argv[argc] = "XDG_SESSION_DESKTOP"; argc += 1
+    argv[argc] = "XDG_SESSION_TYPE"; argc += 1
+    var st: ProcStatus
+    let _ = proc_run(argv[..argc], null, &st)
+}
+
+fn sl_terminate_child(slot: *ch.Child, timeout_ms: i64) -> ProcStatus {
+    var st = ProcStatus {}
+    let p = slot.process
+    if p == null { return st }
+    if proc_try_wait(p, &st) == 0 {
+        let _ = ch.kill(proc_pid(p) as i32, 15)
+        let end = os_clock_ns() + timeout_ms * 1000000
+        while os_clock_ns() < end {
+            if proc_try_wait(p, &st) != 0 { break }
+            os_sleep_ms(20)
+        }
+        if proc_try_wait(p, &st) == 0 {
+            let _ = proc_kill(p)
+        }
+    }
+    let _ = proc_wait(p, &st)
+    slot.process = null
+    return st
+}
+
+fn sl_stop_autostart(count: i64, timeout_ms: i64) {
+    // Signal all live autostart entries first so shutdown proceeds in parallel.
+    for i in 0..count {
+        let p = sl_auto_procs[i].process
+        if p != null && proc_try_wait(p, null) == 0 {
+            let _ = ch.kill(proc_pid(p) as i32, 15)
+        }
+    }
+    let end = os_clock_ns() + timeout_ms * 1000000
+    while os_clock_ns() < end {
+        var alive = 0
+        for i in 0..count {
+            let p = sl_auto_procs[i].process
+            if p == null { continue }
+            if proc_try_wait(p, null) == 0 {
+                alive += 1
+            } else {
+                proc_close(p)
+                sl_auto_procs[i].process = null
+            }
+        }
+        if alive == 0 { return }
+        os_sleep_ms(20)
+    }
+    for i in 0..count {
+        let p = sl_auto_procs[i].process
+        if p == null { continue }
+        if proc_try_wait(p, null) == 0 {
+            let _ = proc_kill(p)
+        }
+        let _ = proc_wait(p, null)
+        sl_auto_procs[i].process = null
+    }
+}
+
+fn sl_wait_bus_owner(session: *ch.Child, bus_name: *const u8, timeout_ms: i64) -> i64 {
+    // Returns: 0 = owned, 1 = session exited early, 2 = stopping, 3 = timeout/bus error.
+    let bus = sb.open_bus()
+    if bus == null {
+        io_println("lopix-session-launcher: cannot open session D-Bus")
+        return 3
+    }
+    defer sb.close_bus(bus)
+    let end = os_clock_ns() + timeout_ms * 1000000
+    while os_clock_ns() < end {
+        if @atomic_load(&sl_stopping, relaxed) != 0 { return 2 }
+        var st = ProcStatus {}
+        if proc_try_wait(session.process, &st) != 0 {
+            return 1
+        }
+        if dbus_bus_name_has_owner(bus, bus_name, null) != 0 {
+            return 0
+        }
+        os_sleep_ms(25)
+    }
+    return 3
+}
+
+fn sl_launch_autostart(user_dir: *const u8, sys_dir: *const u8) -> i64 {
+    var user_count: i64 = 0
+    var sys_count: i64 = 0
+    var try_count: i64 = 0
+    sl_load_dir(user_dir, &sl_user_entries[0], &user_count, auto.MAX_PLAN, &try_count)
+    let sys_limit = auto.MAX_PLAN - user_count
+    if sys_dir != null && sys_dir[0] != 0 {
+        sl_load_dir(sys_dir, &sl_sys_entries[0], &sys_count, sys_limit, &try_count)
+    } else {
+        var cfg_dirs: [4096]u8
+        if env_get("XDG_CONFIG_DIRS", cfg_dirs[..]) <= 0 {
+            let _ = sl_copy(&cfg_dirs[0], 4096, "/etc/xdg")
+        }
+        let clen = str_len(&cfg_dirs[0])
+        var start: i64 = 0
+        var i: i64 = 0
+        while i <= clen && sys_count < sys_limit {
+            if i == clen || cfg_dirs[i] == ':' {
+                let seg_len = i - start
+                if seg_len > 0 && seg_len < 3800 {
+                    var seg: [3840]u8
+                    mem_copy_bytes(&seg[0], &cfg_dirs[start], seg_len)
+                    seg[seg_len] = 0
+                    var full: [4096]u8
+                    if sl_join(&full[0], 4096, &seg[0], "autostart") {
+                        sl_load_dir(&full[0], &sl_sys_entries[0], &sys_count, sys_limit, &try_count)
+                    }
+                }
+                start = i + 1
+            }
+            i += 1
+        }
+    }
+    var try_ptr: *const *const u8 = null
+    if try_count > 0 { try_ptr = &sl_try_ptrs[0] }
+    if !auto.build_plan(&sl_user_entries[0], user_count, &sl_sys_entries[0], sys_count, try_ptr, try_count, &sl_plan) {
+        io_println("lopix-session-launcher: autostart plan rejected")
+        return 0
+    }
+    var started: i64 = 0
+    for i in 0..sl_plan.count {
+        let e = &sl_plan.entries[i]
+        var argv: [16]*const u8
+        for a in 0..e.argc { argv[a] = &e.argv[a][0] }
+        let p = proc_spawn(argv[..e.argc], null)
+        if p != null {
+            sl_auto_procs[started] = ch.Child { process: p }
+            started += 1
+        } else {
+            io_print("lopix-session-launcher: autostart failed for ")
+            io_println(&e.id[0])
+        }
+    }
+    return started
+}
+
+fn sl_start_dbus_daemon(slot: *ch.Child, addr_out: *u8, cap: i64) -> bool {
+    if !fs_exists(DBUS_DAEMON) {
+        io_println("lopix-session-launcher: dbus-daemon unavailable")
+        return false
+    }
+    let dargv: [5]*const u8 = [DBUS_DAEMON, "--session", "--nofork", "--nopidfile", "--print-address=1"]
+    var opts = ProcOpts { stdout_mode: PROC_STDIO_PIPE, stderr_mode: PROC_STDIO_NULL }
+    let dp = proc_spawn(dargv[..], &opts)
+    if dp == null {
+        io_println("lopix-session-launcher: failed to spawn dbus-daemon")
+        return false
+    }
+    var pos: i64 = 0
+    while pos < cap - 1 {
+        let nr = proc_read_stdout(dp, addr_out + pos, 1)
+        if nr <= 0 { break }
+        if addr_out[pos] == '\n' { break }
+        if addr_out[pos] != '\r' { pos += 1 }
+    }
+    addr_out[pos] = 0
+    if pos < 6 || addr_out[0] != 'u' || addr_out[1] != 'n' || addr_out[2] != 'i' || addr_out[3] != 'x' || addr_out[4] != ':' {
+        var mut_slot = ch.Child { process: dp }
+        let _ = sl_terminate_child(&mut_slot, 500)
+        io_println("lopix-session-launcher: dbus-daemon returned invalid address")
+        return false
+    }
+    *slot = ch.Child { process: dp }
+    return true
+}
+
+fn sl_usage() {
+    io_println("usage: lopix-session-launcher [--session-bin PATH] [--autostart-user DIR] [--autostart-sys DIR] [--lock-path PATH] [--wait-bus-name NAME] [--preferences-only|--with-notifications] [--no-dbus-launch] [--no-activation-env]")
+}
+
+fn main(argc: i64, argv: **u8) -> i64 {
+    var session_bin: [4096]u8
+    var user_dir: [4096]u8
+    var sys_dir: [4096]u8
+    var lock_path: [4096]u8
+    var wait_bus: [256]u8
+    var has_session_bin = false
+    var has_user_dir = false
+    var has_sys_dir = false
+    var has_lock_path = false
+    var preferences_only = false
+    var with_notifications = false
+    var no_dbus_launch = false
+    var no_activation_env = false
+    let _ = sl_copy(&wait_bus[0], 256, DEFAULT_BUS_NAME)
+
+    var i: i64 = 1
+    while i < argc {
+        let arg = argv[i]
+        if str_equal(arg, "--help") || str_equal(arg, "-h") {
+            sl_usage()
+            return 0
+        } else if str_equal(arg, "--session-bin") && i + 1 < argc {
+            if !sl_copy(&session_bin[0], 4096, argv[i + 1]) { return 1 }
+            has_session_bin = true
+            i += 2
+        } else if str_equal(arg, "--autostart-user") && i + 1 < argc {
+            if !sl_copy(&user_dir[0], 4096, argv[i + 1]) { return 1 }
+            has_user_dir = true
+            i += 2
+        } else if str_equal(arg, "--autostart-sys") && i + 1 < argc {
+            if !sl_copy(&sys_dir[0], 4096, argv[i + 1]) { return 1 }
+            has_sys_dir = true
+            i += 2
+        } else if str_equal(arg, "--lock-path") && i + 1 < argc {
+            if !sl_copy(&lock_path[0], 4096, argv[i + 1]) { return 1 }
+            has_lock_path = true
+            i += 2
+        } else if str_equal(arg, "--wait-bus-name") && i + 1 < argc {
+            if !sl_copy(&wait_bus[0], 256, argv[i + 1]) { return 1 }
+            i += 2
+        } else if str_equal(arg, "--preferences-only") {
+            preferences_only = true
+            i += 1
+        } else if str_equal(arg, "--with-notifications") {
+            with_notifications = true
+            i += 1
+        } else if str_equal(arg, "--no-dbus-launch") {
+            no_dbus_launch = true
+            i += 1
+        } else if str_equal(arg, "--no-activation-env") {
+            no_activation_env = true
+            i += 1
+        } else {
+            sl_usage()
+            return 1
+        }
+    }
+
+    if preferences_only && with_notifications {
+        sl_usage()
+        return 1
+    }
+    if !sl_setup_env(preferences_only) { return 1 }
+
+    if !has_session_bin {
+        var sib: ch.Child
+        if !ch.sibling(&sib, "lopix-session") || !sl_copy(&session_bin[0], 4096, &sib.path[0]) {
+            io_println("lopix-session-launcher: cannot locate lopix-session")
+            return 1
+        }
+    }
+    if !has_user_dir {
+        let _ = sl_default_user_autostart(&user_dir[0], 4096)
+    }
+    if !has_lock_path {
+        if !sl_default_lock_path(&lock_path[0], 4096) {
+            io_println("lopix-session-launcher: cannot determine lock path")
+            return 1
+        }
+    }
+
+    let _ = ch.signal(15, sl_on_signal)
+    let _ = ch.signal(2, sl_on_signal)
+    let _ = ch.signal(1, sl_on_signal)
+
+    // Hold the duplicate-startup lock before starting D-Bus or any child so
+    // contention fails immediately with exit 2.
+    var lock: auto.SessionLock
+    var lock_dir: [4096]u8
+    if sl_parent_dir(&lock_dir[0], 4096, &lock_path[0]) {
+        let _ = fs_mkdir_p(&lock_dir[0], 448) // 0700
+    }
+    if !auto.acquire_session_lock(&lock_path[0], &lock) {
+        io_println("lopix-session-launcher: session already running")
+        return 2
+    }
+    defer auto.release_session_lock(&lock)
+
+    // Start a private user D-Bus session directly when none exists yet so
+    // SIGTERM stops autostart -> lopix-session -> dbus-daemon in order.
+    var dbus_child = ch.Child {}
+    var dbus_addr: [512]u8
+    if !env_has("DBUS_SESSION_BUS_ADDRESS") {
+        if no_dbus_launch {
+            io_println("lopix-session-launcher: DBUS_SESSION_BUS_ADDRESS missing")
+            return 1
+        }
+        if !sl_start_dbus_daemon(&dbus_child, &dbus_addr[0], 512) {
+            return 1
+        }
+        let _ = env_set("DBUS_SESSION_BUS_ADDRESS", &dbus_addr[0])
+    }
+    defer {
+        if dbus_child.process != null {
+            let _ = sl_terminate_child(&dbus_child, 2000)
+        }
+    }
+
+    if !no_activation_env {
+        sl_update_activation_env()
+    }
+
+    var sargv: [2]*const u8
+    var sargc: i64 = 1
+    sargv[0] = &session_bin[0]
+    if preferences_only { sargv[1] = "--preferences-only"; sargc = 2 }
+    else if with_notifications { sargv[1] = "--with-notifications"; sargc = 2 }
+    let sp = proc_spawn(sargv[..sargc], null)
+    if sp == null {
+        io_println("lopix-session-launcher: failed to spawn lopix-session")
+        return 1
+    }
+    var session_child = ch.Child { process: sp }
+
+    let wait_rc = sl_wait_bus_owner(&session_child, &wait_bus[0], 5000)
+    if wait_rc == 2 {
+        let _ = sl_terminate_child(&session_child, 3000)
+        return 0
+    }
+    if wait_rc == 1 {
+        let st = sl_terminate_child(&session_child, 100)
+        if st.exited { return st.exit_code }
+        return 1
+    }
+    if wait_rc != 0 {
+        io_println("lopix-session-launcher: session did not acquire bus ownership in time")
+        let _ = sl_terminate_child(&session_child, 3000)
+        return 3
+    }
+
+    var sys_dir_arg: *const u8 = null
+    if has_sys_dir { sys_dir_arg = &sys_dir[0] }
+    let auto_count = sl_launch_autostart(&user_dir[0], sys_dir_arg)
+
+    var session_st = ProcStatus {}
+    var session_exited = false
+    loop {
+        if @atomic_load(&sl_stopping, relaxed) != 0 { break }
+        if proc_try_wait(session_child.process, &session_st) != 0 {
+            proc_close(session_child.process)
+            session_child.process = null
+            session_exited = true
+            break
+        }
+        for k in 0..auto_count {
+            let p = sl_auto_procs[k].process
+            if p != null && proc_try_wait(p, null) != 0 {
+                proc_close(p)
+                sl_auto_procs[k].process = null
+            }
+        }
+        os_sleep_ms(25)
+    }
+
+    sl_stop_autostart(auto_count, 2000)
+    if !session_exited {
+        let _ = sl_terminate_child(&session_child, 3000)
+        return 0
+    }
+    if @atomic_load(&sl_stopping, relaxed) != 0 { return 0 }
+    if session_st.exited { return session_st.exit_code }
+    return 1
+}

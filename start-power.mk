@@ -12,11 +12,11 @@ start-power-check: $(LIB_INPUTS)
 build/sp-inhibitors-fixture: tests/power_inhibitors/fixture.fsc $(SP_INPUTS) | build
 	$(COMPILE) -I tests $< -o $@
 
-build/sp-mock-locker: tests/lock_ctl/mock_locker.fsc $(SP_INPUTS) | build
+build/lopix-locker: tests/lock_ctl/mock_locker.fsc $(SP_INPUTS) | build
 	$(COMPILE) $< -o $@
 
 build/start-power-test: tests/start_power/run.fsc $(SP_INPUTS) | build
 	$(COMPILE) -I tests $< -o $@
 
-start-power-test: start-power-check build/sp-inhibitors-fixture build/sp-mock-locker build/start-power-test build/lopix-shell
+start-power-test: start-power-check build/sp-inhibitors-fixture build/lopix-locker build/start-power-test build/lopix-shell
 	$(PRIVATE) timeout 60 dbus-run-session -- /build/start-power-test

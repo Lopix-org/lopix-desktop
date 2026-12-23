@@ -28,7 +28,7 @@ build/qa05-bt-fixture: tests/bluetooth/fixture.fsc qa05.mk $(SHARED_INPUTS) | bu
 build/qa05-rm-fixture: tests/removable_media/fixture.fsc qa05.mk $(SHARED_INPUTS) | build
 	$(COMPILE) -I tests $< -o $@
 
-build/power-bus.conf: tests/power_inhibitors/bus.conf
+build/power-bus.conf: tests/power_inhibitors/bus.conf | build
 	cp $< $@
 
 build/qa05-inhibitors-fixture: tests/power_inhibitors/fixture.fsc qa05.mk $(SHARED_INPUTS) | build

@@ -1,3 +1,4 @@
+SETTINGS_HOST = legacy
 include Makefile
 
 .PHONY: shortcuts-check shortcuts-test

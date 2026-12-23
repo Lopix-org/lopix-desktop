@@ -115,3 +115,5 @@ endif
 	$(PRIVATE) timeout $(SESSION_TIMEOUT) dbus-run-session -- /$(SESSION_DRIVER) $(if $(filter session-recovery,$@),recovery)
 
 -include shell.mk
+
+-include feature-suites.mk

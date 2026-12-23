@@ -38,19 +38,31 @@ ux-shot: $(if $(filter $(SCENE),$(UX_SCENES)),$(UX_DESKTOP) $(UX_BIN)/$(SCENE)) 
 	mkdir "$(UX_OUT)/.run-$(SCENE)$(UX_SUFFIX)"
 	out="$(CURDIR)/$(UX_OUT)/.run-$(SCENE)$(UX_SUFFIX)"; $(PRIVATE) timeout 90 dbus-run-session -- $(call UX_RUN,$(SCENE))
 	mv "$(UX_OUT)/.run-$(SCENE)$(UX_SUFFIX)/$(SCENE)-real.png" "$(UX_OUT)/$(SCENE)$(UX_SUFFIX)-real.png"
-	rmdir "$(UX_OUT)/.run-$(SCENE)$(UX_SUFFIX)"
 	@concept="$(LOPIX_CONCEPT)/$(SCENE).png"; \
 	if [ "$(THEME)" = silver ]; then \
 		if [ -f "$(LOPIX_CONCEPT)/silver-$(SCENE).png" ]; then concept="$(LOPIX_CONCEPT)/silver-$(SCENE).png"; \
 		else echo "ux-shot: no Silver concept picture for $(SCENE); comparing with the Graphite one"; fi; fi; \
 	magick "$(UX_OUT)/$(SCENE)$(UX_SUFFIX)-real.png" "$$concept" -background '#ff00ff' +smush 8 -strip "$(UX_OUT)/$(SCENE)$(UX_SUFFIX)-compare.png" && \
 	echo "ux-shot: $(UX_OUT)/$(SCENE)$(UX_SUFFIX)-compare.png (real left, concept right)"
+	@why="$(UX_OUT)/.run-$(SCENE)$(UX_SUFFIX)/unreachable"; \
+	test ! -f "$$why" || { echo "ux-shot: scene '$(SCENE)' cannot be reached yet: $$(cat "$$why")"; exit 1; }
 
 # The same scene twice must give the same bytes. Needs no concept pictures.
 ux-review-test: $(UX_DESKTOP) $(UX_BIN)/start | $(UX_OUT)
-	@set -e; d=$$(mktemp -d "$(CURDIR)/$(UX_OUT)/.test.XXXXXX"); trap 'rm -rf "$$d"' EXIT; \
+	@set -e; d=$$(mktemp -d "$(CURDIR)/$(UX_OUT)/.test.XXXXXX"); \
 	for run in 1 2; do mkdir "$$d/$$run"; \
 		out="$$d/$$run"; $(PRIVATE) timeout 90 dbus-run-session -- $(call UX_RUN,start) > "$$d/$$run.log" 2>&1 || { tail -n 30 "$$d/$$run.log"; exit 1; }; \
 	done; \
 	cmp "$$d/1/start-real.png" "$$d/2/start-real.png" || { cp "$$d/1/start-real.png" $(UX_OUT)/differ-1.png; cp "$$d/2/start-real.png" $(UX_OUT)/differ-2.png; echo "ux-review-test: two runs differ, see $(UX_OUT)/differ-*.png"; exit 1; }; \
 	echo "ux-review-test passed: two runs of start are identical"
+
+# make -f ux-review.mk stress SUITE=name [TARGET=name-test]
+TARGET ?= $(SUITE)-test
+$(UX_BIN)/ux-stress: tests/ux/stress.fsc ux-review.mk | $(UX_BIN)
+	$(FICSHC) -I $(FICSH_ROOT) $< -o $@
+
+stress: $(UX_BIN)/ux-stress
+	@test -n "$(SUITE)" || { echo "stress: say which suite, SUITE=name"; exit 2; }
+	@logs=$$(mktemp -d "$${TMPDIR:-/tmp}/ux-stress.XXXXXX") && echo "stress: logs and copies in $$logs" && \
+	env -u MAKEFLAGS -u MFLAGS -u MAKELEVEL FICSH_ROOT="$(abspath $(FICSH_ROOT))" LOPIX_LIBS_REPO="$(abspath $(LOPIX_LIBS_REPO))" \
+		SERVER="$(abspath $(SERVER))" COMPOSITE="$(abspath $(COMPOSITE))" $(UX_BIN)/ux-stress "$(SUITE)" "$(TARGET)" "$(FLAGS)" "$$logs"

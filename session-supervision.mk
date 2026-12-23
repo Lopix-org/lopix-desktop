@@ -16,4 +16,4 @@ session-supervision-check: $(LIB_INPUTS)
 session-supervision-test: session-supervision-check build/lopix-session build/lopix-wm build/lopix-shell build/lopix-notifications build/ss-fake-daemon build/session-supervision-test
 	cp -f build/ss-fake-daemon build/lopix-composite
 	cp -f build/ss-fake-daemon build/lopix-powerd
-	$(PRIVATE) timeout 60 dbus-run-session -- /build/session-supervision-test
+	$(PRIVATE) timeout 60 dbus-run-session -- /build/session-supervision-test; status=$$?; rm -f build/lopix-composite build/lopix-powerd; exit $$status

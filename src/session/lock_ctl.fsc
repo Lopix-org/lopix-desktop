@@ -5,6 +5,9 @@ import std.mem
 import std.os
 import std.process
 
+extern "libc.so.6" fn pipe(fds: *i32) -> i32
+extern "libc.so.6" fn fcntl(fd: i32, cmd: i32, arg: i32) -> i32
+
 // Session authentication and screen lock controller .
 // Wraps session.lock_coordinator with real RandR monitor discovery
 // (lopix.x11.monitors), argv-only locker process lifecycle (std.process,
@@ -42,15 +45,55 @@ fn lct_copy(dst: *u8, cap: i64, src: *const u8) -> bool {
 }
 
 fn default_config() -> Config {
-    var cfg = Config { timeout_ms: 5000u64 }
-    let _ = lct_copy(&cfg.locker[0], 256, "/usr/bin/i3lock")
-    return cfg
+    // No silent fallback: callers must resolve a lopix-locker path.
+    return Config { timeout_ms: 5000u64 }
+}
+
+fn fmt_fd(v: i32, out: []u8) -> bool {
+    if out.len < 2 || v < 0 { return false }
+    var buf: [16]u8
+    var pos = 16
+    var n = v as i64
+    loop {
+        pos -= 1
+        buf[pos] = ('0' as i64 + n % 10) as u8
+        n /= 10
+        if n == 0 { break }
+    }
+    var k: i64 = 0
+    for i in pos..16 { out[k] = buf[i]; k += 1 }
+    out[k] = 0
+    return true
+}
+
+fn close_status_fd(c: *Controller) {
+    if c != null && c.has_status_fd && c.status_fd >= 0 {
+        let _ = os_close(c.status_fd as i64)
+        c.status_fd = -1
+        c.has_status_fd = false
+    }
 }
 
 fn spawn_locker_cb(ctx: *void) -> bool {
     if ctx == null { return false }
     let c = ctx as *Controller
     if c.cfg.locker[0] == 0 || c.has_proc { return false }
+    close_status_fd(c)
+    var pfd: [2]i32
+    if pipe(&pfd[0]) != 0 { return false }
+    let rfd = pfd[0]
+    let wfd = pfd[1]
+    // Parent read end: nonblocking + close-on-exec. Child write end: no
+    // close-on-exec so proc_spawn inherits it; parent closes it after spawn.
+    let _ = fcntl(rfd, 4, 2048)
+    let _ = fcntl(rfd, 2, 1)
+    let _ = fcntl(wfd, 2, 0)
+    var fd_str: [16]u8
+    if !fmt_fd(wfd, fd_str[..]) {
+        let _ = os_close(rfd as i64)
+        let _ = os_close(wfd as i64)
+        return false
+    }
     var opts = ProcOpts {
         stdout_mode: PROC_STDIO_NULL,
         stderr_mode: PROC_STDIO_NULL,
@@ -58,13 +101,19 @@ fn spawn_locker_cb(ctx: *void) -> bool {
     }
     var p: *Process = null
     if c.cfg.has_arg {
-        let argv = [&c.cfg.locker[0] as *const u8, &c.cfg.locker_arg[0] as *const u8]
+        let argv = [&c.cfg.locker[0] as *const u8, &c.cfg.locker_arg[0] as *const u8, "--ready-fd" as *const u8, &fd_str[0] as *const u8]
         p = proc_spawn(argv[..], &opts)
     } else {
-        let argv = [&c.cfg.locker[0] as *const u8]
+        let argv = [&c.cfg.locker[0] as *const u8, "--ready-fd" as *const u8, &fd_str[0] as *const u8]
         p = proc_spawn(argv[..], &opts)
     }
-    if p == null { return false }
+    let _ = os_close(wfd as i64)
+    if p == null {
+        let _ = os_close(rfd as i64)
+        return false
+    }
+    c.status_fd = rfd
+    c.has_status_fd = true
     c.locker_proc = p
     c.has_proc = true
     return true
@@ -79,12 +128,23 @@ fn init(c: *Controller, cfg: *const Config) -> bool {
     return true
 }
 
+fn init_preserve(c: *Controller, cfg: *const Config) -> bool {
+    if c == null || cfg == null { return false }
+    var saved: [MAX_MONITORS]lc.Monitor
+    var cnt = c.coord.monitor_count
+    for i in 0..cnt { saved[i] = c.coord.monitors[i] }
+    if !init(c, cfg) { return false }
+    if cnt > 0 { let _ = lc.update_monitors(&c.coord, saved[..cnt], cnt) }
+    return true
+}
+
 fn mark_status_byte(c: *Controller, b: u8) -> bool {
     if c == null { return false }
     if b == 'R' && c.coord.state == lc.LockState.Locking {
         for i in 0..c.coord.monitor_count {
             let m = c.coord.monitors[i]
-            let _ = lc.mark_covered(&c.coord, m.id, (1000 + i) as u32, m.width, m.height)
+            // Surface identity is the monitor id itself, not an invented id.
+            let _ = lc.mark_covered(&c.coord, m.id, m.id, m.width, m.height)
         }
         return lc.complete_lock(&c.coord, c.active_token)
     }
@@ -105,11 +165,13 @@ fn reap_locker(c: *Controller, force_kill: bool) {
     }
     c.locker_proc = null
     c.has_proc = false
+    close_status_fd(c)
 }
 
 fn close(c: *Controller) {
     if c == null { return }
     reap_locker(c, true)
+    close_status_fd(c)
     lc.reset(&c.coord)
     c.active_token = 0
 }
@@ -152,6 +214,9 @@ fn can_sleep(c: *const Controller) -> bool {
 fn request_lock(c: *Controller, now_ms: u64, tok_out: *u64) -> bool {
     if c == null || tok_out == null { return false }
     *tok_out = 0
+    if c.coord.state == lc.LockState.Failed {
+        if !reset_after_failure(c) { return false }
+    }
     var tok: u64 = 0
     if !lc.request_lock(&c.coord, now_ms, c.cfg.timeout_ms, &tok) { return false }
     c.active_token = tok
@@ -172,14 +237,30 @@ fn unlock(c: *Controller, tok: u64) -> bool {
     return true
 }
 
+fn drain_status(c: *Controller) -> bool {
+    if c == null || !c.has_status_fd || c.status_fd < 0 { return false }
+    var changed = false
+    for _ in 0..16 {
+        var b: [1]u8
+        let n = os_read(c.status_fd as i64, &b[0], 1)
+        if n != 1 { break }
+        if mark_status_byte(c, b[0]) { changed = true }
+    }
+    return changed
+}
+
 fn poll_locker(c: *Controller, now_ms: u64) -> bool {
     if c == null { return false }
+    let _ = drain_status(c)
     if c.has_proc {
         var st = ProcStatus {}
         if proc_try_wait(c.locker_proc, &st) == 1 {
             proc_close(c.locker_proc)
             c.locker_proc = null
             c.has_proc = false
+            // Drain again: U may have arrived between first drain and exit.
+            let _ = drain_status(c)
+            close_status_fd(c)
             if c.coord.state == lc.LockState.Locking || c.coord.state == lc.LockState.Locked {
                 if c.auth_unlocked && st.exited && st.exit_code == 0 {
                     c.auth_unlocked = false

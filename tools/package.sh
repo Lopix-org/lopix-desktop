@@ -199,6 +199,7 @@ if [ -d "$STAGE/desktop-src/themes" ]; then
     cp -r "$STAGE/desktop-src/themes" "$STAGE/desktop-pkg/share/lopix-desktop/themes"
 fi
 if [ -d "$STAGE/desktop-src/session" ]; then
+    [ ! -e "$STAGE/desktop-src/session/lopix-polkit-agent.desktop.example" ] || fail "session/lopix-polkit-agent.desktop.example must not exist; lopix-session supervises the polkit agent"
     cp -r "$STAGE/desktop-src/session" "$STAGE/desktop-pkg/share/lopix-desktop/session"
 fi
 

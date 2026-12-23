@@ -1,0 +1,419 @@
+//  fake polkitd fixture on the private strict system-like bus.
+// Owns org.freedesktop.PolicyKit1, records registration arguments and sender,
+// and exposes a control interface so the test (acting as polkitd) can make the
+// authority connection call BeginAuthentication/CancelAuthentication on the
+// agent's unique name and observe the asynchronous replies.
+import lopix.service.bus as sb
+import std.env
+import std.io
+import std.os
+
+extern "libsystemd.so.0" fn sd_bus_message_new_method_return(m: *void, out: **void) -> i32
+extern "libsystemd.so.0" fn sd_bus_send(bus: *void, m: *void, cookie: *u64) -> i32
+extern "libsystemd.so.0" fn sd_bus_flush(bus: *void) -> i32
+extern "libsystemd.so.0" fn sd_bus_request_name(bus: *void, name: *const u8, flags: u64) -> i32
+extern "libsystemd.so.0" fn sd_bus_wait(bus: *void, usec: u64) -> i32
+extern "libsystemd.so.0" fn sd_bus_reply_method_error(m: *void, e: *const sb.BusError) -> i32
+extern "libsystemd.so.0" fn sd_bus_message_is_method_call(m: *void, iface: *const u8, member: *const u8) -> i32
+extern "libsystemd.so.0" fn sd_bus_message_get_path(m: *void) -> *const u8
+extern "libsystemd.so.0" fn sd_bus_message_get_interface(m: *void) -> *const u8
+extern "libsystemd.so.0" fn sd_bus_message_get_member(m: *void) -> *const u8
+extern "libsystemd.so.0" fn sd_bus_message_get_sender(m: *void) -> *const u8
+extern "libsystemd.so.0" fn sd_bus_message_get_error(m: *void) -> *const sb.BusError
+extern "libsystemd.so.0" fn sd_bus_message_skip(m: *void, types: *const u8) -> i32
+extern "libc.so.6" fn getuid() -> u32
+
+const LOG_FILE = "/tmp/pk-polkitd-log"
+const DEST = "org.freedesktop.PolicyKit1"
+const PATH = "/org/freedesktop/PolicyKit1/Authority"
+const IFACE = "org.freedesktop.PolicyKit1.Authority"
+const AGENT_PATH = "/org/lopix/PolkitAgent"
+const AGENT_IFACE = "org.freedesktop.PolicyKit1.AuthenticationAgent"
+const CONTROL_PATH = "/org/lopix/TestControl"
+const CONTROL_IFACE = "org.lopix.PolkitTest.Control"
+const MAX_PENDING = 128
+
+struct PendingCall {
+    used: bool,
+    kind: i32,
+    done: bool,
+    error: bool,
+    err_name: [128]u8,
+    err_msg: [256]u8,
+    slot: *void,
+}
+
+var g_pending: [MAX_PENDING]PendingCall
+
+fn slen(s: *const u8) -> i64 {
+    var n: i64 = 0
+    while s[n] != 0 { n += 1 }
+    return n
+}
+fn eq(a: *const u8, b: *const u8) -> bool {
+    let na = slen(a)
+    let nb = slen(b)
+    if na != nb { return false }
+    for i in 0..na { if a[i] != b[i] { return false } }
+    return true
+}
+fn copy_str(dst: *u8, cap: i64, src: *const u8) {
+    if dst == null || cap <= 0 { return }
+    dst[0] = 0
+    if src == null { return }
+    let n = slen(src)
+    var k = n
+    if k >= cap { k = cap - 1 }
+    for i in 0..k { dst[i] = src[i] }
+    dst[k] = 0
+}
+fn log(s: *const u8) {
+    let fd = os_open(LOG_FILE, 0x441, 0x1a4)
+    if fd < 0 { return }
+    let _ = os_write(fd, s, slen(s))
+    let _ = os_write(fd, "\n", 1)
+    let _ = os_close(fd)
+}
+fn log_pair(key: *const u8, val: *const u8) {
+    var buf: [768]u8
+    var p: i64 = 0
+    let kn = slen(key)
+    var vn: i64 = 0
+    if val != null { vn = slen(val) }
+    if kn + vn + 2 >= 768 { return }
+    for i in 0..kn { buf[p] = key[i]; p += 1 }
+    buf[p] = '='; p += 1
+    if val != null { for i in 0..vn { buf[p] = val[i]; p += 1 } }
+    buf[p] = 0
+    log(&buf[0])
+}
+fn reply_error(m: *void, name: *const u8, msg: *const u8) {
+    var e = sb.BusError { name: name, message: msg }
+    let _ = sd_bus_reply_method_error(m, &e)
+}
+fn reply_ok(bus: *void, m: *void) {
+    var r: *void
+    if sd_bus_message_new_method_return(m, &r) >= 0 {
+        let _ = sd_bus_send(bus, r, null)
+        let _ = sd_bus_flush(bus)
+        let _ = sb.sd_bus_message_unref(r)
+    }
+}
+fn reply_i32(bus: *void, m: *void, v: i32) {
+    var r: *void
+    if sd_bus_message_new_method_return(m, &r) >= 0 {
+        let _ = sb.sd_bus_message_append_basic(r, 'i', &v as *const void)
+        let _ = sd_bus_send(bus, r, null)
+        let _ = sd_bus_flush(bus)
+        let _ = sb.sd_bus_message_unref(r)
+    }
+}
+
+fn parse_subject(m: *void, kind: *u8, kcap: i64, sid: *u8, scap: i64) -> bool {
+    if sb.sd_bus_message_enter_container(m, 'r', "sa{sv}") <= 0 { return false }
+    var k: *const u8
+    if sb.sd_bus_message_read_basic(m, 's', &k) <= 0 { return false }
+    if k != null { copy_str(kind, kcap, k) } else { kind[0] = 0 }
+    if sb.sd_bus_message_enter_container(m, 'a', "{sv}") <= 0 { return false }
+    loop {
+        let rc = sb.sd_bus_message_enter_container(m, 'e', "sv")
+        if rc == 0 { break }
+        if rc < 0 { return false }
+        var key: *const u8
+        if sb.sd_bus_message_read_basic(m, 's', &key) <= 0 { return false }
+        if key != null && eq(key, "session-id") {
+            if sb.sd_bus_message_enter_container(m, 'v', "s") <= 0 { return false }
+            var s: *const u8
+            if sb.sd_bus_message_read_basic(m, 's', &s) <= 0 { return false }
+            if s != null { copy_str(sid, scap, s) } else { sid[0] = 0 }
+            if sb.sd_bus_message_exit_container(m) < 0 { return false }
+        } else {
+            if sd_bus_message_skip(m, "v") < 0 { return false }
+        }
+        if sb.sd_bus_message_exit_container(m) < 0 { return false }
+    }
+    if sb.sd_bus_message_exit_container(m) < 0 { return false }
+    if sb.sd_bus_message_exit_container(m) < 0 { return false }
+    return true
+}
+
+fn handle_register(bus: *void, m: *void, deny: bool) -> bool {
+    let sender = sd_bus_message_get_sender(m)
+    log_pair("REGISTER_SENDER", sender)
+    var kind: [64]u8
+    var sid: [256]u8
+    kind[0] = 0
+    sid[0] = 0
+    if !parse_subject(m, &kind[0], 64, &sid[0], 256) { return false }
+    var locale: *const u8
+    var objpath: *const u8
+    if sb.sd_bus_message_read_basic(m, 's', &locale) <= 0 { return false }
+    if sb.sd_bus_message_read_basic(m, 's', &objpath) <= 0 { return false }
+    log_pair("REGISTER_KIND", &kind[0])
+    log_pair("REGISTER_SESSION", &sid[0])
+    log_pair("REGISTER_LOCALE", locale)
+    log_pair("REGISTER_PATH", objpath)
+    if deny {
+        log("REGISTER_DENIED")
+        reply_error(m, "org.freedesktop.PolicyKit1.Error.Failed", "fixture denied registration")
+        return true
+    }
+    log("REGISTER_OK")
+    reply_ok(bus, m)
+    return true
+}
+
+fn handle_unregister(bus: *void, m: *void) -> bool {
+    let sender = sd_bus_message_get_sender(m)
+    log_pair("UNREGISTER_SENDER", sender)
+    var kind: [64]u8
+    var sid: [256]u8
+    kind[0] = 0
+    sid[0] = 0
+    if !parse_subject(m, &kind[0], 64, &sid[0], 256) { return false }
+    var objpath: *const u8
+    if sb.sd_bus_message_read_basic(m, 's', &objpath) <= 0 { return false }
+    log_pair("UNREGISTER_KIND", &kind[0])
+    log_pair("UNREGISTER_SESSION", &sid[0])
+    log_pair("UNREGISTER_PATH", objpath)
+    log("UNREGISTER_OK")
+    reply_ok(bus, m)
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Test control interface
+// ---------------------------------------------------------------------------
+
+fn append_user_identity(m: *void, uid: u32) -> bool {
+    return sb.sd_bus_message_open_container(m, 'r', "sa{sv}") >= 0 &&
+        sb.sd_bus_message_append_basic(m, 's', "unix-user") >= 0 &&
+        sb.sd_bus_message_open_container(m, 'a', "{sv}") >= 0 &&
+        sb.sd_bus_message_open_container(m, 'e', "sv") >= 0 &&
+        sb.sd_bus_message_append_basic(m, 's', "uid") >= 0 &&
+        sb.sd_bus_message_open_container(m, 'v', "u") >= 0 &&
+        sb.sd_bus_message_append_basic(m, 'u', &uid as *const void) >= 0 &&
+        sb.sd_bus_message_close_container(m) >= 0 &&
+        sb.sd_bus_message_close_container(m) >= 0 &&
+        sb.sd_bus_message_close_container(m) >= 0 &&
+        sb.sd_bus_message_close_container(m) >= 0
+}
+
+fn append_other_identity(m: *void) -> bool {
+    var gid: u32 = 100
+    return sb.sd_bus_message_open_container(m, 'r', "sa{sv}") >= 0 &&
+        sb.sd_bus_message_append_basic(m, 's', "unix-group") >= 0 &&
+        sb.sd_bus_message_open_container(m, 'a', "{sv}") >= 0 &&
+        sb.sd_bus_message_open_container(m, 'e', "sv") >= 0 &&
+        sb.sd_bus_message_append_basic(m, 's', "gid") >= 0 &&
+        sb.sd_bus_message_open_container(m, 'v', "u") >= 0 &&
+        sb.sd_bus_message_append_basic(m, 'u', &gid as *const void) >= 0 &&
+        sb.sd_bus_message_close_container(m) >= 0 &&
+        sb.sd_bus_message_close_container(m) >= 0 &&
+        sb.sd_bus_message_close_container(m) >= 0 &&
+        sb.sd_bus_message_close_container(m) >= 0
+}
+
+fn allocate_slot() -> i32 {
+    for i in 0..MAX_PENDING {
+        if !g_pending[i].used {
+            g_pending[i].used = true
+            g_pending[i].done = false
+            g_pending[i].error = false
+            g_pending[i].err_name[0] = 0
+            g_pending[i].err_msg[0] = 0
+            g_pending[i].slot = null
+            return i as i32
+        }
+    }
+    return -1
+}
+
+fn call_done(m: *void, data: *void, err: *void) -> i32 {
+    let p = data as *PendingCall
+    p.slot = sb.sd_bus_slot_unref(p.slot)
+    let e = sd_bus_message_get_error(m)
+    if e != null {
+        p.error = true
+        copy_str(&p.err_name[0], 128, e.name)
+        copy_str(&p.err_msg[0], 256, e.message)
+    } else {
+        p.error = false
+    }
+    p.done = true
+    return 1
+}
+
+fn handle_begin(bus: *void, m: *void) -> bool {
+    if sb.sd_bus_message_has_signature(m, "sssssi") <= 0 { return false }
+    var dest: *const u8
+    var action: *const u8
+    var message: *const u8
+    var icon: *const u8
+    var cookie: *const u8
+    var identity_mode: i32 = 0
+    if sb.sd_bus_message_read_basic(m, 's', &dest) <= 0 { return false }
+    if sb.sd_bus_message_read_basic(m, 's', &action) <= 0 { return false }
+    if sb.sd_bus_message_read_basic(m, 's', &message) <= 0 { return false }
+    if sb.sd_bus_message_read_basic(m, 's', &icon) <= 0 { return false }
+    if sb.sd_bus_message_read_basic(m, 's', &cookie) <= 0 { return false }
+    if sb.sd_bus_message_read_basic(m, 'i', &identity_mode as *void) <= 0 { return false }
+    let slot_index = allocate_slot()
+    if slot_index < 0 { return false }
+    let p = &g_pending[slot_index]
+    p.kind = 0
+    log_pair("BEGIN_DEST", dest)
+    log_pair("BEGIN_COOKIE", cookie)
+    var q: *void
+    if sb.sd_bus_message_new_method_call(bus, &q, dest, AGENT_PATH,
+            AGENT_IFACE, "BeginAuthentication") < 0 { return false }
+    let my = getuid()
+    var ok = sb.sd_bus_message_append_basic(q, 's', action) >= 0 &&
+        sb.sd_bus_message_append_basic(q, 's', message) >= 0 &&
+        sb.sd_bus_message_append_basic(q, 's', icon) >= 0 &&
+        sb.sd_bus_message_open_container(q, 'a', "{ss}") >= 0 &&
+        sb.sd_bus_message_close_container(q) >= 0 &&
+        sb.sd_bus_message_append_basic(q, 's', cookie) >= 0 &&
+        sb.sd_bus_message_open_container(q, 'a', "(sa{sv})") >= 0
+    if ok {
+        if identity_mode == 1 { ok = append_user_identity(q, 0) }
+        if ok && (identity_mode == 0 || identity_mode == 1) { ok = append_user_identity(q, my) }
+        if ok && identity_mode == 2 { ok = append_user_identity(q, 0) }
+        if ok && identity_mode == 4 {
+            ok = append_other_identity(q) && append_user_identity(q, 0)
+        }
+        ok = ok && sb.sd_bus_message_close_container(q) >= 0
+    }
+    if !ok {
+        let _ = sb.sd_bus_message_unref(q)
+        return false
+    }
+    let rc = sb.sd_bus_call_async(bus, &p.slot, q, call_done, p as *void, 30000000)
+    let _ = sb.sd_bus_message_unref(q)
+    if rc < 0 { return false }
+    reply_i32(bus, m, slot_index + 1)
+    return true
+}
+
+fn handle_cancel(bus: *void, m: *void) -> bool {
+    if sb.sd_bus_message_has_signature(m, "ss") <= 0 { return false }
+    var dest: *const u8
+    var cookie: *const u8
+    if sb.sd_bus_message_read_basic(m, 's', &dest) <= 0 { return false }
+    if sb.sd_bus_message_read_basic(m, 's', &cookie) <= 0 { return false }
+    let slot_index = allocate_slot()
+    if slot_index < 0 { return false }
+    let p = &g_pending[slot_index]
+    p.kind = 1
+    log_pair("CANCEL_DEST", dest)
+    log_pair("CANCEL_COOKIE", cookie)
+    var q: *void
+    if sb.sd_bus_message_new_method_call(bus, &q, dest, AGENT_PATH,
+            AGENT_IFACE, "CancelAuthentication") < 0 { return false }
+    if sb.sd_bus_message_append_basic(q, 's', cookie) < 0 {
+        let _ = sb.sd_bus_message_unref(q)
+        return false
+    }
+    let rc = sb.sd_bus_call_async(bus, &p.slot, q, call_done, p as *void, 10000000)
+    let _ = sb.sd_bus_message_unref(q)
+    if rc < 0 { return false }
+    reply_i32(bus, m, slot_index + 1)
+    return true
+}
+
+fn handle_result(bus: *void, m: *void) -> bool {
+    if sb.sd_bus_message_has_signature(m, "i") <= 0 { return false }
+    var handle: i32 = 0
+    if sb.sd_bus_message_read_basic(m, 'i', &handle as *void) <= 0 { return false }
+    if handle <= 0 || handle > MAX_PENDING { return false }
+    let p = &g_pending[handle - 1]
+    if !p.used { return false }
+    var done: i32 = 0
+    if p.done { done = 1 }
+    var err: i32 = 0
+    if p.error { err = 1 }
+    let empty = ""
+    var ename: *const u8 = empty
+    var emsg: *const u8 = empty
+    if p.error {
+        ename = &p.err_name[0]
+        emsg = &p.err_msg[0]
+    }
+    var r: *void
+    if sd_bus_message_new_method_return(m, &r) < 0 { return false }
+    let ok = sb.sd_bus_message_append_basic(r, 'i', &done as *const void) >= 0 &&
+        sb.sd_bus_message_append_basic(r, 'i', &err as *const void) >= 0 &&
+        sb.sd_bus_message_append_basic(r, 's', ename) >= 0 &&
+        sb.sd_bus_message_append_basic(r, 's', emsg) >= 0 &&
+        sd_bus_send(bus, r, null) >= 0
+    let _ = sb.sd_bus_message_unref(r)
+    let _ = sd_bus_flush(bus)
+    return ok
+}
+
+fn main() -> i64 {
+    if !env_has("DBUS_SYSTEM_BUS_ADDRESS") { return 1 }
+    var deny = false
+    var dbuf: [8]u8
+    if env_get("POLKIT_FIXTURE_DENY", dbuf[..]) == 1 && dbuf[0] == '1' { deny = true }
+    var bus: *void
+    if sb.sd_bus_open_system(&bus) < 0 { return 2 }
+    defer sb.sd_bus_close_unref(bus)
+    if sd_bus_request_name(bus, DEST, 4) <= 0 { return 3 }
+    log("STARTED")
+    let deadline = os_clock_ns() + 240000000000
+    loop {
+        if os_clock_ns() >= deadline { return 0 }
+        var m: *void
+        let rc = sb.sd_bus_process(bus, &m)
+        if rc < 0 { return 4 }
+        if rc == 0 {
+            if sd_bus_wait(bus, 100000) < 0 { return 5 }
+            continue
+        }
+        if m == null { continue }
+        if sd_bus_message_is_method_call(m, null, null) <= 0 {
+            let _ = sb.sd_bus_message_unref(m)
+            continue
+        }
+        let path = sd_bus_message_get_path(m)
+        let iface = sd_bus_message_get_interface(m)
+        let member = sd_bus_message_get_member(m)
+        if path != null && eq(path, PATH) && iface != null && eq(iface, IFACE) &&
+           member != null && eq(member, "RegisterAuthenticationAgent") {
+            if sb.sd_bus_message_has_signature(m, "(sa{sv})ss") <= 0 ||
+               !handle_register(bus, m, deny) {
+                reply_error(m, "org.freedesktop.DBus.Error.InvalidArgs", "Bad register arguments")
+            }
+        } else if path != null && eq(path, PATH) && iface != null && eq(iface, IFACE) &&
+                  member != null && eq(member, "UnregisterAuthenticationAgent") {
+            if sb.sd_bus_message_has_signature(m, "(sa{sv})s") <= 0 ||
+               !handle_unregister(bus, m) {
+                reply_error(m, "org.freedesktop.DBus.Error.InvalidArgs", "Bad unregister arguments")
+            }
+        } else if path != null && eq(path, CONTROL_PATH) && iface != null && eq(iface, CONTROL_IFACE) {
+            if member != null && eq(member, "Begin") {
+                if !handle_begin(bus, m) {
+                    reply_error(m, "org.freedesktop.DBus.Error.InvalidArgs", "Bad Begin control call")
+                }
+            } else if member != null && eq(member, "Cancel") {
+                if !handle_cancel(bus, m) {
+                    reply_error(m, "org.freedesktop.DBus.Error.InvalidArgs", "Bad Cancel control call")
+                }
+            } else if member != null && eq(member, "GetResult") {
+                if !handle_result(bus, m) {
+                    reply_error(m, "org.freedesktop.DBus.Error.InvalidArgs", "Bad GetResult control call")
+                }
+            } else {
+                reply_error(m, "org.freedesktop.DBus.Error.UnknownMethod", "Unknown control method")
+            }
+        } else if path != null && eq(path, PATH) && iface != null && eq(iface, IFACE) &&
+                  member != null && eq(member, "AuthenticationAgentResponse") {
+            log("AUTH_RESPONSE")
+            reply_ok(bus, m)
+        } else {
+            reply_error(m, "org.freedesktop.DBus.Error.UnknownMethod", "Unknown method")
+        }
+        let _ = sb.sd_bus_message_unref(m)
+    }
+}

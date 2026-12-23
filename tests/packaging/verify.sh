@@ -76,10 +76,10 @@ for f in share/lopix-libs/src share/lopix-libs/VERSION share/lopix-libs/manifest
          share/lopix-desktop/session/lopix.desktop share/lopix-desktop/session/lopix-portals.conf \
          share/lopix-desktop/session/greetd.conf.example share/lopix-desktop/session/pam-greetd-keyring.example \
          share/lopix-desktop/session/pam-lopix-locker.example \
-         share/lopix-desktop/session/lopix-polkit-agent.desktop.example \
          share/lopix-desktop/session/lopix-screenshot-overlay.desktop.example; do
     [ -e "$STAGE/$f" ] || fail "staging prefix missing $f"
 done
+[ ! -e "$STAGE/share/lopix-desktop/session/lopix-polkit-agent.desktop.example" ] || fail "polkit agent autostart example must not be shipped (session supervises it)"
 [ -d "$STAGE/share/lopix-libs/src" ] || fail "libs src/ is not a directory"
 for b in bin/lopix-composite $DESKTOP_BINS; do
     [ -x "$STAGE/$b" ] || fail "binary not executable: $b"

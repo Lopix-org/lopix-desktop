@@ -25,6 +25,7 @@ import std.process
 //      bounded wait, KILL stragglers only after timeout, release lock.
 
 extern "libc.so.6" fn access(path: *const u8, mode: i32) -> i32
+extern "libc.so.6" fn flock(fd: i32, op: i32) -> i32
 extern "libdbus-1.so.3" fn dbus_bus_name_has_owner(c: *void, name: *const u8, err: *void) -> i32
 
 const DEFAULT_BUS_NAME = "org.lopix.Session1"
@@ -42,6 +43,18 @@ var sl_try_ptrs: [64]*const u8
 var sl_file_buf: [16385]u8
 var sl_env_pairs: [16]auto.EnvPair
 var sl_auto_procs: [32]ch.Child
+var sl_server_child: ch.Child
+var sl_server_started: bool
+var sl_server_display_n: i64
+var sl_server_auth: [4096]u8
+var sl_server_claim: [4096]u8
+var sl_server_log: [4096]u8
+var sl_server_args_buf: [32][256]u8
+var sl_server_arg_ptrs: [32]*const u8
+var sl_server_arg_count: i64
+var sl_claim_fd: i64 = -1
+var sl_server_ready: bool
+var sl_claim_err: i64
 
 fn sl_on_signal(sig: i32) {
     @atomic_store(&sl_stopping, 1, relaxed)
@@ -279,6 +292,399 @@ fn sl_terminate_child(slot: *ch.Child, timeout_ms: i64) -> ProcStatus {
     return st
 }
 
+fn sl_append_num(dst: *u8, pos: i64, n: i64) -> i64 {
+    if n == 0 { dst[pos] = '0'; return pos + 1 }
+    var tmp: [16]u8
+    var len: i64 = 0
+    var v = n
+    while v > 0 { tmp[len] = (48 + (v % 10) as u8); len += 1; v /= 10 }
+    var i = len - 1
+    while i >= 0 { dst[pos] = tmp[i]; pos += 1; i -= 1 }
+    return pos
+}
+
+fn sl_fmt_display(dst: *u8, cap: i64, n: i64) -> bool {
+    if dst == null || cap < 3 { return false }
+    dst[0] = ':'
+    var pos = sl_append_num(dst, 1, n)
+    if pos >= cap { return false }
+    dst[pos] = 0
+    return true
+}
+
+// Only a refused or vanished socket is stale. Any other failure, such as
+// a permission error, is treated as somebody else's live display.
+fn sl_socket_live(path: *const u8) -> bool {
+    var addr: [112]u8
+    addr[0] = 1; addr[1] = 0
+    let plen = str_len(path)
+    if plen > 106 { return true }
+    mem_copy_bytes(&addr[2], path, plen)
+    let fd = @syscall(41, 1, 0x80801, 0) // socket(AF_UNIX, STREAM|NONBLOCK|CLOEXEC)
+    if fd < 0 { return true }
+    let r = @syscall(42, fd, &addr[0], 2 + plen) // connect
+    let _ = @syscall(3, fd)
+    return r != -111 && r != -2 // ECONNREFUSED, ENOENT
+}
+
+fn sl_release_claim_path(path: *const u8) {
+    // Remove the name while still holding the lock, then unlock.
+    if path != null && path[0] != 0 { let _ = fs_unlink(path) }
+    if sl_claim_fd >= 0 { let _ = os_close(sl_claim_fd); sl_claim_fd = -1 }
+}
+
+fn sl_private_dir(buf: *u8, cap: i64) -> bool {
+    var base: [3900]u8
+    if env_get("XDG_RUNTIME_DIR", base[..]) > 0 && base[0] != 0 {
+        let _ = fs_mkdir_p(&base[0], 448)
+        return sl_copy(buf, cap, &base[0])
+    }
+    if env_get("HOME", base[..]) > 0 && base[0] != 0 {
+        var dir: [4000]u8
+        if sl_join(&dir[0], 4000, &base[0], ".cache/lopix") && fs_mkdir_p(&dir[0], 448) == 0 {
+            return sl_copy(buf, cap, &dir[0])
+        }
+    }
+    return false
+}
+
+fn sl_find_server_bin(out: *u8, cap: i64, explicit: *const u8) -> bool {
+    if explicit != null && explicit[0] != 0 {
+        if access(explicit, X_OK) == 0 { return sl_copy(out, cap, explicit) }
+        return false
+    }
+    var sib: ch.Child
+    if ch.sibling(&sib, "lopix-server") && access(&sib.path[0], X_OK) == 0 {
+        return sl_copy(out, cap, &sib.path[0])
+    }
+    if access("/opt/lopix/bin/lopix-server", X_OK) == 0 { return sl_copy(out, cap, "/opt/lopix/bin/lopix-server") }
+    if access("/usr/bin/lopix-server", X_OK) == 0 { return sl_copy(out, cap, "/usr/bin/lopix-server") }
+    return false
+}
+
+fn sl_socket_path(dst: *u8, cap: i64, n: i64) -> bool {
+    if dst == null || cap < 20 { return false }
+    mem_copy_bytes(dst, "/tmp/.X11-unix/X", 16)
+    var pos = sl_append_num(dst, 16, n)
+    if pos >= cap { return false }
+    dst[pos] = 0
+    return true
+}
+
+fn sl_claim_display(out_n: *i64, claim_out: *u8, cap: i64) -> bool {
+    sl_claim_err = 0
+    if !fs_exists("/tmp/.X11-unix") && fs_mkdir("/tmp/.X11-unix", 1023) != 0 {
+        sl_claim_err = 1
+        return false
+    }
+    for n in 0..100 {
+        var sock_full: [64]u8
+        if !sl_socket_path(&sock_full[0], 64, n) { return false }
+        var cname: [32]u8
+        mem_copy_bytes(&cname[0], "lopix-", 6)
+        var cpos = sl_append_num(&cname[0], 6, n)
+        mem_copy_bytes(&cname[cpos], ".claim", 6); cpos += 6
+        cname[cpos] = 0
+        var claim: [64]u8
+        if !sl_join(&claim[0], 64, "/tmp/.X11-unix", &cname[0]) { return false }
+        let fd = os_open(&claim[0], OS_O_WRONLY | OS_O_CREAT | 0x80000, 384) // O_CLOEXEC
+        if fd < 0 { continue }
+        if flock(fd as i32, 6) != 0 { let _ = os_close(fd); continue } // LOCK_EX|LOCK_NB
+        sl_claim_fd = fd
+        // Judge the socket only while holding the claim, so another
+        // launcher's server cannot be caught between bind and listen.
+        if fs_exists(&sock_full[0]) &&
+            (sl_socket_live(&sock_full[0]) || fs_unlink(&sock_full[0]) != 0) {
+            sl_release_claim_path(&claim[0])
+            continue
+        }
+        if !sl_copy(claim_out, cap, &claim[0]) { sl_release_claim_path(&claim[0]); return false }
+        *out_n = n
+        return true
+    }
+    sl_claim_err = 2
+    return false
+}
+
+fn sl_log_has_ready(log_path: *const u8, n: i64) -> bool {
+    var needle: [32]u8
+    if !sl_copy(&needle[0], 32, "Lopix ready on :") { return false }
+    var nn = sl_append_num(&needle[0], str_len(&needle[0]), n)
+    needle[nn] = 0
+    let fd = os_open(log_path, OS_O_RDONLY, 0)
+    if fd < 0 { return false }
+    defer os_close(fd)
+    var prev: [31]u8
+    var prev_len: i64 = 0
+    var chunk: [4096]u8
+    loop {
+        let nr = os_read(fd, &chunk[0], 4096)
+        if nr <= 0 { break }
+        var win: [4127]u8
+        var wlen: i64 = 0
+        if prev_len > 0 { mem_copy_bytes(&win[0], &prev[0], prev_len); wlen = prev_len }
+        mem_copy_bytes(&win[wlen], &chunk[0], nr); wlen += nr
+        for s in 0..(wlen - nn + 1) {
+            var ok = true
+            for j in 0..nn { if win[s + j] != needle[j] { ok = false; break } }
+            if ok {
+                if s + nn < wlen && win[s + nn] >= 48 && win[s + nn] <= 57 { continue }
+                return true
+            }
+        }
+        var keep = nn - 1
+        if keep > wlen { keep = wlen }
+        if keep > 0 { mem_copy_bytes(&prev[0], &win[wlen - keep], keep); prev_len = keep } else { prev_len = 0 }
+    }
+    return false
+}
+
+fn sl_print_log_tail(log_path: *const u8) {
+    var st: FsStat
+    if fs_stat(log_path, &st) != 0 || st.size <= 0 { return }
+    let fd = os_open(log_path, OS_O_RDONLY, 0)
+    if fd < 0 { return }
+    defer os_close(fd)
+    var off: i64 = 0
+    if st.size > 4096 { off = st.size - 4096 }
+    let _ = @syscall(8, fd, off, 0) // lseek
+    var buf: [4097]u8
+    let nr = os_read(fd, &buf[0], 4096)
+    if nr <= 0 { return }
+    buf[nr] = 0
+    var end = nr
+    while end > 0 && buf[end - 1] == '\n' { end -= 1 }
+    buf[end] = 0
+    var start = end
+    var lines: i64 = 0
+    while start > 0 {
+        if buf[start - 1] == '\n' {
+            lines += 1
+            if lines == 8 { break }
+        }
+        start -= 1
+    }
+    if start < end { io_println(&buf[start]) }
+}
+
+fn sl_stop_server() {
+    if !sl_server_started { return }
+    sl_server_started = false
+    if sl_server_child.process != null {
+        let _ = sl_terminate_child(&sl_server_child, 2000)
+    }
+    if sl_server_auth[0] != 0 { let _ = fs_unlink(&sl_server_auth[0]) }
+    // The claim still protects this number; release it last.
+    var sock: [64]u8
+    if sl_socket_path(&sock[0], 64, sl_server_display_n) {
+        if sl_server_ready || !sl_socket_live(&sock[0]) { let _ = fs_unlink(&sock[0]) }
+    }
+    sl_release_claim_path(&sl_server_claim[0])
+    sl_server_ready = false
+}
+
+fn sl_card_path(dev_dir: *const u8, n: i64, out: *u8, cap: i64) -> bool {
+    var name: [32]u8
+    mem_copy_bytes(&name[0], "card", 4)
+    var pos = sl_append_num(&name[0], 4, n)
+    name[pos] = 0
+    return sl_join(out, cap, dev_dir, &name[0])
+}
+
+fn sl_card_connected(sys_dir: *const u8, n: i64) -> bool {
+    let d = fs_dir_open(sys_dir)
+    if d == null { return false }
+    defer fs_dir_close(d)
+    var prefix: [16]u8
+    mem_copy_bytes(&prefix[0], "card", 4)
+    var plen = sl_append_num(&prefix[0], 4, n)
+    prefix[plen] = '-'; prefix[plen + 1] = 0
+    var ent: FsDirEntry
+    while fs_dir_next(d, &ent) {
+        if ent.name_len <= plen + 1 { continue }
+        var ok = true
+        for k in 0..(plen + 1) { if ent.name[k] != prefix[k] { ok = false; break } }
+        if !ok { continue }
+        var full: [512]u8
+        if !sl_join(&full[0], 512, sys_dir, &ent.name[0]) { continue }
+        var stpath: [512]u8
+        if !sl_join(&stpath[0], 512, &full[0], "status") { continue }
+        let fd = os_open(&stpath[0], OS_O_RDONLY, 0)
+        if fd < 0 { continue }
+        var buf: [16]u8
+        let nr = os_read(fd, &buf[0], 15)
+        let _ = os_close(fd)
+        if nr >= 9 && buf[0] == 'c' && buf[1] == 'o' && buf[2] == 'n' && buf[3] == 'n' && buf[4] == 'e' && buf[5] == 'c' && buf[6] == 't' && buf[7] == 'e' && buf[8] == 'd' { return true }
+    }
+    return false
+}
+
+fn sl_select_card(dev_dir: *const u8, sys_dir: *const u8, out: *u8, cap: i64) -> bool {
+    for n in 0..32 {
+        var cand: [512]u8
+        if !sl_card_path(dev_dir, n, &cand[0], 512) { return false }
+        if fs_exists(&cand[0]) && sl_card_connected(sys_dir, n) { return sl_copy(out, cap, &cand[0]) }
+    }
+    for n in 0..32 {
+        var cand: [512]u8
+        if !sl_card_path(dev_dir, n, &cand[0], 512) { return false }
+        if fs_exists(&cand[0]) { return sl_copy(out, cap, &cand[0]) }
+    }
+    return false
+}
+
+fn sl_start_server(explicit_bin: *const u8, mode: *const u8, card_in: *const u8, dev_dir: *const u8, sys_dir: *const u8, timeout_ms: i64) -> bool {
+    var card_buf: [512]u8
+    var card: *const u8 = card_in
+    sl_server_ready = false
+    var bin: [4096]u8
+    if !sl_find_server_bin(&bin[0], 4096, explicit_bin) {
+        if explicit_bin != null && explicit_bin[0] != 0 {
+            io_print("lopix-session-launcher: X server not found: ")
+            io_println(explicit_bin)
+        } else {
+            io_println("lopix-session-launcher: X server not found (tried sibling, /opt/lopix/bin/lopix-server, /usr/bin/lopix-server)")
+        }
+        return false
+    }
+    if str_equal(mode, "native") {
+        if card == null || card[0] == 0 {
+            if !sl_select_card(dev_dir, sys_dir, &card_buf[0], 512) {
+                io_print("lopix-session-launcher: no DRM card found in ")
+                io_println(dev_dir)
+                return false
+            }
+            card = &card_buf[0]
+        } else if !fs_exists(card) {
+            io_print("lopix-session-launcher: no such card: ")
+            io_println(card)
+            return false
+        }
+    }
+    if str_equal(mode, "nested") {
+        io_println("lopix-session-launcher: --server-mode nested requires an existing DISPLAY")
+        return false
+    }
+    var n: i64 = -1
+    var claim: [64]u8
+    if !sl_claim_display(&n, &claim[0], 64) {
+        if sl_claim_err == 1 {
+            io_println("lopix-session-launcher: /tmp/.X11-unix is not writable")
+        } else {
+            io_println("lopix-session-launcher: no free display number (0-99)")
+        }
+        return false
+    }
+    var priv: [4096]u8
+    if !sl_private_dir(&priv[0], 4096) {
+        sl_release_claim_path(&claim[0])
+        io_println("lopix-session-launcher: no private directory for X authority (set XDG_RUNTIME_DIR or HOME)")
+        return false
+    }
+    var auth_name: [32]u8
+    mem_copy_bytes(&auth_name[0], "lopix-", 6)
+    var apos = sl_append_num(&auth_name[0], 6, n)
+    mem_copy_bytes(&auth_name[apos], ".auth", 5); apos += 5
+    auth_name[apos] = 0
+    if !sl_join(&sl_server_auth[0], 4096, &priv[0], &auth_name[0]) {
+        sl_release_claim_path(&claim[0])
+        io_println("lopix-session-launcher: cannot build X authority path")
+        return false
+    }
+    var log_name: [32]u8
+    mem_copy_bytes(&log_name[0], "lopix-server-", 13)
+    var lpos = sl_append_num(&log_name[0], 13, n)
+    mem_copy_bytes(&log_name[lpos], ".log", 4); lpos += 4
+    log_name[lpos] = 0
+    if !sl_join(&sl_server_log[0], 4096, &priv[0], &log_name[0]) {
+        sl_release_claim_path(&claim[0])
+        io_println("lopix-session-launcher: cannot build server log path")
+        return false
+    }
+    let _ = fs_unlink(&sl_server_auth[0])
+    let trunc_fd = os_open(&sl_server_log[0], OS_O_WRONLY_CREAT_TRUNC, 384)
+    if trunc_fd < 0 {
+        sl_release_claim_path(&claim[0])
+        io_print("lopix-session-launcher: cannot open server log: ")
+        io_println(&sl_server_log[0])
+        return false
+    }
+    let _ = os_close(trunc_fd)
+    let log_fd1 = os_open(&sl_server_log[0], OS_O_WRONLY | OS_O_CREAT | OS_O_APPEND, 384)
+    let log_fd2 = os_open(&sl_server_log[0], OS_O_WRONLY | OS_O_CREAT | OS_O_APPEND, 384)
+    if log_fd1 < 0 || log_fd2 < 0 {
+        if log_fd1 >= 0 { let _ = os_close(log_fd1) }
+        if log_fd2 >= 0 { let _ = os_close(log_fd2) }
+        sl_release_claim_path(&claim[0])
+        io_print("lopix-session-launcher: cannot open server log: ")
+        io_println(&sl_server_log[0])
+        return false
+    }
+    var disp: [16]u8
+    if !sl_fmt_display(&disp[0], 16, n) {
+        let _ = os_close(log_fd1); let _ = os_close(log_fd2)
+        sl_release_claim_path(&claim[0])
+        return false
+    }
+    var argv: [64]*const u8
+    var argc: i64 = 0
+    argv[argc] = &bin[0]; argc += 1
+    argv[argc] = &disp[0]; argc += 1
+    argv[argc] = "--auth-out"; argc += 1
+    argv[argc] = &sl_server_auth[0]; argc += 1
+    var user_backend = false
+    for k in 0..sl_server_arg_count {
+        if str_equal(sl_server_arg_ptrs[k], "--headless") || str_equal(sl_server_arg_ptrs[k], "--nested") || str_equal(sl_server_arg_ptrs[k], "--native") { user_backend = true }
+    }
+    if !user_backend {
+        if str_equal(mode, "native") {
+            argv[argc] = "--native"; argc += 1
+            argv[argc] = card; argc += 1
+        } else {
+            argv[argc] = "--headless"; argc += 1
+        }
+    }
+    for k in 0..sl_server_arg_count { argv[argc] = sl_server_arg_ptrs[k]; argc += 1 }
+    var opts = ProcOpts { stdout_mode: PROC_STDIO_FD, stdout_fd: log_fd1, stderr_mode: PROC_STDIO_FD, stderr_fd: log_fd2 }
+    let sp = proc_spawn(argv[..argc], &opts)
+    let _ = os_close(log_fd1)
+    let _ = os_close(log_fd2)
+    if sp == null {
+        sl_release_claim_path(&claim[0])
+        io_print("lopix-session-launcher: failed to spawn X server (log: ")
+        io_print(&sl_server_log[0]); io_println(")")
+        return false
+    }
+    sl_server_child = ch.Child { process: sp }
+    sl_server_display_n = n
+    sl_server_started = true
+    sl_copy(&sl_server_claim[0], 64, &claim[0])
+    var sock: [64]u8
+    if !sl_socket_path(&sock[0], 64, n) { sl_stop_server(); return false }
+    let end = os_clock_ns() + timeout_ms * 1000000
+    var ready = false
+    while os_clock_ns() < end {
+        if @atomic_load(&sl_stopping, relaxed) != 0 { break }
+        var st = ProcStatus {}
+        if proc_try_wait(sp, &st) != 0 { break }
+        if sl_log_has_ready(&sl_server_log[0], n) && fs_exists(&sl_server_auth[0]) && fs_exists(&sock[0]) {
+            ready = true; break
+        }
+        os_sleep_ms(25)
+    }
+    if !ready {
+        sl_stop_server()
+        io_print("lopix-session-launcher: X server failed to become ready (log: ")
+        io_print(&sl_server_log[0]); io_println(")")
+        sl_print_log_tail(&sl_server_log[0])
+        return false
+    }
+    sl_server_ready = true
+    let _ = env_set("DISPLAY", &disp[0])
+    let _ = env_set("XAUTHORITY", &sl_server_auth[0])
+    return true
+}
+
 fn sl_stop_autostart(count: i64, timeout_ms: i64) {
     // Signal all live autostart entries first so shutdown proceeds in parallel.
     for i in 0..count {
@@ -424,7 +830,7 @@ fn sl_start_dbus_daemon(slot: *ch.Child, addr_out: *u8, cap: i64) -> bool {
 }
 
 fn sl_usage() {
-    io_println("usage: lopix-session-launcher [--session-bin PATH] [--autostart-user DIR] [--autostart-sys DIR] [--lock-path PATH] [--wait-bus-name NAME] [--preferences-only|--with-notifications|--no-notifications] [--no-dbus-launch] [--no-activation-env]")
+    io_println("usage: lopix-session-launcher [--session-bin PATH] [--server-bin PATH] [--server-mode native|headless|nested] [--server-card PATH] [--server-dev-dir DIR] [--server-sys-dir DIR] [--server-arg VALUE]... [--server-timeout-ms N] [--autostart-user DIR] [--autostart-sys DIR] [--lock-path PATH] [--wait-bus-name NAME] [--preferences-only|--with-notifications|--no-notifications] [--no-dbus-launch] [--no-activation-env]")
 }
 
 fn main(argc: i64, argv: **u8) -> i64 {
@@ -442,6 +848,17 @@ fn main(argc: i64, argv: **u8) -> i64 {
     var no_notifications = false
     var no_dbus_launch = false
     var no_activation_env = false
+    var server_bin: [4096]u8
+    var server_mode: [32]u8
+    var server_card: [4096]u8
+    var has_server_bin = false
+    var has_server_card = false
+    var server_timeout_ms: i64 = 5000
+    var server_dev_dir: [512]u8
+    var server_sys_dir: [512]u8
+    let _ = sl_copy(&server_mode[0], 32, "native")
+    let _ = sl_copy(&server_dev_dir[0], 512, "/dev/dri")
+    let _ = sl_copy(&server_sys_dir[0], 512, "/sys/class/drm")
     let _ = sl_copy(&wait_bus[0], 256, DEFAULT_BUS_NAME)
 
     var i: i64 = 1
@@ -453,6 +870,43 @@ fn main(argc: i64, argv: **u8) -> i64 {
         } else if str_equal(arg, "--session-bin") && i + 1 < argc {
             if !sl_copy(&session_bin[0], 4096, argv[i + 1]) { return 1 }
             has_session_bin = true
+            i += 2
+        } else if str_equal(arg, "--server-bin") && i + 1 < argc {
+            if !sl_copy(&server_bin[0], 4096, argv[i + 1]) { return 1 }
+            has_server_bin = true
+            i += 2
+        } else if str_equal(arg, "--server-mode") && i + 1 < argc {
+            if !sl_copy(&server_mode[0], 32, argv[i + 1]) { return 1 }
+            if !str_equal(&server_mode[0], "headless") && !str_equal(&server_mode[0], "native") && !str_equal(&server_mode[0], "nested") {
+                io_println("lopix-session-launcher: --server-mode must be headless, native or nested")
+                return 1
+            }
+            i += 2
+        } else if str_equal(arg, "--server-card") && i + 1 < argc {
+            if !sl_copy(&server_card[0], 4096, argv[i + 1]) { return 1 }
+            has_server_card = true
+            i += 2
+        } else if str_equal(arg, "--server-dev-dir") && i + 1 < argc {
+            if !sl_copy(&server_dev_dir[0], 512, argv[i + 1]) { return 1 }
+            i += 2
+        } else if str_equal(arg, "--server-sys-dir") && i + 1 < argc {
+            if !sl_copy(&server_sys_dir[0], 512, argv[i + 1]) { return 1 }
+            i += 2
+        } else if str_equal(arg, "--server-arg") && i + 1 < argc {
+            if sl_server_arg_count >= 32 || !sl_copy(&sl_server_args_buf[sl_server_arg_count][0], 256, argv[i + 1]) { return 1 }
+            sl_server_arg_ptrs[sl_server_arg_count] = &sl_server_args_buf[sl_server_arg_count][0]
+            sl_server_arg_count += 1
+            i += 2
+        } else if str_equal(arg, "--server-timeout-ms") && i + 1 < argc {
+            var tv: i64 = 0
+            var ok = argv[i + 1][0] != 0
+            for k in 0..str_len(argv[i + 1]) {
+                if argv[i + 1][k] < 48 || argv[i + 1][k] > 57 { ok = false; break }
+                tv = tv * 10 + argv[i + 1][k] as i64 - 48
+                if tv > 60000 { ok = false; break }
+            }
+            if !ok || tv < 100 { return 1 }
+            server_timeout_ms = tv
             i += 2
         } else if str_equal(arg, "--autostart-user") && i + 1 < argc {
             if !sl_copy(&user_dir[0], 4096, argv[i + 1]) { return 1 }
@@ -495,31 +949,20 @@ fn main(argc: i64, argv: **u8) -> i64 {
     if preferences_only && !no_notifications {
         with_notifications = false
     }
-    if !sl_setup_env(preferences_only) { return 1 }
-
-    if !has_session_bin {
-        var sib: ch.Child
-        if !ch.sibling(&sib, "lopix-session") || !sl_copy(&session_bin[0], 4096, &sib.path[0]) {
-            io_println("lopix-session-launcher: cannot locate lopix-session")
-            return 1
-        }
-    }
-    if !has_user_dir {
-        let _ = sl_default_user_autostart(&user_dir[0], 4096)
-    }
+    // Install signal handlers before starting the server or D-Bus so a TERM
+    // during startup is handled gracefully instead of killing the launcher
+    // and orphaning the server.
+    let _ = ch.signal(15, sl_on_signal)
+    let _ = ch.signal(2, sl_on_signal)
+    let _ = ch.signal(1, sl_on_signal)
     if !has_lock_path {
         if !sl_default_lock_path(&lock_path[0], 4096) {
             io_println("lopix-session-launcher: cannot determine lock path")
             return 1
         }
     }
-
-    let _ = ch.signal(15, sl_on_signal)
-    let _ = ch.signal(2, sl_on_signal)
-    let _ = ch.signal(1, sl_on_signal)
-
-    // Hold the duplicate-startup lock before starting D-Bus or any child so
-    // contention fails immediately with exit 2.
+    // Order: lock, server, D-Bus, session. A second launcher with the same
+    // lock exits 2 before starting a second X server.
     var lock: auto.SessionLock
     var lock_dir: [4096]u8
     if sl_parent_dir(&lock_dir[0], 4096, &lock_path[0]) {
@@ -530,6 +973,37 @@ fn main(argc: i64, argv: **u8) -> i64 {
         return 2
     }
     defer auto.release_session_lock(&lock)
+    defer sl_stop_server() // registered before sl_start_server so a TERM
+    // right after readiness still stops the server on return.
+    if !env_has("DISPLAY") && !preferences_only {
+        if sl_denied_env_present() {
+            io_println("lopix-session-launcher: refusing unsafe inherited environment variable")
+            return 1
+        }
+        var sb_arg: *const u8 = null
+        if has_server_bin { sb_arg = &server_bin[0] }
+        var card_arg: *const u8 = null
+        if has_server_card { card_arg = &server_card[0] }
+        if !sl_start_server(sb_arg, &server_mode[0], card_arg, &server_dev_dir[0], &server_sys_dir[0], server_timeout_ms) {
+            if @atomic_load(&sl_stopping, relaxed) != 0 { return 0 }
+            return 1
+        }
+        if @atomic_load(&sl_stopping, relaxed) != 0 { return 0 }
+    }
+    if !sl_setup_env(preferences_only) {
+        if @atomic_load(&sl_stopping, relaxed) != 0 { return 0 }
+        return 1
+    }
+    if !has_session_bin {
+        var sib: ch.Child
+        if !ch.sibling(&sib, "lopix-session") || !sl_copy(&session_bin[0], 4096, &sib.path[0]) {
+            io_println("lopix-session-launcher: cannot locate lopix-session")
+            return 1
+        }
+    }
+    if !has_user_dir {
+        let _ = sl_default_user_autostart(&user_dir[0], 4096)
+    }
 
     // Start a private user D-Bus session directly when none exists yet so
     // SIGTERM stops autostart -> lopix-session -> dbus-daemon in order.
@@ -568,6 +1042,15 @@ fn main(argc: i64, argv: **u8) -> i64 {
     var session_child = ch.Child { process: sp }
 
     let wait_rc = sl_wait_bus_owner(&session_child, &wait_bus[0], 5000)
+    if sl_server_started && sl_server_child.process != null {
+        var srv_st = ProcStatus {}
+        if proc_try_wait(sl_server_child.process, &srv_st) != 0 {
+            io_print("lopix-session-launcher: X server exited unexpectedly (log: ")
+            io_print(&sl_server_log[0]); io_println(")")
+            let _ = sl_terminate_child(&session_child, 3000)
+            return 1
+        }
+    }
     if wait_rc == 2 {
         let _ = sl_terminate_child(&session_child, 3000)
         return 0
@@ -589,8 +1072,16 @@ fn main(argc: i64, argv: **u8) -> i64 {
 
     var session_st = ProcStatus {}
     var session_exited = false
+    var server_died = false
     loop {
         if @atomic_load(&sl_stopping, relaxed) != 0 { break }
+        if sl_server_started && sl_server_child.process != null {
+            var srv_st = ProcStatus {}
+            if proc_try_wait(sl_server_child.process, &srv_st) != 0 {
+                server_died = true
+                break
+            }
+        }
         if proc_try_wait(session_child.process, &session_st) != 0 {
             proc_close(session_child.process)
             session_child.process = null
@@ -608,6 +1099,12 @@ fn main(argc: i64, argv: **u8) -> i64 {
     }
 
     sl_stop_autostart(auto_count, 2000)
+    if server_died {
+        let _ = sl_terminate_child(&session_child, 3000)
+        io_print("lopix-session-launcher: X server exited unexpectedly (log: ")
+        io_print(&sl_server_log[0]); io_println(")")
+        return 1
+    }
     if !session_exited {
         let _ = sl_terminate_child(&session_child, 3000)
         return 0

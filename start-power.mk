@@ -1,9 +1,10 @@
 include Makefile
 
-SP_INPUTS = src/shell/start_power.fsc src/session/lifecycle_ctl.fsc src/session/session_lifecycle.fsc src/session/lock_ctl.fsc src/session/lock_coordinator.fsc src/shared/power_inhibitors.fsc tests/start_power/run.fsc tests/power_inhibitors/fixture.fsc tests/lock_ctl/mock_locker.fsc start-power.mk $(SHARED_INPUTS)
+SP_INPUTS = src/shell/start_power.fsc src/session/lifecycle_ctl.fsc src/session/session_lifecycle.fsc src/session/lock_ctl.fsc src/session/lock_coordinator.fsc src/shared/power_inhibitors.fsc src/shared/power_actions.fsc tests/start_power/run.fsc tests/power_inhibitors/fixture.fsc tests/lock_ctl/mock_locker.fsc start-power.mk $(SHARED_INPUTS)
 
 .PHONY: start-power-check start-power-test
 start-power-check: $(LIB_INPUTS)
+	$(COMPILE) -I tests --check src/shared/power_actions.fsc
 	$(COMPILE) -I tests --check src/shell/start_power.fsc
 	$(COMPILE) -I tests --check tests/start_power/run.fsc
 	$(COMPILE) -I tests --check tests/power_inhibitors/fixture.fsc

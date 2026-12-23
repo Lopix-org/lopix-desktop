@@ -4,6 +4,7 @@ include Makefile
 session-launcher-check: $(LIB_INPUTS)
 	$(COMPILE) -I tests --check src/session/launcher.fsc
 	$(COMPILE) -I tests --check tests/session_launcher/fake_session.fsc
+	$(COMPILE) -I tests --check tests/session_launcher/fake_server.fsc
 	$(COMPILE) -I tests --check tests/session_launcher/auto_helper.fsc
 	$(COMPILE) -I tests --check tests/session_launcher/run.fsc
 
@@ -16,8 +17,12 @@ build/sl-fake-session: tests/session_launcher/fake_session.fsc src/shared/bus.fs
 build/sl-auto-helper: tests/session_launcher/auto_helper.fsc | build
 	$(COMPILE) $< -o $@
 
+build/sl-fake-server: tests/session_launcher/fake_server.fsc | build
+	$(COMPILE) $< -o $@
+
 build/session-launcher-test: tests/session_launcher/run.fsc $(SHARED_INPUTS) | build
 	$(COMPILE) -I tests $< -o $@
 
-session-launcher-test: session-launcher-check build/lopix-session-launcher build/sl-fake-session build/sl-auto-helper build/session-launcher-test
-	$(PRIVATE) timeout 60 /build/session-launcher-test
+session-launcher-test: PRIVATE_EXTRA = --ro-bind "$(CURDIR)/session" /session
+session-launcher-test: session-launcher-check build/lopix-session-launcher build/sl-fake-session build/sl-fake-server build/sl-auto-helper build/session-launcher-test build/lopix-session build/lopix-wm build/lopix-shell
+	$(PRIVATE) timeout 180 /build/session-launcher-test

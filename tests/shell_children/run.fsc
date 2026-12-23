@@ -1,0 +1,342 @@
+// : every owner of a child process gets its result, while the Shell
+// loop collects only the children nobody owns.
+import lopix.x11.core as x
+import session.lock_coordinator as lc
+import session.lock_ctl as lct
+import shared.audio as au
+import shared.process_gate as gate
+import shared.shortcuts as sc
+import shell.platform as platform
+import std.env
+import std.fs
+import std.mem
+import std.io
+import std.math
+import std.os
+import std.process
+import std.sync
+import std.testing
+
+extern "libc.so.6" fn socketpair(domain: i32, kind: i32, protocol: i32, pair: *i32) -> i32
+extern "libc.so.6" fn getppid() -> i32
+extern "libc.so.6" fn getpid() -> i32
+extern "libc.so.6" fn usleep(us: u32) -> i32
+
+const STARTS = "/tmp/starts"
+const NOISE = 1000
+
+fn ends_with(s: *const u8, tail: *const u8) -> bool {
+    let n = str_len(s)
+    let t = str_len(tail)
+    return n >= t && str_equal(&s[n - t], tail)
+}
+
+// ---- The started programs ------------------------------------------------
+
+fn note_start(which: u8) {
+    let fd = os_open(STARTS, 1089, 384) // write, create, append
+    if fd < 0 { return }
+    var b: [1]u8 = [which]
+    let _ = os_write(fd, &b[0], 1)
+    let _ = os_close(fd)
+}
+
+fn play_locker(argc: i64, argv: **u8) -> i64 {
+    var fd: i64 = 0
+    let text = argv[argc - 1]
+    for i in 0..str_len(text) { fd = fd * 10 + text[i] as i64 - 48 }
+    let _ = os_write(fd, "R", 1)
+    note_start('L')
+    os_sleep_ms(5)
+    let _ = os_write(fd, "U", 1)
+    return 0
+}
+
+// ---- Looking at processes ------------------------------------------------
+
+fn put_num(dst: *u8, v: i64) -> i64 {
+    var digits: [24]u8
+    var n: i64 = 0
+    var rest = v
+    loop { digits[n] = (48 + rest % 10) as u8; n += 1; rest /= 10; if rest == 0 { break } }
+    for i in 0..n { dst[i] = digits[n - 1 - i] }
+    dst[n] = 0
+    return n
+}
+
+// State letter and parent of a process; 0 when it does not exist.
+fn state_of(pid: i64, parent: *i64) -> u8 {
+    var path: [64]u8
+    mem_copy_bytes(&path[0], "/proc/", 6)
+    let n = put_num(&path[6], pid)
+    mem_copy_bytes(&path[6 + n], "/stat", 6)
+    let fd = os_open(&path[0], OS_O_RDONLY, 0)
+    if fd < 0 { return 0 }
+    var buf: [512]u8
+    let r = os_read(fd, &buf[0], 511)
+    let _ = os_close(fd)
+    if r <= 0 { return 0 }
+    var at = r - 1
+    while at > 0 && buf[at] != ')' { at -= 1 }
+    if at == 0 || at + 4 >= r { return 0 }
+    var v: i64 = 0
+    var i = at + 4
+    while i < r && buf[i] >= '0' && buf[i] <= '9' { v = v * 10 + buf[i] as i64 - 48; i += 1 }
+    *parent = v
+    return buf[at + 2]
+}
+
+fn zombies_of(owner: i64) -> i64 {
+    let d = fs_dir_open("/proc")
+    if d == null { return -1 }
+    defer fs_dir_close(d)
+    var n: i64 = 0
+    var ent: FsDirEntry
+    while fs_dir_next(d, &ent) {
+        if ent.name[0] < '1' || ent.name[0] > '9' { continue }
+        var pid: i64 = 0
+        for i in 0..str_len(&ent.name[0]) { pid = pid * 10 + ent.name[i] as i64 - 48 }
+        var parent: i64 = 0
+        if state_of(pid, &parent) == 'Z' && parent == owner { n += 1 }
+    }
+    return n
+}
+
+fn wait_zombie(pid: i64) -> bool {
+    var parent: i64 = 0
+    for _ in 0..2000 {
+        if state_of(pid, &parent) == 'Z' { return true }
+        os_sleep_ms(1)
+    }
+    return false
+}
+
+fn started(which: u8) -> i64 {
+    let fd = os_open(STARTS, OS_O_RDONLY, 0)
+    if fd < 0 { return 0 }
+    var buf: [4096]u8
+    let r = os_read(fd, &buf[0], 4096)
+    let _ = os_close(fd)
+    var n: i64 = 0
+    for i in 0..r { if buf[i] == which { n += 1 } }
+    return n
+}
+
+// ---- One step of the loop beside each owner -------------------------------
+
+var lock: lct.Controller
+
+fn now() -> u64 { return (os_clock_ns() / 1000000) as u64 }
+
+// A lock screen that has ended but was not asked for its result yet.
+fn ended_locker() -> bool {
+    var cfg = lct.default_config()
+    let _ = lct.lct_copy(&cfg.locker[0], 256, "/tmp/stage/lopix-locker")
+    if !lct.init(&lock, &cfg) { return false }
+    var mons = [lc.Monitor { id: 1, width: 100, height: 100 }]
+    var tok: u64 = 0
+    return lct.set_monitors(&lock, mons[..], 1) && lct.request_lock(&lock, now(), &tok) &&
+        wait_zombie(proc_pid(lock.locker_proc))
+}
+
+fn lock_result() {
+    test_expect(ended_locker(), "lock screen started and ended")
+    gate.clear_ended()
+    let _ = lct.poll_locker(&lock, now())
+    test_expect(!lock.has_proc && lock.coord.state == lc.LockState.Unlocked, "the lock screen's owner sees it end")
+    lct.close(&lock)
+}
+
+var stop: i32
+var asked: i64
+var good: i64
+var slowest: i64
+
+fn read_audio(c: *au.Controller) -> bool {
+    var buf: [256]u8
+    var meta = au.RunMeta {}
+    let argv: [1]*const u8 = ["/tmp/stage/pw-dump"]
+    let t = os_clock_ns()
+    let ok = au.run_capture(c, argv[..], "pw-dump", &buf[0], 256, &meta) && meta.ok && meta.len == 2
+    slowest = max_i64(slowest, (os_clock_ns() - t) / 1000000)
+    return ok
+}
+
+fn audio_worker(unused: *i64) {
+    var c: au.Controller
+    if !au.open_default(&c) { return }
+    for _ in 0..60 {
+        asked += 1
+        if read_audio(&c) { good += 1 }
+        if asked - good >= 2 { break } // a lost read runs to its timeout
+    }
+    @atomic_store(&stop, 1, release)
+}
+
+fn audio_result() {
+    @atomic_store(&stop, 0, release)
+    var unused: i64 = 0
+    var t = thread_spawn(audio_worker, &unused)
+    if !thread_valid(t) { test_expect(false, "worker started"); return }
+    while @atomic_load(&stop, acquire) == 0 { gate.clear_ended() }
+    thread_join(&t)
+    io_print("audio reads, complete, slowest ms: "); io_print_i64(asked); io_print(" ")
+    io_print_i64(good); io_print(" "); io_print_i64(slowest); io_println("")
+    test_expect(asked == 60 && good == 60, "every audio read gets its result")
+}
+
+// ---- A result that is lost anyway ------------------------------------------
+
+fn lost_results() {
+    test_expect(ended_locker(), "second lock screen started and ended")
+    test_expect(gate.waitpid(proc_pid(lock.locker_proc) as i32, null, 0) > 0, "its result taken by the test")
+    let _ = lct.poll_locker(&lock, now())
+    test_expect(!lock.has_proc && lock.coord.state == lc.LockState.Failed, "a lost result is a failed lock, not an unlock")
+    lct.close(&lock)
+
+    // A handle whose pid now belongs to a process that is not our child.
+    let argv: [2]*const u8 = ["/tmp/stage/app", "quick"]
+    let p = gate.spawn(argv[..], null)
+    if p == null { test_expect(false, "child started"); return }
+    test_expect(gate.waitpid(proc_pid(p) as i32, null, 0) > 0, "child's result taken by the test")
+    var parent: i64 = 0
+    let other = getppid() as i64 // dbus-run-session
+    p.pid = other
+    gate.stop(p)
+    let state = state_of(other, &parent)
+    test_expect(state != 0 && state != 'Z', "stop never signals a process that is not its child")
+}
+
+// ---- Children nobody owns ---------------------------------------------------
+
+fn no_zombies() {
+    for i in 0..40 {
+        let argv: [2]*const u8 = ["/tmp/stage/app", "quick"]
+        let p = gate.spawn(argv[..], null)
+        if p == null { test_expect(false, "child started"); return }
+        if i % 2 == 0 { let _ = wait_zombie(proc_pid(p)) }
+        gate.close(p)
+    }
+    var n: i64 = -1
+    for _ in 0..2000 {
+        gate.clear_ended()
+        n = zombies_of(getpid() as i64)
+        if n == 0 && gate.left_count == 0 { break }
+        os_sleep_ms(1)
+    }
+    test_expect(n == 0 && gate.left_count == 0, "closed children leave no zombies")
+}
+
+// ---- The real Shell ----------------------------------------------------------
+
+var channel: i64
+
+// False when the channel is full.
+fn offer(action: i64) -> bool {
+    var m: [2]u32 = [action as u32, 0]
+    return os_write(channel, &m[0] as *const u8, 8) == 8
+}
+fn send(action: i64) {
+    for _ in 0..5000 { if offer(action) { return } os_sleep_ms(1) }
+}
+
+// Keep the Shell loop turning, so that programs end at every point of it.
+fn busy(ms: i64) {
+    let end = os_clock_ns() + ms * 1000000
+    while os_clock_ns() < end { let _ = offer(NOISE); usleep(100) }
+}
+
+fn launch(program: *const u8, opts: *const ProcOpts, fd: i32) -> *Process {
+    let argv: [1]*const u8 = [program]
+    if fd < 0 { return gate.spawn(argv[..], opts) }
+    return gate.spawn_passing(argv[..], opts, fd)
+}
+
+fn real_shell() {
+    let sargv = ["/server", ":91", "--headless", "--width", "800", "--height", "600", "--auth-out", "/tmp/auth"]
+    let server = gate.spawn(sargv[..], null)
+    if server == null { test_expect(false, "server started"); return }
+    defer gate.stop(server)
+    var d: x.Display
+    for _ in 0..500 {
+        if platform.access("/tmp/auth", 4) == 0 && x.connect(null, &d) { break }
+        os_sleep_ms(10)
+    }
+    if d.conn == null { test_expect(false, "display opened"); return }
+    defer x.disconnect(&d)
+    let wm = launch("/build/lopix-wm", null, -1)
+    if wm == null { test_expect(false, "WM started"); return }
+    defer gate.stop(wm)
+
+    var pair: [2]i32
+    if socketpair(1, 0x80805, 0, &pair[0]) != 0 { test_expect(false, "channel"); return }
+    channel = pair[0] as i64
+    var num: [24]u8
+    let _ = put_num(&num[0], pair[1] as i64)
+    var envs: [1]ProcEnvPair = [ProcEnvPair { key: "LOPIX_SHORTCUT_FD", val: &num[0] }]
+    var opts = ProcOpts { env_overrides: envs[..] }
+    let shell = launch("/tmp/stage/lopix-shell", &opts, pair[1])
+    let _ = os_close(pair[1] as i64)
+    if shell == null { test_expect(false, "Shell started"); return }
+    defer gate.stop(shell)
+
+    // A new lock screen can start only after the Shell saw the last one end.
+    let before = started('L')
+    var locks: i64 = 0
+    for k in 0..400 {
+        var limit = 5000000000
+        if k == 0 { limit = 20000000000 } // the Shell is still starting
+        let end = os_clock_ns() + limit
+        while started('L') == before + k && os_clock_ns() < end { send(sc.Action.Lock); busy(3) }
+        if started('L') == before + k { break }
+        locks += 1
+        busy(k % 8)
+    }
+    io_print("lock screens in the Shell: "); io_print_i64(locks); io_println(" of 400")
+    test_expect(locks == 400, "the Shell sees every lock screen end")
+
+    // Settings goes through the gate, the file manager through GLib.
+    for _ in 0..10 { send(sc.Action.Settings); busy(20); send(sc.Action.Files); busy(20) }
+    var n: i64 = -1
+    for _ in 0..100 {
+        busy(20)
+        n = zombies_of(proc_pid(shell))
+        if n == 0 && started('S') == 10 && started('A') == 10 { break }
+    }
+    io_print("Settings, file manager starts, zombies: "); io_print_i64(started('S')); io_print(" ")
+    io_print_i64(started('A')); io_print(" "); io_print_i64(n); io_println("")
+    test_expect(started('S') == 10 && started('A') == 10, "Settings and the file manager started")
+    test_expect(n == 0, "started apps leave no zombies")
+    test_expect(proc_try_wait(shell, null) == 0, "the Shell still runs")
+}
+
+fn fixtures() -> bool {
+    let home = "/tmp/home/.config"
+    let apps = "/tmp/user-data/applications"
+    let entry = "[Desktop Entry]\nType=Application\nName=Probe\nExec=/tmp/stage/app %f\nMimeType=inode/directory;\n"
+    let defaults = "[Default Applications]\ninode/directory=probe.desktop\n"
+    return env_set("XDG_DATA_HOME", "/tmp/user-data") == 0 && fs_mkdir_p(home, 448) >= 0 && fs_mkdir_p(apps, 448) >= 0 &&
+        write_file("/tmp/user-data/applications/probe.desktop", entry) &&
+        write_file("/tmp/home/.config/mimeapps.list", defaults)
+}
+
+fn write_file(path: *const u8, text: *const u8) -> bool {
+    let fd = os_open(path, OS_O_WRONLY_CREAT_TRUNC, 384)
+    if fd < 0 { return false }
+    defer os_close(fd)
+    return os_write(fd, text, str_len(text)) == str_len(text)
+}
+
+fn main(argc: i64, argv: **u8) -> i64 {
+    if ends_with(argv[0], "/lopix-locker") { return play_locker(argc, argv) }
+    if ends_with(argv[0], "/pw-dump") { io_print("[]"); return 0 }
+    if ends_with(argv[0], "/lopix-settings") { note_start('S'); return 0 }
+    if ends_with(argv[0], "/app") { if !str_equal(argv[1], "quick") { note_start('A') } return 0 }
+    test_expect(fixtures(), "fixtures written")
+    lock_result()
+    audio_result()
+    real_shell()
+    no_zombies()
+    lost_results()
+    return test_finish()
+}

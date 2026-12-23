@@ -1,0 +1,243 @@
+// Idle cost and answer times of the real staged session. Session and powerd
+// must sleep until something happens: this counts how often they and the X
+// server wake while nobody touches the desktop, and then checks that input,
+// D-Bus, restarts and logging out are answered at once.
+//
+// A wakeup is a context switch into the process, summed over its threads.
+// The server also works for Shell and the compositor, so it is counted a
+// second time with Session and powerd stopped. The difference is their share.
+import live.harness as h
+import integration.xlib
+import integration.process
+import shared.bus as bus
+import std.io
+import std.os
+import std.fs
+import std.env
+import std.mem
+
+const IDLE_MS = 15000
+const SECONDS = IDLE_MS / 1000
+
+fn fail(code: i64, name: *const u8) -> i64 {
+    io_print("live-idle: FAIL "); io_print(name); io_print(" code="); io_print_i64(code); io_println("")
+    return code
+}
+
+fn say(name: *const u8, value: i64, unit: *const u8) {
+    io_print("live-idle: "); io_print(name); io_print(" "); io_print_i64(value); io_println(unit)
+}
+
+fn append(path: *u8, text: *const u8) { mem_copy_bytes(path + str_len(path), text, str_len(text) + 1) }
+
+fn append_number(path: *u8, value: i64) {
+    var text: [20]u8
+    var i = 19
+    var v = value
+    loop {
+        i -= 1
+        text[i] = '0' + (v % 10) as u8
+        v /= 10
+        if v == 0 { break }
+    }
+    append(path, &text[i])
+}
+
+fn field(text: *const u8, len: i64, name: *const u8) -> i64 {
+    let n = str_len(name)
+    for i in 0..(len - n) {
+        if (i != 0 && text[i - 1] != '\n') || mem_cmp_bytes(text + i, name, n) != 0 { continue }
+        var j = i + n
+        while j < len && (text[j] == ' ' || text[j] == '\t') { j += 1 }
+        var value: i64
+        while j < len && text[j] >= '0' && text[j] <= '9' { value = value * 10 + (text[j] - '0') as i64; j += 1 }
+        return value
+    }
+    return -1
+}
+
+fn wakeups(pid: i64) -> i64 {
+    var tasks: [64]u8
+    append(&tasks, "/proc/"); append_number(&tasks, pid); append(&tasks, "/task")
+    let dir = fs_dir_open(&tasks)
+    if dir == null { return -1 }
+    defer fs_dir_close(dir)
+    var total: i64
+    var entry: FsDirEntry
+    while fs_dir_next(dir, &entry) {
+        if entry.name[0] == '.' { continue }
+        var path: [400]u8
+        append(&path, &tasks); append(&path, "/"); append(&path, &entry.name[0]); append(&path, "/status")
+        var text: [8192]u8
+        let n = h.read_file_bytes(&path, &text, 8192)
+        let sleeps = field(&text, n, "voluntary_ctxt_switches:")
+        let taken = field(&text, n, "nonvoluntary_ctxt_switches:")
+        if sleeps < 0 || taken < 0 { return -1 }
+        total += sleeps + taken
+    }
+    return total
+}
+
+fn call(c: *void, method: *const u8) -> bool {
+    let m = bus.dbus_message_new_method_call(bus.SERVICE, bus.OBJECT, bus.SERVICE, method)
+    if m == null { return false }
+    defer bus.dbus_message_unref(m)
+    let reply = bus.dbus_connection_send_with_reply_and_block(c, m, 5000, null)
+    if reply == null { return false }
+    bus.dbus_message_unref(reply)
+    return true
+}
+
+fn wait_us(from: i64) -> i64 { return (os_clock_ns() - from) / 1000 }
+
+// Win+D goes from the X server through Session to Shell, which hides or
+// shows the window.
+fn toggle_desktop(window: i64) -> i64 {
+    let shown = h.mapped(window)
+    let from = os_clock_ns()
+    h.chord(0xffeb, 'd' as i64)
+    while h.mapped(window) == shown {
+        if wait_us(from) > 3000000 { return -1 }
+        os_sleep_ms(1)
+    }
+    return wait_us(from)
+}
+
+// Window manager and Shell must know a window before Win+D can act on it.
+fn known(window: i64) -> bool {
+    for i in 0..500 {
+        var list: [64]i64
+        let n = read32(root, clients_key, 33, list[..])
+        for j in 0..n { if list[j] == window { return true } }
+        os_sleep_ms(10)
+    }
+    return false
+}
+
+// Time until a new process has replaced a killed one.
+fn replace(name: *const u8) -> i64 {
+    let old = h.find_process(name)
+    if !h.kill_pid(old, 9) { return -1 }
+    let from = os_clock_ns()
+    loop {
+        let now = h.find_process(name)
+        if now != 0 && now != old { return wait_us(from) }
+        if wait_us(from) > 5000000 { return -1 }
+        os_sleep_ms(1)
+    }
+}
+
+fn main() -> i64 {
+    if !fs_exists("/server") || !fs_exists("/opt/lopix/bin/lopix-session") { return fail(1, "missing files") }
+    if !h.preseed_config() { return fail(2, "preseed") }
+    // Give powerd a login manager to listen to.
+    var address: [512]u8
+    if env_get("DBUS_SESSION_BUS_ADDRESS", address[..]) <= 0 { return fail(3, "bus address") }
+    if env_set("DBUS_SYSTEM_BUS_ADDRESS", &address) != 0 { return fail(4, "system bus") }
+    let server_args = ["/server", ":91", "--headless", "--width", "1280", "--height", "720", "--auth-out", "/tmp/auth"]
+    let server = start(server_args[..]) as i64
+    if server == 0 { return fail(5, "server start") }
+    for i in 0..200 {
+        if fs_exists("/tmp/auth") && connect() { break }
+        os_sleep_ms(10)
+    }
+    if display == null { return fail(6, "connect") }
+    init_atoms()
+    let logind_args = ["/build/live-logind"]
+    let logind = start(logind_args[..]) as i64
+    let session_args = ["/opt/lopix/bin/lopix-session"]
+    let session = start(session_args[..]) as i64
+    if logind == 0 || session == 0 { return fail(7, "start") }
+    if !h.wait_painted_name("Lopix Panel", 8000) { return fail(8, "panel") }
+    let names = ["lopix-composite", "lopix-powerd", "lopix-notifications", "lopix-shell", "lopix-wm"]
+    var powerd: i64
+    for i in 0..200 {
+        powerd = h.find_process("lopix-powerd")
+        if powerd != 0 { break }
+        os_sleep_ms(10)
+    }
+    for name in names { if h.find_process(name) == 0 { return fail(9, name) } }
+    // Startup work is not idle time.
+    os_sleep_ms(3000)
+
+    let s0 = wakeups(session)
+    let p0 = wakeups(powerd)
+    let x0 = wakeups(server)
+    os_sleep_ms(IDLE_MS)
+    let s1 = wakeups(session) - s0
+    let p1 = wakeups(powerd) - p0
+    let x1 = wakeups(server) - x0
+    if s0 < 0 || p0 < 0 || x0 < 0 || s1 < 0 || p1 < 0 || x1 < 0 { return fail(10, "count") }
+    if !h.kill_pid(session, 19) || !h.kill_pid(powerd, 19) { return fail(11, "pause") }
+    os_sleep_ms(200)
+    let x2 = wakeups(server)
+    os_sleep_ms(IDLE_MS)
+    let x3 = wakeups(server) - x2
+    if !h.kill_pid(session, 18) || !h.kill_pid(powerd, 18) { return fail(12, "resume") }
+    say("session wakeups in 15 s:", s1, "")
+    say("powerd wakeups in 15 s:", p1, "")
+    say("server wakeups in 15 s:", x1, "")
+    say("server wakeups in 15 s without them:", x3, "")
+
+    // Different gaps, so that no fixed interval can hide.
+    let c = bus.open_bus()
+    if c == null { return fail(13, "bus") }
+    defer bus.close_bus(c)
+    var slowest: i64
+    var total: i64
+    for i in 0..40 {
+        os_sleep_ms(20 + i % 7 * 3)
+        let from = os_clock_ns()
+        if !call(c, "GetSessionHealth") { return fail(14, "health call") }
+        let took = wait_us(from)
+        total += took
+        if took > slowest { slowest = took }
+    }
+    say("D-Bus answer, average", total / 40, " us")
+    say("D-Bus answer, slowest", slowest, " us")
+    let window = XCreateSimpleWindow(display, root, 200, 150, 300, 200, 0, 0, 0)
+    XMapWindow(display, window)
+    XSync(display, 0)
+    if !known(window) { return fail(23, "window is not managed") }
+    os_sleep_ms(500)
+    total = 0
+    slowest = 0
+    for i in 0..20 {
+        os_sleep_ms(200 + i % 7 * 3)
+        let took = toggle_desktop(window)
+        if took < 0 { return fail(15, "shortcut lost") }
+        total += took
+        if took > slowest { slowest = took }
+    }
+    say("Win+D, average", total / 20, " us")
+    say("Win+D, slowest", slowest, " us")
+
+    for name in names {
+        let took = replace(name)
+        if took < 0 { return fail(16, name) }
+        io_print("live-idle: restart of "); say(name, took, " us")
+        os_sleep_ms(300)
+        if !h.wait_painted_name("Lopix Panel", 8000) { return fail(17, "panel after restart") }
+    }
+    if !h.wait_painted_name("Lopix Panel", 8000) { return fail(17, "panel after restarts") }
+    if !call(c, "GetSessionHealth") { return fail(18, "health after restarts") }
+    // The new Shell and the new window manager must have working channels.
+    var works = false
+    for i in 0..20 {
+        if toggle_desktop(window) >= 0 { works = true; break }
+    }
+    if !works { return fail(19, "shortcut after restarts") }
+
+    let leaving = os_clock_ns()
+    if !stop(session as i32, 15) { return fail(20, "session stop") }
+    say("shutdown", wait_us(leaving), " us")
+    for name in names { if h.find_process(name) != 0 { return fail(21, name) } }
+    if !stop(logind as i32, 9) || !stop(server as i32, 9) { return fail(22, "stop") }
+
+    if s1 >= 5 * SECONDS { return fail(30, "session does not sleep") }
+    if p1 >= 5 * SECONDS { return fail(31, "powerd does not sleep") }
+    // Shell's clock may fall into either half, so allow it one wake a second.
+    if x1 - x3 > SECONDS { return fail(32, "session or powerd wakes the server") }
+    io_println("live-idle passed")
+    return 0
+}

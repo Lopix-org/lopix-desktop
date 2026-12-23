@@ -1,0 +1,333 @@
+import shared.removable_media as rm
+import lopix.service.client as svc
+import std.fs
+import std.mem
+import std.os as os
+import std.process
+
+// Shell-level removable media presenter and action coordinator .
+// Wraps shared.removable_media (watched-service UDisks2 adapter) with:
+//   - Retained last-known device views across Busy/Denied errors so state is
+//     never lost when an eject/unmount is busy or permission is denied.
+//   - Strict argv-only folder open (never a shell string), validated against
+//     mounted state, leading '/', no control chars, and no '..' segments.
+//   - Zero automount and zero auto-replay after denial, busy, or failure.
+
+const MAX_VIEWS = 16
+const DEFAULT_OPENER = "/usr/bin/xdg-open"
+const TEXT_MAX = 192
+
+enum ViewStatus {
+    Closed = 0,
+    Absent = 1,
+    Refreshing = 2,
+    Ready = 3,
+    Busy = 4,
+    Denied = 5,
+    Failed = 6,
+}
+
+struct DeviceView {
+    vol_index: i64,
+    drive_index: i64,
+    mounted: bool,
+    ejectable: bool,
+    removable: bool,
+    can_mount: bool,
+    can_open: bool,
+    can_unmount: bool,
+    can_eject: bool,
+    volume_path: [256]u8,
+    drive_path: [256]u8,
+    mount_point: [256]u8,
+    title: [128]u8,
+    detail: [TEXT_MAX]u8,
+}
+
+struct Controller {
+    adapter: rm.Adapter,
+    use_system_bus: bool,
+    state: i64,
+    notice: [TEXT_MAX]u8,
+    has_retained: bool,
+    retained: rm.Snapshot,
+    pending_action: rm.ActionKind,
+    last_open_status: i64,
+    last_open_path: [256]u8,
+}
+
+fn rmc_set(dst: *u8, cap: i64, src: *const u8) {
+    if dst == null || cap <= 0 { return }
+    if src == null { dst[0] = 0; return }
+    var n = str_len(src)
+    if n > cap - 1 { n = cap - 1 }
+    if n > 0 { mem_copy_bytes(dst, src, n) }
+    dst[n] = 0
+}
+
+fn rmc_append(dst: *u8, cap: i64, pos: *i64, src: *const u8) {
+    if src == null { return }
+    var n = str_len(src)
+    if *pos + n > cap - 1 { n = cap - 1 - *pos }
+    if n > 0 { mem_copy_bytes(dst + *pos, src, n); *pos += n }
+}
+
+fn safe_mount_path(path: *const u8) -> bool {
+    if path == null || path[0] != '/' { return false }
+    let n = str_len(path)
+    if n < 1 || n > 255 { return false }
+    for i in 0..n {
+        let c = path[i]
+        if c < 0x20 || c == 0x7f { return false }
+        if i + 1 < n && c == '.' && path[i + 1] == '.' {
+            let prev_ok = i == 0 || path[i - 1] == '/'
+            let next_ok = i + 2 == n || path[i + 2] == '/'
+            if prev_ok && next_ok { return false }
+        }
+    }
+    return true
+}
+
+fn open(c: *Controller, use_system_bus: bool) -> bool {
+    if c == null { return false }
+    *c = Controller { use_system_bus: use_system_bus, state: ViewStatus.Absent }
+    if use_system_bus && !fs_exists("/run/dbus/system_bus_socket") {
+        rmc_set(&c.notice[0], TEXT_MAX, "Removable media service unavailable.")
+        return true
+    }
+    if !rm.open(&c.adapter, use_system_bus) {
+        c.state = ViewStatus.Absent
+        rmc_set(&c.notice[0], TEXT_MAX, "Removable media service unavailable.")
+        return false
+    }
+    c.state = ViewStatus.Refreshing
+    return true
+}
+
+fn close(c: *Controller) {
+    if c == null { return }
+    rm.close(&c.adapter)
+    *c = Controller { state: ViewStatus.Closed }
+}
+
+fn sync_state(c: *Controller) {
+    let st = c.adapter.status
+    if st == rm.Status.Ready && c.adapter.has_snapshot {
+        c.retained = c.adapter.snapshot
+        c.has_retained = true
+        c.state = ViewStatus.Ready
+        c.pending_action = rm.ActionKind.None
+        c.notice[0] = 0
+        return
+    }
+    if st == rm.Status.Busy {
+        c.state = ViewStatus.Busy
+        c.pending_action = rm.ActionKind.None
+        rmc_set(&c.notice[0], TEXT_MAX, "Device is busy. Close open files and retry.")
+        return
+    }
+    if st == rm.Status.Denied {
+        c.state = ViewStatus.Denied
+        c.pending_action = rm.ActionKind.None
+        rmc_set(&c.notice[0], TEXT_MAX, "Permission denied. Action was not performed.")
+        return
+    }
+    if st == rm.Status.Absent {
+        if rm.pending(&c.adapter) && rm.available(&c.adapter) {
+            c.state = ViewStatus.Refreshing
+            return
+        }
+        if !rm.available(&c.adapter) {
+            c.state = ViewStatus.Absent
+            c.has_retained = false
+            c.retained = rm.Snapshot {}
+            c.pending_action = rm.ActionKind.None
+            rmc_set(&c.notice[0], TEXT_MAX, "Removable media service unavailable.")
+        }
+        return
+    }
+    if st == rm.Status.Malformed || st == rm.Status.Failed {
+        if !rm.pending(&c.adapter) {
+            c.state = ViewStatus.Failed
+            c.pending_action = rm.ActionKind.None
+            rmc_set(&c.notice[0], TEXT_MAX, "Removable media operation failed. Retry.")
+        }
+    }
+}
+
+fn tick(c: *Controller) -> i32 {
+    if c == null || c.adapter.client.bus == null { return 0 }
+    let rc = rm.dispatch(&c.adapter)
+    while rm.pending(&c.adapter) && c.adapter.client.state == svc.State.Complete {
+        if !rm.complete(&c.adapter) { break }
+    }
+    sync_state(c)
+    return rc
+}
+
+fn refresh(c: *Controller) -> bool {
+    if c == null || c.adapter.client.bus == null { return false }
+    if !rm.available(&c.adapter) {
+        c.state = ViewStatus.Absent
+        return false
+    }
+    if !rm.refresh(&c.adapter) {
+        sync_state(c)
+        return false
+    }
+    c.state = ViewStatus.Refreshing
+    return true
+}
+
+fn find_drive_for(s: *const rm.Snapshot, drive_path: *const u8) -> i64 {
+    for i in 0..s.drive_count {
+        if str_equal(&s.drives[i].path[0], drive_path) { return i }
+    }
+    return -1
+}
+
+fn drive_has_mounted(s: *const rm.Snapshot, drive_path: *const u8) -> bool {
+    for i in 0..s.volume_count {
+        if s.volumes[i].mounted && str_equal(&s.volumes[i].drive_path[0], drive_path) {
+            return true
+        }
+    }
+    return false
+}
+
+fn build_views(c: *const Controller, out: []DeviceView) -> i64 {
+    if c == null || !c.has_retained || out.ptr == null || out.len <= 0 { return 0 }
+    let s = &c.retained
+    var count: i64 = 0
+    for i in 0..s.volume_count {
+        if count >= out.len || count >= MAX_VIEWS { break }
+        let v = &s.volumes[i]
+        let di = find_drive_for(s, &v.drive_path[0])
+        var drv = rm.Drive {}
+        if di >= 0 { drv = s.drives[di] }
+        if di < 0 || !drv.removable { continue }
+        var dv = DeviceView {
+            vol_index: i,
+            drive_index: di,
+            mounted: v.mounted,
+            ejectable: drv.ejectable,
+            removable: drv.removable,
+            can_mount: c.state == ViewStatus.Ready && !v.mounted && v.id_usage_fs,
+            can_open: v.mounted && safe_mount_path(&v.mount_point[0]),
+            can_unmount: c.state == ViewStatus.Ready && v.mounted,
+            can_eject: c.state == ViewStatus.Ready && drv.ejectable && !drive_has_mounted(s, &drv.path[0]),
+        }
+        mem_copy_bytes(&dv.volume_path[0], &v.path[0], 256)
+        mem_copy_bytes(&dv.drive_path[0], &v.drive_path[0], 256)
+        mem_copy_bytes(&dv.mount_point[0], &v.mount_point[0], 256)
+        if v.label[0] != 0 {
+            rmc_set(&dv.title[0], 128, &v.label[0])
+        } else if drv.model[0] != 0 {
+            var pos: i64 = 0
+            if drv.vendor[0] != 0 {
+                rmc_append(&dv.title[0], 128, &pos, &drv.vendor[0])
+                rmc_append(&dv.title[0], 128, &pos, " ")
+            }
+            rmc_append(&dv.title[0], 128, &pos, &drv.model[0])
+            dv.title[pos] = 0
+        } else {
+            rmc_set(&dv.title[0], 128, "Removable media")
+        }
+        if c.state == ViewStatus.Busy || c.state == ViewStatus.Denied || c.state == ViewStatus.Failed {
+            rmc_set(&dv.detail[0], TEXT_MAX, &c.notice[0])
+        } else if v.mounted {
+            var pos: i64 = 0
+            rmc_append(&dv.detail[0], TEXT_MAX, &pos, "Mounted at ")
+            rmc_append(&dv.detail[0], TEXT_MAX, &pos, &v.mount_point[0])
+            dv.detail[pos] = 0
+        } else {
+            rmc_set(&dv.detail[0], TEXT_MAX, "Not mounted")
+        }
+        out[count] = dv
+        count += 1
+    }
+    return count
+}
+
+fn mount_volume(c: *Controller, vol_index: i64) -> bool {
+    if c == null { return false }
+    var obs: rm.Observation
+    if !rm.observe_volume(&c.adapter, vol_index, &obs) {
+        sync_state(c)
+        return false
+    }
+    if !rm.mount(&c.adapter, &obs) {
+        sync_state(c)
+        return false
+    }
+    c.pending_action = rm.ActionKind.Mount
+    c.state = ViewStatus.Refreshing
+    return true
+}
+
+fn unmount_volume(c: *Controller, vol_index: i64) -> bool {
+    if c == null { return false }
+    var obs: rm.Observation
+    if !rm.observe_volume(&c.adapter, vol_index, &obs) {
+        sync_state(c)
+        return false
+    }
+    if !rm.unmount(&c.adapter, &obs) {
+        sync_state(c)
+        return false
+    }
+    c.pending_action = rm.ActionKind.Unmount
+    c.state = ViewStatus.Refreshing
+    return true
+}
+
+fn eject_drive(c: *Controller, drive_index: i64) -> bool {
+    if c == null { return false }
+    var obs: rm.Observation
+    if !rm.observe_drive(&c.adapter, drive_index, &obs) {
+        sync_state(c)
+        return false
+    }
+    if !rm.eject(&c.adapter, &obs) {
+        sync_state(c)
+        return false
+    }
+    c.pending_action = rm.ActionKind.Eject
+    c.state = ViewStatus.Refreshing
+    return true
+}
+
+// Launch file manager argv-only for a currently mounted removable volume.
+// Rejects unmounted volumes and unsafe mount paths before spawning.
+fn open_folder(c: *Controller, vol_index: i64, opener_path: *const u8) -> bool {
+    if c == null || !c.has_retained || vol_index < 0 || vol_index >= c.retained.volume_count {
+        return false
+    }
+    let v = &c.retained.volumes[vol_index]
+    if !v.mounted || !safe_mount_path(&v.mount_point[0]) {
+        rmc_set(&c.notice[0], TEXT_MAX, "Volume is not mounted at a safe path.")
+        return false
+    }
+    var opener: *const u8 = opener_path
+    if opener == null || opener[0] == 0 { opener = DEFAULT_OPENER }
+    if !fs_exists(opener) {
+        rmc_set(&c.notice[0], TEXT_MAX, "File manager opener unavailable.")
+        return false
+    }
+    let argv: [2]*const u8 = [opener, &v.mount_point[0]]
+    let p = proc_spawn(argv[..], null)
+    if p == null {
+        rmc_set(&c.notice[0], TEXT_MAX, "Could not launch file manager.")
+        return false
+    }
+    var st = ProcStatus {}
+    let rc = proc_wait(p, &st)
+    c.last_open_status = st.exit_code
+    mem_copy_bytes(&c.last_open_path[0], &v.mount_point[0], 256)
+    if rc != 0 || !st.exited || st.exit_code != 0 {
+        rmc_set(&c.notice[0], TEXT_MAX, "File manager failed to open folder.")
+        return false
+    }
+    c.notice[0] = 0
+    return true
+}

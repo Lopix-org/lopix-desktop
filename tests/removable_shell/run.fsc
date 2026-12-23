@@ -1,0 +1,182 @@
+import shell.removable_media_ctl as rmc
+import shared.removable_media as rm
+import lopix.service.bus as sd
+import lopix.service.client as svc
+import std.fs
+import std.io
+import std.mem
+import std.os
+import std.process
+import std.testing
+
+extern "libc.so.6" fn poll(fds: *Poll, n: u64, ms: i32) -> i32
+extern "libsystemd.so.0" fn sd_bus_open_user(ret: **void) -> i32
+extern "libsystemd.so.0" fn sd_bus_flush_close_unref(bus: *void) -> *void
+extern "libsystemd.so.0" fn sd_bus_call(bus: *void, m: *void, us: u64, err: *void, reply: **void) -> i32
+
+struct Poll { fd: i32, events: i16, returned: i16 }
+struct Counts { mount: u32, unmount: u32, eject: u32, gmo: u32 }
+
+const FIXTURE = "/build/rm-shell-fixture"
+const OPENER = "/build/rm-shell-opener"
+const OPENED = "/tmp/rm-opened.txt"
+const CTRL = "org.lopix.RemovableFixture"
+const ROOT = "/org/freedesktop/UDisks2"
+
+fn ctrl(bus: *void, member: *const u8) -> bool {
+    var m: *void = null
+    if sd.sd_bus_message_new_method_call(bus, &m, "org.freedesktop.UDisks2", ROOT, CTRL, member) < 0 { return false }
+    defer sd.sd_bus_message_unref(m)
+    var reply: *void = null
+    if sd_bus_call(bus, m, 2000000, null, &reply) < 0 || reply == null { return false }
+    sd.sd_bus_message_unref(reply)
+    return true
+}
+
+fn counts(bus: *void, out: *Counts) -> bool {
+    var m: *void = null
+    if sd.sd_bus_message_new_method_call(bus, &m, "org.freedesktop.UDisks2", ROOT, CTRL, "Counts") < 0 { return false }
+    defer sd.sd_bus_message_unref(m)
+    var reply: *void = null
+    if sd_bus_call(bus, m, 2000000, null, &reply) < 0 || reply == null { return false }
+    defer sd.sd_bus_message_unref(reply)
+    return sd.sd_bus_message_read_basic(reply, 'u', &out.mount) > 0 &&
+        sd.sd_bus_message_read_basic(reply, 'u', &out.unmount) > 0 &&
+        sd.sd_bus_message_read_basic(reply, 'u', &out.eject) > 0 &&
+        sd.sd_bus_message_read_basic(reply, 'u', &out.gmo) > 0
+}
+
+fn settle_state(c: *rmc.Controller, want: i64, ms: i64) -> bool {
+    let end = os_clock_ns() + ms * 1000000
+    while os_clock_ns() < end {
+        let _ = rmc.tick(c)
+        if c.state == want && !rm.pending(&c.adapter) { return true }
+        var w: svc.Interest
+        if rm.interest(&c.adapter, &w) {
+            var fds = [Poll { fd: w.fd, events: w.events, returned: 0 }]
+            let _ = poll(&fds, 1, 15)
+        } else {
+            os_sleep_ms(10)
+        }
+    }
+    return false
+}
+
+fn wait_ready_avail(c: *rmc.Controller, ms: i64) -> bool {
+    let end = os_clock_ns() + ms * 1000000
+    while os_clock_ns() < end {
+        let _ = rmc.tick(c)
+        if rm.available(&c.adapter) && !rm.pending(&c.adapter) { return true }
+        var w: svc.Interest
+        if rm.interest(&c.adapter, &w) {
+            var fds = [Poll { fd: w.fd, events: w.events, returned: 0 }]
+            let _ = poll(&fds, 1, 15)
+        } else { os_sleep_ms(10) }
+    }
+    return false
+}
+
+fn read_text(path: *const u8, buf: *u8, cap: i64) -> i64 {
+    let fd = os_open(path, OS_O_RDONLY, 0)
+    if fd < 0 { return -1 }
+    let n = os_read(fd, buf, cap - 1)
+    let _ = os_close(fd)
+    if n < 0 { return -1 }
+    buf[n] = 0
+    return n
+}
+
+fn test_absent() -> bool {
+    var c: rmc.Controller
+    test_expect(rmc.open(&c, true), "open without system bus")
+    defer rmc.close(&c)
+    var views: [4]rmc.DeviceView
+    test_expect(c.state == rmc.ViewStatus.Absent && rmc.build_views(&c, views[..]) == 0, "absent yields zero views")
+    return true
+}
+
+fn test_traversal_guard() -> bool {
+    test_expect(rmc.safe_mount_path("/run/media/user/USB"), "safe absolute path ok")
+    test_expect(!rmc.safe_mount_path("relative/path"), "relative rejected")
+    test_expect(!rmc.safe_mount_path("/run/media/../etc"), "traversal rejected")
+    return true
+}
+
+fn test_flow() -> bool {
+    fs_unlink(OPENED)
+    let argv = [FIXTURE]
+    var opts = ProcOpts { stdout_mode: PROC_STDIO_NULL, stderr_mode: PROC_STDIO_NULL }
+    let envs = [ProcEnvPair { key: "LOPIX_PRIVATE_FIXTURE", val: "1" }]
+    opts.env_overrides = envs[..]
+    let fproc = proc_spawn(argv[..], &opts)
+    test_expect(fproc != null, "spawn udisks fixture")
+    defer { proc_kill(fproc); proc_wait(fproc, null) }
+
+    var bus: *void = null
+    test_expect(sd_bus_open_user(&bus) >= 0 && bus != null, "open session bus")
+    defer sd_bus_flush_close_unref(bus)
+    var up = false
+    for _ in 0..100 {
+        var cnt: Counts
+        if counts(bus, &cnt) { up = true; break }
+        os_sleep_ms(20)
+    }
+    test_expect(up, "udisks fixture ready")
+
+    var c: rmc.Controller
+    test_expect(rmc.open(&c, false), "open controller on private bus")
+    defer rmc.close(&c)
+    test_expect(wait_ready_avail(&c, 3000), "service available")
+    test_expect(rmc.refresh(&c) && settle_state(&c, rmc.ViewStatus.Ready, 3000), "discovery ready")
+
+    var views: [4]rmc.DeviceView
+    test_expect(rmc.build_views(&c, views[..]) == 1, "only removable USB drive shown")
+    test_expect(!views[0].mounted && views[0].can_mount && !views[0].can_open && !views[0].can_unmount, "unmounted view flags")
+    var cnt: Counts
+    test_expect(counts(bus, &cnt) && cnt.mount == 0 && cnt.unmount == 0 && cnt.eject == 0, "zero automount writes")
+
+    // Cannot open folder before mount.
+    test_expect(!rmc.open_folder(&c, views[0].vol_index, OPENER) && !fs_exists(OPENED), "open refused while unmounted")
+
+    // Mount and open folder.
+    test_expect(rmc.mount_volume(&c, views[0].vol_index) && settle_state(&c, rmc.ViewStatus.Ready, 3000), "mount succeeded")
+    test_expect(rmc.build_views(&c, views[..]) == 1 && views[0].mounted && views[0].can_open && views[0].can_unmount && !views[0].can_eject, "mounted view flags")
+    test_expect(rmc.open_folder(&c, views[0].vol_index, OPENER), "open folder succeeded")
+    var opened_buf: [256]u8
+    test_expect(read_text(OPENED, &opened_buf[0], 256) > 0 && str_equal(&opened_buf[0], &views[0].mount_point[0]), "opener got exact mount point")
+
+    // Busy unmount keeps retained view without losing state or replaying.
+    test_expect(ctrl(bus, "SetBusyNext"), "arm BusyNext")
+    var before: Counts
+    test_expect(counts(bus, &before), "counts before busy unmount")
+    test_expect(rmc.unmount_volume(&c, views[0].vol_index) && settle_state(&c, rmc.ViewStatus.Busy, 3000), "busy surfaced")
+    var after: Counts
+    test_expect(counts(bus, &after) && after.unmount == before.unmount + 1, "zero replay on busy")
+    test_expect(rmc.build_views(&c, views[..]) == 1 && views[0].mounted && views[0].detail[0] != 0, "retained mounted state on busy")
+
+    // Refresh + clean unmount.
+    test_expect(rmc.refresh(&c) && settle_state(&c, rmc.ViewStatus.Ready, 3000), "refresh after busy")
+    test_expect(rmc.unmount_volume(&c, views[0].vol_index) && settle_state(&c, rmc.ViewStatus.Ready, 3000), "unmount succeeded")
+    test_expect(rmc.build_views(&c, views[..]) == 1 && !views[0].mounted && views[0].can_eject, "eject enabled after unmount")
+
+    // Permission denied on eject keeps retained view without losing state or replaying.
+    test_expect(ctrl(bus, "SetDenyNext"), "arm DenyNext")
+    test_expect(counts(bus, &before), "counts before denied eject")
+    test_expect(rmc.eject_drive(&c, views[0].drive_index) && settle_state(&c, rmc.ViewStatus.Denied, 3000), "denied surfaced")
+    test_expect(counts(bus, &after) && after.eject == before.eject + 1, "zero replay on denial")
+    test_expect(rmc.build_views(&c, views[..]) == 1 && views[0].detail[0] != 0, "retained view on denied eject")
+
+    // Refresh + clean eject removes drive.
+    test_expect(rmc.refresh(&c) && settle_state(&c, rmc.ViewStatus.Ready, 3000), "refresh after denial")
+    test_expect(rmc.eject_drive(&c, views[0].drive_index) && settle_state(&c, rmc.ViewStatus.Ready, 3000), "eject succeeded")
+    test_expect(rmc.build_views(&c, views[..]) == 0, "drive removed after eject")
+    return true
+}
+
+fn main() -> i64 {
+    test_expect(fs_exists(FIXTURE) && fs_exists(OPENER), "fixture and opener present")
+    test_expect(test_absent(), "absent system bus case")
+    test_expect(test_traversal_guard(), "mount path validation")
+    test_expect(test_flow(), "removable shell mount/open/busy/deny/eject")
+    return test_finish()
+}

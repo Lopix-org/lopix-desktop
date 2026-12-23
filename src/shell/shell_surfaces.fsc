@@ -9,21 +9,24 @@ import shell.bluetooth_ctl as btc
 import shell.clipboard_history as ch
 import shell.removable_media_ctl as rmc
 import std.env as env
-import std.fs
 import std.mem
-import std.os
 import wm.overview_ctl as ovc
 
-// Unified Shell & Quick Settings surface mount .
-// Composes four already-reviewed Beta controllers behind clean UI models:
-//   1. Workspace Overview (wm.overview_ctl) populated from live X11 client list
-//   2. Places & USB Removable Media (shell.removable_media_ctl + Trash + mounted drives)
-//   3. Bluetooth Quick Panel (shell.bluetooth_ctl: scan/pair/connect/disconnect/forget)
-//   4. Opt-in Clipboard History (shell.clipboard_history, default OFF, secret-hint safe)
+// Unified Shell & Quick Settings surface host .
+// Mounted in src/shell/main.fsc and composes four reviewed Beta controllers:
+//   1. Workspace Overview (wm.overview_ctl) with live X11 titles and thumbnails
+//   2. Places & Removable Media (shell.removable_media_ctl + Home + Trash)
+//   3. Bluetooth Quick Panel (scan/pair/connect/disconnect/forget)
+//   4. Opt-in Clipboard History (default OFF, secret-hint safe, pin/clear)
+
+extern "libxcb.so.1" fn xcb_get_image(c: *void, fmt: u8, drawable: u32, x0: i16, y0: i16, w: u16, h: u16, mask: u32) -> u32
+extern "libxcb.so.1" fn xcb_get_image_reply(c: *void, cookie: u32, err: **void) -> *void
+extern "libxcb.so.1" fn xcb_get_image_data(reply: *const void) -> *const u8
+extern "libxcb.so.1" fn xcb_get_image_data_length(reply: *const void) -> i32
 
 const MAX_PLACES = 16
 const MAX_MEDIA_VIEWS = 16
-const MAX_BT_VIEWS = 16
+const THUMB_DIM = 32
 
 enum PlaceKind { Home = 0, Trash = 1, MountedDrive = 2 }
 
@@ -33,6 +36,13 @@ struct PlaceEntry {
     path: [512]u8,
     removable: bool,
     vol_index: i64,
+}
+
+struct OverviewThumbnail {
+    window_id: u32,
+    w: i64,
+    h: i64,
+    pixels: [1024]u32,
 }
 
 struct ShellSurfaces {
@@ -100,13 +110,15 @@ fn close(s: *ShellSurfaces) {
     if s.media_ready { rmc.close(&s.media); s.media_ready = false }
 }
 
-// Populates Overview entries directly from live X11 _NET_CLIENT_LIST windows + WM_NAME/WM_CLASS.
+// Populates Overview entries from live X11 _NET_CLIENT_LIST windows + WM_NAME/WM_CLASS.
 fn sync_overview_from_x11(s: *ShellSurfaces, d: *const x.Display, active_desktop: i64) -> i64 {
     if s == null || !s.overview_ready || d == null { return -1 }
+    if active_desktop < 0 || active_desktop >= op.MAX_DESKTOPS { return -1 }
     let list_atom = prop.atom(d, "_NET_CLIENT_LIST"[..])
     let desk_atom = prop.atom(d, "_NET_WM_DESKTOP"[..])
     var ids: [op.MAX_WINDOWS]u32
     let n = prop.get32(d, d.screen.root, list_atom, 33, ids[..])
+    if n < 0 { return -1 }
     var entries: [op.MAX_WINDOWS]op.WindowEntry
     var count: i64 = 0
     for i in 0..n {
@@ -148,29 +160,67 @@ fn sync_overview_from_x11(s: *ShellSurfaces, d: *const x.Display, active_desktop
     return count
 }
 
+// Captures a bounded <=32x32 live RGB thumbnail directly from an X11 window via XCB ZPixmap.
+fn capture_overview_thumbnail(d: *const x.Display, window_id: u32, out: *OverviewThumbnail) -> bool {
+    if d == null || window_id == 0 || out == null { return false }
+    *out = OverviewThumbnail {}
+    var g: xwin.Geometry
+    if xwin.geometry(d, window_id, &g) != 0 || g.width == 0 || g.height == 0 { return false }
+    let src_w = g.width as i64
+    let src_h = g.height as i64
+    if src_w > 4096 || src_h > 4096 { return false }
+    let cookie = xcb_get_image(d.conn, 2u8, window_id, 0i16, 0i16, g.width, g.height, 0xffffffffu32)
+    let reply = xcb_get_image_reply(d.conn, cookie, null)
+    if reply == null { return false }
+    defer d.release(reply)
+    let dlen = xcb_get_image_data_length(reply) as i64
+    let data = xcb_get_image_data(reply)
+    if data == null || dlen < src_w * src_h * 4 { return false }
+    var tw = src_w
+    var th = src_h
+    if tw > THUMB_DIM { tw = THUMB_DIM }
+    if th > THUMB_DIM { th = THUMB_DIM }
+    for ty in 0..th {
+        let sy = (ty * src_h) / th
+        for tx in 0..tw {
+            let sx = (tx * src_w) / tw
+            let off = (sy * src_w + sx) * 4
+            let b = data[off] as u32
+            let gg = data[off + 1] as u32
+            let r = data[off + 2] as u32
+            out.pixels[ty * tw + tx] = (r << 16) | (gg << 8) | b
+        }
+    }
+    out.window_id = window_id
+    out.w = tw
+    out.h = th
+    return true
+}
+
 // Rebuilds Places with Home, Trash (~/.local/share/Trash/files) and mounted drives from removable_media_ctl.
 fn rebuild_places(s: *ShellSurfaces) -> i64 {
     if s == null { return 0 }
     s.places_count = 0
     var home_buf: [512]u8
     var home_n = env.env_get("HOME", home_buf[..511])
-    if home_n < 0 || home_n >= 512 { home_n = 0 }
+    if home_n < 0 || home_n >= 511 { home_n = 0 }
     home_buf[home_n] = 0
     if home_n > 0 && s.places_count < MAX_PLACES {
         var pe = PlaceEntry { kind: PlaceKind.Home, vol_index: -1 }
-        let _ = ss_copy(&pe.label[0], 128, "Home")
-        let _ = ss_copy(&pe.path[0], 512, &home_buf[0])
-        s.places[s.places_count] = pe
-        s.places_count += 1
+        if ss_copy(&pe.label[0], 128, "Home") && ss_copy(&pe.path[0], 512, &home_buf[0]) {
+            s.places[s.places_count] = pe
+            s.places_count += 1
+        }
     }
     if home_n > 0 && home_n + 26 < 512 && s.places_count < MAX_PLACES {
         var pe = PlaceEntry { kind: PlaceKind.Trash, vol_index: -1 }
-        let _ = ss_copy(&pe.label[0], 128, "Trash")
-        mem_copy_bytes(&pe.path[0], &home_buf[0], home_n)
-        let tail = "/.local/share/Trash/files"
-        mem_copy_bytes(&pe.path[home_n], tail, str_len(tail) + 1)
-        s.places[s.places_count] = pe
-        s.places_count += 1
+        if ss_copy(&pe.label[0], 128, "Trash") {
+            mem_copy_bytes(&pe.path[0], &home_buf[0], home_n)
+            let tail = "/.local/share/Trash/files"
+            mem_copy_bytes(&pe.path[home_n], tail, str_len(tail) + 1)
+            s.places[s.places_count] = pe
+            s.places_count += 1
+        }
     }
     if s.media_ready {
         var views: [MAX_MEDIA_VIEWS]rmc.DeviceView
@@ -179,16 +229,18 @@ fn rebuild_places(s: *ShellSurfaces) -> i64 {
             if s.places_count >= MAX_PLACES { break }
             if views[i].mounted && views[i].mount_point[0] != 0 {
                 var pe = PlaceEntry { kind: PlaceKind.MountedDrive, removable: true, vol_index: views[i].vol_index }
-                let _ = ss_copy(&pe.label[0], 128, &views[i].title[0])
-                let _ = ss_copy(&pe.path[0], 512, &views[i].mount_point[0])
-                s.places[s.places_count] = pe
-                s.places_count += 1
+                if ss_copy(&pe.label[0], 128, &views[i].title[0]) &&
+                   ss_copy(&pe.path[0], 512, &views[i].mount_point[0]) {
+                    s.places[s.places_count] = pe
+                    s.places_count += 1
+                }
             }
         }
     }
     return s.places_count
 }
 
+// --- Clipboard history wrappers ---
 fn clipboard_switch(s: *const ShellSurfaces) -> ui_switch.SwitchSpec {
     return ui_switch.SwitchSpec {
         key: ss_key(401), name: "Clipboard history (opt-in)", on_text: "On", off_text: "Off",
@@ -209,11 +261,71 @@ fn set_clipboard_history_enabled(s: *ShellSurfaces, enabled: bool, persist: bool
     return ok
 }
 
+fn clip_record(s: *ShellSurfaces, fmt: i64, data: *const u8, len: i64, secret: bool, persist: bool) -> i64 {
+    if s == null || !s.clip_ready { return -1 }
+    return ch.record(&s.clip, fmt, data, len, secret, persist)
+}
+
+fn clip_pin(s: *ShellSurfaces, id: u64, pinned: bool, persist: bool) -> bool {
+    if s == null || !s.clip_ready { return false }
+    return ch.set_pinned(&s.clip, id, pinned, persist)
+}
+
+fn clip_clear_unpinned(s: *ShellSurfaces, persist: bool) -> bool {
+    if s == null || !s.clip_ready { return false }
+    return ch.clear_unpinned(&s.clip, persist)
+}
+
+fn clip_clear_all(s: *ShellSurfaces) -> bool {
+    if s == null || !s.clip_ready { return false }
+    return ch.clear_all(&s.clip)
+}
+
+// --- Bluetooth Quick Panel wrappers (async BlueZ operations) ---
+fn bt_status(s: *const ShellSurfaces) -> btc.ViewStatus {
+    if s == null || !s.bt_ready { return btc.ViewStatus.Absent }
+    return s.bt.state
+}
+
+fn bt_start_scan(s: *ShellSurfaces, adapter_idx: i64) -> bool {
+    if s == null || !s.bt_ready { return false }
+    let ok = btc.start_discovery(&s.bt, adapter_idx)
+    if ok { notify(s, ui_toast.ToastSeverity.Info, "Bluetooth discovery requested") }
+    else { notify(s, ui_toast.ToastSeverity.Warning, "Bluetooth discovery unavailable") }
+    return ok
+}
+
+fn bt_stop_scan(s: *ShellSurfaces, adapter_idx: i64) -> bool {
+    if s == null || !s.bt_ready { return false }
+    return btc.stop_discovery(&s.bt, adapter_idx)
+}
+
 fn bt_pair_and_connect(s: *ShellSurfaces, dev_idx: i64) -> bool {
     if s == null || !s.bt_ready { return false }
-    let _ = btc.pair_device(&s.bt, dev_idx)
-    let ok = btc.connect_device(&s.bt, dev_idx)
-    if ok { notify(s, ui_toast.ToastSeverity.Success, "Bluetooth device connected") }
-    else { notify(s, ui_toast.ToastSeverity.Warning, "Bluetooth connection failed") }
+    if !btc.pair_device(&s.bt, dev_idx) {
+        notify(s, ui_toast.ToastSeverity.Warning, "Bluetooth pair request failed")
+        return false
+    }
+    if !btc.connect_device(&s.bt, dev_idx) {
+        notify(s, ui_toast.ToastSeverity.Warning, "Bluetooth connect request failed")
+        return false
+    }
+    notify(s, ui_toast.ToastSeverity.Info, "Bluetooth pair/connect requested")
+    return true
+}
+
+fn bt_disconnect(s: *ShellSurfaces, dev_idx: i64) -> bool {
+    if s == null || !s.bt_ready { return false }
+    let ok = btc.disconnect_device(&s.bt, dev_idx)
+    if ok { notify(s, ui_toast.ToastSeverity.Info, "Bluetooth disconnect requested") }
+    else { notify(s, ui_toast.ToastSeverity.Warning, "Bluetooth disconnect failed") }
+    return ok
+}
+
+fn bt_forget(s: *ShellSurfaces, adapter_idx: i64, dev_idx: i64) -> bool {
+    if s == null || !s.bt_ready { return false }
+    let ok = btc.forget_device(&s.bt, adapter_idx, dev_idx)
+    if ok { notify(s, ui_toast.ToastSeverity.Info, "Bluetooth forget requested") }
+    else { notify(s, ui_toast.ToastSeverity.Warning, "Bluetooth forget failed") }
     return ok
 }

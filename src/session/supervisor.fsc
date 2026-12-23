@@ -19,12 +19,18 @@ import session.layout as taskbar
 import session.children
 import shared.appearance
 import shared.bus
+import shared.event_wait as wait
 import lopix.x11.core
 import lopix.x11.events
 import lopix.x11.properties
 
+extern "libdbus-1.so.3" fn dbus_connection_get_dispatch_status(c: *void) -> i32
+extern "libdbus-1.so.3" fn dbus_connection_get_unix_fd(c: *void, fd: *i32) -> i32
+extern "libdbus-1.so.3" fn dbus_connection_has_messages_to_send(c: *void) -> i32
+
 var stopping: i32
-fn stop(sig: i32) { @atomic_store(&stopping,1,relaxed) }
+fn stop(sig: i32) { @atomic_store(&stopping,1,relaxed); wait.wake() }
+fn child_changed(sig: i32) { wait.wake() }
 
 // Wait for a newly mapped panel. An exec failure or a WM that never
 // acquires its selection must leave the previous root snapshot intact.
@@ -85,7 +91,14 @@ fn logout_reply(bus: *void, m: *void) -> bool {
     return true
 }
 
+fn watch_child(child: *const Child, w: *wait.Wait) {
+    if child.process == null { wait.before(w,child.due) }
+}
+
 fn supervise_session(only: bool, timeout_ns: i64, notifications: bool) -> i64 {
+    if !wait.open_signals() { return 1 }
+    defer wait.close_signals()
+    signal(17,child_changed)
     var d: Display
     if !connect(null,&d) { return 1 }
     defer disconnect(&d)
@@ -100,7 +113,8 @@ fn supervise_session(only: bool, timeout_ns: i64, notifications: bool) -> i64 {
     }
     let bus = open_bus()
     if bus == null { return 1 }
-    defer close_bus(bus)
+    var on_bus = true
+    defer { if on_bus { close_bus(bus) } }
     // Observe loss even for clients that call immediately at name acquisition.
     dbus_bus_add_match(bus,"type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged'",null)
     if dbus_bus_request_name(bus,SERVICE,4,null) != 1 { return 2 }
@@ -128,6 +142,10 @@ fn supervise_session(only: bool, timeout_ns: i64, notifications: bool) -> i64 {
     if !only { od.init_optional(&daemons) }
     defer od.shutdown_optional(&daemons)
     defer shutdown(&shell)
+    // Leave the bus before waiting for the components. A component that is
+    // waiting for an answer from here then gets an error at once. Otherwise
+    // both sides would wait for each other.
+    defer { dbus_connection_flush(bus); close_bus(bus); on_bus = false }
     if !only {
         if notifications && sibling(&optional.child,"lopix-notifications") {
             optional.child.supervisor = dbus_bus_get_unique_name(bus)
@@ -171,7 +189,14 @@ fn supervise_session(only: bool, timeout_ns: i64, notifications: bool) -> i64 {
         if dnd_active { xdnd.close_target(&dnd_tgt) }
         if clip_active { cb.close_manager(&clip) }
     }
+    displays.follow(&s.preview,&d)
+    var bus_fd: i32
+    if dbus_connection_get_unix_fd(bus,&bus_fd) == 0 { return 1 }
+    var held: Event
+    var holding = false
     while @atomic_load(&stopping,relaxed) == 0 {
+        // Sleep only after a round that found nothing to do.
+        var idle = true
         if !only {
             if !shortcuts.supervise(&wm,true) || !panel_child(&shell,notifications) {
                 od.send_notice(bus, "Session stopped", "A required desktop component stopped restarting.", 2u8)
@@ -181,12 +206,17 @@ fn supervise_session(only: bool, timeout_ns: i64, notifications: bool) -> i64 {
             od.tick_optional(&daemons,bus)
         }
         taskbar.tick_layout_notice(&notice,bus)
-        if dbus_connection_read_write(bus,10) == 0 { return 1 }
+        if dbus_connection_read_write(bus,0) == 0 { return 1 }
         var event: Event
         for j in 0..128 {
-            let n = next(&d,false,&event)
-            if n < 0 { return 1 }
-            if n == 0 { break }
+            if holding { event = held; holding = false }
+            else {
+                let n = next(&d,false,&event)
+                if n < 0 { return 1 }
+                if n == 0 { break }
+            }
+            idle = false
+            displays.event(&s.preview,&event)
             shortcuts.event(&event)
             if clip_active { let _ = cb.handle_event(&clip,&event) }
             if dnd_active { let _ = xdnd.target_handle_event(&dnd_tgt,&event) }
@@ -210,6 +240,8 @@ fn supervise_session(only: bool, timeout_ns: i64, notifications: bool) -> i64 {
             let m = dbus_connection_pop_message(bus)
             if m == null { break }
             defer dbus_message_unref(m)
+            idle = false
+            taskbar.follow_layout_notice(&notice,m)
             if notifications && dbus_message_has_path(m,OBJECT) != 0 && dbus_message_is_method_call(m,SERVICE,REGISTER) != 0 {
                 notices.register(&optional,&shell,bus,m)
                 continue
@@ -231,6 +263,36 @@ fn supervise_session(only: bool, timeout_ns: i64, notifications: bool) -> i64 {
             if !dispatch(&s,m) { return 1 }
             sync_app_appearance(&app_pub,&s.applied,&s.theme.saved,s.base_commit_seq,s.theme.commit_seq,s.reload_seq)
         }
+        if !idle { continue }
+        // Requests made in this round may have brought events with their
+        // answers. Look into every queue after the last request on it.
+        xcb_flush(d.conn)
+        let n = next(&d,false,&held)
+        if n < 0 { return 1 }
+        if n > 0 { holding = true; continue }
+        if dbus_connection_get_dispatch_status(bus) == 0 { continue }
+        var w: wait.Wait
+        wait.begin(&w)
+        if watch_app_appearance(&app_pub,&w) || custom.watch(&cs,&w) { continue }
+        wait.add(&w,xcb_get_file_descriptor(d.conn),wait.READ)
+        var bus_events = wait.READ
+        if dbus_connection_has_messages_to_send(bus) != 0 { bus_events |= wait.WRITE }
+        wait.add(&w,bus_fd,bus_events)
+        if !only {
+            watch_child(&wm,&w)
+            watch_child(&shell,&w)
+            if optional.child.supervisor != null { watch_child(&optional.child,&w) }
+            od.watch(&daemons,&w)
+        }
+        taskbar.watch_layout_notice(&notice,&w)
+        shortcuts.watch(&w)
+        if clip_active { cb.watch(&clip,&w) }
+        if dnd_active { xdnd.watch_target(&dnd_tgt,&w) }
+        displays.watch(&s.preview,&w)
+        if s.theme.editor[0] != 0 { wait.before(&w,s.theme.deadline) }
+        if s.editor[0] != 0 { wait.before(&w,s.deadline) }
+        if !wait.block(&w) { return 1 }
+        shortcuts.resend(&w)
     }
     return 0
 }

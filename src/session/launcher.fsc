@@ -1,5 +1,6 @@
 import session.autostart as auto
 import session.children as ch
+import session.process_tree as tree
 import shared.bus as sb
 import std.env
 import std.fs
@@ -23,9 +24,17 @@ import std.process
 //   6. Graceful logout on SIGTERM/SIGINT/SIGHUP: TERM autostart, then
 //      lopix-session (while D-Bus is still alive), then owned dbus-daemon,
 //      bounded wait, KILL stragglers only after timeout, release lock.
+//   7. Crash cleanup . The process the login starts holds the lock and
+//      waits; a second process, the runner, does 2-6. Either one sees the
+//      other die, even from SIGKILL, and ends everything that was started:
+//      the runner gets SIGTERM through PR_SET_PDEATHSIG, the launcher returns
+//      from waiting. Both are child subreapers, so nothing slips away.
 
 extern "libc.so.6" fn access(path: *const u8, mode: i32) -> i32
 extern "libc.so.6" fn flock(fd: i32, op: i32) -> i32
+extern "libc.so.6" fn getppid() -> i32
+extern "libc.so.6" fn getpid() -> i32
+extern "libc.so.6" fn setsid() -> i32
 extern "libdbus-1.so.3" fn dbus_bus_name_has_owner(c: *void, name: *const u8, err: *void) -> i32
 
 const DEFAULT_BUS_NAME = "org.lopix.Session1"
@@ -33,6 +42,9 @@ const DBUS_DAEMON = "/usr/bin/dbus-daemon"
 const DBUS_UPDATE_ENV = "/usr/bin/dbus-update-activation-environment"
 const MAX_DIR_ENTRIES = 32
 const X_OK = 1i32
+const RUNNER_ARG = "--runner-of"
+// Longer than a cleanup after a crash takes (session.process_tree).
+const PREVIOUS_SESSION_MS = 8000
 
 var sl_stopping: i32
 var sl_user_entries: [32]auto.Entry
@@ -56,8 +68,100 @@ var sl_claim_fd: i64 = -1
 var sl_server_ready: bool
 var sl_claim_err: i64
 
+var sl_launcher_pid: i64 // set in the runner only
+var sl_runner_pid: i32   // set in the launcher only
+var sl_roles: tree.Roles
+var sl_roles_fd: i64 = -1
+var sl_cleaned: bool
+
 fn sl_on_signal(sig: i32) {
+    @atomic_store(&sl_stopping, 1, seq_cst)
+    let runner = @atomic_load(&sl_runner_pid, seq_cst)
+    if runner > 0 { let _ = ch.kill(runner, 15) }
+}
+
+// The launcher reads the roles from the runner's lock file if it has to
+// clean up after the runner.
+fn sl_save_roles() {
+    if sl_roles_fd < 0 { return }
+    let _ = @syscall(18, sl_roles_fd, &sl_roles, sizeof(tree.Roles), 0) // pwrite64
+}
+
+fn sl_load_roles(path: *const u8) {
+    let fd = os_open(path, 0x80000, 0) // O_RDONLY|O_CLOEXEC
+    if fd < 0 { return }
+    var r: tree.Roles
+    if os_read(fd, (&r) as *u8, sizeof(tree.Roles)) == sizeof(tree.Roles) { sl_roles = r }
+    let _ = os_close(fd)
+}
+
+// In the runner: once the launcher is gone, end everything now. Called from
+// every loop that waits, so a crash during logout is seen as well.
+fn sl_check_launcher() {
+    if sl_launcher_pid == 0 || sl_cleaned || getppid() as i64 == sl_launcher_pid { return }
+    sl_cleaned = true
     @atomic_store(&sl_stopping, 1, relaxed)
+    tree.end_all(&sl_roles)
+}
+
+// The runner of a crashed login may still be cleaning up. Wait for it
+// instead of refusing the new login.
+fn sl_wait_previous(path: *const u8, lock: *auto.SessionLock) -> bool {
+    let end = os_clock_ns() + PREVIOUS_SESSION_MS * 1000000
+    loop {
+        if auto.acquire_session_lock(path, lock) { return true }
+        if @atomic_load(&sl_stopping, relaxed) != 0 || os_clock_ns() >= end { return false }
+        os_sleep_ms(25)
+    }
+}
+
+fn sl_become_runner() {
+    // Its own session, so a terminal that hangs up when the login process
+    // dies does not end the apps and the X server in random order.
+    let _ = setsid()
+    let _ = tree.prctl(tree.PR_SET_NAME, ("lopix-runner" as *const u8) as u64, 0, 0, 0)
+    let _ = tree.prctl(tree.PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)
+    // Fires when the launcher's thread ends; the launcher has only one.
+    let _ = tree.prctl(tree.PR_SET_PDEATHSIG, 15, 0, 0, 0)
+    // The launcher may have died before that call.
+    if getppid() as i64 != sl_launcher_pid { @atomic_store(&sl_stopping, 1, relaxed) }
+}
+
+fn sl_run_and_watch(argc: i64, argv: **u8, roles_path: *const u8) -> i64 {
+    var args: [160]*const u8
+    var pid_text: [24]u8
+    if argc + 2 > 160 { sl_usage(); return 1 }
+    pid_text[sl_append_num(&pid_text[0], 0, getpid() as i64)] = 0
+    args[0] = "/proc/self/exe"
+    args[1] = RUNNER_ARG
+    args[2] = &pid_text[0]
+    for i in 1..argc { args[i + 2] = argv[i] }
+    let _ = tree.prctl(tree.PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)
+    let runner = proc_spawn(args[..argc + 2], null)
+    if runner == null {
+        io_println("lopix-session-launcher: failed to start the session runner")
+        return 1
+    }
+    let pid = proc_pid(runner)
+    @atomic_store(&sl_runner_pid, pid as i32, seq_cst)
+    // A signal between the spawn and the line above had nobody to go to.
+    if @atomic_load(&sl_stopping, seq_cst) != 0 { let _ = ch.kill(pid as i32, 15) }
+    // Wait without reaping: until the handler is told to stop using the pid,
+    // it must not be given to another process.
+    var info: [128]u8
+    while @syscall(247, 1, pid, &info[0], 0x1000004, null) == -4 {} // waitid(P_PID, WEXITED|WNOWAIT)
+    @atomic_store(&sl_runner_pid, 0, seq_cst)
+    var st = ProcStatus {}
+    let _ = proc_wait(runner, &st)
+    if st.exited { return st.exit_code }
+    if @atomic_load(&sl_stopping, relaxed) == 0 {
+        io_println("lopix-session-launcher: session runner crashed; ending the session")
+    }
+    sl_load_roles(roles_path)
+    tree.end_all(&sl_roles)
+    while @syscall(61, -1, null, 1, null) > 0 {} // wait4(WNOHANG): clear what it adopted
+    if @atomic_load(&sl_stopping, relaxed) != 0 { return 0 }
+    return 1
 }
 
 fn sl_copy(dst: *u8, cap: i64, src: *const u8) -> bool {
@@ -268,19 +372,26 @@ fn sl_update_activation_env() {
     argv[argc] = "XDG_CURRENT_DESKTOP"; argc += 1
     argv[argc] = "XDG_SESSION_DESKTOP"; argc += 1
     argv[argc] = "XDG_SESSION_TYPE"; argc += 1
-    var st: ProcStatus
-    let _ = proc_run(argv[..argc], null, &st)
+    let p = proc_spawn(argv[..argc], null)
+    if p == null { return }
+    while proc_try_wait(p, null) == 0 {
+        if @atomic_load(&sl_stopping, relaxed) != 0 { let _ = proc_kill(p); break }
+        os_sleep_ms(5)
+    }
+    let _ = proc_wait(p, null)
 }
 
 fn sl_terminate_child(slot: *ch.Child, timeout_ms: i64) -> ProcStatus {
     var st = ProcStatus {}
     let p = slot.process
     if p == null { return st }
+    sl_check_launcher()
     if proc_try_wait(p, &st) == 0 {
         let _ = ch.kill(proc_pid(p) as i32, 15)
         let end = os_clock_ns() + timeout_ms * 1000000
         while os_clock_ns() < end {
             if proc_try_wait(p, &st) != 0 { break }
+            sl_check_launcher()
             os_sleep_ms(20)
         }
         if proc_try_wait(p, &st) == 0 {
@@ -656,6 +767,8 @@ fn sl_start_server(explicit_bin: *const u8, mode: *const u8, card_in: *const u8,
         return false
     }
     sl_server_child = ch.Child { process: sp }
+    sl_roles.server = proc_pid(sp)
+    sl_save_roles()
     sl_server_display_n = n
     sl_server_started = true
     sl_copy(&sl_server_claim[0], 64, &claim[0])
@@ -685,7 +798,24 @@ fn sl_start_server(explicit_bin: *const u8, mode: *const u8, card_in: *const u8,
     return true
 }
 
+// The runner adopts processes whose parent has ended. Clear the ones that
+// exited, but leave its own children to their Process handles.
+fn sl_reap_adopted() {
+    for _ in 0..64 {
+        var info: [128]u8
+        // waitid(P_ALL, WNOHANG|WEXITED|WNOWAIT)
+        if @syscall(247, 0, 0, &info[0], 0x1000005, null) != 0 { return }
+        let pid = ((&info[12]) as *i32)[0] as i64
+        if pid <= 0 || pid == sl_roles.server || pid == sl_roles.bus || pid == sl_roles.session { return }
+        for k in 0..32 {
+            if sl_auto_procs[k].process != null && proc_pid(sl_auto_procs[k].process) == pid { return }
+        }
+        let _ = @syscall(61, pid, null, 1, null) // wait4(WNOHANG)
+    }
+}
+
 fn sl_stop_autostart(count: i64, timeout_ms: i64) {
+    sl_check_launcher()
     // Signal all live autostart entries first so shutdown proceeds in parallel.
     for i in 0..count {
         let p = sl_auto_procs[i].process
@@ -695,6 +825,7 @@ fn sl_stop_autostart(count: i64, timeout_ms: i64) {
     }
     let end = os_clock_ns() + timeout_ms * 1000000
     while os_clock_ns() < end {
+        sl_check_launcher()
         var alive = 0
         for i in 0..count {
             let p = sl_auto_procs[i].process
@@ -826,6 +957,8 @@ fn sl_start_dbus_daemon(slot: *ch.Child, addr_out: *u8, cap: i64) -> bool {
         return false
     }
     *slot = ch.Child { process: dp }
+    sl_roles.bus = proc_pid(dp)
+    sl_save_roles()
     return true
 }
 
@@ -862,6 +995,12 @@ fn main(argc: i64, argv: **u8) -> i64 {
     let _ = sl_copy(&wait_bus[0], 256, DEFAULT_BUS_NAME)
 
     var i: i64 = 1
+    // Internal: the launcher starts itself again as the runner.
+    if argc >= 3 && str_equal(argv[1], RUNNER_ARG) {
+        sl_launcher_pid = tree.number(argv[2])
+        if sl_launcher_pid <= 0 { sl_usage(); return 1 }
+        i = 3
+    }
     while i < argc {
         let arg = argv[i]
         if str_equal(arg, "--help") || str_equal(arg, "-h") {
@@ -968,11 +1107,29 @@ fn main(argc: i64, argv: **u8) -> i64 {
     if sl_parent_dir(&lock_dir[0], 4096, &lock_path[0]) {
         let _ = fs_mkdir_p(&lock_dir[0], 448) // 0700
     }
-    if !auto.acquire_session_lock(&lock_path[0], &lock) {
-        io_println("lopix-session-launcher: session already running")
+    var runner_lock: [4096]u8
+    if str_len(&lock_path[0]) + 8 > 4096 { return 1 }
+    let _ = sl_copy(&runner_lock[0], 4096, &lock_path[0])
+    mem_copy_bytes(&runner_lock[str_len(&lock_path[0])], ".runner", 8)
+    if sl_launcher_pid == 0 {
+        if !auto.acquire_session_lock(&lock_path[0], &lock) {
+            io_println("lopix-session-launcher: session already running")
+            return 2
+        }
+        defer auto.release_session_lock(&lock)
+        return sl_run_and_watch(argc, argv, &runner_lock[0])
+    }
+    sl_become_runner()
+    if !sl_wait_previous(&runner_lock[0], &lock) {
+        if @atomic_load(&sl_stopping, relaxed) != 0 { return 0 }
+        io_println("lopix-session-launcher: the previous session is still running")
         return 2
     }
     defer auto.release_session_lock(&lock)
+    sl_roles_fd = lock.fd
+    sl_save_roles()
+    if @atomic_load(&sl_stopping, relaxed) != 0 { return 0 }
+    defer sl_check_launcher() // runs after the stops below, before the unlock
     defer sl_stop_server() // registered before sl_start_server so a TERM
     // right after readiness still stops the server on return.
     if !env_has("DISPLAY") && !preferences_only {
@@ -1040,6 +1197,8 @@ fn main(argc: i64, argv: **u8) -> i64 {
         return 1
     }
     var session_child = ch.Child { process: sp }
+    sl_roles.session = proc_pid(sp)
+    sl_save_roles()
 
     let wait_rc = sl_wait_bus_owner(&session_child, &wait_bus[0], 5000)
     if sl_server_started && sl_server_child.process != null {
@@ -1095,6 +1254,7 @@ fn main(argc: i64, argv: **u8) -> i64 {
                 sl_auto_procs[k].process = null
             }
         }
+        sl_reap_adopted()
         os_sleep_ms(25)
     }
 

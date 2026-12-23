@@ -1,0 +1,177 @@
+// Ends every process below this one in a safe order .
+//
+// The caller must be a child subreaper. Then a process whose parent died,
+// or that forked twice to detach itself, still hangs below the caller, so a
+// walk over /proc by parent pid finds everything and touches nothing else.
+import std.fs
+import std.mem
+import std.os
+
+extern "libc.so.6" fn kill(pid: i32, sig: i32) -> i32
+extern "libc.so.6" fn getpid() -> i32
+extern "libc.so.6" fn prctl(op: i32, a: u64, b: u64, c: u64, d: u64) -> i32
+
+const MAX_PROCS = 8192
+const PR_SET_PDEATHSIG = 1i32
+const PR_SET_NAME = 15i32
+const PR_SET_CHILD_SUBREAPER = 36i32
+
+// The limits add up to 4.2 seconds, under the 5 seconds a new login may wait.
+const APPS_MS = 1800
+const SESSION_MS = 1200
+const PARTS_MS = 300
+const BUS_MS = 300
+const SERVER_MS = 600
+
+// Processes that must outlive the apps. 0 means not started.
+struct Roles { server: i64, bus: i64, session: i64 }
+
+enum Step { Apps, Session, Parts, Bus, Server }
+
+struct Proc { pid: i64, parent: i64, below: bool, stopped: bool, locker: bool }
+
+var procs: [8192]Proc
+var proc_count: i64
+var asked: [1024]i64
+var asked_count: i64
+
+fn number(s: *const u8) -> i64 {
+    if s[0] == 0 { return -1 }
+    var v: i64 = 0
+    var i: i64 = 0
+    while s[i] != 0 {
+        if s[i] < 48 || s[i] > 57 || i > 9 { return -1 }
+        v = v * 10 + s[i] as i64 - 48
+        i += 1
+    }
+    return v
+}
+
+// Reads "pid (name) state parent". The name may hold spaces and brackets,
+// so the state starts after the last ')'.
+fn read_proc(name: *const u8, pid: i64, out: *Proc) -> bool {
+    var path: [32]u8
+    let n = str_len(name)
+    mem_copy_bytes(&path[0], "/proc/", 6)
+    mem_copy_bytes(&path[6], name, n)
+    mem_copy_bytes(&path[6 + n], "/stat", 6)
+    let fd = os_open(&path[0], 0x80000, 0) // O_RDONLY|O_CLOEXEC
+    if fd < 0 { return false }
+    var buf: [256]u8
+    let len = os_read(fd, &buf[0], 255)
+    let _ = os_close(fd)
+    if len <= 0 { return false }
+    var end = len - 1
+    while end > 0 && buf[end] != ')' { end -= 1 }
+    if end == 0 || end + 4 >= len { return false }
+    let state = buf[end + 2]
+    if state == 'Z' || state == 'X' { return false }
+    var parent: i64 = 0
+    var i = end + 4
+    while i < len && buf[i] >= 48 && buf[i] <= 57 {
+        parent = parent * 10 + buf[i] as i64 - 48
+        i += 1
+    }
+    var open: i64 = 0
+    while open < end && buf[open] != '(' { open += 1 }
+    buf[end] = 0
+    *out = Proc { pid: pid, parent: parent, stopped: state == 'T',
+        locker: str_equal(&buf[open + 1], "lopix-locker") }
+    return true
+}
+
+fn find(pid: i64) -> i64 {
+    var lo: i64 = 0
+    var hi = proc_count
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if procs[mid].pid < pid { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < proc_count && procs[lo].pid == pid { return lo }
+    return -1
+}
+
+fn scan() {
+    proc_count = 0
+    let d = fs_dir_open("/proc")
+    if d == null { return }
+    defer fs_dir_close(d)
+    var ent: FsDirEntry
+    while proc_count < MAX_PROCS && fs_dir_next(d, &ent) {
+        let pid = number(&ent.name[0])
+        if pid <= 0 { continue }
+        var p: Proc
+        if !read_proc(&ent.name[0], pid, &p) { continue }
+        // /proc lists pids in rising order. Keep it true if that changes.
+        var at = proc_count
+        while at > 0 && procs[at - 1].pid > pid { procs[at] = procs[at - 1]; at -= 1 }
+        procs[at] = p
+        proc_count += 1
+    }
+    let me = getpid() as i64
+    var changed = true
+    while changed {
+        changed = false
+        for i in 0..proc_count {
+            if procs[i].below || procs[i].pid == me { continue }
+            var below = procs[i].parent == me
+            if !below {
+                let up = find(procs[i].parent)
+                below = up >= 0 && procs[up].below
+            }
+            if below { procs[i].below = true; changed = true }
+        }
+    }
+}
+
+// Which processes a step ends. The session's own children (window manager,
+// shell, daemons) are left to the session. The lock screen stays up until
+// nothing is left behind it.
+fn belongs(p: *const Proc, step: Step, r: *const Roles) -> bool {
+    if !p.below { return false }
+    if step == Step.Server { return true }
+    if p.pid == r.server { return false }
+    if step == Step.Bus { return true }
+    if p.pid == r.bus { return false }
+    if step == Step.Parts { return true }
+    if step == Step.Session { return p.pid == r.session }
+    return p.pid != r.session && (r.session == 0 || p.parent != r.session) && !p.locker
+}
+
+fn ask(p: *const Proc) {
+    for i in 0..asked_count { if asked[i] == p.pid { return } }
+    if asked_count < 1024 { asked[asked_count] = p.pid; asked_count += 1 }
+    let _ = kill(p.pid as i32, 15)
+    if p.stopped { let _ = kill(p.pid as i32, 18) } // a stopped process cannot answer
+}
+
+fn end_step(step: Step, r: *const Roles, limit_ms: i64) {
+    let end = os_clock_ns() + limit_ms * 1000000
+    asked_count = 0
+    loop {
+        scan()
+        let late = os_clock_ns() >= end
+        var left: i64 = 0
+        for i in 0..proc_count {
+            if !belongs(&procs[i], step, r) { continue }
+            left += 1
+            if late { let _ = kill(procs[i].pid as i32, 9) } else { ask(&procs[i]) }
+        }
+        if left == 0 { return }
+        // A killed process may still be leaving. Look a little longer, so
+        // the next step does not start beside it.
+        if os_clock_ns() >= end + 100000000 { return }
+        os_sleep_ms(10)
+    }
+}
+
+// Apps first while the desktop still works, then the session with its
+// parts, the bus, and the X server last. Each step asks with SIGTERM and
+// uses SIGKILL only when its time is over.
+fn end_all(r: *const Roles) {
+    end_step(Step.Apps, r, APPS_MS)
+    end_step(Step.Session, r, SESSION_MS)
+    end_step(Step.Parts, r, PARTS_MS)
+    end_step(Step.Bus, r, BUS_MS)
+    end_step(Step.Server, r, SERVER_MS)
+}

@@ -15,6 +15,8 @@ struct Client {
     dock: bool, reservation: wa.Reservation, pending: i32,
     tile: Handle, caption_floor: i32,
     monitor: i64, output: Rect, work: Rect, before_inset: Rect,
+    // Left past an edge of its work area on purpose. Only keep it reachable.
+    loose: bool,
 }
 
 fn clamp(n: i32, low: i32, high: i32) -> i32 {
@@ -178,25 +180,135 @@ fn sized(h: Hints, wanted: Rect, width: i32, height: i32, hit: Handle) -> Rect {
     return r
 }
 
-fn fit(c: *Client, work: Rect, prior: Rect, hit: Handle, initial: bool) {
-    if c.dock { return }
-    let h = c.hints
-    let width = clamp(work.w-2*c.border,1,65535)
-    let height = clamp(work.h-2*c.border-c.top,1,65535)
-    let left = work.x; let top = work.y+c.top
-    var max_w = width; var max_h = height
-    if resizing(hit) {
-        max_w -= prior.x-left; max_h -= prior.y-top
-        if hit.x < 0 { max_w = prior.x+prior.w-left }
-        if hit.y < 0 { max_h = prior.y+prior.h-top }
+// Raise a minimum to the first legal grid point at or above floor.
+fn raised(l: Limits, available: i32, floor: i32) -> Limits {
+    var out = l
+    if floor > l.minimum && (l.maximum <= 0 || l.maximum >= floor) {
+        let legal = grid(l,available)
+        let first = snap(legal,floor+legal.step-1)
+        if first >= floor { out.minimum = first }
     }
-    var r = sized(h,c.normal,max_w,max_h,hit)
-    if resizing(hit) {
-        r.x = prior.x; r.y = prior.y
-        if hit.x < 0 { r.x += prior.w-r.w }
-        if hit.y < 0 { r.y += prior.h-r.h }
-    } else if initial && !h.positioned && h.gravity != 10 && prior.x == 0 && prior.y == 0 &&
-              (c.dialog || (h.gravity > 1 && h.gravity < 10)) {
+    return out
+}
+
+fn frame_box(c: *const Client, r: Rect) -> wa.Bounds {
+    return wa.Bounds { x:r.x, y:r.y-c.top, w:r.w+2*c.border, h:r.h+2*c.border+c.top }
+}
+// The part the user can grab. Applications that draw their own title
+// have no frame to measure, so guard as much height as width.
+fn title_strip(c: *const Client, r: Rect, need: i32) -> wa.Bounds {
+    var s = frame_box(c,r)
+    if c.top > 0 { s.h = c.top } else if s.h > need { s.h = need }
+    return s
+}
+fn inside(c: *const Client, work: Rect) -> bool {
+    let f = frame_box(c,c.normal)
+    return f.x >= work.x && f.y >= work.y && f.x+f.w <= work.x+work.w && f.y+f.h <= work.y+work.h
+}
+
+// Pixels of one row that no edge or reservation hides. Walk left to right
+// so that mirrored monitors do not count the same pixel twice.
+fn shown(areas: []const wa.Region, s: wa.Bounds, row: i64) -> i64 {
+    var total: i64
+    var at = s.x as i64
+    while at < wa.right(s) {
+        var end = at
+        var next = wa.right(s)
+        for a in areas {
+            let w = a.work
+            if row < w.y as i64 || row >= wa.bottom(w) || wa.right(w) <= at { continue }
+            if w.x as i64 <= at { end = wa.larger(end,wa.right(w)) }
+            else { next = wa.smaller(next,w.x as i64) }
+        }
+        if end > at { end = wa.smaller(end,wa.right(s)); total += end-at; at = end }
+        else { at = next }
+    }
+    return total
+}
+
+// The one rule for every floating window. A title is reachable when its
+// first and last rows both show at least need pixels (or its whole width)
+// in the work areas of all monitors together.
+fn reachable(areas: []const wa.Region, s: wa.Bounds, need: i32) -> bool {
+    let n = wa.smaller(need as i64,s.w as i64)
+    return shown(areas,s,s.y as i64) >= n && shown(areas,s,wa.bottom(s)-1) >= n
+}
+// Move an unreachable title by the shortest distance that satisfies it.
+// Prefer one axis, so following a monitor border causes no sideways jump.
+fn reach(areas: []const wa.Region, s: wa.Bounds, need: i32) -> wa.Bounds {
+    if reachable(areas,s,need) { return s }
+    let n = wa.smaller(need as i64,s.w as i64)
+    var out = s
+    var best = -1
+    for a in areas {
+        let w = a.work
+        if !wa.valid(w) { continue }
+        let x = wa.larger(w.x as i64-s.w as i64+n,wa.smaller(s.x as i64,wa.right(w)-n)) as i32
+        let y = wa.larger(w.y as i64,wa.smaller(s.y as i64,wa.bottom(w)-s.h as i64)) as i32
+        for axes in 1..4 {
+            var t = s
+            if (axes&1) != 0 { t.x = x }
+            if (axes&2) != 0 { t.y = y }
+            if axes != 3 && !reachable(areas,t,need) { continue }
+            let gap = wa.larger(t.x as i64-s.x as i64,s.x as i64-t.x as i64)+
+                      wa.larger(t.y as i64-s.y as i64,s.y as i64-t.y as i64)
+            if best < 0 || gap < best { best = gap; out = t }
+        }
+    }
+    return out
+}
+
+// A resize must not shrink or lift the title out of reach. Express that as
+// size bounds against the area showing most of the title at the press, so
+// the stationary side never moves.
+fn resized(c: *const Client, work: Rect, areas: []const wa.Region, need: i32, prior: Rect, hit: Handle) -> Rect {
+    let title = title_strip(c,prior,need)
+    var a = wa.Bounds { x:work.x,y:work.y,w:work.w,h:work.h }
+    var most: i64
+    for item in areas {
+        let seen = wa.intersection(title,item.work)
+        let n = seen.w as i64*seen.h as i64
+        if n > most { most = n; a = item.work }
+    }
+    let rim = 2*c.border
+    var least_w = a.x-prior.x+need-rim
+    if hit.x < 0 { least_w = prior.x+prior.w+need-a.x-a.w }
+    if (hit.x < 0 && prior.x+prior.w+rim <= a.x+a.w) || (hit.x >= 0 && prior.x >= a.x) { least_w = 1 }
+    var least_h: i32 = 1
+    var most_h: i32 = 65535-c.top-rim
+    if hit.y < 0 {
+        let bottom = prior.y+prior.h
+        most_h = bottom-a.y-c.top
+        if most_h < prior.h { most_h = prior.h }
+        least_h = bottom-a.y-a.h
+        if c.top <= 0 && bottom+rim > a.y+a.h { least_h += need }
+    }
+    var h = c.hints
+    h.x = raised(h.x,65535-rim,clamp(least_w,1,prior.w))
+    h.y = raised(h.y,most_h,clamp(least_h,1,prior.h))
+    var r = sized(h,c.normal,65535-rim,most_h,hit)
+    r.x = prior.x; r.y = prior.y
+    if hit.x < 0 { r.x += prior.w-r.w }
+    if hit.y < 0 { r.y += prior.h-r.h }
+    return r
+}
+
+// A window that is not loose stays whole inside the work area. A loose one
+// keeps its size and place as long as its title is reachable.
+fn fit(c: *Client, work: Rect, areas: []const wa.Region, need: i32, prior: Rect, hit: Handle, initial: bool) {
+    if c.dock { return }
+    if resizing(hit) { c.normal = resized(c,work,areas,need,prior,hit); return }
+    let h = c.hints
+    var width = clamp(work.w-2*c.border,1,65535)
+    var height = clamp(work.h-2*c.border-c.top,1,65535)
+    let left = work.x; let top = work.y+c.top
+    if c.loose {
+        if c.normal.w > width { width = c.normal.w }
+        if c.normal.h > height { height = c.normal.h }
+    }
+    var r = sized(h,c.normal,width,height,hit)
+    if initial && !h.positioned && h.gravity != 10 && prior.x == 0 && prior.y == 0 &&
+       (c.dialog || (h.gravity > 1 && h.gravity < 10)) {
         var gravity = h.gravity
         if gravity < 1 || gravity > 9 { gravity = 5 }
         r.x = left+(width-r.w)*((gravity-1)%3)/2
@@ -205,8 +317,15 @@ fn fit(c: *Client, work: Rect, prior: Rect, hit: Handle, initial: bool) {
         r.x += (prior.w-r.w)*((h.gravity-1)%3)/2
         r.y += (prior.h-r.h)*((h.gravity-1)/3)/2
     }
-    r.x = clamp(clamp(r.x,left,left+width-r.w),-32768,32767)
-    r.y = clamp(clamp(r.y,top,top+height-r.h),-32768,32767)
+    if c.loose {
+        let s = reach(areas,title_strip(c,r,need),need)
+        r.x = s.x; r.y = s.y+c.top
+    } else {
+        r.x = clamp(r.x,left,left+width-r.w)
+        r.y = clamp(r.y,top,top+height-r.h)
+    }
+    r.x = clamp(r.x,-32768,32767)
+    r.y = clamp(r.y,-32768,32767)
     c.normal = r
 }
 
@@ -268,12 +387,7 @@ fn tile_rect(c: Client, work: Rect, tile: Handle) -> Rect {
     if tile.y < 0 { goal.h -= (work.h+1)/2 }
     if tile.y > 0 { goal.h -= work.h/2 }
     var hints = c.hints
-    let floor = c.caption_floor-rim
-    if c.top > 0 && floor > hints.x.minimum && (hints.x.maximum <= 0 || hints.x.maximum >= floor) {
-        let legal = grid(hints.x,width)
-        let first = snap(legal,floor+legal.step-1)
-        if first >= floor { hints.x.minimum = first }
-    }
+    if c.top > 0 { hints.x = raised(hints.x,width,c.caption_floor-rim) }
     var r = sized(hints,goal,width,height,Handle {})
     r.x = clamp(work.x+(width-r.w)*(tile.x+1)/2,-32768,32767)
     r.y = clamp(work.y+c.top+(height-r.h)*(tile.y+1)/2,-32768,32767)

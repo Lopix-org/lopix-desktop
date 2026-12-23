@@ -1,0 +1,276 @@
+// The network, power and Bluetooth readouts of the Shell against a bus that
+// is frozen when they start, dies later, or freezes while they read. Nobody
+// asks for a refresh: they must come back by themselves.
+import bus_hold.daemon as hold
+import bus_hold.own as own
+import shared.reopen
+import shell.quick_network as qnet
+import shell.quick_power as qpw
+import shell.quick_bluetooth as qbt
+import lopix.service.bus as sd
+import std.env
+import std.fs
+import std.io
+import std.mem
+import std.os
+import std.process
+
+extern "libsystemd.so.0" fn sd_bus_open_user(ret: **void) -> i32
+extern "libsystemd.so.0" fn sd_bus_call(bus: *void, m: *void, us: u64, err: *void, reply: **void) -> i32
+extern "libc.so.6" fn snprintf(buf: *u8, size: i64, fmt: *const u8, a: i32, b: i32) -> i32
+extern "libc.so.6" fn getpid() -> i32
+
+const HCI0 = "/org/bluez/hci0"
+
+var net: qnet.Controller
+var power: qpw.Controller
+var blue: qbt.Controller
+var services: [4]*Process
+var failed: bool
+
+fn now_ms() -> i64 { return os_clock_ns()/1000000 }
+
+fn check(ok: bool, name: *const u8) -> bool {
+    if !ok { failed = true; io_print("FAIL ") } else { io_print("ok ") }
+    io_println(name)
+    return ok
+}
+
+fn start_services() -> bool {
+    let programs = ["/build/qn-fixture","/build/battery-mock","/build/power-profiles-fixture","/build/bluetooth-fixture"]
+    for i in 0..4 {
+        services[i] = proc_spawn([programs[i]][..],null)
+        if services[i] == null { return false }
+    }
+    return true
+}
+
+fn stop_services() {
+    for i in 0..4 {
+        if services[i] == null { continue }
+        proc_kill(services[i])
+        let _ = proc_wait(services[i],null)
+        services[i] = null
+    }
+}
+
+fn net_shown() -> bool {
+    var s: qnet.Snapshot
+    return qnet.snapshot(&net,&s) && s.status == qnet.Status.Ready && s.has_network && s.network.device_count == 2
+}
+fn power_shown() -> bool {
+    var s: qpw.Snapshot
+    return qpw.snapshot(&power,&s) && s.status == qpw.Status.Ready && s.has_battery && s.has_profile
+}
+fn blue_shown() -> bool {
+    var s: qbt.Snapshot
+    return qbt.snapshot(&blue,&s) && s.status == qbt.PanelStatus.Ready && s.adapter_count == 1 && s.device_count == 2
+}
+
+fn shown(ms: i64, label: *const u8) -> bool {
+    let end = now_ms()+ms
+    var a = false; var b = false; var c = false
+    while now_ms() < end {
+        a = net_shown(); b = power_shown(); c = blue_shown()
+        if a && b && c { break }
+        os_sleep_ms(10)
+    }
+    io_print(label); io_println(":")
+    check(a,"network is shown")
+    check(b,"power is shown")
+    check(c,"Bluetooth is shown")
+    return a && b && c
+}
+
+// Nothing old stays on view while the bus is gone.
+fn hidden(ms: i64, label: *const u8) -> bool {
+    let end = now_ms()+ms
+    while now_ms() < end {
+        if !net_shown() && !power_shown() && !blue_shown() { return check(true,label) }
+        os_sleep_ms(10)
+    }
+    return check(false,label)
+}
+
+fn open_all() -> bool {
+    return qnet.open_with_bus(&net,false) && qpw.open(&power) && qbt.open_with_bus(&blue,true)
+}
+fn close_all() {
+    qnet.close(&net); qpw.close(&power); qbt.close(&blue)
+}
+
+fn bluez(member: *const u8, arg: i64, out: *u32, count: i64) -> bool {
+    var bus: *void
+    if sd_bus_open_user(&bus) < 0 { return false }
+    defer sd.sd_bus_close_unref(bus)
+    var m: *void
+    if sd.sd_bus_message_new_method_call(bus,&m,"org.bluez","/","org.lopix.BluetoothFixture",member) < 0 { return false }
+    defer sd.sd_bus_message_unref(m)
+    if arg >= 0 {
+        let v = arg as u32
+        if sd.sd_bus_message_append_basic(m,'u',&v) < 0 { return false }
+    }
+    var reply: *void
+    if sd_bus_call(bus,m,2000000,null,&reply) < 0 { return false }
+    defer sd.sd_bus_message_unref(reply)
+    if str_equal(member,"AgentInfo") {
+        var text: *const u8; var has: i32
+        if sd.sd_bus_message_read_basic(reply,'s',&text) <= 0 || sd.sd_bus_message_read_basic(reply,'s',&text) <= 0 ||
+           sd.sd_bus_message_read_basic(reply,'b',&has) <= 0 { return false }
+    }
+    for i in 0..count { if sd.sd_bus_message_read_basic(reply,'u',&out[i]) <= 0 { return false } }
+    return true
+}
+
+fn agent_ready() -> bool {
+    let end = now_ms()+4000
+    while now_ms() < end {
+        var n: [2]u32
+        if bluez("AgentInfo",-1,&n[0],2) && n[0] == 1 && n[1] == 1 { return true }
+        os_sleep_ms(20)
+    }
+    return false
+}
+
+// How often the threads of this program went to sleep, without the main one.
+fn sleeps() -> i64 {
+    var total = 0
+    let me = getpid() as i64
+    for tid in me+1..me+400 {
+        var path: [96]u8
+        var text: [4096]u8
+        snprintf(&path,96,"/proc/%d/task/%d/status",me as i32,tid as i32)
+        let fd = os_open(&path,0,0)
+        if fd < 0 { continue }
+        let n = os_read(fd,&text,4095)
+        os_close(fd)
+        let key = "\nvoluntary_ctxt_switches:"
+        let len = str_len(key)
+        for i in 0..n-len {
+            if mem_cmp_bytes(&text[i],key,len) != 0 { continue }
+            var at = i+len
+            var v = 0
+            while text[at] == ' ' || text[at] == 9 { at += 1 }
+            while text[at] >= '0' && text[at] <= '9' { v = v*10+(text[at]-'0') as i64; at += 1 }
+            total += v
+            break
+        }
+    }
+    return total
+}
+
+fn rule() -> bool {
+    let want = [100,200,400,800,1600,3200,6400,12800,25600,30000,30000]
+    for i in 0..11 { if delay_ms(i+1) != want[i] { return false } }
+    if delay_ms(1000000) != 30000 { return false }
+    var r: Reopen
+    if wait_ms(&r) != -1 || due_now(&r) { return false }
+    at_once(&r)
+    if wait_ms(&r) != 0 || !due_now(&r) || due_now(&r) || wait_ms(&r) != -1 { return false }
+    // Opening and an answer alone do not shorten the delay again.
+    for i in 0..6 { lost(&r); if due_now(&r) { return false }; at_once(&r); due_now(&r); answered(&r) }
+    if r.failures != 6 { return false }
+    // A connection that lasted does.
+    r.answered_ms -= 30000
+    lost(&r)
+    let left = wait_ms(&r)
+    return r.failures == 1 && left > 0 && left <= 100 && sooner(-1,5) == 5 && sooner(5,-1) == 5 &&
+        sooner(7,5) == 5 && sooner(-1,-1) == -1
+}
+
+// Another program scans on hci0, first alone and then beside our own scan.
+// The limit of our scans is one second here.
+fn foreign_scan() {
+    var n: [8]u32
+    if !check(bluez("ForeignScan",1,null,0),"another program scans") { return }
+    let end = now_ms()+2000
+    var s: qbt.Snapshot
+    while now_ms() < end && !(qbt.snapshot(&blue,&s) && s.scan_active) { os_sleep_ms(10) }
+    check(s.scan_active,"its scan is shown")
+    os_sleep_ms(2500)
+    check(bluez("Counts",-1,&n[0],8) && n[2] == 0,"no time limit for it")
+    qbt.request_stop_scan(&blue,HCI0)
+    os_sleep_ms(300)
+    check(bluez("Counts",-1,&n[0],8) && n[2] == 0 && qbt.snapshot(&blue,&s) && s.notice[0] != 0 && !s.notice_error,"Stop explains whose scan it is")
+    qbt.request_panel_closed(&blue)
+    os_sleep_ms(300)
+    check(bluez("Counts",-1,&n[0],8) && n[2] == 0,"closing the panel leaves it alone")
+    bluez("ForeignScan",0,null,0)
+    os_sleep_ms(300)
+    // Ours starts first and ends after its limit, once, whatever others do.
+    check(qbt.request_scan(&blue,HCI0),"our own scan starts")
+    os_sleep_ms(300)
+    check(bluez("Counts",-1,&n[0],8) && n[1] == 1 && n[2] == 0,"our scan runs")
+    bluez("ForeignScan",1,null,0)
+    os_sleep_ms(3000)
+    check(bluez("Counts",-1,&n[0],8) && n[2] == 1,"our scan is ended once")
+    check(qbt.snapshot(&blue,&s) && s.scan_active,"the other scan goes on")
+    bluez("ForeignScan",0,null,0)
+    os_sleep_ms(300)
+}
+
+fn scans() -> i64 {
+    if !own.start() || !start_services() { return 2 }
+    os_sleep_ms(300)
+    if !open_all() || !shown(9000,"on a healthy bus") { return 3 }
+    foreign_scan()
+    close_all()
+    stop_services()
+    own.stop()
+    if failed { return 10 }
+    io_println("foreign scan passed")
+    return 0
+}
+
+fn main(argc: i64, argv: **u8) -> i64 {
+    if !own.point_here() || env_set("LOPIX_PRIVATE_FIXTURE","1") != 0 || env_set("LOPIX_BLUETOOTH_SCAN_MS","1000") != 0 { return 1 }
+    if argc > 1 { return scans() }
+    check(rule(),"the reopening rule")
+    if !own.start() || !start_services() { return 2 }
+    os_sleep_ms(300)
+
+    if !hold.freeze() || !open_all() { return 3 }
+    // Longer than the six seconds in which a new connection must answer.
+    os_sleep_ms(7000)
+    check(hold.thaw(),"the bus goes on")
+    shown(9000,"after a bus that was frozen at the start")
+    check(agent_ready(),"the pairing agent is registered")
+
+    // Healthy and unchanged: only the ten second battery reading may run.
+    os_sleep_ms(500)
+    qpw.close(&power)
+    os_sleep_ms(200)
+    let before = sleeps()
+    os_sleep_ms(3000)
+    let woken = sleeps()-before
+    io_print("wakes in 3 s: "); io_print_i64(woken); io_println("")
+    check(woken <= 1,"no waking at fixed intervals")
+    if !qpw.open(&power) { return 4 }
+    shown(4000,"with power again")
+
+    own.stop()
+    stop_services()
+    hidden(3000,"nothing old is shown without a bus")
+    os_sleep_ms(1000)
+    if !own.start() || !start_services() { return 5 }
+    shown(9000,"after the bus was started again")
+    check(agent_ready(),"the pairing agent is registered again")
+
+    // Reads that get no answer, on a connection that stays.
+    if !hold.freeze() { return 6 }
+    qnet.refresh(&net); qpw.refresh(&power); qbt.refresh(&blue)
+    os_sleep_ms(7000)
+    hold.thaw()
+    shown(12000,"after a bus that froze during a reading")
+
+    if !hold.freeze() { return 7 }
+    let closing = now_ms()
+    close_all()
+    check(now_ms()-closing < 2500,"closing does not wait for a frozen bus")
+    hold.thaw()
+    stop_services()
+    own.stop()
+    if failed { return 10 }
+    io_println("bus recovery passed")
+    return 0
+}

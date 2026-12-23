@@ -1,6 +1,6 @@
 include notifications.mk
 
-BUS_INPUTS = $(wildcard src/shell/notice*.fsc tests/notification_bus/*.fsc) $(SESSION_NOTIFICATION_INPUTS) notification-bus.mk
+BUS_INPUTS = $(wildcard src/shell/notice*.fsc tests/notification_bus/*.fsc tests/bus_hold/*.fsc) $(SESSION_NOTIFICATION_INPUTS) notification-bus.mk
 
 build/notice-bus-panel: tests/notification_bus/panel.fsc $(BUS_INPUTS) | build
 	$(COMPILE) -I tests $< -o $@

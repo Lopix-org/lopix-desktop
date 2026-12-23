@@ -1,10 +1,11 @@
 // Clean-room PipeWire/WirePlumber controller boundary. Synchronous, argv-only
 // (std.process, never a shell string). Backend paths are caller-injected in
 // Config (defaults /usr/bin/pw-dump and /usr/bin/wpctl). Discovery is a
-// bounded pw-dump JSON parse; writes are explicit wpctl argv calls followed
-// by a refresh readback. No write on open/refresh/close; no replay after
-// denial, failure, timeout or disappearance. Observations are lifetime-bound
-// to authority+generation+id+name+kind+volume+mute+default.
+// bounded real pw-dump JSON parse (PipeWire 1.6+ / WirePlumber 0.5+ schema);
+// writes are explicit wpctl argv calls followed by a refresh readback. No
+// write on open/refresh/close; no replay after denial, failure, timeout or
+// disappearance. Observations are lifetime-bound to authority+generation+id+
+// name+kind+volume+mute+default.
 import std.mem
 import std.os
 import std.process
@@ -13,9 +14,9 @@ enum DeviceKind { Sink, Source, StreamOutput, StreamInput }
 enum Status { Closed, Absent, Ready, Failed, Denied, Malformed }
 
 const MAX_NODES = 32
-const MAX_OUT = 16384
+const MAX_OUT = 524288
 const MAX_VOLUME = 1500
-const MAX_DEPTH = 16
+const MAX_DEPTH = 24
 
 struct Config {
     pw_dump: [256]u8, wpctl: [256]u8, state_path: [256]u8, timeout_ms: i64, fixture_env: bool,
@@ -109,6 +110,29 @@ fn num_str(dst: *u8, v: u32) -> bool {
     dst[n] = 0
     return true
 }
+fn vol_str(dst: *u8, permille: u32) -> bool {
+    if permille > MAX_VOLUME { return false }
+    let whole = permille / 1000
+    let frac = permille % 1000
+    dst[0] = ('0' + whole as u8)
+    dst[1] = '.'
+    dst[2] = ('0' + (frac / 100) as u8)
+    dst[3] = ('0' + ((frac / 10) % 10) as u8)
+    dst[4] = ('0' + (frac % 10) as u8)
+    dst[5] = 0
+    return true
+}
+fn cbrt_pos(x: f64) -> f64 {
+    if x <= 0.0 { return 0.0 }
+    var y = 1.0
+    if x > 1.0 { y = x }
+    for _ in 0..40 {
+        let y2 = y * y
+        if y2 <= 0.0 { break }
+        y = (2.0 * y + x / y2) / 3.0
+    }
+    return y
+}
 
 fn default_config() -> Config {
     var c = Config {}
@@ -130,15 +154,16 @@ fn open(c: *Controller, cfg: *const Config) -> bool {
 fn open_default(c: *Controller) -> bool { var cfg = default_config(); return open(c, &cfg) }
 fn close(c: *Controller) { *c = Controller {}; c.status = Status.Closed; c.error = Status.Closed }
 
-struct RunResult { ok: bool, exit_code: i64, len: i64, buf: [16384]u8, spawn_failed: bool }
+struct RunMeta { ok: bool, exit_code: i64, len: i64, spawn_failed: bool }
 
-fn run_capture(c: *Controller, argv: []const *const u8, mode: *const u8, out: *RunResult) -> bool {
-    *out = RunResult {}
-    if argv.len == 0 { return false }
-    var p: *Process = null
+fn run_capture(c: *Controller, argv: []const *const u8, mode: *const u8, buf: *u8, cap: i64, out: *RunMeta) -> bool {
+    *out = RunMeta {}
+    if argv.len == 0 || buf == null || cap <= 0 { return false }
+    var envs: [4]ProcEnvPair
+    var args_buf: [512]u8
+    var opts = ProcOpts { stdout_mode: PROC_STDIO_PIPE, stderr_mode: PROC_STDIO_NULL, stdin_mode: PROC_STDIO_NULL }
     if c.cfg.fixture_env {
         // Test-only shim for FicshScript fixture binaries (main has no argv).
-        var args_buf: [512]u8
         mem_set_bytes(&args_buf[0], 0, 512)
         var alen: i64 = 0
         for i in 1..argv.len {
@@ -148,27 +173,23 @@ fn run_capture(c: *Controller, argv: []const *const u8, mode: *const u8, out: *R
             mem_copy_bytes(&args_buf[alen], argv[i], n)
             alen += n
         }
-        var envs: [4]ProcEnvPair
         envs[0] = ProcEnvPair { key: "AUDIO_BACKEND_MODE", val: mode }
         envs[1] = ProcEnvPair { key: "AUDIO_STATE", val: &c.cfg.state_path[0] }
         envs[2] = ProcEnvPair { key: "PIPEWIRE_REMOTE", val: null }
         envs[3] = ProcEnvPair { key: "AUDIO_ARGS", val: &args_buf[0] }
-        var opts = ProcOpts { env_overrides: envs[..], stdout_mode: PROC_STDIO_PIPE, stderr_mode: PROC_STDIO_NULL, stdin_mode: PROC_STDIO_NULL }
-        p = proc_spawn(argv, &opts)
-    } else {
-        var opts = ProcOpts { stdout_mode: PROC_STDIO_PIPE, stderr_mode: PROC_STDIO_NULL, stdin_mode: PROC_STDIO_NULL }
-        p = proc_spawn(argv, &opts)
+        opts.env_overrides = envs[..]
     }
+    let p = proc_spawn(argv, &opts)
     if p == null { out.spawn_failed = true; return false }
-    var deadline = os_clock_ns() + c.cfg.timeout_ms * 1000000
+    let deadline = os_clock_ns() + c.cfg.timeout_ms * 1000000
     var done = false
     var st = ProcStatus {}
     while !done {
         var chunk: [4096]u8
         let r = proc_read_stdout(p, &chunk[0], 4096)
         if r > 0 {
-            if out.len + r > MAX_OUT { proc_kill(p); proc_wait(p, null); out.ok = false; return false }
-            mem_copy_bytes(&out.buf[out.len], &chunk[0], r)
+            if out.len + r > cap { proc_kill(p); proc_wait(p, null); out.ok = false; return false }
+            mem_copy_bytes(&buf[out.len], &chunk[0], r)
             out.len += r
         } else if r == 0 {
             if proc_try_wait(p, &st) == 1 { done = true }
@@ -176,7 +197,7 @@ fn run_capture(c: *Controller, argv: []const *const u8, mode: *const u8, out: *R
             if proc_try_wait(p, &st) == 1 { done = true }
         }
         if !done && os_clock_ns() > deadline { proc_kill(p); proc_wait(p, null); out.ok = false; return false }
-        if !done { os_sleep_ms(2) }
+        if r == 0 && !done { os_sleep_ms(2) }
     }
     proc_close(p)
     out.exit_code = st.exit_code
@@ -184,19 +205,69 @@ fn run_capture(c: *Controller, argv: []const *const u8, mode: *const u8, out: *R
     return true
 }
 
-enum Ctx { Top, Info, Props, Params }
+enum Ctx { Top, MetaProps, Info, Props, Params, ParamProps }
 struct Parser {
     buf: *const u8, len: i64, pos: i64,
-    id: i64, has_id: bool, type_str: [128]u8, has_type: bool,
-    media: [64]u8, has_media: bool, name: [128]u8, has_name: bool,
-    desc: [128]u8, has_desc: bool, vol: i64, has_vol: bool, mute: bool, has_mute: bool,
-    route: i64, has_route: bool, def_sink: i64, has_def_sink: bool, def_src: i64, has_def_src: bool,
+    id: i64, has_id: bool,
+    type_str: [128]u8, has_type: bool,
+    meta_name: [64]u8, has_meta_name: bool,
+    cand_def_sink: [128]u8, has_cand_def_sink: bool,
+    cand_def_src: [128]u8, has_cand_def_src: bool,
+    media: [64]u8, has_media: bool, media_overflow: bool,
+    name: [128]u8, has_name: bool, name_overflow: bool,
+    desc: [128]u8, has_desc: bool, desc_overflow: bool,
+    scalar_vol: f64, has_scalar_vol: bool,
+    chan_vol: f64, has_chan_vol: bool,
+    mute: bool, has_mute: bool,
+    route: i64, has_route: bool,
 }
-fn skip_ws(p: *Parser) { while p.pos < p.len && (p.buf[p.pos] == ' ' || p.buf[p.pos] == '\n' || p.buf[p.pos] == '\r' || p.buf[p.pos] == '\t') { p.pos += 1 } }
-fn parse_string(p: *Parser, out: *u8, max: i64) -> bool {
+fn skip_ws(p: *Parser) {
+    while p.pos < p.len && (p.buf[p.pos] == ' ' || p.buf[p.pos] == '\n' || p.buf[p.pos] == '\r' || p.buf[p.pos] == '\t') {
+        p.pos += 1
+    }
+}
+fn hex_val(b: u8) -> i64 {
+    if b >= '0' && b <= '9' { return (b - '0') as i64 }
+    if b >= 'a' && b <= 'f' { return (b - 'a') as i64 + 10 }
+    if b >= 'A' && b <= 'F' { return (b - 'A') as i64 + 10 }
+    return -1
+}
+fn parse_hex4(p: *Parser, out: *i64) -> bool {
+    if p.len - p.pos < 4 { return false }
+    var v: i64 = 0
+    for _ in 0..4 {
+        let d = hex_val(p.buf[p.pos])
+        if d < 0 { return false }
+        v = v * 16 + d
+        p.pos += 1
+    }
+    *out = v
+    return true
+}
+fn emit_utf8(out: *u8, n: *i64, max: i64, cp: i64) -> bool {
+    if cp < 0x20 || (cp >= 0xD800 && cp <= 0xDFFF) { return false }
+    if cp < 0x80 {
+        if *n >= max - 1 { return false }
+        out[*n] = cp as u8; *n += 1; return true
+    } else if cp < 0x800 {
+        if *n + 1 >= max - 1 { return false }
+        out[*n] = (0xC0 | (cp >> 6)) as u8
+        out[*n + 1] = (0x80 | (cp & 0x3F)) as u8
+        *n += 2; return true
+    } else {
+        if *n + 2 >= max - 1 { return false }
+        out[*n] = (0xE0 | (cp >> 12)) as u8
+        out[*n + 1] = (0x80 | ((cp >> 6) & 0x3F)) as u8
+        out[*n + 2] = (0x80 | (cp & 0x3F)) as u8
+        *n += 3; return true
+    }
+}
+fn parse_string_ext(p: *Parser, out: *u8, max: i64, overflow: *bool) -> bool {
+    if overflow != null { *overflow = false }
     if p.pos >= p.len || p.buf[p.pos] != '"' { return false }
     p.pos += 1
     var n: i64 = 0
+    var over = false
     loop {
         if p.pos >= p.len { return false }
         let ch = p.buf[p.pos]
@@ -205,32 +276,117 @@ fn parse_string(p: *Parser, out: *u8, max: i64) -> bool {
             p.pos += 1
             if p.pos >= p.len { return false }
             let e = p.buf[p.pos]
-            if n >= max - 1 { return false }
-            if e == 'n' { out[n] = '\n'; n += 1 } else if e == 't' { out[n] = '\t'; n += 1 } else if e == 'r' { out[n] = '\r'; n += 1 } else if e == '"' || e == '\\' { out[n] = e; n += 1 } else { return false }
             p.pos += 1
+            if e == 'u' {
+                var cp: i64 = 0
+                if !parse_hex4(p, &cp) { return false }
+                if out != null && !over {
+                    if !emit_utf8(out, &n, max, cp) {
+                        if overflow != null { over = true } else { return false }
+                    }
+                }
+            } else {
+                var dec: u8 = 0
+                if e == 'n' { dec = '\n' }
+                else if e == 't' { dec = '\t' }
+                else if e == 'r' { dec = '\r' }
+                else if e == 'b' { dec = 8 }
+                else if e == 'f' { dec = 12 }
+                else if e == '"' || e == '\\' || e == '/' { dec = e }
+                else { return false }
+                if out != null && !over {
+                    if n >= max - 1 {
+                        if overflow != null { over = true } else { return false }
+                    } else { out[n] = dec; n += 1 }
+                }
+            }
         } else {
             if ch < 0x20 { return false }
-            if n >= max - 1 { return false }
-            out[n] = ch; n += 1; p.pos += 1
+            if out != null && !over {
+                if n >= max - 1 {
+                    if overflow != null { over = true } else { return false }
+                } else { out[n] = ch; n += 1 }
+            }
+            p.pos += 1
         }
     }
-    if !valid_utf8(out, n) { return false }
-    out[n] = 0
+    if out != null && !over {
+        if !valid_utf8(out, n) { return false }
+        out[n] = 0
+    }
+    if overflow != null { *overflow = over }
     return true
 }
-fn parse_number(p: *Parser, out: *i64) -> bool {
+fn parse_string(p: *Parser, out: *u8, max: i64) -> bool {
+    return parse_string_ext(p, out, max, null)
+}
+fn skip_string(p: *Parser) -> bool {
+    var dummy = false
+    return parse_string_ext(p, null, 0, &dummy)
+}
+fn pow10_i(e: i64) -> f64 {
+    var r = 1.0
+    var i: i64 = 0
+    while i < e { r *= 10.0; i += 1 }
+    return r
+}
+fn parse_number_raw(p: *Parser, is_int: *bool, iv: *i64, fv: *f64) -> bool {
     var neg = false
     if p.pos < p.len && p.buf[p.pos] == '-' { neg = true; p.pos += 1 }
     if p.pos >= p.len || p.buf[p.pos] < '0' || p.buf[p.pos] > '9' { return false }
+    var int_ok = true
     var v: i64 = 0
+    var f: f64 = 0.0
     while p.pos < p.len && p.buf[p.pos] >= '0' && p.buf[p.pos] <= '9' {
         let d = (p.buf[p.pos] - '0') as i64
-        if v > (9223372036854775807 - d) / 10 { return false }
-        v = v * 10 + d
+        if int_ok && v <= (9223372036854775807 - d) / 10 { v = v * 10 + d } else { int_ok = false }
+        f = f * 10.0 + (d as f64)
         p.pos += 1
     }
-    if p.pos < p.len && (p.buf[p.pos] == '.' || p.buf[p.pos] == 'e' || p.buf[p.pos] == 'E') { return false }
-    if neg { *out = -v } else { *out = v }
+    var has_frac = false
+    if p.pos < p.len && p.buf[p.pos] == '.' {
+        has_frac = true
+        int_ok = false
+        p.pos += 1
+        if p.pos >= p.len || p.buf[p.pos] < '0' || p.buf[p.pos] > '9' { return false }
+        var scale = 0.1
+        while p.pos < p.len && p.buf[p.pos] >= '0' && p.buf[p.pos] <= '9' {
+            let d = (p.buf[p.pos] - '0') as i64
+            f = f + (d as f64) * scale
+            scale *= 0.1
+            p.pos += 1
+        }
+    }
+    var has_exp = false
+    var exp_neg = false
+    var exp_val: i64 = 0
+    if p.pos < p.len && (p.buf[p.pos] == 'e' || p.buf[p.pos] == 'E') {
+        has_exp = true
+        int_ok = false
+        p.pos += 1
+        if p.pos < p.len && (p.buf[p.pos] == '+' || p.buf[p.pos] == '-') {
+            exp_neg = p.buf[p.pos] == '-'
+            p.pos += 1
+        }
+        if p.pos >= p.len || p.buf[p.pos] < '0' || p.buf[p.pos] > '9' { return false }
+        while p.pos < p.len && p.buf[p.pos] >= '0' && p.buf[p.pos] <= '9' {
+            let d = (p.buf[p.pos] - '0') as i64
+            if exp_val < 10000 { exp_val = exp_val * 10 + d }
+            p.pos += 1
+        }
+    }
+    if has_exp {
+        if exp_val > 308 {
+            if exp_neg { f = 0.0 } else { f = 1e308 }
+        } else {
+            let mult = pow10_i(exp_val)
+            if exp_neg { f = f / mult } else { f = f * mult }
+        }
+    }
+    if neg { v = -v; f = -f }
+    if is_int != null { *is_int = int_ok && !has_frac && !has_exp }
+    if iv != null { *iv = v }
+    if fv != null { *fv = f }
     return true
 }
 fn skip_value(p: *Parser, depth: i64) -> bool {
@@ -238,7 +394,7 @@ fn skip_value(p: *Parser, depth: i64) -> bool {
     skip_ws(p)
     if p.pos >= p.len { return false }
     let ch = p.buf[p.pos]
-    if ch == '"' { var tmp: [128]u8; return parse_string(p, &tmp[0], 128) }
+    if ch == '"' { return skip_string(p) }
     if ch == '{' { return parse_object(p, Ctx.Top, true, depth + 1) }
     if ch == '[' {
         p.pos += 1
@@ -256,8 +412,157 @@ fn skip_value(p: *Parser, depth: i64) -> bool {
     if ch == 't' { if p.len - p.pos >= 4 && str_eq_slice(&p.buf[p.pos], "true", 4) { p.pos += 4; return true }; return false }
     if ch == 'f' { if p.len - p.pos >= 5 && str_eq_slice(&p.buf[p.pos], "false", 5) { p.pos += 5; return true }; return false }
     if ch == 'n' { if p.len - p.pos >= 4 && str_eq_slice(&p.buf[p.pos], "null", 4) { p.pos += 4; return true }; return false }
-    var v: i64
-    return parse_number(p, &v)
+    return parse_number_raw(p, null, null, null)
+}
+fn parse_chan_volumes(p: *Parser) -> bool {
+    if p.pos >= p.len || p.buf[p.pos] != '[' { return false }
+    p.pos += 1
+    skip_ws(p)
+    if p.pos < p.len && p.buf[p.pos] == ']' { p.pos += 1; return true }
+    var got = false
+    var max_v: f64 = 0.0
+    var bad = false
+    loop {
+        skip_ws(p)
+        var fv: f64 = 0.0
+        if !parse_number_raw(p, null, null, &fv) { return false }
+        if fv < 0.0 || fv > 1000.0 { bad = true }
+        else if !got || fv > max_v { max_v = fv; got = true }
+        skip_ws(p)
+        if p.pos >= p.len { return false }
+        if p.buf[p.pos] == ',' { p.pos += 1; continue }
+        if p.buf[p.pos] == ']' { p.pos += 1; break }
+        return false
+    }
+    if bad { p.chan_vol = -1.0; p.has_chan_vol = true }
+    else if got { p.chan_vol = max_v; p.has_chan_vol = true }
+    return true
+}
+fn parse_props_array(p: *Parser, depth: i64) -> bool {
+    if depth > MAX_DEPTH || p.pos >= p.len || p.buf[p.pos] != '[' { return false }
+    p.pos += 1
+    skip_ws(p)
+    if p.pos < p.len && p.buf[p.pos] == ']' { p.pos += 1; return true }
+    loop {
+        skip_ws(p)
+        if p.pos >= p.len { return false }
+        if p.buf[p.pos] == '{' {
+            if !parse_object(p, Ctx.ParamProps, false, depth + 1) { return false }
+        } else {
+            if !skip_value(p, depth + 1) { return false }
+        }
+        skip_ws(p)
+        if p.pos >= p.len { return false }
+        if p.buf[p.pos] == ',' { p.pos += 1; continue }
+        if p.buf[p.pos] == ']' { p.pos += 1; return true }
+        return false
+    }
+}
+fn parse_meta_value_name(p: *Parser, out: *u8, has_out: *bool, depth: i64) -> bool {
+    if depth > MAX_DEPTH { return false }
+    skip_ws(p)
+    if p.pos >= p.len { return false }
+    if p.buf[p.pos] != '{' { return skip_value(p, depth + 1) }
+    p.pos += 1
+    skip_ws(p)
+    if p.pos < p.len && p.buf[p.pos] == '}' { p.pos += 1; return true }
+    loop {
+        skip_ws(p)
+        var key: [64]u8
+        var kover = false
+        if !parse_string_ext(p, &key[0], 64, &kover) { return false }
+        skip_ws(p)
+        if p.pos >= p.len || p.buf[p.pos] != ':' { return false }
+        p.pos += 1
+        skip_ws(p)
+        if !kover && str_equal(&key[0], "name") && p.pos < p.len && p.buf[p.pos] == '"' {
+            var val: [128]u8
+            var vover = false
+            if !parse_string_ext(p, &val[0], 128, &vover) { return false }
+            if !vover && copy_cstr(out, &val[0], 128) { *has_out = true }
+        } else {
+            if !skip_value(p, depth + 1) { return false }
+        }
+        skip_ws(p)
+        if p.pos >= p.len { return false }
+        if p.buf[p.pos] == ',' { p.pos += 1; continue }
+        if p.buf[p.pos] == '}' { p.pos += 1; return true }
+        return false
+    }
+}
+fn parse_metadata_entry(p: *Parser, depth: i64) -> bool {
+    if depth > MAX_DEPTH || p.pos >= p.len || p.buf[p.pos] != '{' { return false }
+    p.pos += 1
+    skip_ws(p)
+    if p.pos < p.len && p.buf[p.pos] == '}' { p.pos += 1; return true }
+    var mkey: [64]u8
+    var has_mkey = false
+    var sink_val: [128]u8
+    var has_sink_val = false
+    var src_val: [128]u8
+    var has_src_val = false
+    var any_val: [128]u8
+    var has_any_val = false
+    loop {
+        skip_ws(p)
+        var key: [64]u8
+        var kover = false
+        if !parse_string_ext(p, &key[0], 64, &kover) { return false }
+        skip_ws(p)
+        if p.pos >= p.len || p.buf[p.pos] != ':' { return false }
+        p.pos += 1
+        skip_ws(p)
+        if !kover && str_equal(&key[0], "key") && p.pos < p.len && p.buf[p.pos] == '"' {
+            var vover = false
+            if !parse_string_ext(p, &mkey[0], 64, &vover) { return false }
+            has_mkey = !vover
+        } else if !kover && str_equal(&key[0], "value") {
+            if has_mkey && str_equal(&mkey[0], "default.audio.sink") {
+                if !parse_meta_value_name(p, &sink_val[0], &has_sink_val, depth + 1) { return false }
+            } else if has_mkey && str_equal(&mkey[0], "default.audio.source") {
+                if !parse_meta_value_name(p, &src_val[0], &has_src_val, depth + 1) { return false }
+            } else if !has_mkey {
+                if !parse_meta_value_name(p, &any_val[0], &has_any_val, depth + 1) { return false }
+            } else {
+                if !skip_value(p, depth + 1) { return false }
+            }
+        } else {
+            if !skip_value(p, depth + 1) { return false }
+        }
+        skip_ws(p)
+        if p.pos >= p.len { return false }
+        if p.buf[p.pos] == ',' { p.pos += 1; continue }
+        if p.buf[p.pos] == '}' { p.pos += 1; break }
+        return false
+    }
+    if has_mkey && str_equal(&mkey[0], "default.audio.sink") {
+        if has_sink_val { copy_cstr(&p.cand_def_sink[0], &sink_val[0], 128); p.has_cand_def_sink = true }
+        else if has_any_val { copy_cstr(&p.cand_def_sink[0], &any_val[0], 128); p.has_cand_def_sink = true }
+    } else if has_mkey && str_equal(&mkey[0], "default.audio.source") {
+        if has_src_val { copy_cstr(&p.cand_def_src[0], &src_val[0], 128); p.has_cand_def_src = true }
+        else if has_any_val { copy_cstr(&p.cand_def_src[0], &any_val[0], 128); p.has_cand_def_src = true }
+    }
+    return true
+}
+fn parse_metadata_array(p: *Parser, depth: i64) -> bool {
+    if depth > MAX_DEPTH || p.pos >= p.len || p.buf[p.pos] != '[' { return false }
+    p.pos += 1
+    skip_ws(p)
+    if p.pos < p.len && p.buf[p.pos] == ']' { p.pos += 1; return true }
+    loop {
+        skip_ws(p)
+        if p.pos >= p.len { return false }
+        if p.buf[p.pos] == '{' {
+            if !parse_metadata_entry(p, depth + 1) { return false }
+        } else {
+            if !skip_value(p, depth + 1) { return false }
+        }
+        skip_ws(p)
+        if p.pos >= p.len { return false }
+        if p.buf[p.pos] == ',' { p.pos += 1; continue }
+        if p.buf[p.pos] == ']' { p.pos += 1; return true }
+        return false
+    }
 }
 fn parse_object(p: *Parser, ctx: Ctx, skip_mode: bool, depth: i64) -> bool {
     if depth > MAX_DEPTH { return false }
@@ -268,45 +573,69 @@ fn parse_object(p: *Parser, ctx: Ctx, skip_mode: bool, depth: i64) -> bool {
     loop {
         skip_ws(p)
         var key: [128]u8
-        if !parse_string(p, &key[0], 128) { return false }
+        var kover = false
+        if !parse_string_ext(p, &key[0], 128, &kover) { return false }
         skip_ws(p)
         if p.pos >= p.len || p.buf[p.pos] != ':' { return false }
         p.pos += 1
         skip_ws(p)
         if p.pos >= p.len { return false }
         let ch = p.buf[p.pos]
-        if ch == '{' {
-            var sub: Ctx = Ctx.Top
-            if ctx == Ctx.Top && str_equal(&key[0], "info") { sub = Ctx.Info }
-            else if ctx == Ctx.Info && str_equal(&key[0], "props") { sub = Ctx.Props }
-            else if ctx == Ctx.Info && str_equal(&key[0], "params") { sub = Ctx.Params }
-            else { sub = Ctx.Top }
-            if !parse_object(p, sub, skip_mode, depth + 1) { return false }
-        } else if ch == '[' {
+        if skip_mode || kover {
             if !skip_value(p, depth + 1) { return false }
+        } else if ch == '{' {
+            var sub: Ctx = Ctx.Top
+            var sub_skip = true
+            if ctx == Ctx.Top && str_equal(&key[0], "info") { sub = Ctx.Info; sub_skip = false }
+            else if ctx == Ctx.Top && str_equal(&key[0], "props") { sub = Ctx.MetaProps; sub_skip = false }
+            else if ctx == Ctx.Info && str_equal(&key[0], "props") { sub = Ctx.Props; sub_skip = false }
+            else if ctx == Ctx.Info && str_equal(&key[0], "params") { sub = Ctx.Params; sub_skip = false }
+            if !parse_object(p, sub, sub_skip, depth + 1) { return false }
+        } else if ch == '[' {
+            if ctx == Ctx.Top && str_equal(&key[0], "metadata") {
+                if !parse_metadata_array(p, depth + 1) { return false }
+            } else if ctx == Ctx.Params && str_equal(&key[0], "Props") {
+                if !parse_props_array(p, depth + 1) { return false }
+            } else if ctx == Ctx.ParamProps && str_equal(&key[0], "channelVolumes") {
+                if !parse_chan_volumes(p) { return false }
+            } else {
+                if !skip_value(p, depth + 1) { return false }
+            }
         } else if ch == '"' {
             var val: [128]u8
-            if !parse_string(p, &val[0], 128) { return false }
-            if !skip_mode {
-                if ctx == Ctx.Top && str_equal(&key[0], "type") { if !copy_cstr(&p.type_str[0], &val[0], 128) { return false }; p.has_type = true }
-                else if ctx == Ctx.Props && str_equal(&key[0], "media.class") { if !copy_cstr(&p.media[0], &val[0], 64) { return false }; p.has_media = true }
-                else if ctx == Ctx.Props && str_equal(&key[0], "node.name") { if !copy_cstr(&p.name[0], &val[0], 128) { return false }; p.has_name = true }
-                else if ctx == Ctx.Props && str_equal(&key[0], "node.description") { if !copy_cstr(&p.desc[0], &val[0], 128) { return false }; p.has_desc = true }
+            var vover = false
+            if !parse_string_ext(p, &val[0], 128, &vover) { return false }
+            if ctx == Ctx.Top && str_equal(&key[0], "type") {
+                if !vover && copy_cstr(&p.type_str[0], &val[0], 128) { p.has_type = true }
+            } else if ctx == Ctx.MetaProps && str_equal(&key[0], "metadata.name") {
+                if !vover && copy_cstr(&p.meta_name[0], &val[0], 64) { p.has_meta_name = true }
+            } else if ctx == Ctx.Props && str_equal(&key[0], "media.class") {
+                if vover { p.media_overflow = true }
+                else if copy_cstr(&p.media[0], &val[0], 64) { p.has_media = true }
+                else { p.media_overflow = true }
+            } else if ctx == Ctx.Props && str_equal(&key[0], "node.name") {
+                if vover { p.name_overflow = true }
+                else if copy_cstr(&p.name[0], &val[0], 128) { p.has_name = true }
+            } else if ctx == Ctx.Props && str_equal(&key[0], "node.description") {
+                if vover { p.desc_overflow = true }
+                else if copy_cstr(&p.desc[0], &val[0], 128) { p.has_desc = true }
             }
         } else if ch == 't' || ch == 'f' {
             var bv = false
-            if ch == 't' { if p.len - p.pos < 4 || !str_eq_slice(&p.buf[p.pos], "true", 4) { return false }; p.pos += 4; bv = true } else { if p.len - p.pos < 5 || !str_eq_slice(&p.buf[p.pos], "false", 5) { return false }; p.pos += 5 }
-            if !skip_mode && ctx == Ctx.Params && str_equal(&key[0], "mute") { p.mute = bv; p.has_mute = true }
+            if ch == 't' { if p.len - p.pos < 4 || !str_eq_slice(&p.buf[p.pos], "true", 4) { return false }; p.pos += 4; bv = true }
+            else { if p.len - p.pos < 5 || !str_eq_slice(&p.buf[p.pos], "false", 5) { return false }; p.pos += 5 }
+            if ctx == Ctx.ParamProps && str_equal(&key[0], "mute") { p.mute = bv; p.has_mute = true }
+        } else if ch == 'n' {
+            if p.len - p.pos < 4 || !str_eq_slice(&p.buf[p.pos], "null", 4) { return false }
+            p.pos += 4
         } else {
-            var nv: i64
-            if !parse_number(p, &nv) { return false }
-            if !skip_mode {
-                if ctx == Ctx.Top && str_equal(&key[0], "id") { p.id = nv; p.has_id = true }
-                else if ctx == Ctx.Params && str_equal(&key[0], "volume_permille") { p.vol = nv; p.has_vol = true }
-                else if ctx == Ctx.Props && str_equal(&key[0], "route_target") { p.route = nv; p.has_route = true }
-                else if ctx == Ctx.Props && str_equal(&key[0], "default.audio.sink") { p.def_sink = nv; p.has_def_sink = true }
-                else if ctx == Ctx.Props && str_equal(&key[0], "default.audio.source") { p.def_src = nv; p.has_def_src = true }
-            }
+            var is_int = false
+            var iv: i64 = 0
+            var fv: f64 = 0.0
+            if !parse_number_raw(p, &is_int, &iv, &fv) { return false }
+            if ctx == Ctx.Top && str_equal(&key[0], "id") && is_int { p.id = iv; p.has_id = true }
+            else if ctx == Ctx.ParamProps && str_equal(&key[0], "volume") { p.scalar_vol = fv; p.has_scalar_vol = true }
+            else if ctx == Ctx.Props && str_equal(&key[0], "target.object") && is_int { p.route = iv; p.has_route = true }
         }
         skip_ws(p)
         if p.pos >= p.len { return false }
@@ -315,44 +644,72 @@ fn parse_object(p: *Parser, ctx: Ctx, skip_mode: bool, depth: i64) -> bool {
         return false
     }
 }
+fn classify_media(m: *const u8, out_kind: *DeviceKind) -> bool {
+    if str_equal(m, "Audio/Sink") { *out_kind = DeviceKind.Sink; return true }
+    if str_equal(m, "Audio/Source") || str_equal(m, "Audio/Source/Virtual") { *out_kind = DeviceKind.Source; return true }
+    if str_equal(m, "Stream/Output/Audio") { *out_kind = DeviceKind.StreamOutput; return true }
+    if str_equal(m, "Stream/Input/Audio") { *out_kind = DeviceKind.StreamInput; return true }
+    return false
+}
 fn parse_dump(buf: *const u8, len: i64, out: *Snapshot) -> bool {
     *out = Snapshot {}
     if len <= 0 || len > MAX_OUT { return false }
     var p = Parser { buf: buf, len: len }
+    var def_sink_name: [128]u8
+    var has_def_sink_name = false
+    var def_src_name: [128]u8
+    var has_def_src_name = false
     skip_ws(&p)
     if p.pos >= p.len || p.buf[p.pos] != '[' { return false }
     p.pos += 1
     skip_ws(&p)
-    if p.pos < p.len && p.buf[p.pos] == ']' { p.pos += 1; skip_ws(&p); return p.pos == p.len }
+    if p.pos < p.len && p.buf[p.pos] == ']' { p.pos += 1; skip_ws(&p); if p.pos != p.len { return false }; out.service_available = true; return true }
     loop {
         var elem = Parser { buf: buf, len: len, pos: p.pos }
         if !parse_object(&elem, Ctx.Top, false, 0) { return false }
         p.pos = elem.pos
-        if elem.has_type && str_equal(&elem.type_str[0], "PipeWire:Interface:Metadata") {
-            if elem.has_def_sink && (elem.def_sink < 0 || elem.def_sink > 4294967295) { return false }
-            if elem.has_def_src && (elem.def_src < 0 || elem.def_src > 4294967295) { return false }
-            if elem.has_def_sink { out.default_sink_id = elem.def_sink as u32 }
-            if elem.has_def_src { out.default_source_id = elem.def_src as u32 }
-        } else {
-            if !elem.has_id || elem.id <= 0 || elem.id > 4294967295 { return false }
-            if !elem.has_media || !elem.has_name || !elem.has_vol || !elem.has_mute { return false }
-            if elem.vol < 0 || elem.vol > MAX_VOLUME { return false }
-            if elem.has_route && (elem.route < 0 || elem.route > 4294967295) { return false }
-            if out.count >= MAX_NODES { return false }
+        if elem.has_type && str_equal(&elem.type_str[0], "PipeWire:Interface:Metadata") &&
+            elem.has_meta_name && str_equal(&elem.meta_name[0], "default") {
+            if elem.has_cand_def_sink {
+                copy_cstr(&def_sink_name[0], &elem.cand_def_sink[0], 128)
+                has_def_sink_name = true
+            }
+            if elem.has_cand_def_src {
+                copy_cstr(&def_src_name[0], &elem.cand_def_src[0], 128)
+                has_def_src_name = true
+            }
+        } else if elem.has_media && !elem.media_overflow {
             var kind: DeviceKind
-            if str_equal(&elem.media[0], "Audio/Sink") { kind = DeviceKind.Sink }
-            else if str_equal(&elem.media[0], "Audio/Source") { kind = DeviceKind.Source }
-            else if str_equal(&elem.media[0], "Audio/StreamOutput") { kind = DeviceKind.StreamOutput }
-            else if str_equal(&elem.media[0], "Audio/StreamInput") { kind = DeviceKind.StreamInput }
-            else { return false }
-            for i in 0..out.count { if out.nodes[i].id == elem.id as u32 { return false } }
-            var rt: u32 = 0
-            if elem.has_route { rt = elem.route as u32 }
-            var nd = Node { id: elem.id as u32, kind: kind, volume_permille: elem.vol as u32, muted: elem.mute, available: true, route_target: rt }
-            if !copy_slice(&nd.name[0], &elem.name[0], str_len(&elem.name[0]), 128) { return false }
-            if elem.has_desc { if !copy_slice(&nd.description[0], &elem.desc[0], str_len(&elem.desc[0]), 128) { return false } }
-            out.nodes[out.count] = nd
-            out.count += 1
+            if classify_media(&elem.media[0], &kind) {
+                if !elem.has_id || elem.id <= 0 || elem.id > 4294967295 { return false }
+                if !elem.has_name || elem.name_overflow || elem.desc_overflow { return false }
+                if !elem.has_mute || (!elem.has_chan_vol && !elem.has_scalar_vol) { return false }
+                var lin: f64 = 0.0
+                if elem.has_chan_vol {
+                    if elem.chan_vol < 0.0 || elem.chan_vol > 1000.0 { return false }
+                    lin = cbrt_pos(elem.chan_vol)
+                } else {
+                    if elem.scalar_vol < 0.0 || elem.scalar_vol > 1000.0 { return false }
+                    lin = elem.scalar_vol
+                }
+                let vol_i = (lin * 1000.0 + 0.5) as i64
+                if vol_i < 0 || vol_i > MAX_VOLUME { return false }
+                if elem.has_route && (elem.route < 0 || elem.route > 4294967295) { return false }
+                if out.count >= MAX_NODES { return false }
+                for i in 0..out.count { if out.nodes[i].id == elem.id as u32 { return false } }
+                var rt: u32 = 0
+                if elem.has_route { rt = elem.route as u32 }
+                var nd = Node {
+                    id: elem.id as u32, kind: kind, volume_permille: vol_i as u32,
+                    muted: elem.mute, available: true, route_target: rt,
+                }
+                if !copy_slice(&nd.name[0], &elem.name[0], str_len(&elem.name[0]), 128) { return false }
+                if elem.has_desc {
+                    if !copy_slice(&nd.description[0], &elem.desc[0], str_len(&elem.desc[0]), 128) { return false }
+                }
+                out.nodes[out.count] = nd
+                out.count += 1
+            }
         }
         skip_ws(&p)
         if p.pos >= p.len { return false }
@@ -362,19 +719,23 @@ fn parse_dump(buf: *const u8, len: i64, out: *Snapshot) -> bool {
     }
     skip_ws(&p)
     if p.pos != p.len { return false }
-    for i in 0..out.count {
-        if out.nodes[i].id == out.default_sink_id { out.nodes[i].is_default = true }
-        if out.nodes[i].id == out.default_source_id { out.nodes[i].is_default = true }
+    if has_def_sink_name {
+        for i in 0..out.count {
+            if out.nodes[i].kind == DeviceKind.Sink && str_equal(&out.nodes[i].name[0], &def_sink_name[0]) {
+                out.default_sink_id = out.nodes[i].id
+                out.nodes[i].is_default = true
+                break
+            }
+        }
     }
-    if out.default_sink_id != 0 {
-        var found = false
-        for i in 0..out.count { if out.nodes[i].id == out.default_sink_id && out.nodes[i].kind == DeviceKind.Sink { found = true } }
-        if !found { return false }
-    }
-    if out.default_source_id != 0 {
-        var found = false
-        for i in 0..out.count { if out.nodes[i].id == out.default_source_id && out.nodes[i].kind == DeviceKind.Source { found = true } }
-        if !found { return false }
+    if has_def_src_name {
+        for i in 0..out.count {
+            if out.nodes[i].kind == DeviceKind.Source && str_equal(&out.nodes[i].name[0], &def_src_name[0]) {
+                out.default_source_id = out.nodes[i].id
+                out.nodes[i].is_default = true
+                break
+            }
+        }
     }
     out.service_available = true
     return true
@@ -383,14 +744,17 @@ fn parse_dump(buf: *const u8, len: i64, out: *Snapshot) -> bool {
 fn refresh(c: *Controller) -> bool {
     var argv: [1]*const u8
     argv[0] = &c.cfg.pw_dump[0]
-    var res = RunResult {}
-    if !run_capture(c, argv[..], "pw-dump", &res) {
-        if res.spawn_failed { c.status = Status.Absent; c.error = Status.Absent; c.has_snapshot = false; return false }
+    let buf = heap_alloc_zeroed(MAX_OUT)
+    if buf == null { c.status = Status.Failed; c.error = Status.Failed; c.has_snapshot = false; return false }
+    defer heap_free(buf)
+    var meta = RunMeta {}
+    if !run_capture(c, argv[..], "pw-dump", buf, MAX_OUT, &meta) {
+        if meta.spawn_failed { c.status = Status.Absent; c.error = Status.Absent; c.has_snapshot = false; return false }
         c.status = Status.Failed; c.error = Status.Failed; c.has_snapshot = false; return false
     }
-    if !res.ok { c.status = Status.Failed; c.error = Status.Failed; c.has_snapshot = false; return false }
+    if !meta.ok { c.status = Status.Failed; c.error = Status.Failed; c.has_snapshot = false; return false }
     var snap = Snapshot {}
-    if !parse_dump(&res.buf[0], res.len, &snap) { c.status = Status.Malformed; c.error = Status.Malformed; c.has_snapshot = false; return false }
+    if !parse_dump(buf, meta.len, &snap) { c.status = Status.Malformed; c.error = Status.Malformed; c.has_snapshot = false; return false }
     c.generation += 1
     c.authority += 1
     if c.authority == 0 { c.authority = 1 }
@@ -433,22 +797,27 @@ fn run_wpctl(c: *Controller, args: []const *const u8) -> bool {
     argv[0] = &c.cfg.wpctl[0]
     if args.len > 7 { return false }
     for i in 0..args.len { argv[i + 1] = args[i] }
-    var res = RunResult {}
-    if !run_capture(c, argv[..args.len + 1], "wpctl", &res) {
-        if res.spawn_failed { c.status = Status.Absent; c.error = Status.Absent; return false }
+    var scratch: [4096]u8
+    var meta = RunMeta {}
+    if !run_capture(c, argv[..args.len + 1], "wpctl", &scratch[0], 4096, &meta) {
+        if meta.spawn_failed { c.status = Status.Absent; c.error = Status.Absent; return false }
         c.status = Status.Failed; c.error = Status.Failed; return false
     }
-    if !res.ok {
-        if res.exit_code == 1 { c.status = Status.Denied; c.error = Status.Denied } else { c.status = Status.Failed; c.error = Status.Failed }
+    if !meta.ok {
+        if meta.exit_code == 1 { c.status = Status.Denied; c.error = Status.Denied } else { c.status = Status.Failed; c.error = Status.Failed }
         return false
     }
     return true
+}
+fn vol_close(actual: u32, expected: u32) -> bool {
+    let diff = actual as i64 - expected as i64
+    return diff >= -1 && diff <= 1
 }
 fn confirm_node(c: *Controller, id: u32, vol: u32, muted: bool, is_def: bool, has_check: bool) -> bool {
     if !refresh(c) { return false }
     for i in 0..c.snapshot.count {
         if c.snapshot.nodes[i].id == id {
-            if has_check && (c.snapshot.nodes[i].volume_permille != vol || c.snapshot.nodes[i].muted != muted || c.snapshot.nodes[i].is_default != is_def) {
+            if has_check && (!vol_close(c.snapshot.nodes[i].volume_permille, vol) || c.snapshot.nodes[i].muted != muted || c.snapshot.nodes[i].is_default != is_def) {
                 c.error = Status.Failed
                 return false
             }
@@ -462,7 +831,7 @@ fn set_volume(c: *Controller, obs: *const Observation, permille: u32) -> bool {
     if permille > MAX_VOLUME { c.error = Status.Malformed; return false }
     if !obs_valid(c, obs) { c.error = Status.Failed; return false }
     var vbuf: [16]u8
-    if !num_str(&vbuf[0], permille) { return false }
+    if !vol_str(&vbuf[0], permille) { return false }
     var idbuf: [16]u8
     if !num_str(&idbuf[0], obs.id) { return false }
     var args: [3]*const u8
@@ -495,6 +864,10 @@ fn route_stream(c: *Controller, stream_obs: *const Observation, target_obs: *con
     if target_obs.kind != DeviceKind.Sink && target_obs.kind != DeviceKind.Source { c.error = Status.Failed; return false }
     if stream_obs.kind == DeviceKind.StreamOutput && target_obs.kind != DeviceKind.Sink { c.error = Status.Failed; return false }
     if stream_obs.kind == DeviceKind.StreamInput && target_obs.kind != DeviceKind.Source { c.error = Status.Failed; return false }
+    // Real wpctl (WirePlumber 0.5+) has no `route` subcommand; stream routing
+    // awaits pw-metadata/PipeWire:Interface:Link wiring. Only fixture_env runs
+    // the synthetic boundary check.
+    if !c.cfg.fixture_env { c.error = Status.Failed; return false }
     var sbuf: [16]u8
     var tbuf: [16]u8
     if !num_str(&sbuf[0], stream_obs.id) || !num_str(&tbuf[0], target_obs.id) { return false }

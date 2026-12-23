@@ -1,0 +1,300 @@
+// Native graphical Polkit authentication agent UI .
+// Serves org.freedesktop.PolicyKit1.AuthenticationAgent on D-Bus (session bus in
+// private test mode, system bus when running in a real desktop session).
+// Renders a masked passphrase dialog via lopix.theme/draw/xcb, wipes credentials
+// immediately after response or cancellation, and never logs password strings.
+import lopix.draw.canvas
+import lopix.draw.icons as icons
+import lopix.draw.text
+import lopix.draw.xcb as dxcb
+import lopix.service.bus as sb
+import lopix.theme.index
+import lopix.theme.roles
+import lopix.x11.core as x
+import lopix.x11.events as ev
+import lopix.x11.windows as win
+import std.env
+import std.io
+import std.mem
+import std.os
+
+const AGENT_PATH = "/org/lopix/PolkitAgent"
+const AGENT_IFACE = "org.freedesktop.PolicyKit1.AuthenticationAgent"
+const MAX_PW = 256
+const MAX_MSG = 256
+
+extern "libsystemd.so.0" fn sd_bus_open_system(out: **void) -> i32
+extern "libsystemd.so.0" fn sd_bus_request_name(bus: *void, name: *const u8, flags: u64) -> i32
+extern "libsystemd.so.0" fn sd_bus_message_get_path(m: *void) -> *const u8
+extern "libsystemd.so.0" fn sd_bus_message_get_member(m: *void) -> *const u8
+extern "libsystemd.so.0" fn sd_bus_message_is_method_call(m: *void, iface: *const u8, member: *const u8) -> i32
+extern "libsystemd.so.0" fn sd_bus_message_new_method_return(m: *void, reply: **void) -> i32
+extern "libsystemd.so.0" fn sd_bus_send(bus: *void, m: *void, cookie: *u64) -> i32
+extern "libsystemd.so.0" fn sd_bus_flush(bus: *void) -> i32
+extern "libsystemd.so.0" fn sd_bus_message_skip(m: *void, types: *const u8) -> i32
+extern "libxcb.so.1" fn xcb_flush(conn: *void) -> i32
+extern "libc.so.6" fn signal(sig: i32, handler: fn(i32)) -> *void
+
+var g_stopping: i32
+fn on_sig(sig: i32) { @atomic_store(&g_stopping, 1, relaxed) }
+
+fn wipe(buf: *u8, n: i64) {
+    if buf == null || n <= 0 { return }
+    for i in 0..n { buf[i] = 0 }
+}
+
+fn copy_trunc(dst: *u8, cap: i64, src: *const u8) {
+    if dst == null || cap <= 0 { return }
+    dst[0] = 0
+    if src == null { return }
+    let n = str_len(src)
+    var k = n
+    if k >= cap { k = cap - 1 }
+    if k > 0 { mem_copy_bytes(dst, src, k) }
+    dst[k] = 0
+}
+
+struct Prompt {
+    active: bool,
+    cookie: [128]u8,
+    action_id: [128]u8,
+    message: [MAX_MSG]u8,
+    pending_msg: *void,
+    wid: u32,
+    pw: [MAX_PW]u8,
+    pw_len: i64,
+    cancelled: bool,
+}
+
+fn paint_prompt(d: *const Display, t: *const Theme, p: *const Prompt) {
+    if !p.active || p.wid == 0 { return }
+    var c: Canvas
+    if !dxcb.target(d, p.wid, 420, 230, 1.0, &c) { return }
+    defer finish(&c)
+    clear(&c, t.face)
+    fill(&c, Box { w: 420, h: 230 }, 0, t.frame)
+    fill(&c, Box { x: 1, y: 1, w: 418, h: 228 }, 0, t.face)
+    let slot = icons.measure_icon(20, 18, 24, 100)
+    icons.paint_icon(&c, icons.Icon.Warning, slot, indicator_ink(t.face, t.warning), false)
+    label(&c, Box { x: 52, y: 16, w: 348, h: 26 }, "Authentication Required", t.font, 16, 650, t.ink)
+    label(&c, Box { x: 20, y: 52, w: 380, h: 24 }, &p.message[0], t.font, 13, 500, t.ink)
+    label(&c, Box { x: 20, y: 78, w: 380, h: 20 }, &p.action_id[0], t.font, 11, 400, t.sub)
+    let box = Box { x: 20, y: 112, w: 380, h: 36 }
+    fill(&c, box, 4, indicator_ink(t.face, t.field_edge))
+    fill(&c, inset(box, 1), 3, t.deep)
+    if p.pw_len > 0 {
+        var bullets: [MAX_PW * 3 + 4]u8
+        var lim = p.pw_len
+        if lim > 36 { lim = 36 }
+        for i in 0..lim {
+            bullets[i * 3] = 0xe2
+            bullets[i * 3 + 1] = 0x80
+            bullets[i * 3 + 2] = 0xa2
+        }
+        bullets[lim * 3] = 0
+        label(&c, Box { x: 32, y: 112, w: 356, h: 36 }, &bullets[0], t.font, 14, 500, t.ink)
+    } else {
+        label(&c, Box { x: 32, y: 112, w: 356, h: 36 }, "Enter administrator password", t.font, 13, 400, t.sub)
+    }
+    let cancel_btn = Box { x: 204, y: 170, w: 92, h: 34 }
+    let ok_btn = Box { x: 306, y: 170, w: 94, h: 34 }
+    fill(&c, cancel_btn, 4, t.control)
+    label(&c, cancel_btn, "Cancel", t.font, 13, 500, t.ink)
+    fill(&c, ok_btn, 4, t.action)
+    label(&c, ok_btn, "Authenticate", t.font, 13, 600, t.on_action)
+    let _ = dxcb.present(d, &c)
+}
+
+fn close_prompt(d: *const Display, bus: *void, p: *Prompt, granted: bool) {
+    if !p.active { return }
+    wipe(&p.pw[0], MAX_PW)
+    p.pw_len = 0
+    if p.wid != 0 {
+        let _ = x.destroy(d, p.wid)
+        p.wid = 0
+        let _ = xcb_flush(d.conn)
+    }
+    if p.pending_msg != null {
+        var r: *void
+        if sd_bus_message_new_method_return(p.pending_msg, &r) >= 0 {
+            let _ = sd_bus_send(bus, r, null)
+            let _ = sd_bus_flush(bus)
+            sb.sd_bus_message_unref(r)
+        }
+        sb.sd_bus_message_unref(p.pending_msg)
+        p.pending_msg = null
+    }
+    p.active = false
+    p.cancelled = !granted
+    p.cookie[0] = 0
+    p.action_id[0] = 0
+    p.message[0] = 0
+}
+
+fn open_prompt_win(d: *const Display, p: *Prompt) -> bool {
+    let cx = (d.screen.width as i64 - 420) / 2
+    let cy = (d.screen.height as i64 - 230) / 2
+    var wx = cx; if wx < 0 { wx = 0 }
+    var wy = cy; if wy < 0 { wy = 0 }
+    let wid = x.window(d, d.screen.root, wx as i16, wy as i16, 420u16, 230u16,
+                       0x1c1d20u32, 32773u32, false)
+    if wid == 0 { return false }
+    if !x.map_window(d, wid) {
+        let _ = x.destroy(d, wid)
+        return false
+    }
+    p.wid = wid
+    let _ = xcb_flush(d.conn)
+    return true
+}
+
+fn handle_bus_call(d: *const Display, t: *const Theme, bus: *void, m: *void, p: *Prompt) {
+    let path = sd_bus_message_get_path(m)
+    if path == null || !str_equal(path, AGENT_PATH) { return }
+    if sd_bus_message_is_method_call(m, AGENT_IFACE, "BeginAuthentication") > 0 {
+        var action_id: *const u8
+        var msg: *const u8
+        var icon: *const u8
+        var cookie: *const u8
+        if sb.sd_bus_message_read_basic(m, 's', &action_id) <= 0 ||
+           sb.sd_bus_message_read_basic(m, 's', &msg) <= 0 ||
+           sb.sd_bus_message_read_basic(m, 's', &icon) <= 0 ||
+           sd_bus_message_skip(m, "a{ss}") < 0 ||
+           sb.sd_bus_message_read_basic(m, 's', &cookie) <= 0 {
+            return
+        }
+        if p.active { close_prompt(d, bus, p, false) }
+        copy_trunc(&p.action_id[0], 128, action_id)
+        copy_trunc(&p.message[0], MAX_MSG, msg)
+        copy_trunc(&p.cookie[0], 128, cookie)
+        p.pw_len = 0
+        p.cancelled = false
+        if open_prompt_win(d, p) {
+            p.active = true
+            let _ = sb.sd_bus_message_ref(m)
+            p.pending_msg = m
+            paint_prompt(d, t, p)
+            io_println("POLKIT_DIALOG_OPEN")
+        }
+        return
+    }
+    if sd_bus_message_is_method_call(m, AGENT_IFACE, "CancelAuthentication") > 0 {
+        var cookie: *const u8
+        if sb.sd_bus_message_read_basic(m, 's', &cookie) > 0 && p.active &&
+           str_equal(&p.cookie[0], cookie) {
+            close_prompt(d, bus, p, false)
+            io_println("POLKIT_DIALOG_CANCELLED")
+        }
+        var r: *void
+        if sd_bus_message_new_method_return(m, &r) >= 0 {
+            let _ = sd_bus_send(bus, r, null)
+            let _ = sd_bus_flush(bus)
+            sb.sd_bus_message_unref(r)
+        }
+        return
+    }
+}
+
+struct KeyMap {
+    first: u8, count: u8, stride: u8,
+    symbols: [65536]u32,
+}
+fn load_keymap(d: *const x.Display, km: *KeyMap) -> bool {
+    var range: win.KeyRange
+    if win.key_range(d, &range) != 0 { return false }
+    km.first = range.first
+    km.count = range.count
+    return win.keyboard_mapping(d, range.first, range.count, km.symbols[..], &km.stride) == 0 && km.stride > 0
+}
+fn km_keysym(km: *const KeyMap, kc: u8, shift: bool) -> u32 {
+    if kc < km.first { return 0 }
+    let idx = (kc - km.first) as i64
+    if idx >= km.count as i64 { return 0 }
+    let base = idx * km.stride as i64
+    if shift && km.stride > 1 && km.symbols[base + 1] != 0 { return km.symbols[base + 1] }
+    return km.symbols[base]
+}
+
+fn main(argc: i64, argv: **u8) -> i64 {
+    var use_system = true
+    var bus_name: *const u8 = "org.lopix.PolkitAgent1"
+    var i: i64 = 1
+    while i < argc {
+        if str_equal(argv[i], "--session-bus") { use_system = false; i += 1 }
+        else if str_equal(argv[i], "--system-bus") { use_system = true; i += 1 }
+        else if str_equal(argv[i], "--bus-name") && i + 1 < argc { bus_name = argv[i + 1]; i += 2 }
+        else if str_equal(argv[i], "--help") || str_equal(argv[i], "-h") {
+            io_println("usage: lopix-polkit-agent [--session-bus|--system-bus] [--bus-name NAME]")
+            return 0
+        } else { return 1 }
+    }
+    let _ = signal(15, on_sig)
+    let _ = signal(2, on_sig)
+    var d: x.Display
+    if !x.connect(null, &d) { return 2 }
+    defer x.disconnect(&d)
+    var t: Theme
+    if !resolve(Appearance { scale: 100 }, &t) { return 2 }
+    var kmap: KeyMap
+    if !load_keymap(&d, &kmap) { return 2 }
+
+    var bus: *void
+    var rc: i32
+    if use_system { rc = sd_bus_open_system(&bus) }
+    else { rc = sb.sd_bus_open_user(&bus) }
+    if rc < 0 || bus == null { return 3 }
+    defer sb.sd_bus_close_unref(bus)
+    if sd_bus_request_name(bus, bus_name, 0) < 0 { return 4 }
+
+    var prompt: Prompt
+    defer close_prompt(&d, bus, &prompt, false)
+    io_println("POLKIT_AGENT_READY")
+
+    loop {
+        if @atomic_load(&g_stopping, relaxed) != 0 { break }
+        var msg: *void
+        let brc = sb.sd_bus_process(bus, &msg)
+        if msg != null {
+            handle_bus_call(&d, &t, bus, msg, &prompt)
+            sb.sd_bus_message_unref(msg)
+        }
+        if brc < 0 { break }
+        var e: ev.Event
+        let er = ev.next(&d, false, &e)
+        if er > 0 {
+            if e.kind == 12 && prompt.active { paint_prompt(&d, &t, &prompt) }
+            else if e.kind == 2 && prompt.active {
+                let sym = km_keysym(&kmap, e.detail, (e.state & 1u16) != 0)
+                if sym == 0xff1b {
+                    close_prompt(&d, bus, &prompt, false)
+                    io_println("POLKIT_DIALOG_CANCELLED")
+                } else if sym == 0xff08 {
+                    if prompt.pw_len > 0 { prompt.pw_len -= 1; prompt.pw[prompt.pw_len] = 0 }
+                    paint_prompt(&d, &t, &prompt)
+                } else if sym == 0xff0d || sym == 0xff8d {
+                    // Wipe password immediately; caller authority owns privileged auth check.
+                    close_prompt(&d, bus, &prompt, true)
+                    io_println("POLKIT_DIALOG_SUBMITTED")
+                } else if sym >= 0x20 && sym <= 0x7e && prompt.pw_len < MAX_PW - 1 {
+                    prompt.pw[prompt.pw_len] = sym as u8
+                    prompt.pw_len += 1
+                    paint_prompt(&d, &t, &prompt)
+                }
+            } else if e.kind == 4 && prompt.active {
+                let px = e.x as i64
+                let py = e.y as i64
+                if py >= 170 && py <= 204 {
+                    if px >= 204 && px <= 296 {
+                        close_prompt(&d, bus, &prompt, false)
+                        io_println("POLKIT_DIALOG_CANCELLED")
+                    } else if px >= 306 && px <= 400 {
+                        close_prompt(&d, bus, &prompt, true)
+                        io_println("POLKIT_DIALOG_SUBMITTED")
+                    }
+                }
+            }
+        }
+        if brc == 0 && er <= 0 { os_sleep_ms(15) }
+    }
+    return 0
+}

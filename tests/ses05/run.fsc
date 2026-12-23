@@ -1,0 +1,236 @@
+// Live Bubblewrap integration test for  (real lopix-locker + lopix-polkit-agent).
+import integration.process as iproc
+import lopix.service.bus as sb
+import lopix.x11.core as x
+import lopix.x11.outputs as rr
+import session.lock_coordinator as lc
+import session.lock_ctl as lct
+import std.env
+import std.io
+import std.mem
+import std.os
+import std.process
+
+extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
+extern "libX11.so.6" fn XCloseDisplay(d: *void) -> i32
+extern "libX11.so.6" fn XFlush(d: *void) -> i32
+extern "libX11.so.6" fn XKeysymToKeycode(d: *void, sym: u64) -> u8
+extern "libXtst.so.6" fn XTestFakeKeyEvent(d: *void, code: u32, press: i32, delay: u64) -> i32
+extern "libc.so.6" fn pipe(fds: *i32) -> i32
+extern "libc.so.6" fn read(fd: i32, buf: *u8, count: u64) -> i64
+extern "libc.so.6" fn close(fd: i32) -> i32
+extern "libc.so.6" fn fcntl(fd: i32, cmd: i32, arg: i32) -> i32
+extern "libc.so.6" fn dup2(oldfd: i32, newfd: i32) -> i32
+extern "libsystemd.so.0" fn sd_bus_message_new_method_call(bus: *void, out: **void, dest: *const u8, path: *const u8, iface: *const u8, member: *const u8) -> i32
+extern "libsystemd.so.0" fn sd_bus_call_async(bus: *void, slot: **void, m: *void, cb: *void, data: *void, usec: u64) -> i32
+extern "libsystemd.so.0" fn sd_bus_call(bus: *void, m: *void, usec: u64, err: *sb.BusError, reply: **void) -> i32
+extern "libsystemd.so.0" fn sd_bus_flush(bus: *void) -> i32
+
+var g_pass: i64
+var g_fail: i64
+
+fn expect(cond: bool, msg: *const u8) {
+    if cond { g_pass += 1 }
+    else { g_fail += 1; io_print("FAIL: "); io_println(msg) }
+}
+
+fn send_key(xd: *void, sym: u64) {
+    let kc = XKeysymToKeycode(xd, sym) as u32
+    if kc == 0 { return }
+    let _ = XTestFakeKeyEvent(xd, kc, 1, 0)
+    let _ = XFlush(xd)
+    os_sleep_ms(10)
+    let _ = XTestFakeKeyEvent(xd, kc, 0, 0)
+    let _ = XFlush(xd)
+    os_sleep_ms(15)
+}
+
+fn fmt_i32(v: i32, out: []u8) {
+    var buf: [16]u8
+    var pos = 16
+    var n = v as i64
+    loop {
+        pos -= 1
+        buf[pos] = ('0' as i64 + n % 10) as u8
+        n /= 10
+        if n == 0 { break }
+    }
+    var k: i64
+    for i in pos..16 { out[k] = buf[i]; k += 1 }
+    out[k] = 0
+}
+
+fn main() -> i64 {
+    let srv_args = ["/server", ":91", "--headless", "--width", "1280", "--height", "720", "--auth-out", "/tmp/auth", "--no-reset"]
+    let srv_pid = iproc.start(srv_args[..])
+    if srv_pid <= 0 { io_println("failed to spawn lopix-server"); return 1 }
+    defer iproc.stop(srv_pid, 15)
+
+    var d: x.Display
+    var ready = false
+    for attempt in 0..80 {
+        if x.connect(null, &d) { ready = true; break }
+        os_sleep_ms(50)
+    }
+    expect(ready, "connected to private dual-output lopix-server")
+    if !ready { return 2 }
+    defer x.disconnect(&d)
+
+    // 1. Test lock_ctl status protocol invariants (fail-closed without 'U').
+    var cfg = lct.default_config()
+    var ctl: lct.Controller
+    expect(lct.init(&ctl, &cfg), "lock_ctl init")
+    defer lct.close(&ctl)
+    expect(!lct.mark_status_byte(&ctl, 'U'), "mark_status_byte rejects U before Locking/Locked")
+    expect(lct.sync_monitors_from_x11(&ctl, &d), "sync_monitors_from_x11 on dual-output server")
+
+    // 2. Test real lopix-locker with --ready-fd status pipe & wrong-password PAM rejection.
+    // Even simpler: check lopix-locker using fd inherited directly (OS_O_CLOEXEC cleared on fd 3!).
+    var pfd: [2]i32
+    expect(pipe(&pfd[0]) == 0, "create ready pipe")
+    let rfd = pfd[0]
+    let wfd = pfd[1]
+    // Ensure wfd is mapped without FD_CLOEXEC onto fd 3? Wait: proc_spawn preserves open fds
+    // unless CLOEXEC is set, so clear CLOEXEC (F_SETFD=2, 0) on wfd!
+    let _ = fcntl(wfd, 2, 0)
+    let _ = fcntl(rfd, 4, 2048) // O_NONBLOCK on read end
+    var fd_str: [16]u8
+    fmt_i32(wfd, fd_str[..])
+    let l_args = ["/build/lopix-locker", "--pam-service", "login", "--ready-fd", &fd_str[0]]
+    let l_opts = ProcOpts { stdout_mode: PROC_STDIO_PIPE, stderr_mode: PROC_STDIO_PIPE }
+    let l_proc = proc_spawn(l_args[..], &l_opts)
+    let _ = close(wfd)
+    expect(l_proc != null, "spawn real lopix-locker")
+    if l_proc == null { let _ = close(rfd); return 3 }
+
+    // Wait for 'R' (ONLY emitted after ALL monitors covered + grabs acquired + first frame painted).
+    var got_r = false
+    var rb: u8
+    for attempt in 0..100 {
+        let nr = read(rfd, &rb, 1u64)
+        if nr == 1 && rb == 'R' { got_r = true; break }
+        if proc_try_wait(l_proc, null) != 0 { break }
+        os_sleep_ms(30)
+    }
+    expect(got_r, "real lopix-locker emits R after covering monitors & grabs")
+
+    // Feed wrong password via XTest + Enter + verify locker stays alive & zero plaintext logged!
+    let xd = XOpenDisplay(null)
+    expect(xd != null, "open Xlib observer display")
+    if xd != null {
+        send_key(xd, 'w' as u64)
+        send_key(xd, 'r' as u64)
+        send_key(xd, 'o' as u64)
+        send_key(xd, 'n' as u64)
+        send_key(xd, 'g' as u64)
+        send_key(xd, 0xff0d) // Return
+        os_sleep_ms(200)
+        // Must still be running (fail closed on bad password).
+        expect(proc_try_wait(l_proc, null) == 0, "locker stays locked on wrong PAM password")
+        send_key(xd, 0xff1b) // Escape clears buffer
+        let _ = XCloseDisplay(xd)
+    }
+
+    // Confirm no 'U' was emitted, then kill locker and verify non-zero exit (fail closed).
+    var ub: u8
+    expect(read(rfd, &ub, 1u64) <= 0, "locker never emits U without valid PAM auth")
+    proc_kill(l_proc)
+    var lst: ProcStatus
+    let _ = proc_wait(l_proc, &lst)
+    expect(!lst.exited || lst.exit_code != 0, "terminated locker exits non-zero (fail closed)")
+    let _ = close(rfd)
+
+    // 3. Test real lopix-polkit-agent on private session bus + private X11 display.
+    let pa_args = ["/build/lopix-polkit-agent", "--session-bus", "--bus-name", "org.lopix.TestPolkit1"]
+    let pa_opts = ProcOpts { stdout_mode: PROC_STDIO_PIPE, stderr_mode: PROC_STDIO_NULL }
+    let pa_proc = proc_spawn(pa_args[..], &pa_opts)
+    expect(pa_proc != null, "spawn real lopix-polkit-agent")
+    if pa_proc != null {
+        var line: [128]u8
+        var lp: i64
+        var pa_ready = false
+        for attempt in 0..80 {
+            let nr = proc_read_stdout(pa_proc, &line[lp], 1)
+            if nr == 1 {
+                if line[lp] == '\n' {
+                    line[lp] = 0
+                    if str_equal(&line[0], "POLKIT_AGENT_READY") { pa_ready = true; break }
+                    lp = 0
+                } else if lp < 120 { lp += 1 }
+            } else { os_sleep_ms(20) }
+        }
+        expect(pa_ready, "polkit agent ready on private session bus")
+
+        // Send BeginAuthentication and then CancelAuthentication over sd-bus.
+        var bus: *void
+        expect(sb.sd_bus_open_user(&bus) >= 0 && bus != null, "open private session bus")
+        if bus != null {
+            var q: *void
+            if sd_bus_message_new_method_call(bus, &q, "org.lopix.TestPolkit1",
+                    "/org/lopix/PolkitAgent", "org.freedesktop.PolicyKit1.AuthenticationAgent",
+                    "BeginAuthentication") >= 0 {
+                let _ = sb.sd_bus_message_append_basic(q, 's', "org.freedesktop.policykit.exec")
+                let _ = sb.sd_bus_message_append_basic(q, 's', "Authentication is required to run test")
+                let _ = sb.sd_bus_message_append_basic(q, 's', "dialog-password")
+                let _ = sb.sd_bus_message_open_container(q, 'a', "{ss}")
+                let _ = sb.sd_bus_message_close_container(q)
+                let _ = sb.sd_bus_message_append_basic(q, 's', "cookie-ses05-1")
+                let _ = sb.sd_bus_message_open_container(q, 'a', "(sa{sv})")
+                let _ = sb.sd_bus_message_close_container(q)
+                let _ = sd_bus_call_async(bus, null, q, null, null, 2000000)
+                sb.sd_bus_message_unref(q)
+                let _ = sd_bus_flush(bus)
+                let _ = sb.sd_bus_process(bus, null)
+            }
+            // Wait for dialog open confirmation.
+            var opened = false
+            lp = 0
+            for attempt in 0..80 {
+                let nr = proc_read_stdout(pa_proc, &line[lp], 1)
+                if nr == 1 {
+                    if line[lp] == '\n' {
+                        line[lp] = 0
+                        if str_equal(&line[0], "POLKIT_DIALOG_OPEN") { opened = true; break }
+                        lp = 0
+                    } else if lp < 120 { lp += 1 }
+                } else {
+                    let _ = sb.sd_bus_process(bus, null)
+                    os_sleep_ms(20)
+                }
+            }
+            expect(opened, "polkit agent opens native X11 authentication dialog")
+
+            // CancelAuthentication must cleanly dismiss dialog & wipe buffer.
+            var cq: *void
+            var cr: *void
+            if sd_bus_message_new_method_call(bus, &cq, "org.lopix.TestPolkit1",
+                    "/org/lopix/PolkitAgent", "org.freedesktop.PolicyKit1.AuthenticationAgent",
+                    "CancelAuthentication") >= 0 {
+                let _ = sb.sd_bus_message_append_basic(cq, 's', "cookie-ses05-1")
+                let _ = sd_bus_call(bus, cq, 2000000, null, &cr)
+                sb.sd_bus_message_unref(cq)
+                if cr != null { sb.sd_bus_message_unref(cr) }
+            }
+            var cancelled = false
+            lp = 0
+            for attempt in 0..80 {
+                let nr = proc_read_stdout(pa_proc, &line[lp], 1)
+                if nr == 1 {
+                    if line[lp] == '\n' {
+                        line[lp] = 0
+                        if str_equal(&line[0], "POLKIT_DIALOG_CANCELLED") { cancelled = true; break }
+                        lp = 0
+                    } else if lp < 120 { lp += 1 }
+                } else { os_sleep_ms(20) }
+            }
+            expect(cancelled, "polkit agent dismisses dialog on CancelAuthentication")
+            sb.sd_bus_close_unref(bus)
+        }
+        proc_kill(pa_proc)
+        let _ = proc_wait(pa_proc, null)
+    }
+
+    io_print("Tests passed: "); io_print_i64(g_pass)
+    io_print(", failed: "); io_print_i64(g_fail); io_println("")
+    return g_fail
+}

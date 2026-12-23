@@ -1,0 +1,266 @@
+// Session lifecycle state machine for logout, reboot, poweroff and
+// suspend. Pure decision only: no real logind shutdown/reboot/suspend,
+// no locker exec, no shell commands and no host bus access. Callers
+// supply monotonic millisecond timestamps, fresh shared.power_inhibitors
+// snapshots and explicit lock/execute callbacks. A request needs a
+// nonzero monotonic confirmation token bound to action, generation and
+// deadline; step never executes before confirm, and never replays after
+// Cancelled, Blocked, Failed or Executed. Unsaved work defers
+// Logout/Reboot/PowerOff until cleared or force-discarded with a
+// matching token. Suspend requires a fresh sleep snapshot and a
+// successful lock callback before execute. tick expires stalled
+// requests without sleeps or polling.
+import shared.power_inhibitors as pi
+
+const MIN_CONFIRM_TIMEOUT_MS = 1000u64
+const MAX_CONFIRM_TIMEOUT_MS = 60000u64
+const MAX_CLIENTS = 16
+
+enum Action { None, Logout, Reboot, PowerOff, Suspend }
+enum Phase { Idle, AwaitingConfirm, CheckingInhibitors, SavingWork, Locking, ReadyToExecute, Executed, Cancelled, Blocked, Failed }
+
+type LockFn = fn(*void) -> bool
+type ExecuteFn = fn(Action, bool, *void) -> bool
+
+struct ClientEntry {
+    id: u32, unsaved: bool,
+}
+
+struct Lifecycle {
+    phase: Phase, action: Action,
+    token: u64, generation: u64, issued_ms: u64, deadline_ms: u64,
+    has_active: bool, confirmed: bool, force_unsaved: bool, delay_present: bool,
+    lock_fn: LockFn, lock_ctx: *void, has_lock: bool,
+    execute_fn: ExecuteFn, execute_ctx: *void, has_execute: bool,
+    clients: [16]ClientEntry, client_count: i64,
+    last_seen_ms: u64, seen: bool,
+}
+
+var token_counter: u64
+
+fn reset(s: *Lifecycle) {
+    *s = Lifecycle {}
+    s.phase = Phase.Idle
+    s.action = Action.None
+}
+
+fn set_lock_fn(s: *Lifecycle, f: LockFn, ctx: *void) {
+    s.lock_fn = f
+    s.lock_ctx = ctx
+    s.has_lock = f != null
+}
+
+fn set_execute_fn(s: *Lifecycle, f: ExecuteFn, ctx: *void) {
+    s.execute_fn = f
+    s.execute_ctx = ctx
+    s.has_execute = f != null
+}
+
+fn register_client(s: *Lifecycle, id: u32) -> bool {
+    if id == 0 || s.client_count >= MAX_CLIENTS { return false }
+    for i in 0..s.client_count {
+        if s.clients[i].id == id { return false }
+    }
+    s.clients[s.client_count] = ClientEntry { id: id, unsaved: false }
+    s.client_count += 1
+    return true
+}
+
+fn set_unsaved(s: *Lifecycle, id: u32, unsaved: bool) -> bool {
+    for i in 0..s.client_count {
+        if s.clients[i].id == id {
+            s.clients[i].unsaved = unsaved
+            return true
+        }
+    }
+    return false
+}
+
+fn unregister_client(s: *Lifecycle, id: u32) -> bool {
+    for i in 0..s.client_count {
+        if s.clients[i].id == id {
+            for j in i..(s.client_count - 1) {
+                s.clients[j] = s.clients[j + 1]
+            }
+            s.client_count -= 1
+            return true
+        }
+    }
+    return false
+}
+
+fn unsaved_count(s: *const Lifecycle) -> i64 {
+    var n: i64 = 0
+    for i in 0..s.client_count {
+        if s.clients[i].unsaved { n += 1 }
+    }
+    return n
+}
+
+fn is_active_phase(p: Phase) -> bool {
+    return p == Phase.AwaitingConfirm || p == Phase.CheckingInhibitors ||
+        p == Phase.SavingWork || p == Phase.Locking || p == Phase.ReadyToExecute
+}
+
+fn expire(s: *Lifecycle) {
+    s.phase = Phase.Cancelled
+    s.has_active = false
+    s.confirmed = false
+    s.token = 0
+    s.action = Action.None
+    s.delay_present = false
+    s.force_unsaved = false
+    s.generation += 1
+}
+
+fn request_action(s: *Lifecycle, action: Action, now_ms: u64, confirm_timeout_ms: u64, tok_out: *u64) -> bool {
+    if tok_out == null || action == Action.None { return false }
+    if confirm_timeout_ms < MIN_CONFIRM_TIMEOUT_MS || confirm_timeout_ms > MAX_CONFIRM_TIMEOUT_MS { return false }
+    if s.seen && now_ms < s.last_seen_ms { return false }
+    if s.has_active || is_active_phase(s.phase) { return false }
+    if now_ms > 0xffffffffffffffffu64 - confirm_timeout_ms { return false }
+    s.last_seen_ms = now_ms
+    s.seen = true
+    s.generation += 1
+    var tok = @atomic_fetch_add(&token_counter, 1u64, seq_cst) + 1
+    if tok == 0 { tok = @atomic_fetch_add(&token_counter, 1u64, seq_cst) + 1 }
+    s.token = tok
+    s.action = action
+    s.issued_ms = now_ms
+    s.deadline_ms = now_ms + confirm_timeout_ms
+    s.has_active = true
+    s.confirmed = false
+    s.force_unsaved = false
+    s.delay_present = false
+    if (action == Action.Logout || action == Action.Reboot || action == Action.PowerOff) && unsaved_count(s) > 0 {
+        s.phase = Phase.SavingWork
+    } else {
+        s.phase = Phase.AwaitingConfirm
+    }
+    *tok_out = tok
+    return true
+}
+
+fn confirm(s: *Lifecycle, tok: u64, force_unsaved: bool, now_ms: u64) -> bool {
+    if !s.has_active || tok == 0 || tok != s.token { return false }
+    if now_ms > s.deadline_ms {
+        expire(s)
+        return false
+    }
+    if s.phase != Phase.AwaitingConfirm && s.phase != Phase.SavingWork { return false }
+    if (s.action == Action.Logout || s.action == Action.Reboot || s.action == Action.PowerOff) &&
+        unsaved_count(s) > 0 && !force_unsaved {
+        s.phase = Phase.SavingWork
+        return false
+    }
+    s.force_unsaved = force_unsaved
+    s.confirmed = true
+    s.phase = Phase.CheckingInhibitors
+    return true
+}
+
+fn cancel(s: *Lifecycle, tok: u64) -> bool {
+    if !s.has_active || tok == 0 || tok != s.token { return false }
+    if !is_active_phase(s.phase) { return false }
+    s.phase = Phase.Cancelled
+    s.has_active = false
+    s.confirmed = false
+    s.token = 0
+    s.action = Action.None
+    s.delay_present = false
+    s.force_unsaved = false
+    s.generation += 1
+    return true
+}
+
+fn tick(s: *Lifecycle, now_ms: u64) -> bool {
+    if !s.has_active || !is_active_phase(s.phase) { return false }
+    if now_ms > s.deadline_ms {
+        expire(s)
+        return true
+    }
+    return false
+}
+
+fn fail_closed(s: *Lifecycle) -> bool {
+    s.phase = Phase.Failed
+    s.has_active = false
+    s.confirmed = false
+    s.token = 0
+    s.delay_present = false
+    s.force_unsaved = false
+    s.generation += 1
+    return false
+}
+
+fn blocked(s: *Lifecycle) -> bool {
+    s.phase = Phase.Blocked
+    s.has_active = false
+    s.confirmed = false
+    s.token = 0
+    s.delay_present = false
+    s.force_unsaved = false
+    s.generation += 1
+    return false
+}
+
+fn step(s: *Lifecycle, inhibitors: *pi.Adapter, snap: *const pi.Snapshot, lock_ready: bool, now_ms: u64) -> bool {
+    if !s.has_active || !s.confirmed || s.phase != Phase.CheckingInhibitors { return false }
+    if now_ms > s.deadline_ms {
+        expire(s)
+        return false
+    }
+    if s.action == Action.Logout {
+        if unsaved_count(s) > 0 && !s.force_unsaved {
+            s.confirmed = false
+            s.phase = Phase.SavingWork
+            return false
+        }
+        s.delay_present = false
+    } else if s.action == Action.Reboot || s.action == Action.PowerOff {
+        if unsaved_count(s) > 0 && !s.force_unsaved {
+            s.confirmed = false
+            s.phase = Phase.SavingWork
+            return false
+        }
+        if inhibitors == null || snap == null || !pi.current(inhibitors, snap) { return fail_closed(s) }
+        if pi.shutdown_block(snap) || pi.shutdown_block_weak(snap) { return blocked(s) }
+        s.delay_present = pi.shutdown_delay(snap)
+    } else if s.action == Action.Suspend {
+        if inhibitors == null || snap == null || !pi.current(inhibitors, snap) { return fail_closed(s) }
+        if pi.sleep_block(snap) || pi.sleep_block_weak(snap) { return blocked(s) }
+        s.delay_present = pi.sleep_delay(snap)
+        if !lock_ready || !s.has_lock { return fail_closed(s) }
+        let gen = s.generation
+        s.phase = Phase.Locking
+        if !s.lock_fn(s.lock_ctx) { return fail_closed(s) }
+        if s.generation != gen || !s.has_active || s.phase != Phase.Locking { return false }
+    } else {
+        return fail_closed(s)
+    }
+    if !s.has_execute { return fail_closed(s) }
+    s.phase = Phase.ReadyToExecute
+    let act = s.action
+    let delay = s.delay_present
+    if !s.execute_fn(act, delay, s.execute_ctx) { return fail_closed(s) }
+    s.phase = Phase.Executed
+    s.has_active = false
+    s.confirmed = false
+    s.token = 0
+    s.delay_present = false
+    s.force_unsaved = false
+    s.generation += 1
+    return true
+}
+
+fn on_resume(s: *Lifecycle) -> bool {
+    s.phase = Phase.Idle
+    s.has_active = false
+    s.confirmed = false
+    s.token = 0
+    s.action = Action.None
+    s.delay_present = false
+    s.force_unsaved = false
+    s.generation += 1
+    return true
+}

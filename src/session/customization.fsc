@@ -1,0 +1,1399 @@
+// Session-owned transactional preferences for the six customization pages
+// input, wallpaper, decorations, window-rules, printing, app-themes.
+// The session is the sole writer. Preview applies live state and publishes the
+// X root properties consumed by shell and WM; Apply persists atomically and
+// Cancel/timeout/disconnect restores the saved state.
+import shared.bus
+import shared.custom_bus as wire
+import shared.input_preferences as ip
+import shared.wallpaper_prefs as wp
+import shared.wallpaper_image as wi
+import shared.decoration_prefs as dp
+import shared.window_rules as wr
+import shared.print_jobs as pj
+import shared.xsettings_wire as xw
+import shared.app_extras as appx
+import shared.real_backends as rb
+import settings.input_controller as ic
+import session.wallpaper_ctl as wc
+import settings.decoration_ctl as dc
+import wm.rules_ctl as rc
+import session.app_appearance as appmod
+import lopix.config.file as cfg_file
+import lopix.x11.core as x
+import lopix.x11.properties
+import std.env
+import std.fs
+import std.mem
+import std.os
+
+extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
+extern "libX11.so.6" fn XCloseDisplay(d: *void) -> i32
+extern "libc.so.6" fn chmod(path: *const u8, mode: u32) -> i32
+
+const MAX_DOC = 36864
+const GTK_MAX_BYTES = 1048576
+const GTK_OUT_CAP = GTK_MAX_BYTES + 1024
+const CARDINAL = 6
+const STRING = 31
+const CUSTOM_KEY = "_LOPIX_CUSTOMIZATION_V1"
+const DECOR_KEY = "_LOPIX_DECORATION_V1"
+const RULES_KEY = "_LOPIX_WINDOW_RULES_V1"
+const LEASE_NS = 120000000000
+// Servers without hierarchy events are noticed by this slow scan.
+const INPUT_SCAN_NS = 1000000000
+
+enum Domain { Input = 0, Wallpaper = 1, Decorations = 2, WindowRules = 3, Printing = 4, AppThemes = 5 }
+
+struct CustomState {
+    display: *x.Display, bus: *void,
+    dir: [4096]u8, has_dir: bool,
+    root_dir: [4096]u8, has_root: bool,
+    input: ic.Controller, input_ok: bool,
+    input_fp: u64, input_next_scan: i64, input_changed: bool,
+    input_caps: rb.XiCaps,
+    wall: wc.Controller, wall_ok: bool, wall_saved: wp.Prefs,
+    // A slideshow starts at its first image when it is chosen or loaded.
+    wall_epoch: i64, wall_next: i64,
+    wall_words: [wp.LIVE_WORDS]u32, wall_path: [4096]u8, wall_path_len: i64,
+    decor: dc.Controller, decor_ok: bool,
+    rules: rc.Controller, rules_ok: bool, rules_saved: wr.RuleSet,
+    app_path: [4096]u8, app_ok: bool, app_extras: xw.Extras,
+    print: pj.Controller, print_ok: bool,
+    xlib: *void,
+    active: bool, active_domain: i64,
+    owner: [256]u8, deadline: i64,
+    active_doc: [MAX_DOC]u8, active_len: i64,
+    revisions: [6]u32,
+    notes: [6][256]u8, note_len: [6]i64,
+    custom_key: u32, wall_key: u32, wall_path_key: u32, decor_key: u32, rules_key: u32,
+}
+
+fn copy_path(dst: *u8, cap: i64, base: *const u8, suffix: *const u8) -> bool {
+    if base == null || suffix == null || cap <= 1 { return false }
+    let bn = str_len(base)
+    let sn = str_len(suffix)
+    if bn <= 0 || bn + sn >= cap { return false }
+    mem_copy_bytes(dst, base, bn)
+    mem_copy_bytes(dst + bn, suffix, sn)
+    dst[bn + sn] = 0
+    return true
+}
+
+fn set_note(st: *CustomState, idx: i64, text: *const u8) {
+    if st == null || idx < 0 || idx >= 6 { return }
+    var n: i64 = 0
+    if text != null { n = str_len(text) }
+    if n < 0 { n = 0 }
+    if n > 255 { n = 255 }
+    if n > 0 { mem_copy_bytes(&st.notes[idx][0], text, n) }
+    st.notes[idx][n] = 0
+    st.note_len[idx] = n
+}
+
+fn append_note(st: *CustomState, idx: i64, text: *const u8) {
+    if st == null || idx < 0 || idx >= 6 || text == null || text[0] == 0 { return }
+    var n = st.note_len[idx]
+    if n < 0 { n = 0 }
+    if n >= 255 { return }
+    if n > 0 {
+        if n + 2 >= 255 { return }
+        st.notes[idx][n] = ';'; n += 1
+        st.notes[idx][n] = ' '; n += 1
+    }
+    let add = str_len(text)
+    var take = add
+    if n + take > 255 { take = 255 - n }
+    if take > 0 { mem_copy_bytes(&st.notes[idx][n], text, take); n += take }
+    st.notes[idx][n] = 0
+    st.note_len[idx] = n
+}
+
+fn fold_domain(name: *const u8) -> i64 {
+    if name == null { return -1 }
+    if str_equal(name, "input") { return Domain.Input }
+    if str_equal(name, "wallpaper") { return Domain.Wallpaper }
+    if str_equal(name, "decorations") { return Domain.Decorations }
+    if str_equal(name, "window-rules") { return Domain.WindowRules }
+    if str_equal(name, "printing") { return Domain.Printing }
+    if str_equal(name, "app-themes") { return Domain.AppThemes }
+    return -1
+}
+
+fn domain_name(idx: i64) -> *const u8 {
+    match idx {
+        0 => { return "input" }
+        1 => { return "wallpaper" }
+        2 => { return "decorations" }
+        3 => { return "window-rules" }
+        4 => { return "printing" }
+        5 => { return "app-themes" }
+        _ => { return "" }
+    }
+}
+
+fn publish_domain(st: *CustomState, idx: i64) {
+    if st == null || st.display == null || idx < 0 || idx >= 6 { return }
+    let words: [3]u32 = [1, idx as u32, st.revisions[idx]]
+    let _ = put32(st.display, st.display.screen.root, st.custom_key, CARDINAL, words[..])
+}
+
+fn publish_custom(st: *CustomState) {
+    if st == null || st.display == null { return }
+    var idx = st.active_domain
+    if idx < 0 || idx >= 6 { idx = 0 }
+    publish_domain(st, idx)
+}
+
+fn wall_name_path(st: *const CustomState, name: *const u8, n: i64, out: *u8, cap: i64) -> bool {
+    if st == null || name == null || out == null || cap <= 1 { return false }
+    if n <= 0 || n > wp.MAX_FILE_LEN || !st.wall.has_assets_dir { return false }
+    if !wp.valid_image_name(name, n) { return false }
+    let dn = str_len(&st.wall.assets_dir[0])
+    if dn <= 0 || dn + 1 + n >= cap { return false }
+    mem_copy_bytes(out, &st.wall.assets_dir[0], dn)
+    out[dn] = '/'
+    mem_copy_bytes(out + dn + 1, name, n)
+    out[dn + 1 + n] = 0
+    return true
+}
+
+fn set_wall_note(st: *CustomState, name: *const u8, n: i64, err: wi.ImageError) {
+    var buf: [256]u8
+    var pos: i64 = 0
+    let head = "Wallpaper image "
+    let hn = str_len(head)
+    for i in 0..hn { buf[pos] = head[i]; pos += 1 }
+    var take = n
+    if take < 0 { take = 0 }
+    if take > 64 { take = 64 }
+    for i in 0..take {
+        if pos >= 240 { break }
+        let c = name[i]
+        if c >= 32 && c < 127 { buf[pos] = c; pos += 1 }
+    }
+    let mid = ": "
+    let mn = str_len(mid)
+    for i in 0..mn { if pos < 245 { buf[pos] = mid[i]; pos += 1 } }
+    let desc = wi.describe(err)
+    let dn = str_len(desc)
+    for i in 0..dn { if pos < 250 { buf[pos] = desc[i]; pos += 1 } }
+    let tail = ". Showing background color."
+    let tn = str_len(tail)
+    for i in 0..tn { if pos < 254 { buf[pos] = tail[i]; pos += 1 } }
+    buf[pos] = 0
+    set_note(st, Domain.Wallpaper, &buf[0])
+}
+
+fn check_wall_note(st: *CustomState, res: *const wp.Resolved, path: *const u8, has_path: bool) {
+    if st == null || !st.wall_ok { return }
+    set_note(st, Domain.Wallpaper, "")
+    if has_path && res.mode != wp.Mode.Solid && res.mode != wp.Mode.Artwork {
+        var info: wi.ImageInfo
+        let ie = wi.probe(path, &info)
+        if ie != wi.ImageError.Ok { set_wall_note(st, &res.file[0], res.file_len, ie) }
+        return
+    }
+    if res.mode == wp.Mode.Solid && res.fell_back {
+        let ri = wp.find_rule(&st.wall.prefs, "*", 1, -1)
+        if ri < 0 { return }
+        let r = &st.wall.prefs.rules[ri]
+        var name: *const u8 = null
+        var nlen: i64 = 0
+        if r.mode == wp.Mode.Image {
+            name = &r.file[0]
+            nlen = r.file_len
+        } else if r.mode == wp.Mode.Slideshow && r.slide_count > 0 {
+            name = &r.slides[0][0]
+            nlen = r.slide_lens[0]
+        } else { return }
+        if name == null || nlen <= 0 { return }
+        var pbuf: [4096]u8
+        if !wall_name_path(st, name, nlen, &pbuf[0], 4096) {
+            set_wall_note(st, name, nlen, wi.ImageError.InvalidName)
+            return
+        }
+        var info: wi.ImageInfo
+        let ie = wi.probe(&pbuf[0], &info)
+        if ie != wi.ImageError.Ok { set_wall_note(st, name, nlen, ie) }
+    }
+}
+
+fn publish_wallpaper(st: *CustomState) {
+    if st == null || st.display == null { return }
+    var res: wp.Resolved
+    let now = os_clock_ns()
+    if st.wall_epoch == 0 { st.wall_epoch = now }
+    let tick = (now - st.wall_epoch) / 1000000000
+    if !wc.resolve_for(&st.wall, "*", -1, tick, &res) { res = wp.fallback_resolved() }
+    var path: [4096]u8
+    var plen: i64 = 0
+    var has_path = false
+    if res.mode != wp.Mode.Solid && res.file_len > 0 && st.wall.has_assets_dir {
+        let dn = str_len(&st.wall.assets_dir[0])
+        if dn + 1 + res.file_len + 1 <= 4096 {
+            mem_copy_bytes(&path[0], &st.wall.assets_dir[0], dn)
+            path[dn] = '/'
+            mem_copy_bytes(&path[dn + 1], &res.file[0], res.file_len)
+            plen = dn + 1 + res.file_len
+            path[plen] = 0
+            has_path = true
+        }
+    }
+    st.wall_next = 0
+    if res.mode == wp.Mode.Slideshow && res.slide_count > 1 {
+        st.wall_next = st.wall_epoch + (tick / res.interval + 1) * res.interval * 1000000000
+    }
+    check_wall_note(st, &res, &path[0], has_path)
+    var words: [wp.LIVE_WORDS]u32
+    let rev = st.revisions[Domain.Wallpaper]
+    if !wp.pack_live(rev, res.mode, res.fit, res.solid_rgb, res.interval, res.fell_back, has_path, words[..]) { return }
+    // Each write repaints the desktop. The path goes first, so that a new
+    // mode never shows with the image of the old one.
+    if st.wall_path_len != plen || mem_cmp_bytes(&st.wall_path[0], &path[0], plen) != 0 {
+        if put8(st.display, st.display.screen.root, st.wall_path_key, STRING, path[0..plen]) {
+            mem_copy_bytes(&st.wall_path[0], &path[0], plen)
+            st.wall_path_len = plen
+        }
+    }
+    // The revision alone does not change the picture.
+    var same = st.wall_words[0] == 1
+    for i in 2..wp.LIVE_WORDS { if st.wall_words[i] != words[i] { same = false } }
+    if !same && put32(st.display, st.display.screen.root, st.wall_key, CARDINAL, words[..]) { st.wall_words = words }
+}
+
+fn restart_slides(st: *CustomState) { st.wall_epoch = 0 }
+
+// Sorted names of the images the shell can show. Other files are counted.
+fn list_wallpapers(st: *CustomState, out: *u8, cap: i64) -> i64 {
+    var names: [wire.MAX_IMAGES][64]u8
+    var count: i64 = 0
+    var skipped: i64 = 0
+    var more = false
+    let dir = fs_dir_open(&st.wall.assets_dir[0])
+    if dir == null { return -1 }
+    defer fs_dir_close(dir)
+    var e: FsDirEntry
+    for seen in 0..4096 {
+        if !fs_dir_next(dir, &e) { break }
+        if e.name[0] == '.' || e.kind == FS_KIND_DIR { continue }
+        var path: [4096]u8
+        var info: wi.ImageInfo
+        if !wall_name_path(st, &e.name[0], e.name_len, &path[0], 4096) ||
+           wi.inspect_file(&path[0], &info) != wi.ImageError.Ok { skipped += 1; continue }
+        var at = count
+        while at > 0 && mem_cmp_bytes(&names[at-1][0], &e.name[0], e.name_len+1) > 0 { at -= 1 }
+        if count == wire.MAX_IMAGES { more = true; if at == count { continue } } else { count += 1 }
+        for i in (at+1)..count rev { names[i] = names[i-1] }
+        mem_copy_bytes(&names[at][0], &e.name[0], e.name_len+1)
+    }
+    var pos: i64 = 0
+    var home = &st.wall.assets_dir[0]
+    let hn = str_len(home)
+    if hn < 256 && wr.utf8_valid(home, hn) {
+        if !gtk_append(out, cap, &pos, "dir=", 4) || !gtk_append(out, cap, &pos, home, hn) ||
+           !gtk_append(out, cap, &pos, "\n", 1) { return -1 }
+    }
+    var number: [12]u8
+    let nn = appx.number_text(skipped, &number[0], 8)
+    if !gtk_append(out, cap, &pos, "skipped=", 8) || !gtk_append(out, cap, &pos, &number[0], nn) ||
+       !gtk_append(out, cap, &pos, "\n", 1) { return -1 }
+    if more && !gtk_append(out, cap, &pos, "more=1\n", 7) { return -1 }
+    for i in 0..count {
+        let name = &names[i][0]
+        if !gtk_append(out, cap, &pos, "image=", 6) || !gtk_append(out, cap, &pos, name, str_len(name)) ||
+           !gtk_append(out, cap, &pos, "\n", 1) { return -1 }
+    }
+    if pos >= cap { return -1 }
+    out[pos] = 0
+    return pos
+}
+
+fn publish_decor(st: *CustomState) {
+    if st == null || st.display == null { return }
+    if !st.decor.loaded && !st.decor.tx.active {
+        let _ = x.check(st.display, xcb_delete_property_checked(st.display.conn, st.display.screen.root, st.decor_key))
+        return
+    }
+    var prefs: dp.DecorationPrefs = st.decor.state.prefs
+    if st.decor.tx.active { prefs = st.decor.tx.candidate }
+    var words: [dp.WORD_COUNT]u32
+    if !dp.encode_words(&prefs, words[..]) { return }
+    let _ = put32(st.display, st.display.screen.root, st.decor_key, CARDINAL, words[..])
+}
+
+fn publish_rules(st: *CustomState) {
+    if st == null || st.display == null { return }
+    let doc = heap_alloc(wr.MAX_DOCUMENT + 64)
+    if doc == null { return }
+    defer heap_free(doc)
+    let d = doc as *wr.Document
+    if !wr.encode(&st.rules.rules, d) || d.len <= 0 { return }
+    let _ = put8(st.display, st.display.screen.root, st.rules_key, STRING, d.data[0..d.len])
+}
+
+fn encode_print_status(status: pj.Status) -> *const u8 {
+    match status {
+        pj.Status.Closed => { return "Closed" }
+        pj.Status.Unavailable => { return "Unavailable" }
+        pj.Status.NoPrinters => { return "NoPrinters" }
+        pj.Status.Ready => { return "Ready" }
+        pj.Status.Denied => { return "Denied" }
+        pj.Status.Malformed => { return "Malformed" }
+        pj.Status.Failed => { return "Failed" }
+        pj.Status.Checking => { return "Checking" }
+    }
+    return "Failed"
+}
+
+fn encode_print_doc(st: *CustomState, out: *u8, cap: i64) -> i64 {
+    var pos: i64 = 0
+    if !st.print_ok {
+        let doc = "version=1\nstatus=Unavailable\n"
+        let n = str_len(doc)
+        if n >= cap { return -1 }
+        mem_copy_bytes(out, doc, n)
+        out[n] = 0
+        return n
+    }
+    let status = encode_print_status(st.print.status)
+    let intro = "version=1\nstatus="
+    let in_n = str_len(intro)
+    if in_n + str_len(status) + 2 >= cap { return -1 }
+    mem_copy_bytes(out + pos, intro, in_n); pos += in_n
+    mem_copy_bytes(out + pos, status, str_len(status)); pos += str_len(status)
+    out[pos] = '\n'; pos += 1
+    if !st.print.has_snapshot { out[pos] = 0; return pos }
+    for i in 0..st.print.snapshot.printer_count {
+        let p = &st.print.snapshot.printers[i]
+        var state: *const u8 = "Unknown"
+        match p.state {
+            pj.PrinterState.Idle => { state = "Idle" }
+            pj.PrinterState.Printing => { state = "Printing" }
+            pj.PrinterState.Disabled => { state = "Disabled" }
+            pj.PrinterState.Unknown => { state = "Unknown" }
+        }
+        let prefix = "printer="
+        let name = &p.name[0]
+        let seq = [prefix, name, "|", state, "|", "1"]
+        var n: i64 = 0
+        for part in seq {
+            let l = str_len(part)
+            if pos + l + 2 >= cap { return -1 }
+            mem_copy_bytes(out + pos, part, l); pos += l
+        }
+        out[pos] = '\n'; pos += 1
+    }
+    for i in 0..st.print.snapshot.job_count {
+        let j = &st.print.snapshot.jobs[i]
+        var state: *const u8 = "Queued"
+        match j.state {
+            pj.JobState.Printing => { state = "Printing" }
+            pj.JobState.Queued => { state = "Queued" }
+        }
+        let prefix = "job="
+        let id = &j.id[0]
+        let printer = &j.printer[0]
+        let owner = &j.owner[0]
+        if pos + str_len(prefix) + str_len(id) + str_len(printer) + str_len(owner) + 40 >= cap { return -1 }
+        mem_copy_bytes(out + pos, prefix, str_len(prefix)); pos += str_len(prefix)
+        mem_copy_bytes(out + pos, id, str_len(id)); pos += str_len(id)
+        out[pos] = '|'; pos += 1
+        mem_copy_bytes(out + pos, printer, str_len(printer)); pos += str_len(printer)
+        out[pos] = '|'; pos += 1
+        mem_copy_bytes(out + pos, owner, str_len(owner)); pos += str_len(owner)
+        out[pos] = '|'; pos += 1
+        var num: [32]u8
+        var n: i64 = 0
+        var v = j.size_bytes
+        if v <= 0 { num[0] = '0'; n = 1 }
+        else {
+            var tmp: [32]u8
+            var tn: i64 = 0
+            while v > 0 { tmp[tn] = (48 + v % 10) as u8; tn += 1; v /= 10 }
+            while tn > 0 { tn -= 1; num[n] = tmp[tn]; n += 1 }
+        }
+        mem_copy_bytes(out + pos, &num[0], n); pos += n
+        out[pos] = '|'; pos += 1
+        mem_copy_bytes(out + pos, state, str_len(state)); pos += str_len(state)
+        out[pos] = '\n'; pos += 1
+    }
+    out[pos] = 0
+    return pos
+}
+
+fn encode_doc(st: *CustomState, idx: i64, out: *u8, cap: i64) -> i64 {
+    if idx == Domain.Input {
+        var prefs = st.input.saved
+        if st.input.tx.active { prefs = st.input.tx.candidate }
+        if !st.input_ok { prefs = ip.defaults() }
+        return ip.encode(&prefs, out[0..cap])
+    }
+    if idx == Domain.Wallpaper {
+        var prefs = st.wall.prefs
+        if !st.wall_ok { prefs = wp.defaults() }
+        return wp.encode(&prefs, out[0..cap])
+    }
+    if idx == Domain.Decorations {
+        var prefs = st.decor.state.prefs
+        if st.decor.tx.active { prefs = st.decor.tx.candidate }
+        if !st.decor_ok { prefs = dp.defaults() }
+        var raw: [dp.ENCODED_LEN]u8
+        if dp.encode(&prefs, raw[..]) != dp.ENCODED_LEN { return -1 }
+        return wire.hex_encode(raw[..], out[0..cap])
+    }
+    if idx == Domain.WindowRules {
+        let maybe = heap_alloc(wr.MAX_DOCUMENT + 64)
+        if maybe == null { return -1 }
+        defer heap_free(maybe)
+        let d = maybe as *wr.Document
+        var rules = st.rules.rules
+        if !st.rules_ok { rules = wr.empty_rule_set() }
+        if !wr.encode(&rules, d) || d.len <= 0 || d.len >= cap { return -1 }
+        mem_copy_bytes(out, &d.data[0], d.len)
+        out[d.len] = 0
+        return d.len
+    }
+    if idx == Domain.Printing {
+        return encode_print_doc(st, out, cap)
+    }
+    if st.active && st.active_domain == idx && st.active_len < cap {
+        mem_copy_bytes(out, &st.active_doc[0], st.active_len)
+        out[st.active_len] = 0
+        return st.active_len
+    }
+    var extras = st.app_extras
+    if !st.app_ok { extras = xw.Extras {} }
+    return appx.encode(&extras, out[0..cap])
+}
+
+fn domain_ok(st: *const CustomState, idx: i64) -> bool {
+    if st == null { return false }
+    if idx == Domain.Input { return st.input_ok }
+    if idx == Domain.Wallpaper { return st.wall_ok }
+    if idx == Domain.Decorations { return st.decor_ok }
+    if idx == Domain.WindowRules { return st.rules_ok }
+    if idx == Domain.Printing { return st.print_ok }
+    if idx == Domain.AppThemes { return st.app_ok }
+    return false
+}
+
+fn reject_unavailable(st: *CustomState, m: *void, idx: i64) {
+    if idx >= 0 && idx < 6 && st.note_len[idx] > 0 {
+        let _ = reject(st, m, &st.notes[idx][0])
+        return
+    }
+    let _ = reject(st, m, "Settings unavailable")
+}
+
+const GTK_KEEP = 0
+const GTK_SET = 1
+const GTK_REMOVE = 2
+// For a removal, value is what Lopix wrote. Any other value is the user's.
+struct GtkField { key: *const u8, key_len: i64, value: [40]u8, val_len: i64, action: i64 }
+
+fn gtk_field_text(f: *GtkField, key: *const u8, data: *const u8, n: i64, old: *const u8, old_n: i64) {
+    f.key = key
+    f.key_len = str_len(key)
+    f.action = GTK_KEEP
+    f.val_len = 0
+    f.value[0] = 0
+    var v = n
+    if v < 0 { v = 0 }
+    if v > 31 { v = 31 }
+    if v > 0 {
+        f.action = GTK_SET
+        f.val_len = v
+        if data != null { mem_copy_bytes(&f.value[0], data, v) }
+        f.value[v] = 0
+        return
+    }
+    if old_n > 0 && old_n <= 31 && old != null {
+        f.action = GTK_REMOVE
+        f.val_len = old_n
+        mem_copy_bytes(&f.value[0], old, old_n)
+        f.value[old_n] = 0
+    }
+}
+
+fn gtk_field_num(f: *GtkField, key: *const u8, value: u32, old_value: u32) {
+    f.key = key
+    f.key_len = str_len(key)
+    f.action = GTK_KEEP
+    f.val_len = 0
+    f.value[0] = 0
+    var v = value as i64
+    f.action = GTK_SET
+    if v <= 0 {
+        v = old_value as i64
+        f.action = GTK_REMOVE
+        if v <= 0 { f.action = GTK_KEEP; return }
+    }
+    var tmp: [12]u8
+    var n: i64 = 0
+    while v > 0 { tmp[n] = (48 + v % 10) as u8; n += 1; v /= 10 }
+    for i in 0..n { f.value[i] = tmp[n - 1 - i] }
+    f.value[n] = 0
+    f.val_len = n
+}
+
+fn gtk_append(dst: *u8, cap: i64, pos: *i64, data: *const u8, n: i64) -> bool {
+    if n <= 0 { return true }
+    if *pos + n > cap { return false }
+    mem_copy_bytes(dst + *pos, data, n)
+    *pos += n
+    return true
+}
+
+fn gtk_put_line(f: *const GtkField, eol: *const u8, dst: *u8, cap: i64, pos: *i64) -> bool {
+    return gtk_append(dst, cap, pos, f.key, f.key_len) && gtk_append(dst, cap, pos, "=", 1) &&
+        gtk_append(dst, cap, pos, &f.value[0], f.val_len) && gtk_append(dst, cap, pos, eol, str_len(eol))
+}
+
+fn gtk_end_line(dst: *u8, cap: i64, pos: *i64) -> bool {
+    return *pos == 0 || dst[*pos-1] == 10 || gtk_append(dst, cap, pos, "\n", 1)
+}
+
+fn gtk_emit_missing(fields: *const GtkField, seen: *bool, eol: *const u8, dst: *u8, cap: i64, pos: *i64) -> bool {
+    for j in 0..4 {
+        if seen[j] || fields[j].action != GTK_SET { continue }
+        seen[j] = true
+        if !gtk_end_line(dst, cap, pos) || !gtk_put_line(&fields[j], eol, dst, cap, pos) { return false }
+    }
+    return true
+}
+
+fn gtk_group(line: *const u8, start: i64, end: i64, out_start: *i64, out_len: *i64) -> bool {
+    var a = start
+    var b = end
+    while a < b && (line[a] == ' ' || line[a] == '\t') { a += 1 }
+    while b > a && (line[b - 1] == ' ' || line[b - 1] == '\t' || line[b - 1] == '\r') { b -= 1 }
+    if a >= b || line[a] != '[' || line[b - 1] != ']' { return false }
+    *out_start = a + 1
+    *out_len = b - a - 2
+    return true
+}
+
+fn gtk_line_key(line: *const u8, start: i64, end: i64, fields: *const GtkField, value: *i64) -> i64 {
+    var a = start
+    while a < end && (line[a] == ' ' || line[a] == '\t') { a += 1 }
+    for j in 0..4 {
+        if fields[j].action == GTK_KEEP { continue }
+        var k = a + fields[j].key_len
+        if k > end || mem_cmp_bytes(line + a, fields[j].key, fields[j].key_len) != 0 { continue }
+        while k < end && (line[k] == ' ' || line[k] == '\t') { k += 1 }
+        if k < end && line[k] == '=' { *value = k+1; return j as i64 }
+    }
+    return -1
+}
+
+fn gtk_same_value(f: *const GtkField, line: *const u8, start: i64, end: i64) -> bool {
+    var a = start
+    var b = end
+    while a < b && (line[a] == ' ' || line[a] == '\t') { a += 1 }
+    while b > a && (line[b-1] == ' ' || line[b-1] == '\t' || line[b-1] == '\r') { b -= 1 }
+    return b-a == f.val_len && mem_cmp_bytes(line+a, &f.value[0], f.val_len) == 0
+}
+
+fn gtk_line_blank(line: *const u8, start: i64, end: i64) -> bool {
+    for k in start..end {
+        let c = line[k]
+        if c != ' ' && c != '\t' && c != '\r' { return false }
+    }
+    return true
+}
+
+// Copy the file with only our keys in [Settings] changed. Keys the file does
+// not have yet go to the end of the first such group, before the blank lines
+// that separate it from the next one.
+fn build_gtk_doc(src: *const u8, src_len: i64, fields: *const GtkField, dst: *u8, cap: i64) -> i64 {
+    var pos: i64 = 0
+    var seen: [4]bool
+    var in_settings = false
+    var added = false
+    var eol: *const u8 = "\n"
+    // A repeated group may hold the key. GTK merges such groups.
+    for pass in 0..2 {
+        var i: i64 = 0
+        var keep: i64 = 0 // end of the last line that is not blank, in dst
+        in_settings = false
+        while i < src_len {
+            var end = i
+            while end < src_len && src[end] != 10 { end += 1 }
+            var stop = end
+            if end < src_len { stop += 1 }
+            var gs: i64 = 0
+            var gl: i64 = 0
+            var value: i64 = 0
+            var j: i64 = -1
+            let group = gtk_group(src, i, end, &gs, &gl)
+            if in_settings && !group { j = gtk_line_key(src, i, end, fields, &value) }
+            if pass == 0 {
+                if j >= 0 { seen[j] = true }
+                if end > i && src[end-1] == '\r' { eol = "\r\n" }
+            } else {
+                if group && in_settings && !added {
+                    // Put the held-back blank lines after the new keys.
+                    let blank = pos-keep
+                    pos = keep
+                    if !gtk_emit_missing(fields, &seen[0], eol, dst, cap, &pos) ||
+                       !gtk_append(dst, cap, &pos, src+i-blank, blank) { return -1 }
+                    added = true
+                }
+                if j < 0 || (fields[j].action == GTK_REMOVE && !gtk_same_value(&fields[j], src, value, end)) {
+                    if !gtk_append(dst, cap, &pos, src+i, stop-i) { return -1 }
+                } else if fields[j].action == GTK_SET {
+                    var tail: *const u8 = "\n"
+                    if end > i && src[end-1] == '\r' { tail = "\r\n" }
+                    if !gtk_put_line(&fields[j], tail, dst, cap, &pos) { return -1 }
+                }
+                if !gtk_line_blank(src, i, end) { keep = pos }
+            }
+            if group { in_settings = gl == 8 && mem_cmp_bytes(src+gs, "Settings", 8) == 0 }
+            i = stop
+        }
+        if pass == 0 { continue }
+        if in_settings && !added {
+            let blank = pos-keep
+            pos = keep
+            if !gtk_emit_missing(fields, &seen[0], eol, dst, cap, &pos) ||
+               !gtk_append(dst, cap, &pos, src+src_len-blank, blank) { return -1 }
+            added = true
+        }
+    }
+    if added { return pos }
+    var missing = false
+    for j in 0..4 { if fields[j].action == GTK_SET && !seen[j] { missing = true } }
+    if !missing { return pos }
+    if !gtk_end_line(dst, cap, &pos) || !gtk_append(dst, cap, &pos, "[Settings]", 10) ||
+       !gtk_append(dst, cap, &pos, eol, str_len(eol)) ||
+       !gtk_emit_missing(fields, &seen[0], eol, dst, cap, &pos) { return -1 }
+    return pos
+}
+
+fn gtk_note(st: *CustomState, gen: i64, text: *const u8) {
+    var buf: [320]u8
+    var pos: i64 = 0
+    var prefix: *const u8 = "GTK 4 "
+    if gen == 0 { prefix = "GTK 3 " }
+    let pn = str_len(prefix)
+    for i in 0..pn { buf[pos] = prefix[i]; pos += 1 }
+    if text != null {
+        var tn = str_len(text)
+        if tn > 300 { tn = 300 }
+        for i in 0..tn { buf[pos] = text[i]; pos += 1 }
+    }
+    buf[pos] = 0
+    append_note(st, Domain.AppThemes, &buf[0])
+}
+
+fn save_gtk_settings(st: *CustomState, prev: *const xw.Extras, e: *const xw.Extras) {
+    set_note(st, Domain.AppThemes, "")
+    if !st.has_root {
+        set_note(st, Domain.AppThemes, "GTK settings directory unavailable")
+        return
+    }
+    var fields: [4]GtkField
+    gtk_field_text(&fields[0], "gtk-theme-name", &e.gtk_theme[0], e.gtk_len, &prev.gtk_theme[0], prev.gtk_len)
+    gtk_field_text(&fields[1], "gtk-icon-theme-name", &e.icon_theme[0], e.icon_len, &prev.icon_theme[0], prev.icon_len)
+    gtk_field_text(&fields[2], "gtk-cursor-theme-name", &e.cursor_theme[0], e.cursor_len, &prev.cursor_theme[0], prev.cursor_len)
+    gtk_field_num(&fields[3], "gtk-cursor-theme-size", e.cursor_size, prev.cursor_size)
+    var touched = false
+    var setting = false
+    for &f in fields {
+        if f.action != GTK_KEEP { touched = true }
+        if f.action == GTK_SET { setting = true }
+    }
+    if !touched { return }
+    var gen: i64 = 0
+    for suffix in ["/gtk-3.0", "/gtk-4.0"] {
+        var dir: [4096]u8
+        if !copy_path(&dir[0], 4096, &st.root_dir[0], suffix) {
+            gtk_note(st, gen, "settings directory unavailable; left unchanged")
+            gen += 1
+            continue
+        }
+        if setting && fs_mkdir_p(&dir[0], 448) != 0 {
+            gtk_note(st, gen, "settings directory unavailable; left unchanged")
+            gen += 1
+            continue
+        }
+        var path: [4096]u8
+        if !copy_path(&path[0], 4096, &dir[0], "/settings.ini") {
+            gtk_note(st, gen, "settings.ini path unavailable; left unchanged")
+            gen += 1
+            continue
+        }
+        var lst: FsStat
+        let lr = fs_lstat(&path[0], &lst)
+        var exists = lr == 0
+        var old_mode: u32 = 0
+        if exists { old_mode = lst.mode & 4095u32 }
+        if exists && lst.kind == FS_KIND_SYMLINK {
+            gtk_note(st, gen, "settings.ini is a symlink; left unchanged")
+            gen += 1
+            continue
+        }
+        if exists && lst.kind != FS_KIND_FILE {
+            gtk_note(st, gen, "settings.ini is not a regular file; left unchanged")
+            gen += 1
+            continue
+        }
+        if !exists && lr != -2 {
+            gtk_note(st, gen, "settings.ini is unreadable; left unchanged")
+            gen += 1
+            continue
+        }
+        // Nothing to take out of a file that is not there.
+        if !exists && !setting { gen += 1; continue }
+        var src_buf: *u8 = null
+        var src_len: i64 = 0
+        if exists {
+            let fd = os_open(&path[0], 0xa0800, 0)
+            if fd < 0 {
+                gtk_note(st, gen, "settings.ini is unreadable; left unchanged")
+                gen += 1
+                continue
+            }
+            var fst: FsStat
+            if fs_fstat(fd, &fst) != 0 || fst.kind != FS_KIND_FILE {
+                let _ = os_close(fd)
+                gtk_note(st, gen, "settings.ini is unreadable; left unchanged")
+                gen += 1
+                continue
+            }
+            if fst.size < 0 || fst.size > GTK_MAX_BYTES {
+                let _ = os_close(fd)
+                gtk_note(st, gen, "settings.ini is too large; left unchanged")
+                gen += 1
+                continue
+            }
+            if fst.size > 0 {
+                src_buf = heap_alloc(GTK_MAX_BYTES)
+                if src_buf == null {
+                    let _ = os_close(fd)
+                    gtk_note(st, gen, "settings.ini is unreadable; left unchanged")
+                    gen += 1
+                    continue
+                }
+                var total: i64 = 0
+                var failed = false
+                while total < fst.size {
+                    let nr = os_read(fd, src_buf + total, fst.size - total)
+                    if nr == -4 { continue }
+                    if nr <= 0 { failed = true; break }
+                    total += nr
+                }
+                let _ = os_close(fd)
+                if failed || total != fst.size {
+                    heap_free(src_buf)
+                    gtk_note(st, gen, "settings.ini is unreadable; left unchanged")
+                    gen += 1
+                    continue
+                }
+                src_len = total
+            } else {
+                let _ = os_close(fd)
+            }
+        }
+        let cap = GTK_OUT_CAP
+        let out = heap_alloc(GTK_OUT_CAP)
+        if out == null {
+            if src_buf != null { heap_free(src_buf) }
+            gtk_note(st, gen, "settings.ini could not be updated; left unchanged")
+            gen += 1
+            continue
+        }
+        let m = build_gtk_doc(src_buf, src_len, &fields[0], out, cap)
+        if m == src_len && exists && (m == 0 || mem_cmp_bytes(out, src_buf, m) == 0) {
+            heap_free(out)
+            if src_buf != null { heap_free(src_buf) }
+            gen += 1
+            continue
+        }
+        if m < 0 {
+            heap_free(out)
+            if src_buf != null { heap_free(src_buf) }
+            gtk_note(st, gen, "settings.ini could not be updated; left unchanged")
+            gen += 1
+            continue
+        }
+        let wrote = cfg_file.atomic_write(&path[0], out[0..m])
+        heap_free(out)
+        if src_buf != null { heap_free(src_buf) }
+        if wrote && exists { let _ = chmod(&path[0], old_mode) }
+        if !wrote { gtk_note(st, gen, "settings.ini could not be written") }
+        gen += 1
+    }
+}
+
+fn init(st: *CustomState, display: *x.Display, bus: *void, desktop_path: *const u8) -> bool {
+    if st == null { return false }
+    *st = CustomState { display: display, bus: bus, xlib: null, wall_path_len: -1 }
+    for i in 0..6 { st.revisions[i] = 1; st.notes[i][0] = 0; st.note_len[i] = 0 }
+    if display != null {
+        st.custom_key = atom(display, CUSTOM_KEY[..])
+        st.wall_key = atom(display, wp.LIVE_KEY[..])
+        st.wall_path_key = atom(display, wp.LIVE_PATH_KEY[..])
+        st.decor_key = atom(display, DECOR_KEY[..])
+        st.rules_key = atom(display, RULES_KEY[..])
+    }
+    var ready = false
+    if display != null && desktop_path != null {
+        let total = str_len(desktop_path)
+        let suffix = "/desktop.conf"
+        let sl = str_len(suffix)
+        if total > sl {
+            let dn = total - sl
+            if dn > 0 && dn < 4096 {
+                mem_copy_bytes(&st.dir[0], desktop_path, dn)
+                st.dir[dn] = 0
+                st.has_dir = true
+                let lopix_suffix = "/lopix"
+                let ll = str_len(lopix_suffix)
+                if dn > ll && mem_cmp_bytes(&st.dir[dn - ll], lopix_suffix, ll) == 0 {
+                    mem_copy_bytes(&st.root_dir[0], &st.dir[0], dn - ll)
+                    st.root_dir[dn - ll] = 0
+                    st.has_root = true
+                }
+                ready = true
+            }
+        }
+    }
+    var p_input: [4096]u8
+    var p_wall: [4096]u8
+    var p_decor: [4096]u8
+    var p_rules: [4096]u8
+    var p_assets: [4096]u8
+    var ok_input = false
+    var ok_wall = false
+    var ok_decor = false
+    var ok_rules = false
+    var ok_assets = false
+    var ok_app = false
+    if ready {
+        ok_input = copy_path(&p_input[0], 4096, &st.dir[0], "/input.conf")
+        ok_wall = copy_path(&p_wall[0], 4096, &st.dir[0], "/wallpapers.conf")
+        ok_decor = copy_path(&p_decor[0], 4096, &st.dir[0], "/decorations.bin")
+        ok_rules = copy_path(&p_rules[0], 4096, &st.dir[0], "/window-rules.conf")
+        ok_assets = copy_path(&p_assets[0], 4096, &st.dir[0], "/wallpapers")
+        ok_app = copy_path(&st.app_path[0], 4096, &st.dir[0], "/app-appearance.conf")
+    }
+    var assets_ok = false
+    if ok_assets { assets_ok = fs_mkdir_p(&p_assets[0], 448) == 0 }
+    if ok_app {
+        st.app_ok = true
+        var loaded_extras: xw.Extras
+        if !appmod.load_app_extras(&st.app_path[0], &loaded_extras) { loaded_extras = xw.Extras {} }
+        st.app_extras = loaded_extras
+    }
+    st.xlib = XOpenDisplay(null)
+    if ok_input {
+        st.input_ok = ic.init(&st.input, &p_input[0], input_x11_apply, st)
+        if st.input_ok {
+            let snap = any_devices()
+            let _ = ic.set_devices(&st.input, &snap)
+            st.input_ok = st.xlib != null
+            if st.input_ok {
+                rb.watch_xi_devices(st.xlib)
+                input_scan(st, false)
+                if st.input.loaded { let _ = input_x11_apply(st.input.saved, st) }
+                else { input_live(st) }
+                st.input_next_scan = os_clock_ns() + INPUT_SCAN_NS
+            }
+        }
+    }
+    if ok_wall {
+        st.wall_ok = wc.init(&st.wall, &p_wall[0], &p_assets[0])
+    }
+    if !assets_ok { st.wall_ok = false }
+    if !st.wall_ok { st.wall.prefs = wp.defaults() }
+    st.wall_saved = st.wall.prefs
+    let cstyle = dp.ClientStyle { accent: 0x6bb6ff, bg: 0x222326, fg: 0xf5f5f6,
+        border: 0x3b3d42, radius: 6, ring: 2, scale_permille: 100 }
+    if ok_decor {
+        st.decor_ok = dc.init(&st.decor, &p_decor[0], cstyle)
+    }
+    if !st.decor_ok {
+        st.decor.state.prefs = dp.defaults()
+        st.decor.state.client_style = cstyle
+    }
+    if ok_rules {
+        st.rules_ok = rc.init(&st.rules, &p_rules[0])
+    }
+    if !st.rules_ok { st.rules.rules = wr.empty_rule_set() }
+    st.rules_saved = st.rules.rules
+    let pcfg = pj.default_config()
+    st.print_ok = pj.open(&st.print, &pcfg)
+    if !st.input_ok { set_note(st, Domain.Input, "Input settings unavailable") }
+    if !st.wall_ok { set_note(st, Domain.Wallpaper, "Wallpaper settings unavailable") }
+    if !st.decor_ok { set_note(st, Domain.Decorations, "Decoration settings unavailable") }
+    if !st.rules_ok { set_note(st, Domain.WindowRules, "Window rule settings unavailable") }
+    if !st.print_ok { set_note(st, Domain.Printing, "Printing settings unavailable") }
+    if !st.app_ok { set_note(st, Domain.AppThemes, "App theme settings unavailable") }
+    if display != null {
+        publish_wallpaper(st)
+        publish_decor(st)
+        publish_rules(st)
+        publish_custom(st)
+    }
+    return st.input_ok && st.wall_ok && st.decor_ok && st.rules_ok && st.print_ok && st.app_ok
+}
+// Without a saved file the X server's own values stay, and the page shows them.
+fn input_live(st: *CustomState) {
+    if st.input.loaded || st.input.tx.active { return }
+    let scan = rb.scan_xi_input(st.xlib)
+    var live: ip.InputPreferences
+    if !rb.read_input(st.xlib, &scan, &live) { return }
+    st.input.saved = live
+    st.input.active = live
+}
+
+fn input_scan(st: *CustomState, reapply: bool) {
+    if st.xlib == null { return }
+    let scan = rb.scan_xi_input(st.xlib)
+    if !scan.ok { return }
+    st.input_caps = rb.xi_scan_caps(&scan)
+    let changed = st.input_changed || st.input_fp != scan.fingerprint
+    st.input_fp = scan.fingerprint
+    st.input_changed = false
+    if changed && reapply && (st.input.loaded || st.input.tx.active) {
+        let _ = input_x11_apply(st.input.active, st)
+    }
+}
+
+// Values for hardware that is not here now are kept, never overwritten.
+fn keep_absent(caps: *const rb.XiCaps, old: *const ip.InputPreferences, p: *ip.InputPreferences) {
+    if !caps.mouse_natural { p.mouse_natural = old.mouse_natural }
+    if !caps.mouse_left { p.mouse_left = old.mouse_left }
+    if !caps.touchpad_enabled { p.touchpad_enabled = old.touchpad_enabled }
+    if !caps.touchpad_tap { p.touchpad_tap = old.touchpad_tap }
+    if !caps.touchpad_natural { p.touchpad_natural = old.touchpad_natural }
+    if !caps.touchpad_left { p.touchpad_left = old.touchpad_left }
+    if !caps.touchpad_speed { p.touchpad_speed_permille = old.touchpad_speed_permille }
+    if !caps.touchpad_scroll { p.touchpad_scroll = old.touchpad_scroll }
+    if !caps.touchpad_disable_typing { p.touchpad_disable_typing = old.touchpad_disable_typing }
+}
+
+// Saved values may name hardware that is unplugged, so the controller must
+// not reject them. keep_absent decides which fields an edit can change.
+fn any_devices() -> ip.DeviceSnapshot {
+    var s = ip.DeviceSnapshot { generation: 1, count: 3 }
+    for i in 0..3 {
+        s.devices[i] = ip.InputDevice { id: i as u32+1, kind: i, available: true,
+            has_natural_scroll: i != ip.DeviceKind.Keyboard, has_tap: i == ip.DeviceKind.Touchpad,
+            has_left_handed: i != ip.DeviceKind.Keyboard }
+        s.devices[i].name[0] = 'X'
+    }
+    return s
+}
+
+fn input_x11_apply(p: ip.InputPreferences, ctx: *void) -> bool {
+    let st = ctx as *CustomState
+    if st == null || st.xlib == null { return false }
+    var refused: rb.XiRefusal
+    let ok = rb.apply_input(st.xlib, &p, &refused)
+    set_note(st, Domain.Input, "")
+    if refused.count > 0 {
+        set_note(st, Domain.Input, "Some settings were refused by ")
+        let n = st.note_len[Domain.Input]
+        let m = str_len(&refused.name[0])
+        for i in 0..m {
+            var c = refused.name[i]
+            if c < 32 || c >= 127 { c = '?' }
+            st.notes[Domain.Input][n+i] = c
+        }
+        st.notes[Domain.Input][n+m] = 0
+        st.note_len[Domain.Input] = n+m
+    }
+    return ok
+}
+
+fn close(st: *CustomState) {
+    if st == null { return }
+    if st.active { rollback_active(st) }
+    if st.print_ok { pj.close(&st.print) }
+    if st.xlib != null { XCloseDisplay(st.xlib); st.xlib = null }
+    *st = CustomState {}
+}
+
+fn bump(st: *CustomState, idx: i64) -> u32 {
+    st.revisions[idx] += 1
+    if st.revisions[idx] == 0 { st.revisions[idx] = 1 }
+    return st.revisions[idx]
+}
+
+fn rollback_active(st: *CustomState) -> bool {
+    if !st.active { return true }
+    let idx = st.active_domain
+    var ok = true
+    if idx == Domain.Input {
+        if st.input.tx.active { ok = ic.revert(&st.input) }
+    } else if idx == Domain.Wallpaper {
+        if !wp.same_prefs(&st.wall.prefs, &st.wall_saved) { restart_slides(st) }
+        ok = wc.set_prefs(&st.wall, &st.wall_saved, false)
+        publish_wallpaper(st)
+    } else if idx == Domain.Decorations {
+        if st.decor.tx.active { ok = dc.rollback(&st.decor) }
+        publish_decor(st)
+    } else if idx == Domain.WindowRules {
+        ok = rc.commit_next(&st.rules, &st.rules_saved, false)
+        publish_rules(st)
+    }
+    st.active = false
+    st.active_domain = 0
+    st.owner[0] = 0
+    st.deadline = 0
+    st.active_doc[0] = 0
+    st.active_len = 0
+    if idx >= 0 && idx < 6 { let _ = bump(st, idx); publish_domain(st, idx) }
+    return ok
+}
+
+fn install_preview(st: *CustomState, idx: i64, doc: *const u8, now: i64, owner: *const u8) -> bool {
+    if doc == null || (doc[0] == 0 && idx != Domain.AppThemes) { return false }
+    let n = str_len(doc)
+    if n >= MAX_DOC { return false }
+    if st.active && (st.active_domain != idx || !str_equal(&st.owner[0], owner)) { return false }
+    var ok = false
+    if idx == Domain.Input {
+        if !st.input_ok { return false }
+        var cand: ip.InputPreferences
+        if !ip.decode(doc[0..n], &cand) { return false }
+        input_scan(st, false)
+        input_live(st)
+        keep_absent(&st.input_caps, &st.input.saved, &cand)
+        ok = ic.begin_change(&st.input, &cand, now / 1000000, 30000)
+    } else if idx == Domain.Wallpaper {
+        if !st.wall_ok { return false }
+        var cand: wp.Prefs
+        if !wp.decode(doc[0..n], &cand) { return false }
+        if !wp.same_prefs(&st.wall.prefs, &cand) { restart_slides(st) }
+        ok = wc.set_prefs(&st.wall, &cand, false)
+        if ok { publish_wallpaper(st) }
+    } else if idx == Domain.Decorations {
+        if !st.decor_ok { return false }
+        var raw: [dp.ENCODED_LEN]u8
+        if wire.hex_decode(doc, raw[..]) != dp.ENCODED_LEN { return false }
+        var cand: dp.DecorationPrefs
+        if !dp.decode(raw[..], &cand) { return false }
+        ok = dc.begin_change(&st.decor, &cand)
+        if ok { publish_decor(st) }
+    } else if idx == Domain.WindowRules {
+        if !st.rules_ok { return false }
+        var cand: wr.RuleSet
+        if !wr.decode(doc[0..n], &cand) { return false }
+        ok = rc.commit_next(&st.rules, &cand, false)
+        if ok { publish_rules(st) }
+    } else if idx == Domain.Printing {
+        return false
+    } else if idx == Domain.AppThemes {
+        if !st.app_ok { return false }
+        var extras: xw.Extras
+        if !appx.parse(doc[0..n], &extras) { return false }
+        ok = xw.valid_extras(&extras)
+        if ok {
+            // Uncommitted previews never publish theme values to applications.
+            mem_copy_bytes(&st.active_doc[0], doc, n)
+            st.active_doc[n] = 0
+            st.active_len = n
+        }
+    }
+    if !ok {
+        if st.active { let _ = rollback_active(st) }
+        return false
+    }
+    st.active = true
+    st.active_domain = idx
+    let on = str_len(owner)
+    if on >= 256 { return false }
+    mem_copy_bytes(&st.owner[0], owner, on)
+    st.owner[on] = 0
+    st.deadline = os_clock_ns() + LEASE_NS
+    if idx != Domain.AppThemes {
+        mem_copy_bytes(&st.active_doc[0], doc, n)
+        st.active_doc[n] = 0
+        st.active_len = n
+    }
+    let _ = bump(st, idx)
+    publish_custom(st)
+    return true
+}
+
+fn commit_active(st: *CustomState, reload: *u64) -> bool {
+    if !st.active { return false }
+    let idx = st.active_domain
+    var ok = false
+    if idx == Domain.Input {
+        ok = ic.confirm(&st.input, st.input.tx.generation)
+    } else if idx == Domain.Wallpaper {
+        ok = wc.set_prefs(&st.wall, &st.wall.prefs, true)
+        if ok { st.wall_saved = st.wall.prefs; publish_wallpaper(st) }
+    } else if idx == Domain.Decorations {
+        ok = dc.commit(&st.decor, true)
+        if ok { publish_decor(st) }
+    } else if idx == Domain.WindowRules {
+        var next = st.rules.rules
+        ok = rc.commit_next(&st.rules, &next, true)
+        if ok { st.rules_saved = next; publish_rules(st) }
+    } else if idx == Domain.AppThemes {
+        var extras: xw.Extras
+        if appx.parse(st.active_doc[0..st.active_len], &extras) {
+            if appmod.save_app_extras(&st.app_path[0], &extras) {
+                var prev = st.app_extras
+                st.app_extras = extras
+                save_gtk_settings(st, &prev, &extras)
+                if reload != null { *reload += 1 }
+                ok = true
+            }
+        }
+    }
+    if !ok { return false }
+    st.active = false
+    st.active_domain = 0
+    st.owner[0] = 0
+    st.deadline = 0
+    st.active_doc[0] = 0
+    st.active_len = 0
+    if idx >= 0 && idx < 6 { let _ = bump(st, idx); publish_domain(st, idx) }
+    return true
+}
+
+fn tick_custom(st: *CustomState, now: i64) {
+    if st == null { return }
+    if st.input_ok {
+        // Let the driver finish setting up a new device first.
+        if rb.xi_devices_changed(st.xlib) { st.input_changed = true; st.input_next_scan = now + 100000000 }
+        if now >= st.input_next_scan {
+            st.input_next_scan = now + INPUT_SCAN_NS
+            input_scan(st, true)
+        }
+    }
+    if st.wall_next != 0 && now >= st.wall_next { publish_wallpaper(st) }
+    if st.print_ok && pj.tick_async(&st.print) > 0 {
+        let _ = bump(st, Domain.Printing)
+        publish_domain(st, Domain.Printing)
+    }
+    if !st.active { return }
+    if now >= st.deadline { let _ = rollback_active(st) }
+}
+
+fn send_reply(st: *CustomState, m: *void, doc: *const u8, revision: u32, idx: i64) -> bool {
+    if st.bus == null || m == null { return false }
+    let rep = dbus_message_new_method_return(m)
+    if rep == null { return false }
+    defer dbus_message_unref(rep)
+    var it: Iter
+    dbus_message_iter_init_append(rep, &it)
+    var p: *const u8 = doc
+    var r = revision
+    var note: *const u8 = ""
+    if idx >= 0 && idx < 6 && st.note_len[idx] > 0 { note = &st.notes[idx][0] }
+    if dbus_message_iter_append_basic(&it, 's', &p as *const void) == 0 { return false }
+    if dbus_message_iter_append_basic(&it, 'u', &r as *void) == 0 { return false }
+    if dbus_message_iter_append_basic(&it, 's', &note as *const void) == 0 { return false }
+    if dbus_connection_send(st.bus, rep, null) == 0 { return false }
+    dbus_connection_flush(st.bus)
+    return true
+}
+
+fn reject(st: *CustomState, m: *void, reason: *const u8) -> bool {
+    if st.bus == null || m == null { return false }
+    let err = dbus_message_new_error(m, "org.lopix.Session1.Rejected", reason)
+    if err == null { return false }
+    defer dbus_message_unref(err)
+    let _ = dbus_connection_send(st.bus, err, null)
+    dbus_connection_flush(st.bus)
+    return false
+}
+
+fn reply_current(st: *CustomState, m: *void, idx: i64) -> bool {
+    let buf = heap_alloc(MAX_DOC)
+    if buf == null { return reject(st, m, "Document unavailable") }
+    defer heap_free(buf)
+    let out = buf as *u8
+    let n = encode_doc(st, idx, out, MAX_DOC)
+    if n < 0 { return reject(st, m, "Document unavailable") }
+    if n < MAX_DOC { out[n] = 0 }
+    return send_reply(st, m, out, st.revisions[idx], idx)
+}
+
+fn read_str(it: *Iter, out: *u8, cap: i64) -> i64 {
+    var p: *const u8
+    dbus_message_iter_get_basic(it, &p as *void)
+    if p == null { return -1 }
+    let n = str_len(p)
+    if n < 0 || n >= cap { return -1 }
+    mem_copy_bytes(out, p, n)
+    out[n] = 0
+    return n
+}
+
+fn disconnected(st: *CustomState, m: *void, sender: *const u8) -> bool {
+    if !st.active || st.owner[0] == 0 || !str_equal(sender, "org.freedesktop.DBus") ||
+       dbus_message_is_signal(m, "org.freedesktop.DBus", "NameOwnerChanged") == 0 ||
+       dbus_message_has_signature(m, "sss") == 0 { return false }
+    var it: Iter
+    if dbus_message_iter_init(m, &it) == 0 { return false }
+    var name: *const u8
+    var replacement: *const u8
+    dbus_message_iter_get_basic(&it, &name as *void)
+    if dbus_message_iter_next(&it) == 0 || dbus_message_iter_next(&it) == 0 { return false }
+    dbus_message_iter_get_basic(&it, &replacement as *void)
+    return name != null && replacement != null && str_equal(name, &st.owner[0]) && replacement[0] == 0
+}
+
+fn reply_text(st: *CustomState, m: *void, text: *const u8) -> bool {
+    let rep = dbus_message_new_method_return(m)
+    if rep == null { return false }
+    defer dbus_message_unref(rep)
+    var it: Iter
+    dbus_message_iter_init_append(rep, &it)
+    var p = text
+    if dbus_message_iter_append_basic(&it, 's', &p as *const void) == 0 ||
+       dbus_connection_send(st.bus, rep, null) == 0 { return false }
+    dbus_connection_flush(st.bus)
+    return true
+}
+
+// Returns true when the message was one of the customization calls.
+fn dispatch_custom(st: *CustomState, m: *void, reload: *u64) -> bool {
+    if st == null || m == null { return false }
+    let sender = dbus_message_get_sender(m)
+    if sender != null && disconnected(st, m, sender) { let _ = rollback_active(st); return false }
+    if dbus_message_get_type(m) != 1 { return false }
+    if dbus_message_has_path(m, "/org/lopix/Session1") == 0 { return false }
+    if dbus_message_is_method_call(m, "org.lopix.Session1", "GetInputDevices") != 0 {
+        if dbus_message_has_signature(m, "") == 0 { let _ = reject(st, m, "Invalid request"); return true }
+        input_scan(st, true)
+        let caps = &st.input_caps
+        var doc: [640]u8
+        var pos: i64 = 0
+        let parts = [
+            caps.keyboard, caps.mouse, caps.touchpad,
+            caps.mouse_natural, caps.mouse_left, caps.mouse_speed, caps.mouse_accel,
+            caps.touchpad_enabled, caps.touchpad_tap, caps.touchpad_natural,
+            caps.touchpad_left, caps.touchpad_speed, caps.touchpad_scroll,
+            caps.touchpad_disable_typing, caps.any_xi,
+        ]
+        let keys = [
+            "keyboard=", "mouse=", "touchpad=", "mouse_natural=", "mouse_left=",
+            "mouse_speed=", "mouse_accel=", "touchpad_enabled=", "touchpad_tap=",
+            "touchpad_natural=", "touchpad_left=", "touchpad_speed=",
+            "touchpad_scroll=", "touchpad_disable_typing=", "xi_properties=",
+        ]
+        for i in 0..15 {
+            let kn = str_len(keys[i])
+            mem_copy_bytes(&doc[pos], keys[i], kn); pos += kn
+            doc[pos] = 48; if parts[i] { doc[pos] = 49 }
+            pos += 1
+            doc[pos] = 10; pos += 1
+        }
+        doc[pos] = 0
+        let _ = reply_text(st, m, &doc[0])
+        return true
+    }
+    if dbus_message_is_method_call(m, "org.lopix.Session1", "ListWallpapers") != 0 {
+        var doc: [wire.IMAGES_CAP]u8
+        if dbus_message_has_signature(m, "") == 0 || !st.wall_ok ||
+           list_wallpapers(st, &doc[0], wire.IMAGES_CAP) < 0 { let _ = reject(st, m, "Wallpapers folder unavailable"); return true }
+        let _ = reply_text(st, m, &doc[0])
+        return true
+    }
+    let getc = dbus_message_is_method_call(m, "org.lopix.Session1", "GetCustom") != 0
+    let prev = dbus_message_is_method_call(m, "org.lopix.Session1", "PreviewCustom") != 0
+    let appl = dbus_message_is_method_call(m, "org.lopix.Session1", "ApplyCustom") != 0
+    let canc = dbus_message_is_method_call(m, "org.lopix.Session1", "CancelCustom") != 0
+    let pcancel = dbus_message_is_method_call(m, "org.lopix.Session1", "CancelPrintJob") != 0
+    if !getc && !prev && !appl && !canc && !pcancel { return false }
+    if sender == null { let _ = reject(st, m, "Invalid sender"); return true }
+    var domain_buf: [64]u8
+    if !getc && !canc && !pcancel {
+        if dbus_message_has_signature(m, "ssu") == 0 { let _ = reject(st, m, "Invalid document"); return true }
+        var it: Iter
+        if dbus_message_iter_init(m, &it) == 0 { let _ = reject(st, m, "Invalid document"); return true }
+        if read_str(&it, &domain_buf[0], 64) < 0 { let _ = reject(st, m, "Unknown customization page"); return true }
+        var doc_ptr: *const u8
+        dbus_message_iter_get_basic(&it, &doc_ptr as *void)
+        if dbus_message_iter_next(&it) == 0 { let _ = reject(st, m, "Invalid document"); return true }
+        var doc_ptr2: *const u8
+        dbus_message_iter_get_basic(&it, &doc_ptr2 as *void)
+        if dbus_message_iter_next(&it) == 0 { let _ = reject(st, m, "Invalid document"); return true }
+        var revision: u32
+        dbus_message_iter_get_basic(&it, &revision as *void)
+        let idx = fold_domain(&domain_buf[0])
+        if idx < 0 { let _ = reject(st, m, "Unknown customization page"); return true }
+        if idx == Domain.Printing { let _ = reject(st, m, "Printing has no preview"); return true }
+        if !domain_ok(st, idx) { reject_unavailable(st, m, idx); return true }
+        if prev {
+            if revision != st.revisions[idx] {
+                let _ = reject(st, m, "Stale revision")
+                return true
+            }
+            if !install_preview(st, idx, doc_ptr2, os_clock_ns(), sender) {
+                let _ = reject(st, m, "Invalid or conflicting customization preview")
+                return true
+            }
+            let _ = reply_current(st, m, idx)
+            return true
+        }
+        // ApplyCustom commits exactly the submitted document.
+        if !st.active {
+            if revision != st.revisions[idx] {
+                let _ = reject(st, m, "Stale revision")
+                return true
+            }
+        } else if st.active_domain != idx || !str_equal(&st.owner[0], sender) {
+            let _ = reject(st, m, "Another editor owns preview")
+            return true
+        }
+        if !install_preview(st, idx, doc_ptr2, os_clock_ns(), sender) {
+            let _ = reject(st, m, "Invalid customization")
+            return true
+        }
+        if !commit_active(st, reload) {
+            let _ = rollback_active(st)
+            let _ = reject(st, m, "Could not save customization")
+            return true
+        }
+        let _ = reply_current(st, m, idx)
+        return true
+    }
+    if pcancel {
+        if dbus_message_has_signature(m, "ss") == 0 { let _ = reject(st, m, "Invalid request"); return true }
+    } else if dbus_message_has_signature(m, "s") == 0 { let _ = reject(st, m, "Invalid request"); return true }
+    var it: Iter
+    if dbus_message_iter_init(m, &it) == 0 { let _ = reject(st, m, "Invalid request"); return true }
+    if read_str(&it, &domain_buf[0], 64) < 0 { let _ = reject(st, m, "Unknown customization page"); return true }
+    if pcancel {
+        if !str_equal(&domain_buf[0], "printing") || !st.print_ok {
+            let _ = reject(st, m, "Printing unavailable")
+            return true
+        }
+        if dbus_message_iter_next(&it) == 0 { let _ = reject(st, m, "Invalid print job"); return true }
+        var job: *const u8
+        dbus_message_iter_get_basic(&it, &job as *void)
+        if job == null || job[0] == 0 { let _ = reject(st, m, "Invalid print job"); return true }
+        let _ = pj.start_cancel(&st.print, job)
+        let _ = bump(st, Domain.Printing)
+        publish_domain(st, Domain.Printing)
+        let _ = reply_current(st, m, Domain.Printing)
+        return true
+    }
+    let idx = fold_domain(&domain_buf[0])
+    if idx < 0 { let _ = reject(st, m, "Unknown customization page"); return true }
+    if getc {
+        if idx == Domain.Input && st.input_ok { input_live(st) }
+        if idx == Domain.Printing && st.print_ok { let _ = pj.start_refresh(&st.print) }
+        let _ = reply_current(st, m, idx)
+        return true
+    }
+    // CancelCustom
+    if st.active && (st.active_domain != idx || !str_equal(&st.owner[0], sender)) {
+        let _ = reject(st, m, "Another editor owns preview")
+        return true
+    }
+    if st.active { let _ = rollback_active(st) }
+    let _ = reply_current(st, m, idx)
+    return true
+}

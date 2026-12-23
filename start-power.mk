@@ -18,5 +18,5 @@ build/lopix-locker: tests/lock_ctl/mock_locker.fsc $(SP_INPUTS) | build
 build/start-power-test: tests/start_power/run.fsc $(SP_INPUTS) | build
 	$(COMPILE) -I tests $< -o $@
 
-start-power-test: start-power-check build/sp-inhibitors-fixture build/lopix-locker build/start-power-test build/lopix-shell
+start-power-test: start-power-check build/sp-inhibitors-fixture build/lopix-locker build/start-power-test
 	$(PRIVATE) timeout 60 dbus-run-session -- /build/start-power-test

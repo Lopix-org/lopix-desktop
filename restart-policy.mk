@@ -4,7 +4,7 @@ include power-daemon.mk
 build/restart-policy-test: tests/session_restart/run.fsc src/session/restart.fsc restart-policy.mk | build
 	$(COMPILE) $< -o $@
 
-build/lopix-session-short: src/session/main.fsc $(wildcard src/session/*.fsc) $(SHARED_INPUTS) restart-policy.mk | build
+build/lopix-session-short: src/session/main.fsc tests/session_restart/restart_short.fsc $(wildcard src/session/*.fsc) $(SHARED_INPUTS) restart-policy.mk | build
 	$(COMPILE) --overlay src/session/restart.fsc tests/session_restart/restart_short.fsc $< -o $@
 
 build/session-restart-real-test: tests/session_restart/real.fsc $(wildcard src/session/*.fsc) $(SHARED_INPUTS) restart-policy.mk | build
@@ -12,6 +12,8 @@ build/session-restart-real-test: tests/session_restart/real.fsc $(wildcard src/s
 
 .PHONY: restart-policy-check restart-policy-test restart-real-test
 restart-policy-check: $(LIB_INPUTS)
+	@test "$$(grep -v '^const STABLE_NS = ' src/session/restart.fsc)" = "$$(grep -v '^const STABLE_NS = ' tests/session_restart/restart_short.fsc)" || { \
+		echo "restart_short.fsc differs from restart.fsc beyond STABLE_NS" >&2; exit 1; }
 	$(COMPILE) --check src/session/restart.fsc
 	$(COMPILE) --check tests/session_restart/run.fsc
 	$(COMPILE) -I tests --check tests/session_restart/real.fsc

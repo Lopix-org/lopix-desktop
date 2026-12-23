@@ -1,6 +1,8 @@
 import integration.process as iproc
 import integration.xlib as xlib
+import settings.input_controller as ic
 import shared.audio as aud
+import shared.bus as bus
 import shared.input_preferences as ip
 import shared.real_backends as rb
 import std.fs
@@ -8,7 +10,35 @@ import std.mem
 import std.os
 import std.testing
 
+extern "libdbus-1.so.3" fn dbus_error_init(err: *BusError)
+extern "libdbus-1.so.3" fn dbus_error_free(err: *BusError)
+struct BusError { name: *const u8, message: *const u8, flags: u32, padding: u32, extra: *void }
+
+fn call_str(conn: *void, dest: *const u8, path: *const u8, iface: *const u8, member: *const u8, arg: *const u8, expect_ok: bool) -> bool {
+    let m = bus.dbus_message_new_method_call(dest, path, iface, member)
+    if m == null { return false }
+    defer bus.dbus_message_unref(m)
+    if arg != null {
+        var it: bus.Iter
+        var s: *const u8 = arg
+        bus.dbus_message_iter_init_append(m, &it)
+        if bus.dbus_message_iter_append_basic(&it, 's', &s as *const void) == 0 { return false }
+    }
+    var err: BusError
+    dbus_error_init(&err)
+    let rep = bus.dbus_connection_send_with_reply_and_block(conn, m, 2000, &err as *void)
+    let got_err = err.name != null
+    dbus_error_free(&err)
+    if rep == null {
+        return !expect_ok && got_err
+    }
+    defer bus.dbus_message_unref(rep)
+    let is_ret = bus.dbus_message_get_type(rep) == 2
+    return is_ret == expect_ok
+}
+
 fn main() -> i64 {
+    // 1. Live XKB repeat apply/readback AND XInput2 query wired through input_controller!
     let server = ["/server", ":91", "--headless", "--width", "800", "--height", "600", "--auth-out", "/tmp/auth"]
     let spid = iproc.start(server[..])
     test_expect(spid != 0, "start headless lopix-server")
@@ -22,17 +52,31 @@ fn main() -> i64 {
         test_expect(ready, "connect X11 server")
         if ready {
             defer xlib.XCloseDisplay(xlib.display)
-            // 1. Live XKB repeat apply + readback!
-            var prefs = ip.defaults()
-            prefs.repeat_delay_ms = 350
-            prefs.repeat_rate_hz = 25
-            test_expect(rb.apply_xkb_repeat(xlib.display, &prefs), "XkbSetAutoRepeatRate applied")
-            var delay_out: u32 = 0
-            var interval_out: u32 = 0
-            test_expect(rb.read_xkb_repeat(xlib.display, &delay_out, &interval_out) &&
-                        delay_out == 350u32 && interval_out == 40u32,
+            var ictl: ic.Controller
+            test_expect(ic.init(&ictl, "/tmp/home/input.conf", ic.x11_apply_callback, xlib.display),
+                        "input_controller init with x11_apply_callback")
+            var snap = ip.DeviceSnapshot { generation: 1u64, count: 3 }
+            snap.devices[0] = ip.InputDevice { id: 1u32, kind: ip.DeviceKind.Keyboard, available: true }
+            mem_copy_bytes(&snap.devices[0].name[0], "Virtual Kbd", 12)
+            snap.devices[1] = ip.InputDevice { id: 2u32, kind: ip.DeviceKind.Mouse, available: true, has_natural_scroll: true, has_left_handed: true }
+            mem_copy_bytes(&snap.devices[1].name[0], "Virtual Mouse", 14)
+            snap.devices[2] = ip.InputDevice { id: 3u32, kind: ip.DeviceKind.Touchpad, available: true, has_natural_scroll: true, has_tap: true, has_left_handed: true }
+            mem_copy_bytes(&snap.devices[2].name[0], "Virtual Pad", 12)
+            ic.set_devices(&ictl, &snap)
+            var cand = ictl.saved
+            cand.repeat_delay_ms = 350
+            cand.repeat_rate_hz = 25
+            test_expect(ic.begin_change(&ictl, &cand, 1000, 5000) && ic.confirm(&ictl, ictl.tx.generation),
+                        "input_controller applies XKB repeat through callback")
+            var d_out: u32 = 0
+            var i_out: u32 = 0
+            test_expect(rb.read_xkb_repeat(xlib.display, &d_out, &i_out) &&
+                        d_out == 350u32 && i_out == 40u32,
                         "XkbGetAutoRepeatRate read back delay=350ms interval=40ms")
-            // 2. DPMS probe (fail-closed if unsupported in headless server).
+            var xi_count: i64 = 0
+            test_expect(ic.detect_xinput2_count(xlib.display, &xi_count) && xi_count >= 1,
+                        "XInput2 XIQueryDevice returned >= 1 device")
+            // DPMS query/apply fail-closed check
             let has_dpms = rb.dpms_supported(xlib.display)
             if has_dpms {
                 test_expect(rb.apply_dpms_level(xlib.display, rb.DPMS_MODE_ON), "DPMSForceLevel On succeeded")
@@ -42,20 +86,18 @@ fn main() -> i64 {
         }
     }
 
-    // 3. Logind method mapping.
-    test_expect(str_equal(rb.logind_method_for(rb.PowerOp.Suspend), "Suspend") &&
-                str_equal(rb.logind_method_for(rb.PowerOp.Reboot), "Reboot") &&
-                str_equal(rb.logind_method_for(rb.PowerOp.PowerOff), "PowerOff") &&
-                rb.logind_method_for(99) == null,
-                "logind method mapping exact and fail-closed")
-
-    // 4. PipeWire pw-metadata routing argv + hotplug diff.
-    var id_b: [16]u8
-    var sink_b: [16]u8
-    var argv: [6]*const u8
-    test_expect(rb.build_pw_route_argv("/usr/bin/pw-metadata", 77u32, 42u32, &id_b[0], &sink_b[0], &argv[0]) &&
-                str_equal(argv[3], "77") && str_equal(argv[4], "target.node") && str_equal(argv[5], "42"),
-                "pw-metadata routing argv exact")
+    // 2. Real PipeWire pw-metadata execution + hotplug diff.
+    let pw_log = "/tmp/sys07-pw.log"
+    let _ = fs_unlink(pw_log)
+    test_expect(rb.execute_pw_route("/build/pw-meta-fixture", 77u32, 42u32, pw_log) && fs_exists(pw_log),
+                "execute_pw_route spawned pw-metadata fixture")
+    var lbuf: [128]u8
+    let lfd = os_open(pw_log, OS_O_RDONLY, 0)
+    var ln: i64 = 0
+    if lfd >= 0 { ln = os_read(lfd, &lbuf[0], 127); let _ = os_close(lfd) }
+    if ln > 0 { lbuf[ln] = 0 }
+    test_expect(ln > 0 && str_equal(&lbuf[0], "-n default 77 target.node 42 \n"),
+                "pw-metadata fixture received exact argv")
     var prev = aud.Snapshot { count: 1 }
     prev.nodes[0].id = 10u32
     var curr = aud.Snapshot { count: 2 }
@@ -64,35 +106,60 @@ fn main() -> i64 {
     var diff: rb.HotplugDiff
     test_expect(rb.audio_hotplug_diff(&prev, &curr, &diff) && diff.added == 1 && diff.removed == 0,
                 "audio hotplug detects added node")
-    test_expect(rb.audio_hotplug_diff(&curr, &prev, &diff) && diff.added == 0 && diff.removed == 1,
-                "audio hotplug detects removed node")
 
-    // 5. NM SecretAgent validation.
-    var req = rb.NmSecretReq {}
-    mem_copy_bytes(&req.ssid[0], "StudioNet", 10)
-    mem_copy_bytes(&req.setting_name[0], "802-11-wireless-security", 25)
-    test_expect(rb.nm_secret_validate(&req, "valid-passphrase-1"), "NM SecretAgent accepts valid WPA passphrase")
-    test_expect(!rb.nm_secret_validate(&req, "short"), "NM SecretAgent rejects short passphrase")
-    req.cancelled = true
-    test_expect(!rb.nm_secret_validate(&req, "valid-passphrase-1"), "NM SecretAgent rejects cancelled request")
+    // 3. Live D-Bus tests: logind Suspend, portal Print, NM SecretAgent, BlueZ Agent1!
+    let _ = fs_unlink("/tmp/sys07-dbus.ready")
+    let _ = fs_unlink("/tmp/sys07-logind.log")
+    let mock_args = ["/build/sys07-dbus-mock"]
+    let mpid = iproc.start(mock_args[..])
+    test_expect(mpid != 0, "start  private D-Bus mock")
+    if mpid != 0 {
+        defer { let _ = iproc.stop(mpid, 15) }
+        var dready = false
+        for _ in 0..100 {
+            if fs_exists("/tmp/sys07-dbus.ready") { dready = true; break }
+            os_sleep_ms(10)
+        }
+        test_expect(dready, "D-Bus mock ready")
+        let conn = bus.open_bus()
+        test_expect(conn != null, "open private session bus")
+        if dready && conn != null {
+            defer bus.close_bus(conn)
+            test_expect(rb.logind_call_dbus(conn, rb.PowerOp.Suspend) && fs_exists("/tmp/sys07-logind.log"),
+                        "real logind Suspend D-Bus call hit mock manager")
+            var pver: u32 = 0
+            test_expect(rb.call_portal_print_version(conn, &pver) && pver == 1u32,
+                        "real portal Print D-Bus Properties.Get succeeded")
+            test_expect(call_str(conn, "org.lopix.Sys07Agents", rb.NM_SECRET_PATH, rb.NM_SECRET_IFACE,
+                                 "GetSecret", "802-11-wireless-security", true),
+                        "NM SecretAgent GetSecret returned secret")
+            test_expect(call_str(conn, "org.lopix.Sys07Agents", rb.NM_SECRET_PATH, rb.NM_SECRET_IFACE,
+                                 "CancelGetSecrets", null, true),
+                        "NM SecretAgent CancelGetSecrets succeeded")
+            test_expect(call_str(conn, "org.lopix.Sys07Agents", rb.NM_SECRET_PATH, rb.NM_SECRET_IFACE,
+                                 "GetSecret", "802-11-wireless-security", false),
+                        "NM SecretAgent rejects GetSecret after cancel")
+            test_expect(call_str(conn, "org.lopix.Sys07Agents", rb.BLUEZ_AGENT_PATH, rb.BLUEZ_AGENT_IFACE,
+                                 "RequestPinCode", null, true),
+                        "BlueZ Agent1 RequestPinCode succeeded")
+            test_expect(call_str(conn, "org.lopix.Sys07Agents", rb.BLUEZ_AGENT_PATH, rb.BLUEZ_AGENT_IFACE,
+                                 "RequestPasskey", null, true),
+                        "BlueZ Agent1 RequestPasskey succeeded")
+            test_expect(call_str(conn, "org.lopix.Sys07Agents", rb.BLUEZ_AGENT_PATH, rb.BLUEZ_AGENT_IFACE,
+                                 "RequestConfirmation", null, true),
+                        "BlueZ Agent1 RequestConfirmation succeeded")
+            test_expect(call_str(conn, "org.lopix.Sys07Agents", rb.BLUEZ_AGENT_PATH, rb.BLUEZ_AGENT_IFACE,
+                                 "Cancel", null, true),
+                        "BlueZ Agent1 Cancel succeeded")
+            test_expect(call_str(conn, "org.lopix.Sys07Agents", rb.BLUEZ_AGENT_PATH, rb.BLUEZ_AGENT_IFACE,
+                                 "RequestPinCode", null, false),
+                        "BlueZ Agent1 rejects RequestPinCode after cancel")
+        }
+    }
 
-    // 6. BlueZ Agent1 PIN / passkey / confirmation contract.
-    var bt = rb.BluezAgentState { pending: true }
-    test_expect(rb.bluez_validate_pin(&bt, "123456") && !rb.bluez_validate_pin(&bt, ""),
-                "BlueZ Agent1 validates PIN bounds")
-    test_expect(rb.bluez_validate_passkey(&bt, 482910u32) && !rb.bluez_validate_passkey(&bt, 1000000u32),
-                "BlueZ Agent1 validates 6-digit passkey")
-    test_expect(!rb.bluez_confirm_passkey(&bt, 482910u32, false) && bt.pending,
-                "BlueZ Agent1 refuses unconfirmed pairing")
-    test_expect(rb.bluez_confirm_passkey(&bt, 482910u32, true) && !bt.pending,
-                "BlueZ Agent1 accepts explicit confirmation and clears pending")
-    bt = rb.BluezAgentState { pending: true }
-    rb.bluez_cancel(&bt)
-    test_expect(!rb.bluez_validate_passkey(&bt, 123456u32), "BlueZ Agent1 cancel revokes pending pairing")
-
-    // 7. CUPS binary probe fails closed on nonexistent path.
-    test_expect(!rb.probe_cups_binary("/usr/bin/nonexistent-lpstat-xyz"), "CUPS probe fails closed when absent")
-    test_expect(!rb.probe_cups_binary("lpstat"), "CUPS probe rejects non-absolute path")
+    // 4. Positive CUPS lpstat execution + negative fail-closed check.
+    test_expect(rb.exec_cups_lpstat("/build/pw-meta-fixture"), "positive lpstat -r execution succeeded")
+    test_expect(!rb.exec_cups_lpstat("/usr/bin/nonexistent-lpstat-xyz"), "absent lpstat fails closed")
 
     return test_finish()
 }

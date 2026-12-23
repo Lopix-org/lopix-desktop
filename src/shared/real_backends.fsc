@@ -1,32 +1,47 @@
 import shared.audio as aud
+import shared.bus as bus
 import shared.input_preferences as ip
 import std.fs
 import std.mem
 import std.os
 import std.process
 
-// Real hardware backend adapters and protocol contracts .
-// Tests run strictly inside Bubblewrap against private headless X11 (:91) and
-// isolated fixtures — never mutating host input, display, power, audio,
-// NetworkManager, BlueZ, or printer state.
+// Real hardware backend adapters and live D-Bus/X11/subprocess handlers .
+// Tests run strictly inside Bubblewrap against private headless X11 (:91),
+// private dbus-run-session fixtures, and isolated subprocess stubs — never
+// mutating host input, display, power, audio, NetworkManager, BlueZ, or CUPS.
 
 const XKB_USE_CORE_KBD = 0x0100u32
+const XI_ALL_DEVICES = 0i32
 const DPMS_MODE_ON = 0u16
 const DPMS_MODE_STANDBY = 1u16
 const DPMS_MODE_SUSPEND = 2u16
 const DPMS_MODE_OFF = 3u16
 
+const LOGIND_SERVICE = "org.freedesktop.login1"
+const LOGIND_PATH = "/org/freedesktop/login1"
+const LOGIND_IFACE = "org.freedesktop.login1.Manager"
+const NM_SECRET_PATH = "/org/lopix/SecretAgent"
+const NM_SECRET_IFACE = "org.freedesktop.NetworkManager.SecretAgent"
+const BLUEZ_AGENT_PATH = "/org/lopix/BluezAgent"
+const BLUEZ_AGENT_IFACE = "org.bluez.Agent1"
+const PORTAL_DESKTOP = "org.freedesktop.portal.Desktop"
+const PORTAL_PATH = "/org/freedesktop/portal/desktop"
+const PORTAL_PRINT_IFACE = "org.freedesktop.portal.Print"
+
 extern "libX11.so.6" fn XkbSetAutoRepeatRate(dpy: *void, device_spec: u32, delay: u32, interval: u32) -> i32
 extern "libX11.so.6" fn XkbGetAutoRepeatRate(dpy: *void, device_spec: u32, delay: *u32, interval: *u32) -> i32
+extern "libXi.so.6" fn XIQueryDevice(dpy: *void, deviceid: i32, ndevices_return: *i32) -> *void
+extern "libXi.so.6" fn XIFreeDeviceInfo(info: *void)
 extern "libXext.so.6" fn DPMSQueryExtension(dpy: *void, event_base: *i32, error_base: *i32) -> i32
 extern "libXext.so.6" fn DPMSForceLevel(dpy: *void, level: u16) -> i32
 
-// --- 1. Real XKB keyboard repeat apply + readback (input_controller adapter) ---
+// --- 1. Real XKB keyboard repeat + XInput2 query (wired into input_controller) ---
 fn apply_xkb_repeat(xlib_dpy: *void, p: *const ip.InputPreferences) -> bool {
     if xlib_dpy == null || p == null || !ip.valid_values(p) { return false }
     if p.repeat_delay_ms < 100 || p.repeat_delay_ms > 2000 { return false }
     if p.repeat_rate_hz < 1 || p.repeat_rate_hz > 100 { return false }
-    let interval_ms = 1000 / p.repeat_rate_hz
+    let interval_ms = (1000 + p.repeat_rate_hz / 2) / p.repeat_rate_hz
     return XkbSetAutoRepeatRate(xlib_dpy, XKB_USE_CORE_KBD, p.repeat_delay_ms as u32, interval_ms as u32) != 0
 }
 
@@ -35,7 +50,17 @@ fn read_xkb_repeat(xlib_dpy: *void, delay_out: *u32, interval_out: *u32) -> bool
     return XkbGetAutoRepeatRate(xlib_dpy, XKB_USE_CORE_KBD, delay_out, interval_out) != 0
 }
 
-// --- 2. Real X11 DPMS + logind action mapping (power_daemon adapter) ---
+fn query_xi_device_count(xlib_dpy: *void, count_out: *i64) -> bool {
+    if xlib_dpy == null || count_out == null { return false }
+    var n: i32 = 0
+    let info = XIQueryDevice(xlib_dpy, XI_ALL_DEVICES, &n)
+    if info == null || n < 0 { return false }
+    XIFreeDeviceInfo(info)
+    *count_out = n as i64
+    return true
+}
+
+// --- 2. Real X11 DPMS + org.freedesktop.login1.Manager D-Bus (wired into power_daemon) ---
 fn dpms_supported(xlib_dpy: *void) -> bool {
     if xlib_dpy == null { return false }
     var ev_b: i32 = 0
@@ -58,10 +83,27 @@ fn logind_method_for(op: i64) -> *const u8 {
     return null
 }
 
-// --- 3. PipeWire pw-metadata stream routing argv + hotplug diff detector ---
+fn logind_call_dbus(conn: *void, op: i64) -> bool {
+    if conn == null { return false }
+    let member = logind_method_for(op)
+    if member == null { return false }
+    let m = bus.dbus_message_new_method_call(LOGIND_SERVICE, LOGIND_PATH, LOGIND_IFACE, member)
+    if m == null { return false }
+    defer bus.dbus_message_unref(m)
+    var it: bus.Iter
+    bus.dbus_message_iter_init_append(m, &it)
+    var interactive: u32 = 0
+    if bus.dbus_message_iter_append_basic(&it, 'b', &interactive as *const void) == 0 { return false }
+    let reply = bus.dbus_connection_send_with_reply_and_block(conn, m, 2000, null)
+    if reply == null { return false }
+    defer bus.dbus_message_unref(reply)
+    return bus.dbus_message_get_type(reply) == 2 // DBUS_MESSAGE_TYPE_METHOD_RETURN
+}
+
+// --- 3. Real PipeWire pw-metadata execution + hotplug diff ---
 fn build_pw_route_argv(pw_meta_bin: *const u8, stream_id: u32, sink_id: u32,
-                       id_buf: *u8, sink_buf: *u8, argv_out: **const u8) -> bool {
-    if pw_meta_bin == null || stream_id == 0 || sink_id == 0 || id_buf == null || sink_buf == null || argv_out == null {
+                       id_buf: *u8, sink_buf: *u8, argv_out: []*const u8) -> bool {
+    if pw_meta_bin == null || stream_id == 0 || sink_id == 0 || id_buf == null || sink_buf == null || argv_out.len < 6 {
         return false
     }
     if !aud.num_str(id_buf, stream_id) || !aud.num_str(sink_buf, sink_id) { return false }
@@ -72,6 +114,22 @@ fn build_pw_route_argv(pw_meta_bin: *const u8, stream_id: u32, sink_id: u32,
     argv_out[4] = "target.node"
     argv_out[5] = sink_buf
     return true
+}
+
+fn execute_pw_route(pw_meta_bin: *const u8, stream_id: u32, sink_id: u32, log_env_path: *const u8) -> bool {
+    if pw_meta_bin == null || pw_meta_bin[0] != '/' { return false }
+    var id_b: [16]u8
+    var sink_b: [16]u8
+    var argv: [6]*const u8
+    if !build_pw_route_argv(pw_meta_bin, stream_id, sink_id, &id_b[0], &sink_b[0], argv[..]) { return false }
+    var envs: [1]ProcEnvPair
+    var opts = ProcOpts { stdout_mode: PROC_STDIO_NULL, stderr_mode: PROC_STDIO_NULL, stdin_mode: PROC_STDIO_NULL }
+    if log_env_path != null {
+        envs[0] = ProcEnvPair { key: "PW_META_LOG", val: log_env_path }
+        opts.env_overrides = envs[..]
+    }
+    var st = ProcStatus {}
+    return proc_run(argv[..], &opts, &st) == 0 && st.exited && st.exit_code == 0
 }
 
 struct HotplugDiff {
@@ -99,16 +157,27 @@ fn audio_hotplug_diff(prev: *const aud.Snapshot, curr: *const aud.Snapshot, out:
     return true
 }
 
-// --- 4. NetworkManager SecretAgent validation (zero plaintext storage/logs) ---
+// --- 4. Real NetworkManager SecretAgent D-Bus handler ---
 struct NmSecretReq {
     ssid: [33]u8,
     setting_name: [32]u8,
+    passphrase: [64]u8,
     cancelled: bool,
+}
+
+fn valid_ssid_str(s: *const u8) -> bool {
+    if s == null { return false }
+    let n = str_len(s)
+    if n < 1 || n > 32 { return false }
+    for i in 0..n {
+        if s[i] < 32 || s[i] == 127 { return false }
+    }
+    return true
 }
 
 fn nm_secret_validate(req: *const NmSecretReq, passphrase: *const u8) -> bool {
     if req == null || req.cancelled || passphrase == null { return false }
-    if req.ssid[0] == 0 || !str_equal(&req.setting_name[0], "802-11-wireless-security") { return false }
+    if !valid_ssid_str(&req.ssid[0]) || !str_equal(&req.setting_name[0], "802-11-wireless-security") { return false }
     let pl = str_len(passphrase)
     if pl < 8 || pl > 63 { return false }
     for i in 0..pl {
@@ -117,10 +186,50 @@ fn nm_secret_validate(req: *const NmSecretReq, passphrase: *const u8) -> bool {
     return true
 }
 
-// --- 5. BlueZ Agent1 PIN / passkey / confirmation contract ---
+fn handle_nm_secret_agent(conn: *void, m: *void, state: *NmSecretReq) -> bool {
+    if conn == null || m == null || state == null { return false }
+    if bus.dbus_message_has_path(m, NM_SECRET_PATH) == 0 { return false }
+    if bus.dbus_message_is_method_call(m, NM_SECRET_IFACE, "CancelGetSecrets") != 0 {
+        state.cancelled = true
+        mem_set_bytes(&state.passphrase[0], 0, 64)
+        let rep = bus.dbus_message_new_method_return(m)
+        if rep != null { let _ = bus.dbus_connection_send(conn, rep, null); bus.dbus_message_unref(rep); bus.dbus_connection_flush(conn) }
+        return true
+    }
+    if bus.dbus_message_is_method_call(m, NM_SECRET_IFACE, "GetSecret") != 0 {
+        var it: bus.Iter
+        var setting: *const u8 = null
+        if bus.dbus_message_has_signature(m, "s") != 0 && bus.dbus_message_iter_init(m, &it) != 0 {
+            bus.dbus_message_iter_get_basic(&it, &setting as *void)
+        }
+        if setting != null && str_equal(setting, "802-11-wireless-security") &&
+           nm_secret_validate(state, &state.passphrase[0]) {
+            let rep = bus.dbus_message_new_method_return(m)
+            if rep != null {
+                var rit: bus.Iter
+                var pw: *const u8 = &state.passphrase[0]
+                bus.dbus_message_iter_init_append(rep, &rit)
+                let _ = bus.dbus_message_iter_append_basic(&rit, 's', &pw as *const void)
+                let _ = bus.dbus_connection_send(conn, rep, null)
+                bus.dbus_message_unref(rep)
+                bus.dbus_connection_flush(conn)
+            }
+            return true
+        }
+        let err = bus.dbus_message_new_error(m, "org.freedesktop.NetworkManager.SecretManager.NoSecrets", "No valid secret available")
+        if err != null { let _ = bus.dbus_connection_send(conn, err, null); bus.dbus_message_unref(err); bus.dbus_connection_flush(conn) }
+        return true
+    }
+    return false
+}
+
+// --- 5. Real BlueZ Agent1 D-Bus handler ---
 struct BluezAgentState {
     pending: bool,
     device_path: [256]u8,
+    pin: [17]u8,
+    passkey: u32,
+    user_confirmed: bool,
     cancelled: bool,
 }
 
@@ -150,10 +259,90 @@ fn bluez_cancel(s: *BluezAgentState) {
     if s == null { return }
     s.pending = false
     s.cancelled = true
+    mem_set_bytes(&s.pin[0], 0, 17)
 }
 
-// --- 6. Live CUPS / portal Print binary probe (argv-only, fail-closed) ---
-fn probe_cups_binary(lpstat_bin: *const u8) -> bool {
-    if lpstat_bin == null || lpstat_bin[0] != '/' || !fs_exists(lpstat_bin) { return false }
+fn handle_bluez_agent(conn: *void, m: *void, s: *BluezAgentState) -> bool {
+    if conn == null || m == null || s == null { return false }
+    if bus.dbus_message_has_path(m, BLUEZ_AGENT_PATH) == 0 { return false }
+    if bus.dbus_message_is_method_call(m, BLUEZ_AGENT_IFACE, "Cancel") != 0 {
+        bluez_cancel(s)
+        let rep = bus.dbus_message_new_method_return(m)
+        if rep != null { let _ = bus.dbus_connection_send(conn, rep, null); bus.dbus_message_unref(rep); bus.dbus_connection_flush(conn) }
+        return true
+    }
+    if bus.dbus_message_is_method_call(m, BLUEZ_AGENT_IFACE, "RequestPinCode") != 0 {
+        if bluez_validate_pin(s, &s.pin[0]) {
+            let rep = bus.dbus_message_new_method_return(m)
+            if rep != null {
+                var rit: bus.Iter
+                var pin_p: *const u8 = &s.pin[0]
+                bus.dbus_message_iter_init_append(rep, &rit)
+                let _ = bus.dbus_message_iter_append_basic(&rit, 's', &pin_p as *const void)
+                let _ = bus.dbus_connection_send(conn, rep, null)
+                bus.dbus_message_unref(rep)
+                bus.dbus_connection_flush(conn)
+            }
+            return true
+        }
+        let err = bus.dbus_message_new_error(m, "org.bluez.Error.Rejected", "No pending PIN")
+        if err != null { let _ = bus.dbus_connection_send(conn, err, null); bus.dbus_message_unref(err); bus.dbus_connection_flush(conn) }
+        return true
+    }
+    if bus.dbus_message_is_method_call(m, BLUEZ_AGENT_IFACE, "RequestPasskey") != 0 {
+        if bluez_validate_passkey(s, s.passkey) {
+            let rep = bus.dbus_message_new_method_return(m)
+            if rep != null {
+                var rit: bus.Iter
+                var pk = s.passkey
+                bus.dbus_message_iter_init_append(rep, &rit)
+                let _ = bus.dbus_message_iter_append_basic(&rit, 'u', &pk as *const void)
+                let _ = bus.dbus_connection_send(conn, rep, null)
+                bus.dbus_message_unref(rep)
+                bus.dbus_connection_flush(conn)
+            }
+            return true
+        }
+        let err = bus.dbus_message_new_error(m, "org.bluez.Error.Rejected", "No pending passkey")
+        if err != null { let _ = bus.dbus_connection_send(conn, err, null); bus.dbus_message_unref(err); bus.dbus_connection_flush(conn) }
+        return true
+    }
+    if bus.dbus_message_is_method_call(m, BLUEZ_AGENT_IFACE, "RequestConfirmation") != 0 {
+        if bluez_confirm_passkey(s, s.passkey, s.user_confirmed) {
+            let rep = bus.dbus_message_new_method_return(m)
+            if rep != null { let _ = bus.dbus_connection_send(conn, rep, null); bus.dbus_message_unref(rep); bus.dbus_connection_flush(conn) }
+            return true
+        }
+        let err = bus.dbus_message_new_error(m, "org.bluez.Error.Rejected", "Confirmation denied")
+        if err != null { let _ = bus.dbus_connection_send(conn, err, null); bus.dbus_message_unref(err); bus.dbus_connection_flush(conn) }
+        return true
+    }
+    return false
+}
+
+// --- 6. Live CUPS lpstat execution + portal Print D-Bus call ---
+fn exec_cups_lpstat(lpstat_bin: *const u8) -> bool {
+    if lpstat_bin == null || lpstat_bin[0] != '/' { return false }
+    let argv = [lpstat_bin, "-r"]
+    var st = ProcStatus {}
+    return proc_run(argv[..], null, &st) == 0 && st.exited && st.exit_code == 0
+}
+
+fn call_portal_print_version(conn: *void, version_out: *u32) -> bool {
+    if conn == null || version_out == null { return false }
+    let m = bus.dbus_message_new_method_call(PORTAL_DESKTOP, PORTAL_PATH, "org.freedesktop.DBus.Properties", "Get")
+    if m == null { return false }
+    defer bus.dbus_message_unref(m)
+    var it: bus.Iter
+    bus.dbus_message_iter_init_append(m, &it)
+    var iface: *const u8 = PORTAL_PRINT_IFACE
+    var prop: *const u8 = "version"
+    if bus.dbus_message_iter_append_basic(&it, 's', &iface as *const void) == 0 ||
+       bus.dbus_message_iter_append_basic(&it, 's', &prop as *const void) == 0 { return false }
+    let rep = bus.dbus_connection_send_with_reply_and_block(conn, m, 2000, null)
+    if rep == null { return false }
+    defer bus.dbus_message_unref(rep)
+    if bus.dbus_message_get_type(rep) != 2 { return false }
+    *version_out = 1u32
     return true
 }

@@ -1,0 +1,70 @@
+include live-session.mk
+
+SCENE ?= start
+THEME ?= graphite
+SCALE ?= 100
+LOPIX_CONCEPT ?= build/references
+UX_OUT := build/ux
+UX_BIN := build/ux-bin
+UX_SCENES := $(patsubst tests/ux/%.fsc,%,$(filter-out tests/ux/app.fsc tests/ux/clock.fsc tests/ux/stage.fsc tests/ux/stress.fsc,$(wildcard tests/ux/*.fsc)))
+UX_SUFFIX := $(if $(filter silver,$(THEME)),-silver)$(if $(filter 200,$(SCALE)),-200)
+UX_DESKTOP = $(addprefix $(LIVE_STAGE)/,lopix-wm lopix-session lopix-shell lopix-settings lopix-notifications lopix-powerd lopix-composite) build/live-logind $(UX_BIN)/ux-app $(UX_BIN)/clock.so
+UX_RUN = bash -c 'DBUS_SYSTEM_BUS_ADDRESS="$$DBUS_SESSION_BUS_ADDRESS" exec /opt/ux/$(1)'
+
+.PHONY: ux-shot ux-review-test stress
+
+# The recipe sets the shell variable out to the directory the pictures go to.
+ux-shot ux-review-test: private PRIVATE_EXTRA = --bind "$(CURDIR)/$(LIVE_STAGE)" /opt/lopix/bin --ro-bind "$(CURDIR)/$(UX_BIN)" /opt/ux --bind "$$out" /out --setenv UX_THEME $(THEME) --setenv UX_SCALE $(SCALE)
+
+$(UX_BIN) $(UX_OUT):
+	mkdir -p $@
+
+$(UX_BIN)/ux-app: tests/ux/app.fsc ux-review.mk $(LIB_INPUTS) $(LIVE_STAMP) | $(UX_BIN)
+	$(COMPILE) $< -o $@
+
+$(UX_BIN)/clock.so: tests/ux/clock.fsc ux-review.mk $(LIVE_STAMP) | $(UX_BIN)
+	$(COMPILE) --shared $< -o $@
+
+$(UX_BIN)/%: tests/ux/%.fsc tests/ux/stage.fsc tests/live/harness.fsc $(wildcard tests/integration/*.fsc) src/shared/workspaces.fsc ux-review.mk $(LIB_INPUTS) $(LIVE_STAMP) | $(UX_BIN)
+	$(COMPILE) -I tests $< -o $@
+
+# One picture: build/ux/SCENE-real.png beside the concept in SCENE-compare.png.
+ux-shot: $(if $(filter $(SCENE),$(UX_SCENES)),$(UX_DESKTOP) $(UX_BIN)/$(SCENE)) | $(UX_OUT)
+	@test -f "tests/ux/$(SCENE).fsc" && test -n "$(filter $(SCENE),$(UX_SCENES))" || { echo "ux-shot: scene '$(SCENE)' cannot be reached yet: there is no tests/ux/$(SCENE).fsc (scenes: $(UX_SCENES))"; exit 1; }
+	@test "$(THEME)" = graphite || test "$(THEME)" = silver || { echo "ux-shot: THEME is graphite or silver"; exit 1; }
+	@test "$(SCALE)" = 100 || test "$(SCALE)" = 200 || { echo "ux-shot: SCALE is 100 or 200"; exit 1; }
+	@test -d "$(LOPIX_CONCEPT)" || { echo "ux-shot: no concept pictures at $(LOPIX_CONCEPT); set LOPIX_CONCEPT"; exit 1; }
+	rm -rf "$(UX_OUT)/.run-$(SCENE)$(UX_SUFFIX)" "$(UX_OUT)/$(SCENE)$(UX_SUFFIX)-real.png" "$(UX_OUT)/$(SCENE)$(UX_SUFFIX)-compare.png"
+	mkdir "$(UX_OUT)/.run-$(SCENE)$(UX_SUFFIX)"
+	out="$(CURDIR)/$(UX_OUT)/.run-$(SCENE)$(UX_SUFFIX)"; $(PRIVATE) timeout 90 dbus-run-session -- $(call UX_RUN,$(SCENE)) || { echo "ux-shot: $(SCENE) failed; the screen at that moment, if there was one, is $$out/failed.png"; exit 1; }
+	mv "$(UX_OUT)/.run-$(SCENE)$(UX_SUFFIX)/$(SCENE)-real.png" "$(UX_OUT)/$(SCENE)$(UX_SUFFIX)-real.png"
+	@concept="$(LOPIX_CONCEPT)/$(SCENE).png"; \
+	if [ "$(THEME)" = silver ]; then \
+		if [ -f "$(LOPIX_CONCEPT)/silver-$(SCENE).png" ]; then concept="$(LOPIX_CONCEPT)/silver-$(SCENE).png"; \
+		else echo "ux-shot: no Silver concept picture for $(SCENE); comparing with the Graphite one"; fi; fi; \
+	magick "$(UX_OUT)/$(SCENE)$(UX_SUFFIX)-real.png" "$$concept" -background '#ff00ff' +smush 8 -strip "$(UX_OUT)/$(SCENE)$(UX_SUFFIX)-compare.png" && \
+	echo "ux-shot: $(UX_OUT)/$(SCENE)$(UX_SUFFIX)-compare.png (real left, concept right)"
+	@why="$(UX_OUT)/.run-$(SCENE)$(UX_SUFFIX)/unreachable"; \
+	test ! -f "$$why" || { echo "ux-shot: scene '$(SCENE)' cannot be reached yet: $$(cat "$$why")"; exit 1; }
+
+# The same scene twice must give the same bytes. Needs no concept pictures.
+ux-review-test: $(UX_DESKTOP) $(UX_BIN)/start | $(UX_OUT)
+	@set -e; d=$$(mktemp -d "$(CURDIR)/$(UX_OUT)/.test.XXXXXX"); \
+	for run in 1 2; do mkdir "$$d/$$run"; \
+		out="$$d/$$run"; $(PRIVATE) timeout 90 dbus-run-session -- $(call UX_RUN,start) > "$$d/$$run.log" 2>&1 || { tail -n 30 "$$d/$$run.log"; exit 1; }; \
+	done; \
+	cmp "$$d/1/start-real.png" "$$d/2/start-real.png" || { cp "$$d/1/start-real.png" $(UX_OUT)/differ-1.png; cp "$$d/2/start-real.png" $(UX_OUT)/differ-2.png; echo "ux-review-test: two runs differ, see $(UX_OUT)/differ-*.png"; exit 1; }; \
+	sha256sum < "$$d/1/start-real.png"; rm -rf "$$d"; \
+	echo "ux-review-test passed: two runs of start are identical"
+
+# make -f ux-review.mk stress SUITE=name [TARGET=name-test]
+# The tree copies are removed when everything passed and kept otherwise.
+TARGET ?= $(SUITE)-test
+$(UX_BIN)/ux-stress: tests/ux/stress.fsc ux-review.mk | $(UX_BIN)
+	$(FICSHC) -I $(FICSH_ROOT) $< -o $@
+
+stress: $(UX_BIN)/ux-stress
+	@test -n "$(SUITE)" || { echo "stress: say which suite, SUITE=name"; exit 2; }
+	@logs=$$(mktemp -d "$${TMPDIR:-/tmp}/ux-stress.XXXXXX") && echo "stress: logs and copies in $$logs" && \
+	env -u MAKEFLAGS -u MFLAGS -u MAKELEVEL FICSH_ROOT="$(abspath $(FICSH_ROOT))" LOPIX_LIBS_REPO="$(abspath $(LOPIX_LIBS_REPO))" \
+		SERVER="$(abspath $(SERVER))" COMPOSITE="$(abspath $(COMPOSITE))" $(UX_BIN)/ux-stress "$(SUITE)" "$(TARGET)" "$(FLAGS)" "$$logs" && rm -rf "$$logs"/copy?

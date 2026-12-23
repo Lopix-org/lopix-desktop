@@ -23,4 +23,5 @@ build/start-power-test: tests/start_power/run.fsc $(SP_INPUTS) | build
 
 start-power-test: PRIVATE_EXTRA = --bind "$(CURDIR)/build" /build
 start-power-test: start-power-check build/sp-inhibitors-fixture build/mock-bin/lopix-locker build/start-power-test
+	rm -f build/lopix-locker
 	$(PRIVATE) timeout 60 dbus-run-session -- /build/start-power-test

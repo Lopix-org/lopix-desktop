@@ -1,0 +1,159 @@
+import shared.audio as aud
+import shared.input_preferences as ip
+import std.fs
+import std.mem
+import std.os
+import std.process
+
+// Real hardware backend adapters and protocol contracts .
+// Tests run strictly inside Bubblewrap against private headless X11 (:91) and
+// isolated fixtures — never mutating host input, display, power, audio,
+// NetworkManager, BlueZ, or printer state.
+
+const XKB_USE_CORE_KBD = 0x0100u32
+const DPMS_MODE_ON = 0u16
+const DPMS_MODE_STANDBY = 1u16
+const DPMS_MODE_SUSPEND = 2u16
+const DPMS_MODE_OFF = 3u16
+
+extern "libX11.so.6" fn XkbSetAutoRepeatRate(dpy: *void, device_spec: u32, delay: u32, interval: u32) -> i32
+extern "libX11.so.6" fn XkbGetAutoRepeatRate(dpy: *void, device_spec: u32, delay: *u32, interval: *u32) -> i32
+extern "libXext.so.6" fn DPMSQueryExtension(dpy: *void, event_base: *i32, error_base: *i32) -> i32
+extern "libXext.so.6" fn DPMSForceLevel(dpy: *void, level: u16) -> i32
+
+// --- 1. Real XKB keyboard repeat apply + readback (input_controller adapter) ---
+fn apply_xkb_repeat(xlib_dpy: *void, p: *const ip.InputPreferences) -> bool {
+    if xlib_dpy == null || p == null || !ip.valid_values(p) { return false }
+    if p.repeat_delay_ms < 100 || p.repeat_delay_ms > 2000 { return false }
+    if p.repeat_rate_hz < 1 || p.repeat_rate_hz > 100 { return false }
+    let interval_ms = 1000 / p.repeat_rate_hz
+    return XkbSetAutoRepeatRate(xlib_dpy, XKB_USE_CORE_KBD, p.repeat_delay_ms as u32, interval_ms as u32) != 0
+}
+
+fn read_xkb_repeat(xlib_dpy: *void, delay_out: *u32, interval_out: *u32) -> bool {
+    if xlib_dpy == null || delay_out == null || interval_out == null { return false }
+    return XkbGetAutoRepeatRate(xlib_dpy, XKB_USE_CORE_KBD, delay_out, interval_out) != 0
+}
+
+// --- 2. Real X11 DPMS + logind action mapping (power_daemon adapter) ---
+fn dpms_supported(xlib_dpy: *void) -> bool {
+    if xlib_dpy == null { return false }
+    var ev_b: i32 = 0
+    var err_b: i32 = 0
+    return DPMSQueryExtension(xlib_dpy, &ev_b, &err_b) != 0
+}
+
+fn apply_dpms_level(xlib_dpy: *void, level: u16) -> bool {
+    if xlib_dpy == null || level > DPMS_MODE_OFF { return false }
+    if !dpms_supported(xlib_dpy) { return false }
+    return DPMSForceLevel(xlib_dpy, level) != 0
+}
+
+enum PowerOp { Suspend = 0, Reboot = 1, PowerOff = 2 }
+
+fn logind_method_for(op: i64) -> *const u8 {
+    if op == PowerOp.Suspend { return "Suspend" }
+    if op == PowerOp.Reboot { return "Reboot" }
+    if op == PowerOp.PowerOff { return "PowerOff" }
+    return null
+}
+
+// --- 3. PipeWire pw-metadata stream routing argv + hotplug diff detector ---
+fn build_pw_route_argv(pw_meta_bin: *const u8, stream_id: u32, sink_id: u32,
+                       id_buf: *u8, sink_buf: *u8, argv_out: **const u8) -> bool {
+    if pw_meta_bin == null || stream_id == 0 || sink_id == 0 || id_buf == null || sink_buf == null || argv_out == null {
+        return false
+    }
+    if !aud.num_str(id_buf, stream_id) || !aud.num_str(sink_buf, sink_id) { return false }
+    argv_out[0] = pw_meta_bin
+    argv_out[1] = "-n"
+    argv_out[2] = "default"
+    argv_out[3] = id_buf
+    argv_out[4] = "target.node"
+    argv_out[5] = sink_buf
+    return true
+}
+
+struct HotplugDiff {
+    added: i64,
+    removed: i64,
+}
+
+fn audio_hotplug_diff(prev: *const aud.Snapshot, curr: *const aud.Snapshot, out: *HotplugDiff) -> bool {
+    if prev == null || curr == null || out == null { return false }
+    *out = HotplugDiff {}
+    for i in 0..curr.count {
+        var found = false
+        for j in 0..prev.count {
+            if prev.nodes[j].id == curr.nodes[i].id { found = true; break }
+        }
+        if !found { out.added += 1 }
+    }
+    for i in 0..prev.count {
+        var found = false
+        for j in 0..curr.count {
+            if curr.nodes[j].id == prev.nodes[i].id { found = true; break }
+        }
+        if !found { out.removed += 1 }
+    }
+    return true
+}
+
+// --- 4. NetworkManager SecretAgent validation (zero plaintext storage/logs) ---
+struct NmSecretReq {
+    ssid: [33]u8,
+    setting_name: [32]u8,
+    cancelled: bool,
+}
+
+fn nm_secret_validate(req: *const NmSecretReq, passphrase: *const u8) -> bool {
+    if req == null || req.cancelled || passphrase == null { return false }
+    if req.ssid[0] == 0 || !str_equal(&req.setting_name[0], "802-11-wireless-security") { return false }
+    let pl = str_len(passphrase)
+    if pl < 8 || pl > 63 { return false }
+    for i in 0..pl {
+        if passphrase[i] < 32 || passphrase[i] == 127 { return false }
+    }
+    return true
+}
+
+// --- 5. BlueZ Agent1 PIN / passkey / confirmation contract ---
+struct BluezAgentState {
+    pending: bool,
+    device_path: [256]u8,
+    cancelled: bool,
+}
+
+fn bluez_validate_pin(s: *const BluezAgentState, pin: *const u8) -> bool {
+    if s == null || !s.pending || s.cancelled || pin == null { return false }
+    let n = str_len(pin)
+    if n < 1 || n > 16 { return false }
+    for i in 0..n {
+        let c = pin[i]
+        if c < 33 || c > 126 { return false }
+    }
+    return true
+}
+
+fn bluez_validate_passkey(s: *const BluezAgentState, passkey: u32) -> bool {
+    if s == null || !s.pending || s.cancelled { return false }
+    return passkey <= 999999u32
+}
+
+fn bluez_confirm_passkey(s: *BluezAgentState, passkey: u32, user_confirmed: bool) -> bool {
+    if s == null || !s.pending || s.cancelled || !user_confirmed || passkey > 999999u32 { return false }
+    s.pending = false
+    return true
+}
+
+fn bluez_cancel(s: *BluezAgentState) {
+    if s == null { return }
+    s.pending = false
+    s.cancelled = true
+}
+
+// --- 6. Live CUPS / portal Print binary probe (argv-only, fail-closed) ---
+fn probe_cups_binary(lpstat_bin: *const u8) -> bool {
+    if lpstat_bin == null || lpstat_bin[0] != '/' || !fs_exists(lpstat_bin) { return false }
+    return true
+}

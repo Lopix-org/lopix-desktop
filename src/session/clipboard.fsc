@@ -1,0 +1,467 @@
+// Clean-room ICCCM section 2 and Freedesktop Clipboard Manager SAVE_TARGETS.
+// History is OFF by default: at most one saved offer set is retained.
+import lopix.x11.core
+import lopix.x11.properties
+import lopix.x11.events
+import lopix.x11.windows
+import lopix.draw.boundaries as unicode
+import std.mem
+import std.os
+
+const CHUNK = 8192
+const MAX_TARGET = 4194304
+const MAX_TOTAL = 8388608
+const MAX_TARGETS = 16
+const DEADLINE_MS = 5000
+const ATOM = 4u32
+const INTEGER = 19u32
+
+struct OfferEntry { target: u32, data: *u8, len: i64 }
+struct Saved { valid: bool, time: u32, count: i64, entries: [16]OfferEntry, total: i64 }
+struct SaveState {
+    active: bool, phase: i64, requestor: u32, property: u32, source: u32, time: u32,
+    deadline: i64, win: u32, targets: [16]u32, count: i64, idx: i64, cur_target: u32,
+    cur_data: *u8, cur_len: i64, cur_cap: i64, incremental: bool, minimum: i64, chunks: i64,
+}
+struct SendState { active: bool, id: u32, key: u32, kind: u32, offset: i64, size: i64, data: *u8, deadline: i64, subscribed: bool }
+struct Manager {
+    display: *const Display, win: u32, clipboard: u32, manager_atom: u32, save_targets: u32,
+    targets: u32, timestamp: u32, multiple: u32, incr: u32, utf8: u32, plain_utf8: u32,
+    plain: u32, png: u32, uri: u32, pairs: u32, key: u32, secret_hint: u32,
+    saved: Saved, save: SaveState, send: SendState, lost: bool,
+}
+
+fn now_ms() -> i64 { return os_clock_ns() / 1000000 }
+
+fn free_saved(m: *Manager) {
+    for i in 0..m.saved.count {
+        if m.saved.entries[i].data != null { heap_free(m.saved.entries[i].data); m.saved.entries[i].data = null }
+        m.saved.entries[i].len = 0
+    }
+    m.saved.count = 0
+    m.saved.total = 0
+    m.saved.valid = false
+    m.saved.time = 0
+}
+
+fn free_save_partial(m: *Manager) {
+    if m.save.cur_data != null { heap_free(m.save.cur_data); m.save.cur_data = null }
+    m.save.cur_len = 0
+    m.save.cur_cap = 0
+    m.save.incremental = false
+    m.save.chunks = 0
+    m.save.minimum = 0
+}
+
+fn eligible(m: *Manager, target: u32) -> bool {
+    return target == m.utf8 || target == m.plain_utf8 || target == m.plain || target == m.png || target == m.uri
+}
+
+fn is_text(m: *Manager, target: u32) -> bool {
+    return target == m.utf8 || target == m.plain_utf8 || target == m.plain || target == m.uri
+}
+
+fn valid_utf8(data: *u8, len: i64) -> bool {
+    return len == 0 || (data != null && unicode.g_utf8_validate_len(data, len as u64, null) != 0)
+}
+
+// Read a property with delete=true. Returns 0 on success, -1 on failure.
+// On success *out_data is heap-allocated (caller frees) and *out_count is element count.
+fn read_prop_delete(d: *const Display, id: u32, key: u32, out_kind: *u32, out_format: *u8,
+                    out_count: *i64, out_data: **u8) -> i64 {
+    *out_data = null
+    let seq = xcb_get_property(d.conn, 1, id, key, 0, 0, 262144)
+    let p = xcb_get_property_reply(d.conn, seq, null)
+    if p == null { return -1 }
+    defer d.release(p as *void)
+    let bytes_per = p.format as i64 / 8
+    if bytes_per == 0 { return -1 }
+    let n = p.count as i64
+    let bytes = n * bytes_per
+    if bytes > MAX_TOTAL { return -1 }
+    *out_kind = p.kind
+    *out_format = p.format
+    *out_count = n
+    if bytes > 0 {
+        let buf = heap_alloc(bytes)
+        if buf == null { return -1 }
+        mem_copy_bytes(buf, (p as *u8) + 32, bytes)
+        *out_data = buf
+    }
+    return 0
+}
+
+fn append_bytes(cur: **u8, len: *i64, cap: *i64, data: *const u8, n: i64) -> bool {
+    if n == 0 { return true }
+    if data == null { return false }
+    if *len + n > MAX_TARGET { return false }
+    if *cap == 0 {
+        let buf = heap_alloc(MAX_TARGET)
+        if buf == null { return false }
+        *cur = buf
+        *cap = MAX_TARGET
+    }
+    mem_copy_bytes(*cur + *len, data, n)
+    *len += n
+    return true
+}
+
+fn stop_send(m: *Manager) {
+    if !m.send.active { return }
+    if m.send.subscribed {
+        var a: Attributes
+        if attributes(m.display, m.send.id, &a) == 0 { select_events(m.display, m.send.id, a.your_events & ~PROPERTY) }
+    }
+    if m.send.data != null { heap_free(m.send.data); m.send.data = null }
+    m.send.active = false
+    m.send.id = 0
+    m.send.key = 0
+    m.send.offset = 0
+    m.send.size = 0
+}
+
+fn send_chunk(m: *Manager) {
+    if !m.send.active { return }
+    let seq = xcb_get_property(m.display.conn, 0, m.send.id, m.send.key, 0, 0, 0)
+    let p = xcb_get_property_reply(m.display.conn, seq, null)
+    if p == null { stop_send(m); return }
+    defer m.display.release(p as *void)
+    if m.send.offset >= m.send.size {
+        check(m.display, xcb_change_property_checked(m.display.conn, 0, m.send.id, m.send.key, m.send.kind, 8, 0, m.send.data as *const void))
+        stop_send(m)
+        return
+    }
+    var end = m.send.offset + CHUNK
+    if end > m.send.size { end = m.send.size }
+    if check(m.display, xcb_change_property_checked(m.display.conn, 0, m.send.id, m.send.key, m.send.kind, 8, (end - m.send.offset) as u32, (m.send.data + m.send.offset) as *const void)) != 0 { stop_send(m); return }
+    m.send.offset = end
+}
+
+fn init_manager(m: *Manager, d: *const Display) -> bool {
+    if m.display != null { return false }
+    m.clipboard = atom(d, "CLIPBOARD"[..])
+    m.manager_atom = atom(d, "CLIPBOARD_MANAGER"[..])
+    m.save_targets = atom(d, "SAVE_TARGETS"[..])
+    m.targets = atom(d, "TARGETS"[..])
+    m.timestamp = atom(d, "TIMESTAMP"[..])
+    m.multiple = atom(d, "MULTIPLE"[..])
+    m.incr = atom(d, "INCR"[..])
+    m.utf8 = atom(d, "UTF8_STRING"[..])
+    m.plain_utf8 = atom(d, "text/plain;charset=utf-8"[..])
+    m.plain = atom(d, "text/plain"[..])
+    m.png = atom(d, "image/png"[..])
+    m.uri = atom(d, "text/uri-list"[..])
+    m.pairs = atom(d, "ATOM_PAIR"[..])
+    m.key = atom(d, "_LOPIX_CLIPBOARD_SAVE"[..])
+    m.secret_hint = atom(d, "x-kde-passwordManagerHint"[..])
+    if m.clipboard == 0 || m.manager_atom == 0 || m.save_targets == 0 || m.targets == 0 ||
+       m.timestamp == 0 || m.multiple == 0 || m.incr == 0 || m.utf8 == 0 || m.plain_utf8 == 0 ||
+       m.plain == 0 || m.png == 0 || m.uri == 0 || m.pairs == 0 || m.key == 0 || m.secret_hint == 0 { return false }
+    var current: u32
+    if owner(d, m.manager_atom, &current) && current != 0 { return false }
+    let id = window(d, d.screen.root, 0, 0, 1, 1, 0, PROPERTY, true)
+    if id == 0 { return false }
+    if check(d, xcb_set_selection_owner_checked(d.conn, id, m.manager_atom, 1)) != 0 { destroy(d, id); return false }
+    if !owner(d, m.manager_atom, &current) || current != id { destroy(d, id); return false }
+    m.display = d
+    m.win = id
+    return true
+}
+
+fn close_manager(m: *Manager) {
+    if m.display == null { return }
+    stop_send(m)
+    free_saved(m)
+    free_save_partial(m)
+    m.save.active = false
+    if m.save.win != 0 { destroy(m.display, m.save.win); m.save.win = 0 }
+    if m.win != 0 { destroy(m.display, m.win); m.win = 0 }
+    m.display = null
+}
+
+fn abort_save(m: *Manager, notify_none: bool) {
+    if !m.save.active { return }
+    let phase = m.save.phase
+    let req = m.save.requestor
+    let prop = m.save.property
+    let time = m.save.time
+    let win = m.save.win
+    free_save_partial(m)
+    if phase == 2 { free_saved(m) }
+    m.save.active = false
+    m.save.phase = 0
+    if win != 0 { destroy(m.display, win); m.save.win = 0 }
+    if notify_none && req != 0 {
+        var q = Selection { time: time, requestor: req, selection: m.manager_atom, target: m.save_targets, property: 0 }
+        notify_selection(m.display, &q, 0)
+    }
+}
+
+fn start_save(m: *Manager, q: *const Selection) -> bool {
+    if m.save.active || m.lost || q.requestor == 0 || q.time == 0 { return false }
+    var current: u32
+    if !owner(m.display, m.clipboard, &current) || current != q.requestor { return false }
+    let id = window(m.display, m.display.screen.root, 0, 0, 1, 1, 0, PROPERTY, true)
+    if id == 0 { return false }
+    m.save.active = true
+    m.save.phase = 1
+    m.save.requestor = q.requestor
+    m.save.property = q.property
+    m.save.source = q.requestor
+    m.save.time = q.time
+    m.save.deadline = now_ms() + DEADLINE_MS
+    m.save.win = id
+    m.save.count = 0
+    m.save.idx = 0
+    m.save.cur_target = m.targets
+    free_save_partial(m)
+    if check(m.display, xcb_convert_selection_checked(m.display.conn, id, m.clipboard, m.targets, m.key, q.time)) != 0 {
+        abort_save(m, true)
+        return false
+    }
+    return true
+}
+
+fn next_save_target(m: *Manager) -> bool {
+    if m.save.idx >= m.save.count { return false }
+    m.save.cur_target = m.save.targets[m.save.idx]
+    m.save.idx += 1
+    m.save.phase = 2
+    free_save_partial(m)
+    if check(m.display, xcb_convert_selection_checked(m.display.conn, m.save.win, m.clipboard, m.save.cur_target, m.key, m.save.time)) != 0 {
+        abort_save(m, true)
+        return false
+    }
+    return true
+}
+
+fn finish_save(m: *Manager) -> bool {
+    // Verify the departing owner still owns CLIPBOARD before taking it.
+    var current: u32
+    if !owner(m.display, m.clipboard, &current) || current != m.save.source { abort_save(m, true); return false }
+    if check(m.display, xcb_set_selection_owner_checked(m.display.conn, m.win, m.clipboard, m.save.time)) != 0 {
+        abort_save(m, true); return false
+    }
+    if !owner(m.display, m.clipboard, &current) || current != m.win { abort_save(m, true); return false }
+    let req = m.save.requestor
+    let prop = m.save.property
+    let time = m.save.time
+    let win = m.save.win
+    m.save.active = false
+    m.save.phase = 0
+    if win != 0 { destroy(m.display, win); m.save.win = 0 }
+    var notify_prop = prop
+    if notify_prop == 0 { notify_prop = m.save_targets }
+    var q = Selection { time: time, requestor: req, selection: m.manager_atom, target: m.save_targets, property: notify_prop }
+    notify_selection(m.display, &q, notify_prop)
+    return true
+}
+
+fn handle_save_notify(m: *Manager, q: *const Selection) -> bool {
+    if !m.save.active || q.requestor != m.save.win || q.time != m.save.time { return false }
+    if q.property == 0 { abort_save(m, true); return true }
+    if q.property != m.key { abort_save(m, true); return true }
+    var kind: u32
+    var format: u8
+    var count: i64
+    var data: *u8
+    if read_prop_delete(m.display, m.save.win, m.key, &kind, &format, &count, &data) != 0 { abort_save(m, true); return true }
+    defer { if data != null { heap_free(data) } }
+    if m.save.phase == 1 {
+        if kind != ATOM || format != 32 || count > MAX_TARGETS { abort_save(m, true); return true }
+        if count == 0 { abort_save(m, true); return true }
+        let words = data as *u32
+        var secret = false
+        for i in 0..count { if words[i] == m.secret_hint { secret = true } }
+        if secret { abort_save(m, true); return true }
+        var n = 0
+        for i in 0..count {
+            let t = words[i]
+            if !eligible(m, t) { continue }
+            var dup = false
+            for j in 0..n { if m.save.targets[j] == t { dup = true } }
+            if !dup && n < MAX_TARGETS { m.save.targets[n] = t; n += 1 }
+        }
+        if n == 0 { abort_save(m, true); return true }
+        m.save.count = n
+        m.save.idx = 0
+        // Replace previous offer only after a valid target list is known.
+        free_saved(m)
+        return next_save_target(m)
+    }
+    // Phase 2: data for cur_target.
+    if kind == m.incr {
+        if format != 32 || count != 1 { abort_save(m, true); return true }
+        let minimum = (data as *u32)[0] as i64
+        if minimum > MAX_TARGET { abort_save(m, true); return true }
+        m.save.incremental = true
+        m.save.minimum = minimum
+        m.save.chunks = 0
+        return true
+    }
+    if format != 8 { abort_save(m, true); return true }
+    if count > MAX_TARGET { abort_save(m, true); return true }
+    if !append_bytes(&m.save.cur_data, &m.save.cur_len, &m.save.cur_cap, data, count) { abort_save(m, true); return true }
+    if m.save.incremental { return true }
+    // Single-shot complete.
+    if m.save.cur_len > MAX_TARGET || m.saved.total + m.save.cur_len > MAX_TOTAL { abort_save(m, true); return true }
+    if is_text(m, m.save.cur_target) && !valid_utf8(m.save.cur_data, m.save.cur_len) { abort_save(m, true); return true }
+    m.saved.entries[m.saved.count] = OfferEntry { target: m.save.cur_target, data: m.save.cur_data, len: m.save.cur_len }
+    m.saved.total += m.save.cur_len
+    m.saved.count += 1
+    m.saved.time = m.save.time
+    m.save.cur_data = null
+    m.save.cur_len = 0
+    m.save.cur_cap = 0
+    if m.save.idx >= m.save.count { m.saved.valid = true; return finish_save(m) }
+    return next_save_target(m)
+}
+
+fn handle_save_chunk(m: *Manager) {
+    if !m.save.active || !m.save.incremental || m.save.phase != 2 { return }
+    var kind: u32
+    var format: u8
+    var count: i64
+    var data: *u8
+    if read_prop_delete(m.display, m.save.win, m.key, &kind, &format, &count, &data) != 0 { return }
+    if kind == 0 { if data != null { heap_free(data) }; return }
+    defer { if data != null { heap_free(data) } }
+    if kind != m.save.cur_target { abort_save(m, true); return }
+    if format != 8 { abort_save(m, true); return }
+    if count > MAX_TARGET { abort_save(m, true); return }
+    m.save.chunks += 1
+    if m.save.chunks > 1024 { abort_save(m, true); return }
+    if !append_bytes(&m.save.cur_data, &m.save.cur_len, &m.save.cur_cap, data, count) { abort_save(m, true); return }
+    if count == 0 {
+        if m.save.cur_len < m.save.minimum || m.save.cur_len > MAX_TARGET || m.saved.total + m.save.cur_len > MAX_TOTAL {
+            abort_save(m, true); return
+        }
+        if is_text(m, m.save.cur_target) && !valid_utf8(m.save.cur_data, m.save.cur_len) { abort_save(m, true); return }
+        m.saved.entries[m.saved.count] = OfferEntry { target: m.save.cur_target, data: m.save.cur_data, len: m.save.cur_len }
+        m.saved.total += m.save.cur_len
+        m.saved.count += 1
+        m.saved.time = m.save.time
+        m.save.cur_data = null
+        m.save.cur_len = 0
+        m.save.cur_cap = 0
+        m.save.incremental = false
+        if m.save.idx >= m.save.count { m.saved.valid = true; finish_save(m) } else { next_save_target(m) }
+    }
+}
+
+fn provide(m: *Manager, id: u32, key: u32, target: u32, now: i64) -> u32 {
+    if key == 0 || (m.send.active && m.send.id == id && m.send.key == key) { return 0 }
+    if target == m.targets {
+        var list: [16]u32
+        var n = 0
+        list[n] = m.targets; n += 1
+        list[n] = m.timestamp; n += 1
+        list[n] = m.multiple; n += 1
+        if m.saved.valid {
+            for i in 0..m.saved.count { list[n] = m.saved.entries[i].target; n += 1 }
+        }
+        var out: u32 = 0
+        if put32(m.display, id, key, ATOM, list[..n]) { out = key }
+        return out
+    }
+    if target == m.timestamp {
+        let stamp = [m.saved.time]
+        var out2: u32 = 0
+        if put32(m.display, id, key, INTEGER, stamp[..]) { out2 = key }
+        return out2
+    }
+    if !m.saved.valid { return 0 }
+    var found = false
+    var entry: OfferEntry
+    for i in 0..m.saved.count {
+        if m.saved.entries[i].target == target { entry = m.saved.entries[i]; found = true }
+    }
+    if !found { return 0 }
+    if entry.len <= CHUNK { var out3: u32 = 0
+        if put8(m.display, id, key, target, entry.data[..entry.len]) { out3 = key }
+        return out3 }
+    if m.send.active { return 0 }
+    let sz = entry.len
+    if sz <= 0 || sz > MAX_TARGET { return 0 }
+    var a: Attributes
+    if attributes(m.display, id, &a) != 0 { return 0 }
+    m.send.subscribed = true
+    if select_events(m.display, id, a.your_events | PROPERTY) != 0 { m.send.subscribed = false; return 0 }
+    m.send.active = true
+    m.send.kind = target
+    m.send.id = id
+    m.send.key = key
+    m.send.offset = 0
+    m.send.size = sz
+    m.send.deadline = now + DEADLINE_MS
+    if sz > MAX_TARGET { stop_send(m); return 0 }
+    m.send.data = heap_alloc(sz)
+    if m.send.data == null { stop_send(m); return 0 }
+    mem_copy_bytes(m.send.data, entry.data, sz)
+    let hint = [entry.len as u32]
+    if put32(m.display, id, key, m.incr, hint[..]) { return key }
+    stop_send(m)
+    return 0
+}
+
+fn serve(m: *Manager, q: *const Selection, now: i64) -> u32 {
+    if q.requestor == 0 { return 0 }
+    if q.target == m.multiple {
+        if q.property == 0 || (m.send.active && m.send.id == q.requestor && m.send.key == q.property) { return 0 }
+        var pairs: [32]u32
+        let n = get32(m.display, q.requestor, q.property, m.pairs, pairs[..])
+        if n < 0 || n % 2 != 0 || n > 32 { return 0 }
+        for i in 0..n by 2 {
+            let dst = pairs[i+1]
+            var unique = dst != q.property
+            for j in 0..i by 2 { if pairs[j+1] == dst { unique = false } }
+            if !unique || provide(m, q.requestor, dst, pairs[i], now) == 0 { pairs[i+1] = 0 }
+        }
+        if !put32(m.display, q.requestor, q.property, m.pairs, pairs[..n]) { return 0 }
+        return q.property
+    }
+    var key = q.property
+    if key == 0 { key = q.target }
+    return provide(m, q.requestor, key, q.target, now)
+}
+
+fn tick(m: *Manager, now_ms: i64) -> bool {
+    var expired = false
+    if m.save.active && now_ms >= m.save.deadline { abort_save(m, true); expired = true }
+    if m.send.active && now_ms >= m.send.deadline { stop_send(m); expired = true }
+    return expired
+}
+
+fn handle_event(m: *Manager, ev: *const Event) -> bool {
+    if m.display == null { return false }
+    if ev.kind == 28 && !ev.synthetic {
+        if m.send.active && ev.window == m.send.id && ev.atom == m.send.key && ev.state == 1 { send_chunk(m); return true }
+        if m.save.active && m.save.incremental && ev.window == m.save.win && ev.atom == m.key && ev.state == 0 { handle_save_chunk(m); return true }
+        return false
+    }
+    if ev.kind == 29 && !ev.synthetic {
+        if ev.atom == m.manager_atom && ev.window == m.win { m.lost = true; abort_save(m, false); return true }
+        if ev.atom == m.clipboard && ev.window == m.win { stop_send(m); free_saved(m); return true }
+        return false
+    }
+    if ev.kind == 30 && !ev.synthetic {
+        var q: Selection
+        if !selection(ev, &q) { return false }
+        if q.selection == m.manager_atom && q.target == m.save_targets { return start_save(m, &q) }
+        if q.selection == m.clipboard {
+            var current: u32
+            if !owner(m.display, m.clipboard, &current) || current != m.win { return false }
+            let key = serve(m, &q, now_ms())
+            if notify_selection(m.display, &q, key) != 0 { stop_send(m) }
+            return true
+        }
+        return false
+    }
+    if ev.kind == 31 {
+        var q: Selection
+        if !selection(ev, &q) { return false }
+        if q.selection == m.clipboard && m.save.active && q.requestor == m.save.win { return handle_save_notify(m, &q) }
+        return false
+    }
+    return false
+}

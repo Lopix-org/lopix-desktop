@@ -1,0 +1,432 @@
+import session.clipboard
+import lopix.x11.core
+import lopix.x11.properties
+import lopix.x11.events
+import lopix.x11.windows
+import std.io
+import std.mem
+import std.os
+import std.process
+import std.fs
+
+const CHUNK = 8192
+
+struct Entry { target: u32, data: *u8, len: i64 }
+struct Source {
+    display: *Display, win: u32, clipboard: u32, manager_atom: u32, targets: u32, incr: u32,
+    entries: [16]Entry, count: i64,
+    send_active: bool, send_id: u32, send_key: u32, send_kind: u32, send_offset: i64, send_size: i64, send_data: *u8, subscribed: bool,
+}
+
+fn clock_ms() -> i64 { return os_clock_ns() / 1000000 }
+
+fn put_bytes(d: *const Display, id: u32, key: u32, kind: u32, data: *const u8, len: i64) -> bool {
+    return check(d, xcb_change_property_checked(d.conn, 0, id, key, kind, 8, len as u32, data as *const void)) == 0
+}
+
+fn source_stop_send(s: *Source) {
+    if !s.send_active { return }
+    if s.subscribed {
+        var a: Attributes
+        if attributes(s.display, s.send_id, &a) == 0 { select_events(s.display, s.send_id, a.your_events & ~PROPERTY) }
+    }
+    if s.send_data != null { heap_free(s.send_data); s.send_data = null }
+    s.send_active = false
+    s.send_id = 0
+    s.send_key = 0
+    s.send_offset = 0
+    s.send_size = 0
+}
+
+fn source_chunk(s: *Source) {
+    if !s.send_active { return }
+    let seq = xcb_get_property(s.display.conn, 0, s.send_id, s.send_key, 0, 0, 0)
+    let p = xcb_get_property_reply(s.display.conn, seq, null)
+    if p == null { source_stop_send(s); return }
+    defer s.display.release(p as *void)
+    if s.send_offset >= s.send_size {
+        check(s.display, xcb_change_property_checked(s.display.conn, 0, s.send_id, s.send_key, s.send_kind, 8, 0, s.send_data as *const void))
+        source_stop_send(s)
+        return
+    }
+    var end = s.send_offset + CHUNK
+    if end > s.send_size { end = s.send_size }
+    if check(s.display, xcb_change_property_checked(s.display.conn, 0, s.send_id, s.send_key, s.send_kind, 8, (end - s.send_offset) as u32, (s.send_data + s.send_offset) as *const void)) != 0 { source_stop_send(s); return }
+    s.send_offset = end
+}
+
+fn source_serve(s: *Source, q: *const Selection) -> u32 {
+    if q.requestor == 0 { return 0 }
+    if q.target == s.targets {
+        var list: [16]u32
+        for i in 0..s.count { list[i] = s.entries[i].target }
+        var key0 = q.property
+        if key0 == 0 { key0 = q.target }
+        var out0: u32 = 0
+        if put32(s.display, q.requestor, key0, ATOM, list[..s.count]) { out0 = key0 }
+        return out0
+    }
+    var found = false
+    var entry: Entry
+    for i in 0..s.count { if s.entries[i].target == q.target { entry = s.entries[i]; found = true } }
+    if !found { return 0 }
+    var key = q.property
+    if key == 0 { key = q.target }
+    if entry.len <= CHUNK { var out1: u32 = 0
+        if put_bytes(s.display, q.requestor, key, q.target, entry.data, entry.len) { out1 = key }
+        return out1 }
+    if s.send_active { return 0 }
+    let sz = entry.len
+    if sz <= 0 || sz > 8388608 { return 0 }
+    var a: Attributes
+    if attributes(s.display, q.requestor, &a) != 0 { return 0 }
+    s.subscribed = true
+    if select_events(s.display, q.requestor, a.your_events | PROPERTY) != 0 { s.subscribed = false; return 0 }
+    s.send_active = true
+    s.send_id = q.requestor
+    s.send_key = key
+    s.send_kind = q.target
+    s.send_offset = 0
+    s.send_size = sz
+    if sz > 8388608 { source_stop_send(s); return 0 }
+    s.send_data = heap_alloc(sz)
+    if s.send_data == null { source_stop_send(s); return 0 }
+    mem_copy_bytes(s.send_data, entry.data, sz)
+    let hint = [entry.len as u32]
+    if put32(s.display, q.requestor, key, s.incr, hint[..]) { return key }
+    source_stop_send(s)
+    return 0
+}
+
+fn source_handle(s: *Source, ev: *const Event) -> bool {
+    if ev.kind == 28 && !ev.synthetic && s.send_active && ev.window == s.send_id && ev.atom == s.send_key && ev.state == 1 { source_chunk(s); return true }
+    if ev.kind == 30 && !ev.synthetic {
+        var q: Selection
+        if !selection(ev, &q) { return false }
+        if q.selection != s.clipboard { return false }
+        let key = source_serve(s, &q)
+        if notify_selection(s.display, &q, key) != 0 { source_stop_send(s) }
+        return true
+    }
+    return false
+}
+
+fn make_source(s: *Source, d: *Display, entries: [16]Entry, count: i64, time: u32) -> bool {
+    s.display = d
+    s.clipboard = atom(d, "CLIPBOARD"[..])
+    s.manager_atom = atom(d, "CLIPBOARD_MANAGER"[..])
+    s.targets = atom(d, "TARGETS"[..])
+    s.incr = atom(d, "INCR"[..])
+    if s.clipboard == 0 || s.manager_atom == 0 || s.targets == 0 || s.incr == 0 { io_println("atoms"); return false }
+    s.win = window(d, d.screen.root, 0, 0, 1, 1, 0, PROPERTY, true)
+    if s.win == 0 { io_println("win"); return false }
+    if check(d, xcb_set_selection_owner_checked(d.conn, s.win, s.clipboard, time)) != 0 { io_println("owner set"); return false }
+    var cur: u32
+    if !owner(d, s.clipboard, &cur) || cur != s.win { io_println("owner verify"); return false }
+    s.entries = entries
+    s.count = count
+    return true
+}
+
+fn pump_both(m: *Manager, s: *Source, iterations: i64) {
+    for i in 0..iterations {
+        var ev: Event
+        var progress = false
+        while next(m.display, false, &ev) == 1 { handle_event(m, &ev); progress = true }
+        if s != null {
+            while next(s.display, false, &ev) == 1 { source_handle(s, &ev); progress = true }
+        }
+        tick(m, clock_ms())
+        if !progress { os_sleep_ms(2) }
+    }
+}
+
+fn pump_mgr(m: *Manager, iterations: i64) {
+    for i in 0..iterations {
+        var ev: Event
+        var progress = false
+        while next(m.display, false, &ev) == 1 { handle_event(m, &ev); progress = true }
+        tick(m, clock_ms())
+        if !progress { os_sleep_ms(2) }
+    }
+}
+
+fn request_save(s: *Source, time: u32) -> bool {
+    return check(s.display, xcb_convert_selection_checked(s.display.conn, s.win, s.manager_atom, atom(s.display, "SAVE_TARGETS"[..]), atom(s.display, "_LOPIX_SAVE_REQ"[..]), time)) == 0
+}
+
+fn paste(m: *Manager, d: *Display, target: u32, out: **u8, out_len: *i64) -> bool {
+    *out = null
+    *out_len = 0
+    let key = atom(d, "_LOPIX_CLIPBOARD_PASTE"[..])
+    if key == 0 { return false }
+    let id = window(d, d.screen.root, 0, 0, 1, 1, 0, PROPERTY, true)
+    if id == 0 { return false }
+    if check(d, xcb_convert_selection_checked(d.conn, id, atom(d, "CLIPBOARD"[..]), target, key, 1000)) != 0 { destroy(d, id); return false }
+    var done = false
+    var refused = false
+    var incremental = false
+    var minimum: i64 = 0
+    var data: *u8 = null
+    var len: i64 = 0
+    var cap: i64 = 0
+    for i in 0..2000 {
+        var ev: Event
+        if next(m.display, false, &ev) == 1 { handle_event(m, &ev) }
+        if next(d, false, &ev) != 1 { os_sleep_ms(5); continue }
+        if ev.kind == 31 && ev.window == id {
+            var q: Selection
+            if !selection(&ev, &q) { continue }
+            if q.property == 0 { refused = true; done = true; break }
+            if q.property != key { refused = true; done = true; break }
+            var kind: u32
+            var format: u8
+            var count: i64
+            var buf: *u8
+            if read_prop_delete(d, id, key, &kind, &format, &count, &buf) != 0 { refused = true; done = true; break }
+            if kind == atom(d, "INCR"[..]) {
+                if format != 32 || count != 1 { if buf != null { heap_free(buf) }; refused = true; done = true; break }
+                minimum = (buf as *u32)[0] as i64
+                if buf != null { heap_free(buf) }
+                incremental = true
+                continue
+            }
+            if format != 8 { if buf != null { heap_free(buf) }; refused = true; done = true; break }
+            if !append_bytes(&data, &len, &cap, buf, count) { if buf != null { heap_free(buf) }; refused = true; done = true; break }
+            if buf != null { heap_free(buf) }
+            if !incremental { done = true; break }
+        } else if ev.kind == 28 && incremental && ev.window == id && ev.atom == key && ev.state == 0 {
+            var kind: u32
+            var format: u8
+            var count: i64
+            var buf: *u8
+            if read_prop_delete(d, id, key, &kind, &format, &count, &buf) != 0 { refused = true; done = true; break }
+            if format != 8 { if buf != null { heap_free(buf) }; refused = true; done = true; break }
+            if !append_bytes(&data, &len, &cap, buf, count) { if buf != null { heap_free(buf) }; refused = true; done = true; break }
+            if buf != null { heap_free(buf) }
+            if count == 0 { if len < minimum { refused = true }; done = true; break }
+        }
+    }
+    destroy(d, id)
+    if refused || !done { if data != null { heap_free(data) }; return false }
+    *out = data
+    *out_len = len
+    return true
+}
+
+fn expect_bytes(got: *u8, got_len: i64, want: *const u8, want_len: i64, name: *const u8) -> i64 {
+    if got == null || got_len != want_len { io_println(name); return 1 }
+    for i in 0..want_len { if got[i] != want[i] { io_println(name); return 1 } }
+    return 0
+}
+
+fn main(argc: i64, argv: **u8) -> i64 {
+    var server_args = ["/server",":91","--headless","--width","800","--height","600","--auth-out","/tmp/auth"]
+    var server = proc_spawn(server_args[..], null)
+    if server == null { io_println("server spawn"); return 1 }
+    defer { proc_kill(server); var st: ProcStatus; proc_wait(server, &st) }
+    for i in 0..200 {
+        if fs_exists("/tmp/auth") { break }
+        os_sleep_ms(10)
+    }
+    if !fs_exists("/tmp/auth") { return 2 }
+    var composite: *Process
+    if argc >= 2 && str_equal(argv[1], "composite") {
+        var cm_args = ["/composite","-n"]
+        composite = proc_spawn(cm_args[..], null)
+        if composite == null { return 3 }
+        defer { proc_kill(composite); var st2: ProcStatus; proc_wait(composite, &st2) }
+        os_sleep_ms(200)
+    }
+    var mgr_display: Display
+    if !connect(":91", &mgr_display) { io_println("manager connect"); return 1 }
+    var mgr: Manager
+    if !init_manager(&mgr, &mgr_display) { io_println("manager init"); return 2 }
+    // Competing CLIPBOARD_MANAGER declined.
+    var rival_display: Display
+    if !connect(":91", &rival_display) { io_println("rival connect"); return 3 }
+    var rival: Manager
+    if init_manager(&rival, &rival_display) { io_println("competing manager accepted"); return 4 }
+    disconnect(&rival_display)
+    // Unrelated event returns false.
+    var unrelated = Event { kind: 12 }
+    if handle_event(&mgr, &unrelated) { io_println("unrelated handled"); return 5 }
+    var paste_display: Display
+    if !connect(":91", &paste_display) { io_println("paste connect"); return 6 }
+    // Unicode UTF8_STRING.
+    var unicode_text = "Hello \xC3\xA9\xE2\x82\xAC world"[..]
+    var utf8_atom = atom(&mgr_display, "UTF8_STRING"[..])
+    var src_display: Display
+    if !connect(":91", &src_display) { io_println("source connect"); return 7 }
+    var entries: [16]Entry
+    var d_unicode = heap_alloc(unicode_text.len)
+    defer heap_free(d_unicode)
+    entries[0] = Entry { target: utf8_atom, data: d_unicode, len: unicode_text.len }
+    mem_copy_bytes(entries[0].data, unicode_text.ptr, unicode_text.len)
+    var src: Source
+    if !make_source(&src, &src_display, entries, 1, 1000) { io_println("source init"); return 8 }
+    if !request_save(&src, 1000) { io_println("save request"); return 9 }
+    pump_both(&mgr, &src, 200)
+    disconnect(&src_display)
+    var got: *u8
+    var got_len: i64
+    if !paste(&mgr, &paste_display, utf8_atom, &got, &got_len) { io_println("unicode paste"); return 10 }
+    if expect_bytes(got, got_len, unicode_text.ptr, unicode_text.len, "unicode mismatch") != 0 { heap_free(got); return 11 }
+    heap_free(got)
+    // Binary image/png.
+    var png_atom = atom(&mgr_display, "image/png"[..])
+    var png_data: [8]u8 = [137, 80, 78, 71, 13, 10, 26, 10]
+    var src2_display: Display
+    if !connect(":91", &src2_display) { io_println("png source"); return 12 }
+    var e2: [16]Entry
+    var d_png = heap_alloc(8)
+    defer heap_free(d_png)
+    e2[0] = Entry { target: png_atom, data: d_png, len: 8 }
+    mem_copy_bytes(e2[0].data, &png_data, 8)
+    var src2: Source
+    if !make_source(&src2, &src2_display, e2, 1, 2000) { io_println("png source init"); return 13 }
+    if !request_save(&src2, 2000) { io_println("png save"); return 14 }
+    pump_both(&mgr, &src2, 200)
+    disconnect(&src2_display)
+    if !paste(&mgr, &paste_display, png_atom, &got, &got_len) { io_println("png paste"); return 15 }
+    if expect_bytes(got, got_len, &png_data, 8, "png mismatch") != 0 { heap_free(got); return 16 }
+    heap_free(got)
+    // Multiple file URIs.
+    var uri_atom = atom(&mgr_display, "text/uri-list"[..])
+    var uri_text = "file:///tmp/a.txt\r\nfile:///tmp/b.txt\r\n"[..]
+    var src3_display: Display
+    if !connect(":91", &src3_display) { io_println("uri source"); return 17 }
+    var e3: [16]Entry
+    var d_uri = heap_alloc(uri_text.len)
+    defer heap_free(d_uri)
+    e3[0] = Entry { target: uri_atom, data: d_uri, len: uri_text.len }
+    mem_copy_bytes(e3[0].data, uri_text.ptr, uri_text.len)
+    var src3: Source
+    if !make_source(&src3, &src3_display, e3, 1, 3000) { io_println("uri source init"); return 18 }
+    if !request_save(&src3, 3000) { io_println("uri save"); return 19 }
+    pump_both(&mgr, &src3, 200)
+    disconnect(&src3_display)
+    if !paste(&mgr, &paste_display, uri_atom, &got, &got_len) { io_println("uri paste"); return 20 }
+    if expect_bytes(got, got_len, uri_text.ptr, uri_text.len, "uri mismatch") != 0 { heap_free(got); return 21 }
+    heap_free(got)
+    // Large binary INCR > 128 KiB.
+    var large_len: i64 = 200000
+    var large_data = heap_alloc(large_len)
+    if large_data == null { return 22 }
+    defer heap_free(large_data)
+    for i in 0..large_len { large_data[i] = (i % 251) as u8 }
+    var src4_display: Display
+    if !connect(":91", &src4_display) { io_println("large source"); return 22 }
+    var e4: [16]Entry
+    e4[0] = Entry { target: png_atom, data: large_data, len: large_len }
+    var src4: Source
+    if !make_source(&src4, &src4_display, e4, 1, 4000) { io_println("large source init"); return 23 }
+    if !request_save(&src4, 4000) { io_println("large save"); return 24 }
+    pump_both(&mgr, &src4, 400)
+    disconnect(&src4_display)
+    if !paste(&mgr, &paste_display, png_atom, &got, &got_len) { io_println("large paste"); return 25 }
+    if expect_bytes(got, got_len, large_data, large_len, "large mismatch") != 0 { heap_free(got); return 26 }
+    heap_free(got)
+    // Secret-hinted offer NOT persisted.
+    var secret_atom = atom(&mgr_display, "x-kde-passwordManagerHint"[..])
+    var src5_display: Display
+    if !connect(":91", &src5_display) { io_println("secret source"); return 27 }
+    var e5: [16]Entry
+    var d_secret = heap_alloc(4)
+    defer heap_free(d_secret)
+    e5[0] = Entry { target: secret_atom, data: d_secret, len: 4 }
+    mem_copy_bytes(e5[0].data, "secret"[..].ptr, 4)
+    var d_secret2 = heap_alloc(5)
+    defer heap_free(d_secret2)
+    e5[1] = Entry { target: utf8_atom, data: d_secret2, len: 5 }
+    mem_copy_bytes(e5[1].data, "hello"[..].ptr, 5)
+    var src5: Source
+    if !make_source(&src5, &src5_display, e5, 2, 5000) { io_println("secret source init"); return 28 }
+    if !request_save(&src5, 5000) { io_println("secret save"); return 29 }
+    pump_both(&mgr, &src5, 200)
+    var cur: u32
+    if !owner(&mgr_display, atom(&mgr_display, "CLIPBOARD"[..]), &cur) || cur != src5.win { io_println("secret persisted"); return 30 }
+    disconnect(&src5_display)
+    // History off: second offer wipes first.
+    var src6_display: Display
+    if !connect(":91", &src6_display) { io_println("history source1"); return 31 }
+    var e6: [16]Entry
+    var d_one = heap_alloc(3)
+    defer heap_free(d_one)
+    e6[0] = Entry { target: utf8_atom, data: d_one, len: 3 }
+    mem_copy_bytes(e6[0].data, "one"[..].ptr, 3)
+    var src6: Source
+    if !make_source(&src6, &src6_display, e6, 1, 6000) { io_println("history source1 init"); return 32 }
+    if !request_save(&src6, 6000) { io_println("history save1"); return 33 }
+    pump_both(&mgr, &src6, 200)
+    disconnect(&src6_display)
+    var src7_display: Display
+    if !connect(":91", &src7_display) { io_println("history source2"); return 34 }
+    var e7: [16]Entry
+    var d_two = heap_alloc(3)
+    defer heap_free(d_two)
+    e7[0] = Entry { target: utf8_atom, data: d_two, len: 3 }
+    mem_copy_bytes(e7[0].data, "two"[..].ptr, 3)
+    var src7: Source
+    if !make_source(&src7, &src7_display, e7, 1, 7000) { io_println("history source2 init"); return 35 }
+    if !request_save(&src7, 7000) { io_println("history save2"); return 36 }
+    pump_both(&mgr, &src7, 200)
+    disconnect(&src7_display)
+    if !paste(&mgr, &paste_display, utf8_atom, &got, &got_len) { io_println("history paste"); return 37 }
+    if expect_bytes(got, got_len, "two"[..].ptr, 3, "history not wiped") != 0 { heap_free(got); return 38 }
+    heap_free(got)
+    // SelectionClear releases saved data: new client takes CLIPBOARD.
+    var taker_display: Display
+    if !connect(":91", &taker_display) { io_println("taker connect"); return 39 }
+    let taker_win = window(&taker_display, taker_display.screen.root, 0, 0, 1, 1, 0, 0, true)
+    if taker_win == 0 || check(&taker_display, xcb_set_selection_owner_checked(taker_display.conn, taker_win, atom(&taker_display, "CLIPBOARD"[..]), 8000)) != 0 { io_println("taker owner"); return 40 }
+    pump_mgr(&mgr, 50)
+    if mgr.saved.valid { io_println("saved not released on clear"); return 41 }
+    disconnect(&taker_display)
+    // Stalled INCR times out via tick, subsequent transfer works.
+    var stall_display: Display
+    if !connect(":91", &stall_display) { io_println("stall source"); return 42 }
+    var e8: [16]Entry
+    var d_stall = heap_alloc(200000)
+    if d_stall == null { return 42 }
+    defer heap_free(d_stall)
+    e8[0] = Entry { target: png_atom, data: d_stall, len: 200000 }
+    for i in 0..200000 { e8[0].data[i] = (i % 251) as u8 }
+    var stall: Source
+    if !make_source(&stall, &stall_display, e8, 1, 9000) { io_println("stall init"); return 43 }
+    if !request_save(&stall, 9000) { io_println("stall save"); return 44 }
+    // Pump manager and source until INCR hint arrives, then stop pumping source and expire via tick.
+    for i in 0..100 {
+        var ev: Event
+        while next(mgr.display, false, &ev) == 1 { handle_event(&mgr, &ev) }
+        if !mgr.save.incremental {
+            while next(stall.display, false, &ev) == 1 { source_handle(&stall, &ev) }
+        }
+        if mgr.save.incremental { break }
+        os_sleep_ms(2)
+    }
+    if !mgr.save.active || !mgr.save.incremental { io_println("stall did not enter incr"); return 44 }
+    if !tick(&mgr, clock_ms() + 6000) || mgr.save.active { io_println("stall did not expire"); return 44 }
+    pump_mgr(&mgr, 20)
+    source_stop_send(&stall)
+    disconnect(&stall_display)
+    var src9_display: Display
+    if !connect(":91", &src9_display) { io_println("after stall"); return 45 }
+    var e9: [16]Entry
+    var d_okay = heap_alloc(4)
+    defer heap_free(d_okay)
+    e9[0] = Entry { target: utf8_atom, data: d_okay, len: 4 }
+    mem_copy_bytes(e9[0].data, "okay"[..].ptr, 4)
+    var src9: Source
+    if !make_source(&src9, &src9_display, e9, 1, 10000) { io_println("after stall init"); return 46 }
+    if !request_save(&src9, 10000) { io_println("after stall save"); return 47 }
+    pump_both(&mgr, &src9, 200)
+    disconnect(&src9_display)
+    if !paste(&mgr, &paste_display, utf8_atom, &got, &got_len) { io_println("after stall paste"); return 48 }
+    if expect_bytes(got, got_len, "okay"[..].ptr, 4, "after stall mismatch") != 0 { heap_free(got); return 49 }
+    heap_free(got)
+    close_manager(&mgr)
+    disconnect(&mgr_display)
+    disconnect(&paste_display)
+    return 0
+}

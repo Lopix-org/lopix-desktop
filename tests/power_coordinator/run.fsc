@@ -1,0 +1,292 @@
+// Private power-coordinator driver. Bubblewrap + dbus-run-session,
+// read-only SERVER, independent XTEST connection, private
+// power_inhibitors fixture (build/power-coord-inhibitors) and
+// private backlight mock (build/power-coord-backlight) with fake
+// sysfs. No host display, bus, hardware or real power action.
+import lopix.x11.core as x
+import lopix.x11.events as ev
+import session.power_coordinator as pc
+import session.idle_source as src
+import session.power_idle as idle
+import shared.idle_preferences as ip
+import shared.power_inhibitors as pi
+import shared.brightness as br
+import shared.backlight as bl
+import lopix.service.client as svc
+import lopix.service.bus as sd
+import std.env
+import std.io
+import std.os
+import std.fs
+import std.process
+import std.mem
+
+extern "libc.so.6" fn poll(fds: *Poll, n: u64, ms: i32) -> i32
+extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
+extern "libX11.so.6" fn XCloseDisplay(d: *void) -> i32
+extern "libX11.so.6" fn XSync(d: *void, discard: i32) -> i32
+extern "libXtst.so.6" fn XTestFakeMotionEvent(d: *void, screen: i32, x: i32, y: i32, delay: i64) -> i32
+extern "libsystemd.so.0" fn sd_bus_call(bus: *void, m: *void, us: u64, err: *void, reply: **void) -> i32
+
+const SERVICE = "org.freedesktop.login1"
+const PATH = "/org/freedesktop/login1"
+const CONTROL = "org.lopix.PowerInhibitorsFixture"
+const PI_FIXTURE = "/build/power-coord-inhibitors"
+const BL_MOCK = "/build/power-coord-backlight"
+
+struct Poll { fd: i32, events: i16, returned: i16 }
+struct Entry {
+    what: [2048]u8, who: [2048]u8, why: [2048]u8, mode: [2048]u8,
+    uid: u32, pid: u32,
+}
+
+var display_count: i64
+var system_count: i64
+var last_delay: bool
+var sink_calls: i64
+
+fn sink(kind: idle.Kind, delay_present: bool, ctx: *void) -> bool {
+    sink_calls += 1
+    last_delay = delay_present
+    if kind == idle.Kind.DisplaySleep { display_count += 1 } else { system_count += 1 }
+    return true
+}
+fn fail(name: *const u8) -> bool { io_print("power-coordinator: FAIL "); io_println(name); return false }
+fn check(cond: bool, name: *const u8) -> bool { if !cond { return fail(name) } return true }
+fn copy_text(dst: *u8, src: *const u8) -> bool {
+    if src == null { return false }
+    mem_set_bytes(dst, 0, 2048)
+    mem_copy_bytes(dst, src, str_len(src) + 1)
+    return true
+}
+fn mk_entry(e: *Entry, what: *const u8, mode: *const u8, pid: u32) -> bool {
+    e.uid = 1000; e.pid = pid
+    return copy_text(&e.what[0], what) && copy_text(&e.who[0], "app") &&
+        copy_text(&e.why[0], "busy") && copy_text(&e.mode[0], mode)
+}
+fn ctrl_entries(bus: *void, member: *const u8, entries: *Entry, n: i64) -> bool {
+    var m: *void
+    if sd_bus_message_new_method_call(bus, &m, SERVICE, PATH, CONTROL, member) < 0 { return false }
+    defer sd_bus_message_unref(m)
+    if sd_bus_message_open_container(m, 'a', "(ssssuu)") < 0 { return false }
+    for i in 0..n {
+        if sd_bus_message_open_container(m, 'r', "ssssuu") < 0 { return false }
+        if sd_bus_message_append_basic(m, 's', &entries[i].what[0]) < 0 ||
+            sd_bus_message_append_basic(m, 's', &entries[i].who[0]) < 0 ||
+            sd_bus_message_append_basic(m, 's', &entries[i].why[0]) < 0 ||
+            sd_bus_message_append_basic(m, 's', &entries[i].mode[0]) < 0 ||
+            sd_bus_message_append_basic(m, 'u', &entries[i].uid) < 0 ||
+            sd_bus_message_append_basic(m, 'u', &entries[i].pid) < 0 ||
+            sd_bus_message_close_container(m) < 0 { return false }
+    }
+    if sd_bus_message_close_container(m) < 0 { return false }
+    var reply: *void
+    if sd_bus_call(bus, m, 2000000, null, &reply) < 0 || reply == null { return false }
+    sd_bus_message_unref(reply)
+    return true
+}
+fn ctrl(bus: *void, member: *const u8) -> bool {
+    var m: *void
+    if sd_bus_message_new_method_call(bus, &m, SERVICE, PATH, CONTROL, member) < 0 { return false }
+    defer sd_bus_message_unref(m)
+    var reply: *void
+    if sd_bus_call(bus, m, 2000000, null, &reply) < 0 || reply == null { return false }
+    sd_bus_message_unref(reply)
+    return true
+}
+fn alive(p: *Process) -> bool { return proc_try_wait(p, null) == 0 }
+fn stopped(slot: **Process) -> bool {
+    let p = *slot; *slot = null
+    var status: ProcStatus
+    return proc_wait(p, &status) == 0 && status.exited && status.exit_code == 0
+}
+fn cleanup(slot: **Process) { let p = *slot; *slot = null; if p != null && alive(p) { proc_kill(p) }; if p != null { proc_wait(p, null) } }
+fn spawn_pi() -> *Process {
+    var opts = ProcOpts { stdout_mode: PROC_STDIO_NULL, stderr_mode: PROC_STDIO_NULL }
+    return proc_spawn([PI_FIXTURE][..], &opts)
+}
+fn spawn_mock() -> *Process {
+    env_set("LOPIX_PRIVATE_FIXTURE", "1")
+    var addr: [512]u8
+    if env_get("DBUS_SESSION_BUS_ADDRESS", addr[..]) >= 0 { env_set("DBUS_SYSTEM_BUS_ADDRESS", &addr) }
+    env_set("LOPIX_PRIVATE_BACKLIGHT_ROOT", "/tmp/power-coord-populated")
+    var opts = ProcOpts { stdout_mode: PROC_STDIO_PIPE }
+    return proc_spawn([BL_MOCK][..], &opts)
+}
+fn write_file(path: *const u8, content: *const u8) -> bool {
+    let fd = os_open(path, OS_O_WRONLY_CREAT_TRUNC, 420)
+    if fd < 0 { return false }
+    let n = os_write(fd, content, str_len(content))
+    os_close(fd)
+    return n == str_len(content)
+}
+fn make_device(dir: *const u8) -> bool {
+    if fs_mkdir_p(dir, 448) < 0 { return false }
+    var p: [512]u8
+    var pos: i64 = 0
+    var i: i64 = 0
+    while dir[i] != 0 { p[pos] = dir[i]; pos += 1; i += 1 }
+    p[pos] = '/'; pos += 1
+    mem_copy_bytes(&p[pos], "brightness", 10); p[pos + 10] = 0
+    if !write_file(&p, "500\n") { return false }
+    mem_copy_bytes(&p[pos], "max_brightness", 14); p[pos + 14] = 0
+    return write_file(&p, "1000\n")
+}
+// Pump services + X events until predicate or deadline.
+fn pump(c: *pc.Coordinator, d: *x.Display, timeout_ms: i64, want_display: i64, want_system: i64) -> bool {
+    let end = os_clock_ns() + timeout_ms * 1000000
+    while os_clock_ns() < end {
+        pc.dispatch_services(c)
+        var e: ev.Event
+        while ev.next(d, false, &e) == 1 { pc.handle_x_event(c, &e) }
+        if display_count >= want_display && system_count >= want_system { return true }
+        var p: Poll
+        p.fd = src.connection_fd(&c.source); p.events = 1; p.returned = 0
+        if p.fd >= 0 { poll(&p, 1, 20) } else { os_sleep_ms(10) }
+    }
+    return display_count >= want_display && system_count >= want_system
+}
+fn wait_current(c: *pc.Coordinator, ms: i64) -> bool {
+    let end = os_clock_ns() + ms * 1000000
+    while os_clock_ns() < end {
+        pc.dispatch_services(c)
+        if pi.current(&c.inhibitors, &c.inhibitors.snapshot) { return true }
+        os_sleep_ms(10)
+    }
+    return false
+}
+fn set_entries(bus: *void, c: *pc.Coordinator, entries: *Entry, n: i64) -> bool {
+    return ctrl_entries(bus, "SetEntries", entries, n) && wait_current(c, 3000)
+}
+fn wake(xtest: *void) { XTestFakeMotionEvent(xtest, 0, 100, 100, 0); XSync(xtest, 0) }
+fn doc(display: u32, system: u32) -> ip.IdlePreferences {
+    return ip.IdlePreferences { version: 1, revision: 1, display_ms: display, system_ms: system }
+}
+
+fn main() -> i64 {
+    if !env_has("DBUS_SESSION_BUS_ADDRESS") || !fs_exists("/server") || !fs_exists(PI_FIXTURE) { return 1 }
+    if fs_mkdir_p("/tmp/power-coord-empty", 448) < 0 || fs_mkdir_p("/tmp/power-coord-populated", 448) < 0 { return 2 }
+    if !make_device("/tmp/power-coord-populated/intel_backlight") { return 3 }
+    var server_args = ["/server", ":91", "--headless", "--width", "800", "--height", "600", "--auth-out", "/tmp/auth"]
+    let server = proc_spawn(server_args[..], null)
+    if server == null { return 4 }
+    defer { proc_kill(server); proc_wait(server, null) }
+    for i in 0..200 {
+        var d0: x.Display
+        if fs_exists("/tmp/auth") && x.connect(null, &d0) { x.disconnect(&d0); break }
+        os_sleep_ms(10)
+    }
+    var d: x.Display
+    if !check(x.connect(null, &d), "connect") { return 5 }
+    defer x.disconnect(&d)
+    let xtest = XOpenDisplay(null)
+    if !check(xtest != null, "xtest") { return 6 }
+    defer XCloseDisplay(xtest)
+    var bus: *void
+    if sd_bus_open_user(&bus) < 0 { return 7 }
+    defer sd_bus_close_unref(bus)
+    var peer: *Process = null
+    peer = spawn_pi()
+    if peer == null { return 8 }
+    defer cleanup(&peer)
+    var c: pc.Coordinator
+    if !check(pc.open(&c, &d, "/tmp/power-coord-empty"), "open") { return 9 }
+    defer pc.close(&c)
+    pc.set_action_sink(&c, sink, null)
+    // a. defaults disabled
+    if !check(!c.tracker.policy.display_enabled && !c.tracker.policy.system_enabled, "default disabled") { return 10 }
+    if !check(!pump(&c, &d, 300, 0, 0) || display_count == 0 && system_count == 0, "default no callbacks") { return 11 }
+    // b. invalid rejected, policy unchanged
+    var bad_doc = doc(1000, 1000)
+    if !check(!pc.apply_preferences(&c, &bad_doc), "invalid rejected") { return 12 }
+    if !check(!c.tracker.policy.display_enabled, "policy unchanged") { return 13 }
+    var good_doc = doc(200, 400)
+    if !check(pc.apply_preferences(&c, &good_doc), "apply 200/400") { return 14 }
+    if !check(wait_current(&c, 5000), "initial current") { return 15 }
+    var empty: [80]Entry
+    if !set_entries(bus, &c, &empty, 0) { return 16 }
+    wake(xtest)
+    // c. display then system, exact counts, no replay
+    if !check(pump(&c, &d, 3000, 1, 0), "display due") { return 17 }
+    if !check(pump(&c, &d, 3000, 1, 1), "system due") { return 18 }
+    if !check(!pump(&c, &d, 400, 2, 2) && display_count == 1 && system_count == 1, "no replay") { return 19 }
+    // d. idle block prevents display, system still eligible
+    var idle_only: [80]Entry
+    if !mk_entry(&idle_only[0], "idle", "block", 51) { return 20 }
+    if !set_entries(bus, &c, &idle_only, 1) { return 21 }
+    wake(xtest)
+    if !check(pump(&c, &d, 3000, 1, 2), "system despite idle block") { return 22 }
+    if !check(display_count == 1, "display blocked by idle") { return 23 }
+    // sleep block prevents system; display fires
+    var sleep_only: [80]Entry
+    if !mk_entry(&sleep_only[0], "sleep", "block", 52) { return 24 }
+    if !set_entries(bus, &c, &sleep_only, 1) { return 25 }
+    wake(xtest)
+    if !check(pump(&c, &d, 3000, 2, 2), "display despite sleep block") { return 26 }
+    if !check(!pump(&c, &d, 500, 2, 3) && system_count == 2, "sleep block prevents system") { return 27 }
+    // sleep delay allows system with delay_present
+    var sleep_delay: [80]Entry
+    if !mk_entry(&sleep_delay[0], "sleep", "delay", 53) { return 28 }
+    if !set_entries(bus, &c, &sleep_delay, 1) { return 29 }
+    wake(xtest)
+    if !check(pump(&c, &d, 3000, 3, 3), "delay system") { return 30 }
+    if !check(last_delay, "delay present") { return 31 }
+    // e. lock_ready=false blocks system
+    if !set_entries(bus, &c, &empty, 0) { return 32 }
+    var no_lock = idle.Inputs { active: true, display_capable: true, system_capable: true, lock_ready: false }
+    pc.set_inputs(&c, no_lock)
+    wake(xtest)
+    if !check(pump(&c, &d, 3000, 4, 3), "display with no lock") { return 34 }
+    if !check(!pump(&c, &d, 500, 4, 4) && system_count == 3, "lock blocks system") { return 35 }
+    pc.set_inputs(&c, idle.Inputs { active: true, display_capable: true, system_capable: true, lock_ready: true })
+    // f. wake resets next cycle
+    wake(xtest)
+    if !check(pump(&c, &d, 3000, 5, 4), "wake resets cycle") { return 36 }
+    // i. unrelated event untouched
+    var e: ev.Event
+    e.kind = 19; e.synthetic = false
+    if !check(!pc.handle_x_event(&c, &e), "unrelated false") { return 37 }
+    // h. absent backlight (empty root) keeps idle healthy
+    if !check(br.status(pc.brightness_controller(&c)) != br.Status.Ready, "brightness absent") { return 38 }
+    var snap: bl.Snapshot
+    if !check(!br.devices(pc.brightness_controller(&c), &snap) || snap.count == 0, "zero devices") { return 39 }
+    // g. absent inhibitors fail closed, recovery no replay
+    if !ctrl(bus, "Stop") { return 40 }
+    if !stopped(&peer) { return 41 }
+    let before_d = display_count; let before_s = system_count
+    if !check(!pump(&c, &d, 600, before_d + 1, before_s + 1) && display_count == before_d && system_count == before_s, "absent fail closed") { return 42 }
+    peer = spawn_pi()
+    if peer == null { return 43 }
+    if !check(wait_current(&c, 5000), "recovery current") { return 44 }
+    if !check(!pc.tick(&c) && display_count == before_d && system_count == before_s, "no replay on recovery") { return 45 }
+    pc.close(&c)
+    cleanup(&peer)
+    // Phase 2: populated backlight, absent inhibitors.
+    var c2: pc.Coordinator
+    let mock = spawn_mock()
+    if mock == null { return 46 }
+    defer proc_close(mock); defer proc_kill(mock)
+    var line: [512]u8
+    var n: i64 = 0
+    while n < 511 && proc_read_stdout(mock, &line[n], 1) == 1 { if line[n] == 10 { break }; n += 1 }
+    if !check(pc.open(&c2, &d, "/tmp/power-coord-populated"), "open2") { return 47 }
+    pc.set_action_sink(&c2, sink, null)
+    var good2 = doc(200, 400)
+    if !check(pc.apply_preferences(&c2, &good2), "apply2") { return 48 }
+    let end = os_clock_ns() + 5000000000
+    var ready = false
+    while os_clock_ns() < end {
+        pc.dispatch_services(&c2)
+        if br.devices(pc.brightness_controller(&c2), &snap) && snap.count >= 1 { ready = true; break }
+        var w: svc.Interest
+        if br.interest(pc.brightness_controller(&c2), &w) {
+            var fds = [Poll { fd: w.fd, events: w.events, returned: 0 }]
+            poll(&fds, 1, 10)
+        } else { os_sleep_ms(10) }
+    }
+    if !check(ready, "populated devices") { return 49 }
+    if !check(!pc.tick(&c2), "absent inhibitors tick blocked") { return 50 }
+    pc.close(&c2)
+    io_println("power-coordinator passed")
+    return 0
+}

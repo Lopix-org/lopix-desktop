@@ -1,0 +1,173 @@
+// Power coordinator: one event-thread Coordinator combining
+// session.idle_source (XSync IDLETIME alarms), session.power_idle
+// (typed once-only proposals), shared.power_inhibitors (fresh
+// snapshots), shared.idle_preferences (document -> Policy) and
+// shared.brightness (isolated Controller). No real DPMS, lock,
+// logind suspend, shell or settings calls: the caller supplies an
+// explicit action sink callback. Both timers are OFF by default
+// (idle_preferences defaults display_ms=0, system_ms=0). Before any
+// action callback, the coordinator verifies a fresh XSync counter,
+// a fresh pi.current snapshot, caller-supplied Inputs (including
+// lock readiness for SystemSleep), then issues idle.propose and
+// immediately re-verifies with idle.consume. Denial, inhibitor
+// change, lock loss, wake or service loss never auto-replays.
+// Brightness opening/refresh/absence never triggers sleep or blocks
+// idle handling.
+import lopix.x11.core
+import lopix.x11.events
+import lopix.x11.sync as sync
+import session.idle_source as src
+import session.power_idle as idle
+import shared.idle_preferences as ip
+import shared.power_inhibitors as pi
+import shared.brightness as br
+import lopix.service.client as svc
+import std.os
+
+extern "libc.so.6" fn poll(fds: *Poll, n: u64, ms: i32) -> i32
+struct Poll { fd: i32, events: i16, returned: i16 }
+
+type ActionSink = fn(idle.Kind, bool, *void) -> bool
+
+struct Coordinator {
+    source: src.Source,
+    tracker: idle.Tracker,
+    inhibitors: pi.Adapter,
+    inhibitors_open: bool,
+    brightness: br.Controller,
+    brightness_open: bool,
+    inputs: idle.Inputs,
+    sink: ActionSink,
+    sink_ctx: *void,
+    has_sink: bool,
+    display: *Display,
+}
+
+fn now_ms() -> u64 { return (os_clock_ns() / 1000000) as u64 }
+
+fn to_policy(p: *const ip.IdlePreferences) -> idle.Policy {
+    return idle.Policy {
+        display_enabled: p.display_ms != 0, display_ms: p.display_ms as u64,
+        system_enabled: p.system_ms != 0, system_ms: p.system_ms as u64,
+    }
+}
+
+fn open(c: *Coordinator, d: *Display, backlight_root: *const u8) -> bool {
+    *c = Coordinator {}
+    c.display = d
+    c.inputs = idle.Inputs { active: true, display_capable: true, system_capable: true, lock_ready: true }
+    if !src.open(&c.source, d) { return false }
+    c.inhibitors_open = pi.open(&c.inhibitors, false)
+    if backlight_root != null { c.brightness_open = br.open(&c.brightness, backlight_root) }
+    var def = ip.defaults()
+    if !apply_preferences(c, &def) { close(c); return false }
+    var n: i64
+    if sync.query_counter(d, c.source.counter, &n) == 0 && n >= 0 {
+        idle.activity(&c.tracker, now_ms())
+    }
+    return true
+}
+
+fn close(c: *Coordinator) {
+    src.close(&c.source)
+    if c.inhibitors_open { pi.close(&c.inhibitors) }
+    if c.brightness_open { br.close(&c.brightness) }
+    *c = Coordinator {}
+}
+
+fn apply_preferences(c: *Coordinator, doc: *const ip.IdlePreferences) -> bool {
+    if doc == null || !ip.valid_values(doc) { return false }
+    let policy = to_policy(doc)
+    if !idle.valid_policy(&policy) { return false }
+    if c.source.available && c.display != null {
+        if !src.configure(&c.source, policy) { return false }
+    }
+    return idle.set_policy(&c.tracker, policy)
+}
+
+fn set_inputs(c: *Coordinator, inputs: idle.Inputs) { c.inputs = inputs }
+fn set_action_sink(c: *Coordinator, sink: ActionSink, ctx: *void) {
+    c.sink = sink; c.sink_ctx = ctx; c.has_sink = sink != null
+}
+fn brightness_controller(c: *Coordinator) -> *br.Controller { return &c.brightness }
+
+fn dispatch_services(c: *Coordinator) -> bool {
+    var ok = true
+    if c.inhibitors_open {
+        if pi.dispatch(&c.inhibitors) < 0 { ok = false }
+        if pi.pending(&c.inhibitors) && c.inhibitors.client.state == svc.State.Complete { pi.complete(&c.inhibitors) }
+        if c.inhibitors.need_refresh && !pi.pending(&c.inhibitors) { pi.refresh(&c.inhibitors) }
+    }
+    if c.brightness_open { br.dispatch(&c.brightness) }
+    return ok
+}
+
+fn wait_current(c: *Coordinator, snap: *pi.Snapshot, ms: i64) -> bool {
+    let end = os_clock_ns() + ms * 1000000
+    loop {
+        if pi.dispatch(&c.inhibitors) < 0 { return false }
+        if pi.pending(&c.inhibitors) && c.inhibitors.client.state == svc.State.Complete { pi.complete(&c.inhibitors) }
+        if pi.current(&c.inhibitors, &c.inhibitors.snapshot) { *snap = c.inhibitors.snapshot; return true }
+        if os_clock_ns() > end { return false }
+        if c.inhibitors.need_refresh && !pi.pending(&c.inhibitors) { pi.refresh(&c.inhibitors) }
+        var w: svc.Interest
+        if !pi.interest(&c.inhibitors, &w) { return false }
+        var fds = [Poll { fd: w.fd, events: w.events, returned: 0 }]
+        if poll(&fds, 1, 10) < 0 { return false }
+    }
+}
+
+fn attempt(c: *Coordinator, kind: idle.Kind) -> bool {
+    if !c.has_sink || !c.source.available || c.display == null || c.source.counter == 0 { return false }
+    var enabled = c.tracker.policy.system_enabled
+    var threshold = c.tracker.policy.system_ms
+    if kind == idle.Kind.DisplaySleep {
+        enabled = c.tracker.policy.display_enabled
+        threshold = c.tracker.policy.display_ms
+    }
+    if !enabled { return false }
+    var fresh: i64
+    if sync.query_counter(c.display, c.source.counter, &fresh) != 0 || fresh < 0 { return false }
+    if fresh < threshold as i64 { idle.activity(&c.tracker, now_ms()); return false }
+    if !c.inhibitors_open { return false }
+    var snap: pi.Snapshot
+    if !pi.current(&c.inhibitors, &c.inhibitors.snapshot) {
+        if !wait_current(c, &snap, 2000) { return false }
+        if sync.query_counter(c.display, c.source.counter, &fresh) != 0 || fresh < 0 { return false }
+        if fresh < threshold as i64 { idle.activity(&c.tracker, now_ms()); return false }
+    } else { snap = c.inhibitors.snapshot }
+    let now = now_ms()
+    var proposal: idle.Proposal
+    if !idle.propose(&c.tracker, now, &c.inputs, &c.inhibitors, &snap, &proposal) { return false }
+    if proposal.kind != kind { return false }
+    if !idle.consume(&c.tracker, &proposal, now, &c.inputs, &c.inhibitors, &snap) { return false }
+    return c.sink(proposal.kind, proposal.delay_present, c.sink_ctx)
+}
+
+fn handle_x_event(c: *Coordinator, ev: *const events.Event) -> bool {
+    var out: src.Out
+    if !src.handle_event(&c.source, ev, &out) { return false }
+    if out.kind == src.OutKind.Activity {
+        idle.activity(&c.tracker, now_ms())
+        return true
+    }
+    if out.kind == src.OutKind.DisplayDue { return attempt(c, idle.Kind.DisplaySleep) }
+    if out.kind == src.OutKind.SystemDue { return attempt(c, idle.Kind.SystemSleep) }
+    return true
+}
+
+fn tick(c: *Coordinator) -> bool {
+    if !c.source.available || c.display == null { return false }
+    var fresh: i64
+    if sync.query_counter(c.display, c.source.counter, &fresh) != 0 { return false }
+    let now = now_ms()
+    let idle_now = idle.idle_ms(&c.tracker, now)
+    if idle_now < 0 { return false }
+    if c.tracker.policy.display_enabled && !c.tracker.display_consumed && idle_now >= c.tracker.policy.display_ms as i64 {
+        return attempt(c, idle.Kind.DisplaySleep)
+    }
+    if c.tracker.policy.system_enabled && !c.tracker.system_consumed && idle_now >= c.tracker.policy.system_ms as i64 {
+        return attempt(c, idle.Kind.SystemSleep)
+    }
+    return false
+}

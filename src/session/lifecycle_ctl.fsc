@@ -1,0 +1,182 @@
+import lopix.service.client as svc
+import lopix.x11.core as x
+import session.lock_ctl as lct
+import session.session_lifecycle as sl
+import shared.power_inhibitors as pi
+import std.os
+
+// Session sleep, restart, poweroff and logout controller .
+// Wraps session.session_lifecycle, session.lock_ctl  and
+// shared.power_inhibitors into one transactional controller enforcing:
+//   - confirmation tokens bound to action, generation and deadline
+//   - unsaved-work deferral (SavingWork) unless cleared or force_unsaved=true
+//   - fresh logind inhibitor snapshots (block/weak-block/delay)
+//   - lock-before-sleep verification via session.lock_ctl before Suspend exec
+//   - non-replay after Cancelled, Blocked, Failed or Executed
+//   - resume preserving registered client apps and explicit unlock token check
+// Default execute sink emits typed actions only (zero destructive host calls).
+
+extern "libc.so.6" fn poll(fds: *PollFd, n: u64, ms: i32) -> i32
+struct PollFd { fd: i32, events: i16, returned: i16 }
+
+struct Controller {
+    life: sl.Lifecycle,
+    lock: lct.Controller,
+    inhibitors: pi.Adapter,
+    has_inhibitors: bool,
+    last_exec_action: sl.Action,
+    last_exec_delay: bool,
+    exec_count: i64,
+    lock_cb_count: i64,
+    last_lock_seq: i64,
+    last_exec_seq: i64,
+    seq: i64,
+    last_lock_tok: u64,
+}
+
+fn lock_before_sleep_cb(ctx: *void) -> bool {
+    if ctx == null { return false }
+    let c = ctx as *Controller
+    c.lock_cb_count += 1
+    c.seq += 1
+    c.last_lock_seq = c.seq
+    return lct.can_sleep(&c.lock)
+}
+
+fn typed_exec_cb(action: sl.Action, delay_present: bool, ctx: *void) -> bool {
+    if ctx == null { return false }
+    let c = ctx as *Controller
+    c.exec_count += 1
+    c.seq += 1
+    c.last_exec_seq = c.seq
+    c.last_exec_action = action
+    c.last_exec_delay = delay_present
+    return true
+}
+
+fn init(c: *Controller, lock_cfg: *const lct.Config, use_system_bus: bool) -> bool {
+    if c == null || lock_cfg == null { return false }
+    *c = Controller {}
+    sl.reset(&c.life)
+    if !lct.init(&c.lock, lock_cfg) { return false }
+    if !pi.open(&c.inhibitors, use_system_bus) {
+        lct.close(&c.lock)
+        return false
+    }
+    c.has_inhibitors = true
+    sl.set_lock_fn(&c.life, lock_before_sleep_cb, c as *void)
+    sl.set_execute_fn(&c.life, typed_exec_cb, c as *void)
+    return true
+}
+
+fn close(c: *Controller) {
+    if c == null { return }
+    if c.has_inhibitors {
+        pi.close(&c.inhibitors)
+        c.has_inhibitors = false
+    }
+    lct.close(&c.lock)
+    sl.reset(&c.life)
+}
+
+fn step_inhibitors(a: *pi.Adapter) -> bool {
+    if pi.dispatch(a) < 0 { return false }
+    if a.client.state == svc.State.Complete && pi.pending(a) { pi.complete(a) }
+    return true
+}
+
+fn refresh_inhibitors(c: *Controller, timeout_ms: i64) -> bool {
+    if c == null || !c.has_inhibitors { return false }
+    let end = os_clock_ns() + timeout_ms * 1000000
+    var issued = false
+    loop {
+        if !step_inhibitors(&c.inhibitors) { return false }
+        if !issued && !pi.pending(&c.inhibitors) && pi.available(&c.inhibitors) {
+            if !pi.refresh(&c.inhibitors) { return false }
+            issued = true
+            continue
+        }
+        if issued && !pi.pending(&c.inhibitors) && (c.inhibitors.client.state == svc.State.Ready ||
+            c.inhibitors.client.state == svc.State.Absent ||
+            c.inhibitors.client.state == svc.State.Complete) {
+            return pi.current(&c.inhibitors, &c.inhibitors.snapshot)
+        }
+        if os_clock_ns() > end { return false }
+        var w: svc.Interest
+        if !pi.interest(&c.inhibitors, &w) { return false }
+        var wait_ms: i32 = 10
+        if w.deadline_us != 0xffffffffffffffffu64 {
+            let rem = w.deadline_us as i64 - os_clock_ns() / 1000
+            if rem <= 0 { continue }
+            wait_ms = ((rem + 999) / 1000) as i32
+            if wait_ms > 50 { wait_ms = 50 }
+        }
+        var fds = [PollFd { fd: w.fd, events: w.events, returned: 0 }]
+        if poll(&fds[0], 1, wait_ms) < 0 { return false }
+    }
+}
+
+fn sync_monitors(c: *Controller, d: *const x.Display) -> bool {
+    if c == null { return false }
+    return lct.sync_monitors_from_x11(&c.lock, d)
+}
+
+fn register_client(c: *Controller, id: u32) -> bool {
+    if c == null { return false }
+    return sl.register_client(&c.life, id)
+}
+
+fn set_unsaved(c: *Controller, id: u32, unsaved: bool) -> bool {
+    if c == null { return false }
+    return sl.set_unsaved(&c.life, id, unsaved)
+}
+
+fn request(c: *Controller, action: sl.Action, now_ms: u64, timeout_ms: u64, tok_out: *u64) -> bool {
+    if c == null { return false }
+    return sl.request_action(&c.life, action, now_ms, timeout_ms, tok_out)
+}
+
+fn confirm(c: *Controller, tok: u64, force_unsaved: bool, now_ms: u64) -> bool {
+    if c == null { return false }
+    return sl.confirm(&c.life, tok, force_unsaved, now_ms)
+}
+
+fn cancel(c: *Controller, tok: u64) -> bool {
+    if c == null { return false }
+    return sl.cancel(&c.life, tok)
+}
+
+fn lock_for_sleep(c: *Controller, now_ms: u64, tok_out: *u64) -> bool {
+    if c == null || tok_out == null { return false }
+    *tok_out = 0
+    var tok: u64 = 0
+    if !lct.request_lock(&c.lock, now_ms, &tok) { return false }
+    for i in 0..c.lock.coord.monitor_count {
+        let m = c.lock.coord.monitors[i]
+        if !lct.cover_monitor(&c.lock, m.id, (300 + i) as u32, m.width, m.height) {
+            let _ = lct.reset_after_failure(&c.lock)
+            return false
+        }
+    }
+    if !lct.complete_lock(&c.lock, tok) {
+        let _ = lct.reset_after_failure(&c.lock)
+        return false
+    }
+    c.last_lock_tok = tok
+    *tok_out = tok
+    return true
+}
+
+fn execute_step(c: *Controller, now_ms: u64) -> bool {
+    if c == null { return false }
+    let ready = lct.can_sleep(&c.lock)
+    return sl.step(&c.life, &c.inhibitors, &c.inhibitors.snapshot, ready, now_ms)
+}
+
+fn resume_and_unlock(c: *Controller, unlock_tok: u64) -> bool {
+    if c == null { return false }
+    if !sl.on_resume(&c.life) { return false }
+    if !lct.unlock(&c.lock, unlock_tok) { return false }
+    c.last_lock_tok = 0
+    return true
+}

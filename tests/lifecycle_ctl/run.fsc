@@ -1,0 +1,155 @@
+import lopix.service.bus as sd
+import lopix.x11.core as x
+import session.lifecycle_ctl as lfc
+import session.lock_ctl as lct
+import session.session_lifecycle as sl
+import std.env
+import std.fs
+import std.mem
+import std.os
+import std.process
+import std.testing
+
+extern "libsystemd.so.0" fn sd_bus_call(bus: *void, m: *void, us: u64, err: *void, reply: **void) -> i32
+
+const SERVICE = "org.freedesktop.login1"
+const PATH = "/org/freedesktop/login1"
+const CONTROL = "org.lopix.PowerInhibitorsFixture"
+const FIXTURE = "/build/lifecycle-inhibitors-fixture"
+const LOCKER = "/build/lifecycle-mock-locker"
+const AUTH = "/tmp/lfc-srv.auth"
+
+fn spawn_server() -> *Process {
+    let argv = ["/server", ":91", "--headless", "--software", "--no-reset", "--width", "800", "--height", "600", "--auth-out", AUTH]
+    var opts = ProcOpts { stdout_mode: PROC_STDIO_NULL, stderr_mode: PROC_STDIO_NULL, stdin_mode: PROC_STDIO_NULL }
+    let p = proc_spawn(argv[..], &opts)
+    if p == null { return null }
+    for _ in 0..100 {
+        if fs_exists(AUTH) && fs_exists("/tmp/.X11-unix/X91") { return p }
+        os_sleep_ms(20)
+    }
+    proc_kill(p)
+    proc_wait(p, null)
+    return null
+}
+
+fn spawn_fixture() -> *Process {
+    let args = [FIXTURE]
+    var opts = ProcOpts { stdout_mode: PROC_STDIO_NULL, stderr_mode: PROC_STDIO_NULL, stdin_mode: PROC_STDIO_NULL }
+    return proc_spawn(args[..], &opts)
+}
+
+fn set_single_inhibitor(bus: *void, what: *const u8, mode: *const u8) -> bool {
+    var m: *void
+    var reply: *void
+    if sd.sd_bus_message_new_method_call(bus, &m, SERVICE, PATH, CONTROL, "SetEntries") < 0 { return false }
+    defer sd.sd_bus_message_unref(m)
+    if sd.sd_bus_message_open_container(m, 'a', "(ssssuu)") < 0 { return false }
+    if what != null {
+        if sd.sd_bus_message_open_container(m, 'r', "ssssuu") < 0 { return false }
+        if sd.sd_bus_message_append_basic(m, 's', what as *void) < 0 { return false }
+        if sd.sd_bus_message_append_basic(m, 's', "tester" as *void) < 0 { return false }
+        if sd.sd_bus_message_append_basic(m, 's', "session-test" as *void) < 0 { return false }
+        if sd.sd_bus_message_append_basic(m, 's', mode as *void) < 0 { return false }
+        var uid: u32 = 1000
+        var pid: u32 = 42
+        if sd.sd_bus_message_append_basic(m, 'u', &uid as *void) < 0 { return false }
+        if sd.sd_bus_message_append_basic(m, 'u', &pid as *void) < 0 { return false }
+        if sd.sd_bus_message_close_container(m) < 0 { return false }
+    }
+    if sd.sd_bus_message_close_container(m) < 0 { return false }
+    if sd_bus_call(bus, m, 2000000u64, null, &reply) < 0 { return false }
+    if reply != null { sd.sd_bus_message_unref(reply) }
+    return true
+}
+
+fn main() -> i64 {
+    test_expect(env_has("DBUS_SESSION_BUS_ADDRESS") && fs_exists(FIXTURE) && fs_exists(LOCKER), "private bus and fixtures ready")
+    let srv = spawn_server()
+    let fx = spawn_fixture()
+    test_expect(srv != null && fx != null, "headless server and logind fixture started")
+    if srv == null || fx == null {
+        if fx != null { proc_kill(fx); proc_wait(fx, null) }
+        if srv != null { proc_kill(srv); proc_wait(srv, null) }
+        return test_finish()
+    }
+    defer { proc_kill(fx); proc_wait(fx, null) }
+    defer { proc_kill(srv); proc_wait(srv, null) }
+
+    var bus: *void
+    test_expect(sd.sd_bus_open_user(&bus) >= 0, "open private user bus")
+    defer sd.sd_bus_close_unref(bus)
+
+    env_set("DISPLAY", ":91")
+    env_set("XAUTHORITY", AUTH)
+    var d: x.Display
+    test_expect(x.connect(null, &d), "connect private display")
+    defer x.disconnect(&d)
+
+    var lcfg = lct.Config { timeout_ms: 2000u64 }
+    let _ = lct.lct_copy(&lcfg.locker[0], 256, LOCKER)
+    var ctl: lfc.Controller
+    test_expect(lfc.init(&ctl, &lcfg, false), "init lifecycle controller")
+    defer lfc.close(&ctl)
+    test_expect(lfc.sync_monitors(&ctl, &d), "sync monitors from X11")
+
+    // Register two apps; mark app 101 as having unsaved work.
+    test_expect(lfc.register_client(&ctl, 101u32), "register app 101")
+    test_expect(lfc.register_client(&ctl, 102u32), "register app 102")
+    test_expect(lfc.set_unsaved(&ctl, 101u32, true), "app 101 has unsaved work")
+
+    // Wait for fixture to claim org.freedesktop.login1 and publish empty inhibitors.
+    var bus_ready = false
+    for _ in 0..40 {
+        if set_single_inhibitor(bus, null, null) { bus_ready = true; break }
+        os_sleep_ms(30)
+    }
+    test_expect(bus_ready && lfc.refresh_inhibitors(&ctl, 3000), "inhibitor fixture online and refreshed")
+
+    // 1. Shutdown deferred by unsaved work, then cancelled cleanly with zero execs.
+    var tok: u64 = 0
+    test_expect(lfc.request(&ctl, sl.Action.PowerOff, 1000u64, 5000u64, &tok), "request poweroff")
+    test_expect(ctl.life.phase == sl.Phase.SavingWork, "poweroff enters SavingWork")
+    test_expect(!lfc.confirm(&ctl, tok, false, 1100u64), "confirm blocked without clearing unsaved")
+    test_expect(lfc.cancel(&ctl, tok) && ctl.life.phase == sl.Phase.Cancelled, "cancel shutdown cleanly")
+    test_expect(!lfc.execute_step(&ctl, 1200u64) && ctl.exec_count == 0, "cancelled shutdown never executes")
+
+    // Clear unsaved work; verify shutdown block inhibitor prevents reboot.
+    test_expect(lfc.set_unsaved(&ctl, 101u32, false), "clear unsaved work")
+    test_expect(set_single_inhibitor(bus, "shutdown", "block") && lfc.refresh_inhibitors(&ctl, 3000), "install shutdown block inhibitor")
+    var tok2: u64 = 0
+    test_expect(lfc.request(&ctl, sl.Action.Reboot, 2000u64, 5000u64, &tok2), "request reboot")
+    test_expect(lfc.confirm(&ctl, tok2, false, 2100u64), "confirm reboot")
+    test_expect(!lfc.execute_step(&ctl, 2200u64) && ctl.life.phase == sl.Phase.Blocked && ctl.exec_count == 0, "shutdown block inhibitor stops reboot")
+
+    // 2. Suspend fails closed without lock, then succeeds once locked (with delay inhibitor forwarded).
+    test_expect(set_single_inhibitor(bus, "sleep", "delay") && lfc.refresh_inhibitors(&ctl, 3000), "install sleep delay inhibitor")
+    var tok3: u64 = 0
+    test_expect(lfc.request(&ctl, sl.Action.Suspend, 3000u64, 5000u64, &tok3), "request suspend unlocked")
+    test_expect(lfc.confirm(&ctl, tok3, false, 3100u64), "confirm suspend unlocked")
+    test_expect(!lfc.execute_step(&ctl, 3200u64) && ctl.life.phase == sl.Phase.Failed && ctl.exec_count == 0, "unlocked suspend fails closed")
+
+    // Lock all monitors first, refresh inhibitors, confirm suspend, verify lock_seq < exec_seq and delay=true.
+    var ltok: u64 = 0
+    test_expect(lfc.lock_for_sleep(&ctl, 4000u64, &ltok) && ltok != 0 && lct.can_sleep(&ctl.lock), "lock all monitors before sleep")
+    test_expect(lfc.refresh_inhibitors(&ctl, 3000), "refresh inhibitors before suspend")
+    var tok4: u64 = 0
+    test_expect(lfc.request(&ctl, sl.Action.Suspend, 4100u64, 5000u64, &tok4), "request locked suspend")
+    test_expect(lfc.confirm(&ctl, tok4, false, 4200u64), "confirm locked suspend")
+    test_expect(lfc.execute_step(&ctl, 4300u64), "locked suspend executes")
+    test_expect(ctl.life.phase == sl.Phase.Executed && ctl.last_exec_action == sl.Action.Suspend && ctl.last_exec_delay, "suspend executed with delay flag")
+    test_expect(ctl.last_lock_seq > 0 && ctl.last_lock_seq < ctl.last_exec_seq, "lock verified before suspend execution")
+    test_expect(!lfc.execute_step(&ctl, 4400u64) && ctl.exec_count == 1, "no replay after executed suspend")
+
+    // 3. Resume preserves registered apps and rejects stale unlock token.
+    test_expect(!lfc.resume_and_unlock(&ctl, ltok + 999), "stale unlock token rejected")
+    test_expect(lfc.resume_and_unlock(&ctl, ltok), "resume and unlock with matching token")
+    test_expect(ctl.life.phase == sl.Phase.Idle && ctl.life.client_count == 2, "apps intact after resume and unlock")
+    test_expect(!lct.can_sleep(&ctl.lock), "unlocked after resume")
+
+    // Null guards.
+    test_expect(!lfc.init(null, &lcfg, false), "reject null init")
+    test_expect(!lfc.execute_step(null, 0u64), "reject null execute_step")
+
+    return test_finish()
+}

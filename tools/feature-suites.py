@@ -180,7 +180,7 @@ def main():
     ap.add_argument('--log-dir', required=True)
     ap.add_argument('--flags', default='-O2 --memory=fast')
     ap.add_argument('--jobs', default='16')
-    ap.add_argument('--lanes', type=int, default=4, help='suites that run at the same time')
+    ap.add_argument('--lanes', type=int, default=6, help='suites that run at the same time')
     ap.add_argument('--list', action='store_true')
     ap.add_argument('--only', nargs='*', help='run only these makefiles')
     args = ap.parse_args()

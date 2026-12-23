@@ -9,12 +9,19 @@ LIVE_STAGE := build/live-stage
 LIVE_CAPTURES := build/live-captures
 LIVE_STAMP := build/live-stage/.flags
 
-.PHONY: live-session-check live-session-test live-session-scale-test live-session-stale-test
+.PHONY: live-session-check live-session-test live-session-scale-test live-session-stale-test FORCE
+
+# Mirror notifications.mk and power-daemon.mk (not included here, to
+# avoid duplicate Makefile includes). Keep $(LIB_INPUTS) explicit on
+# every staged target below.
+NOTIFICATION_INPUTS = $(wildcard src/notifications/*.fsc) $(SHARED_INPUTS) notifications.mk
+POWER_DAEMON_INPUTS = src/session/power_daemon.fsc src/session/power_coordinator.fsc src/session/idle_source.fsc src/session/power_idle.fsc src/shared/idle_preferences.fsc src/shared/power_inhibitors.fsc src/shared/brightness.fsc src/shared/backlight.fsc src/session/autostart.fsc src/session/children.fsc power-daemon.mk $(SHARED_INPUTS)
 
 # Rebuild staged binaries when FLAGS, the compiler, or the composite
-# changes. The stamp is only rewritten when its content changes, so
-# dependents rebuild exactly when the build inputs change.
-$(LIVE_STAMP): | $(LIVE_STAGE)
+# changes. FORCE makes the recipe run every time; cmp keeps the
+# timestamp when nothing changed, so dependents rebuild exactly when
+# the build inputs change.
+$(LIVE_STAMP): FORCE | $(LIVE_STAGE)
 	@printf '%s\n%s\n%s\n' "$(FLAGS)" "$(FICSHC)" "$$(sha256sum "$(abspath $(COMPOSITE))" | cut -d' ' -f1)" > $@.tmp
 	@if [ -f $@ ] && cmp -s $@.tmp $@; then rm -f $@.tmp; else mv $@.tmp $@; fi
 
@@ -26,32 +33,32 @@ live-session-check: $(LIB_INPUTS)
 $(LIVE_STAGE) $(LIVE_CAPTURES):
 	mkdir -p $@
 
-$(LIVE_STAGE)/lopix-wm: src/main.fsc $(WM) $(SHARED_INPUTS) $(LIVE_STAMP) | $(LIVE_STAGE)
+$(LIVE_STAGE)/lopix-wm: src/main.fsc $(WM) $(SHARED_INPUTS) $(LIVE_STAMP) $(LIB_INPUTS) | $(LIVE_STAGE)
 	$(COMPILE) $< -o $@
 
-$(LIVE_STAGE)/lopix-session: src/session/main.fsc $(wildcard src/session/*.fsc) $(SHARED_INPUTS) $(LIVE_STAMP) | $(LIVE_STAGE)
+$(LIVE_STAGE)/lopix-session: src/session/main.fsc $(wildcard src/session/*.fsc) $(SHARED_INPUTS) $(LIVE_STAMP) $(LIB_INPUTS) | $(LIVE_STAGE)
 	$(COMPILE) $< -o $@
 
-$(LIVE_STAGE)/lopix-shell: src/shell/main.fsc $(SHELL_INPUTS) $(LIVE_STAMP) | $(LIVE_STAGE)
+$(LIVE_STAGE)/lopix-shell: src/shell/main.fsc $(SHELL_INPUTS) $(LIVE_STAMP) $(LIB_INPUTS) | $(LIVE_STAGE)
 	$(SHELL_COMPILE) $< -o $@
 
-$(LIVE_STAGE)/lopix-settings: $(SETTINGS_ENTRY) $(SETTINGS_INPUTS) $(SETTINGS_STAMP) $(LIVE_STAMP) | $(LIVE_STAGE)
+$(LIVE_STAGE)/lopix-settings: $(SETTINGS_ENTRY) $(SETTINGS_INPUTS) $(SETTINGS_STAMP) $(LIVE_STAMP) $(LIB_INPUTS) | $(LIVE_STAGE)
 	$(COMPILE) $< -o $@
 
-$(LIVE_STAGE)/lopix-notifications: src/notifications/main.fsc $(NOTIFICATION_INPUTS) $(LIVE_STAMP) | $(LIVE_STAGE)
+$(LIVE_STAGE)/lopix-notifications: src/notifications/main.fsc $(NOTIFICATION_INPUTS) $(LIVE_STAMP) $(LIB_INPUTS) | $(LIVE_STAGE)
 	$(COMPILE) $< -o $@
 
-$(LIVE_STAGE)/lopix-powerd: src/session/power_daemon.fsc $(POWER_DAEMON_INPUTS) $(LIVE_STAMP) | $(LIVE_STAGE)
+$(LIVE_STAGE)/lopix-powerd: src/session/power_daemon.fsc $(POWER_DAEMON_INPUTS) $(LIVE_STAMP) $(LIB_INPUTS) | $(LIVE_STAGE)
 	$(COMPILE) $< -o $@
 
-$(LIVE_STAGE)/lopix-composite: $(COMPOSITE) $(LIVE_STAMP) | $(LIVE_STAGE)
+$(LIVE_STAGE)/lopix-composite: $(COMPOSITE) $(LIVE_STAMP) $(LIB_INPUTS) | $(LIVE_STAGE)
 	cp "$(abspath $(COMPOSITE))" $@
 	test "$$(sha256sum "$(abspath $(COMPOSITE))" | cut -d' ' -f1)" = "$$(sha256sum $@ | cut -d' ' -f1)"
 
-build/live-logind: tests/live/logind.fsc live-session.mk $(SHARED_INPUTS) $(LIVE_STAMP) | build
+build/live-logind: tests/live/logind.fsc live-session.mk $(SHARED_INPUTS) $(LIVE_STAMP) $(LIB_INPUTS) | build
 	$(COMPILE) -I tests $< -o $@
 
-build/live-run: tests/live/run.fsc $(wildcard tests/live/*.fsc tests/integration/*.fsc) live-session.mk $(SHARED_INPUTS) $(LIVE_STAMP) | build
+build/live-run: tests/live/run.fsc $(wildcard tests/live/*.fsc tests/integration/*.fsc) live-session.mk $(SHARED_INPUTS) $(LIVE_STAMP) $(LIB_INPUTS) | build
 	$(COMPILE) -I tests $< -o $@
 
 live-session-test: PRIVATE_EXTRA = --bind "$(CURDIR)/build/live-stage" /opt/lopix/bin --bind "$(CURDIR)/build/live-captures" /captures --setenv LIVE_WIDTH $(LIVE_WIDTH) --setenv LIVE_HEIGHT $(LIVE_HEIGHT) --setenv LIVE_SCALE $(LIVE_SCALE) --setenv LIVE_LIGHT $(LIVE_LIGHT)
@@ -65,17 +72,12 @@ live-session-scale-test: live-session-check $(LIVE_STAGE)/lopix-wm $(LIVE_STAGE)
 	mkdir -p $(LIVE_CAPTURES)
 	$(PRIVATE) timeout 90 dbus-run-session -- /build/live-run
 
-# Prove a changed imported source rebuilds the staged binary: copy the
-# checkout (no build/), build fast, change src/shell/art.fsc, rebuild,
-# and require the staged lopix-shell hash to change.
+# Prove stale rebuilds: copy the checkout (no build/) into a mktemp
+# dir under build/ (trap-cleaned, parallel-safe), build fast, switch
+# FLAGS to strict without cleaning and require lopix-shell to change,
+# then require no recompilation with the same FLAGS, then touch an
+# imported (non-main) source for each staged program and require a
+# real rebuild of it. Also require every *_INPUTS used here to
+# expand non-empty.
 live-session-stale-test:
-	@rm -rf /tmp/lopix-stale-test
-	@mkdir -p /tmp/lopix-stale-test
-	@tar --exclude=build --exclude=.git -cf - . | tar -C /tmp/lopix-stale-test -xf -
-	@cd /tmp/lopix-stale-test && FICSH_ROOT="$(FICSH_ROOT)" LOPIX_LIBS_REPO="$(LOPIX_LIBS_REPO)" SERVER="$(SERVER)" COMPOSITE="$(COMPOSITE)" make -f live-session.mk live-session-test >/tmp/lopix-stale-test.log 2>&1 || { echo "stale-test: initial build failed"; tail -n 20 /tmp/lopix-stale-test.log; exit 1; }
-	@sha256sum /tmp/lopix-stale-test/build/live-stage/lopix-shell > /tmp/lopix-stale-before.txt
-	@sed -i 's/0xff7840/0xff7841/' /tmp/lopix-stale-test/src/shell/art.fsc
-	@cd /tmp/lopix-stale-test && FICSH_ROOT="$(FICSH_ROOT)" LOPIX_LIBS_REPO="$(LOPIX_LIBS_REPO)" SERVER="$(SERVER)" COMPOSITE="$(COMPOSITE)" make -f live-session.mk live-session-test >/tmp/lopix-stale-test2.log 2>&1 || { echo "stale-test: rebuild failed"; tail -n 20 /tmp/lopix-stale-test2.log; exit 1; }
-	@sha256sum /tmp/lopix-stale-test/build/live-stage/lopix-shell > /tmp/lopix-stale-after.txt
-	@if cmp -s /tmp/lopix-stale-before.txt /tmp/lopix-stale-after.txt; then echo "stale-test: staged binary did not rebuild"; exit 1; fi
-	@echo "live-session-stale-test passed"
+	@bash -c 'set -e; d=$$(mktemp -d build/lopix-stale-test.XXXXXX); d=$$(pwd)/$$d; trap "rm -rf \"$$d\" \"$$d.log\"" EXIT; tar --exclude=build --exclude=.git -cf - . | tar -C "$$d" -xf -; cd "$$d"; export FICSH_ROOT="$(FICSH_ROOT)" LOPIX_LIBS_REPO="$(LOPIX_LIBS_REPO)" SERVER="$(SERVER)" COMPOSITE="$(COMPOSITE)"; for v in WM SHARED_INPUTS SHELL_INPUTS SETTINGS_INPUTS NOTIFICATION_INPUTS POWER_DAEMON_INPUTS LIB_INPUTS; do if ! make -pn -f live-session.mk live-session-test 2>/dev/null | grep -q "^$$v [:=]"; then echo "stale-test: $$v expands empty"; exit 1; fi; done; make -f live-session.mk live-session-test FLAGS="-O2 --memory=fast" > "$$d.log" 2>&1 || { echo "stale-test: initial build failed"; tail -n 20 "$$d.log"; exit 1; }; sha256sum build/live-stage/lopix-shell > "$$d/fast.txt"; make -f live-session.mk live-session-test FLAGS="-O2 --memory=strict" > "$$d.log" 2>&1 || { echo "stale-test: strict rebuild failed"; tail -n 20 "$$d.log"; exit 1; }; sha256sum build/live-stage/lopix-shell > "$$d/strict.txt"; if cmp -s "$$d/fast.txt" "$$d/strict.txt"; then echo "stale-test: FLAGS switch did not rebuild lopix-shell"; exit 1; fi; make -f live-session.mk build/live-stage/lopix-shell build/live-stage/lopix-wm build/live-stage/lopix-session build/live-stage/lopix-settings build/live-stage/lopix-notifications build/live-stage/lopix-powerd build/live-stage/lopix-composite FLAGS="-O2 --memory=strict" > "$$d.log" 2>&1 || { echo "stale-test: same FLAGS run failed"; tail -n 20 "$$d.log"; exit 1; }; if grep -E "ficshc|cp .*lopix-composite" "$$d.log"; then echo "stale-test: same FLAGS recompiled"; exit 1; fi; for spec in "build/live-stage/lopix-wm:src/wm/policy.fsc" "build/live-stage/lopix-session:src/session/service.fsc" "build/live-stage/lopix-shell:src/shell/art.fsc" "build/live-stage/lopix-settings:src/settings/host.fsc" "build/live-stage/lopix-notifications:src/notifications/wire.fsc" "build/live-stage/lopix-powerd:src/session/power_coordinator.fsc"; do t=$${spec%%:*}; f=$${spec#*:}; touch "$$f"; make -f live-session.mk "$$t" FLAGS="-O2 --memory=strict" > "$$d.log" 2>&1 || { echo "stale-test: $$t rebuild failed"; tail -n 20 "$$d.log"; exit 1; }; if ! grep -q ficshc "$$d.log"; then echo "stale-test: $$t not rebuilt after $$f change"; exit 1; fi; done; echo "live-session-stale-test passed"'

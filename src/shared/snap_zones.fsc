@@ -1,0 +1,461 @@
+import lopix.config.file as cfg
+import std.fs
+import std.mem
+import std.os
+
+// Editable manual preset snap zones per output .
+// Free-floating WM only: NO automatic tiling, NO master-stack, NO auto-reflow.
+// Users manually drop a window into a preset zone (modifier + drag) or press a
+// zone shortcut; unsnapping restores the exact saved floating geometry.
+// Coordinates are stored in permille [0..10000] so zones scale cleanly across
+// resolution, DPI and monitor changes, and survive output unplug with zero loss.
+
+const FORMAT_VERSION = 1u32
+const MAX_OUTPUTS = 8
+const MAX_ZONES = 8
+const MAX_NAME = 63
+const MAX_GAP_PX = 64i64
+const MAX_DOCUMENT = 16384
+const MAGIC = 0x315a534cu32 // "LSZ1"
+
+const MOD_SHIFT = 1u16
+const MOD_CONTROL = 4u16
+const MOD_ALT = 8u16
+const MOD_SUPER = 64u16
+const MOD_MASK = MOD_SHIFT | MOD_CONTROL | MOD_ALT | MOD_SUPER
+
+struct Rect { x: i64, y: i64, w: i64, h: i64 }
+
+struct Zone {
+    id: u32,
+    x_pm: i64, // [0..10000)
+    y_pm: i64, // [0..10000)
+    w_pm: i64, // [100..10000]
+    h_pm: i64, // [100..10000]
+    shortcut_slot: i64, // -1 = unbound, 0..7 = zone shortcut slot
+}
+
+struct OutputZones {
+    name: [MAX_NAME + 1]u8, // RandR connector name (e.g., "eDP-1", "DP-2")
+    gap_px: i64,            // [0..64]
+    count: i64,
+    zones: [MAX_ZONES]Zone,
+    next_id: u32,
+}
+
+struct ZoneConfig {
+    version: u32,
+    drag_mods: u16, // default MOD_SHIFT
+    output_count: i64,
+    outputs: [MAX_OUTPUTS]OutputZones,
+}
+
+struct SavedFloat {
+    window_id: u32,
+    active: bool,
+    zone_id: u32,
+    output_name: [MAX_NAME + 1]u8,
+    floating: Rect,
+}
+
+fn sz_copy_name(dst: *u8, cap: i64, src: *const u8) -> bool {
+    if dst == null || src == null || cap <= 1 { return false }
+    let n = str_len(src)
+    if n <= 0 || n >= cap { return false }
+    for i in 0..n {
+        let c = src[i]
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                 (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.'
+        if !ok { return false }
+    }
+    mem_set_bytes(dst, 0, cap)
+    mem_copy_bytes(dst, src, n)
+    dst[n] = 0
+    return true
+}
+
+fn valid_zone(z: *const Zone) -> bool {
+    if z == null || z.id == 0 { return false }
+    if z.x_pm < 0 || z.y_pm < 0 || z.w_pm < 100 || z.h_pm < 100 { return false }
+    if z.x_pm + z.w_pm > 10000 || z.y_pm + z.h_pm > 10000 { return false }
+    if z.shortcut_slot < -1 || z.shortcut_slot >= MAX_ZONES { return false }
+    return true
+}
+
+fn default_config() -> ZoneConfig {
+    return ZoneConfig { version: FORMAT_VERSION, drag_mods: MOD_SHIFT }
+}
+
+fn find_output(c: *const ZoneConfig, name: *const u8) -> i64 {
+    if c == null || name == null { return -1 }
+    for i in 0..c.output_count {
+        if str_equal(&c.outputs[i].name[0], name) { return i }
+    }
+    return -1
+}
+
+fn ensure_output(c: *ZoneConfig, name: *const u8, gap_px: i64) -> i64 {
+    if c == null || name == null || gap_px < 0 || gap_px > MAX_GAP_PX { return -1 }
+    let idx = find_output(c, name)
+    if idx >= 0 { return idx }
+    if c.output_count >= MAX_OUTPUTS { return -1 }
+    let slot = c.output_count
+    var oz = OutputZones { gap_px: gap_px, next_id: 1 }
+    if !sz_copy_name(&oz.name[0], MAX_NAME + 1, name) { return -1 }
+    c.outputs[slot] = oz
+    c.output_count += 1
+    return slot
+}
+
+// Preset helper: initializes Left/Right halves or 3-column manual zones on an output.
+fn apply_halves_preset(c: *ZoneConfig, name: *const u8, gap_px: i64) -> bool {
+    let idx = ensure_output(c, name, gap_px)
+    if idx < 0 { return false }
+    let oz = &c.outputs[idx]
+    oz.gap_px = gap_px
+    oz.count = 2
+    oz.zones[0] = Zone { id: 1, x_pm: 0, y_pm: 0, w_pm: 5000, h_pm: 10000, shortcut_slot: 0 }
+    oz.zones[1] = Zone { id: 2, x_pm: 5000, y_pm: 0, w_pm: 5000, h_pm: 10000, shortcut_slot: 1 }
+    oz.next_id = 3
+    return true
+}
+
+fn create_zone(c: *ZoneConfig, name: *const u8, x_pm: i64, y_pm: i64, w_pm: i64, h_pm: i64,
+               shortcut_slot: i64, id_out: *u32) -> bool {
+    if c == null || name == null || id_out == null { return false }
+    let idx = ensure_output(c, name, 8)
+    if idx < 0 { return false }
+    let oz = &c.outputs[idx]
+    if oz.count >= MAX_ZONES { return false }
+    let zid = oz.next_id
+    let z = Zone { id: zid, x_pm: x_pm, y_pm: y_pm, w_pm: w_pm, h_pm: h_pm, shortcut_slot: shortcut_slot }
+    if !valid_zone(&z) { return false }
+    // Prevent duplicate shortcut slots on the same output.
+    if shortcut_slot >= 0 {
+        for i in 0..oz.count {
+            if oz.zones[i].shortcut_slot == shortcut_slot { return false }
+        }
+    }
+    oz.zones[oz.count] = z
+    oz.count += 1
+    oz.next_id += 1
+    if oz.next_id == 0 { oz.next_id = 1 }
+    *id_out = zid
+    return true
+}
+
+fn resize_zone(c: *ZoneConfig, name: *const u8, id: u32, x_pm: i64, y_pm: i64, w_pm: i64, h_pm: i64) -> bool {
+    let idx = find_output(c, name)
+    if idx < 0 { return false }
+    let oz = &c.outputs[idx]
+    for i in 0..oz.count {
+        if oz.zones[i].id == id {
+            let cand = Zone { id: id, x_pm: x_pm, y_pm: y_pm, w_pm: w_pm, h_pm: h_pm,
+                              shortcut_slot: oz.zones[i].shortcut_slot }
+            if !valid_zone(&cand) { return false }
+            oz.zones[i] = cand
+            return true
+        }
+    }
+    return false
+}
+
+fn delete_zone(c: *ZoneConfig, name: *const u8, id: u32) -> bool {
+    let idx = find_output(c, name)
+    if idx < 0 { return false }
+    let oz = &c.outputs[idx]
+    for i in 0..oz.count {
+        if oz.zones[i].id == id {
+            for j in i..(oz.count - 1) { oz.zones[j] = oz.zones[j + 1] }
+            oz.count -= 1
+            oz.zones[oz.count] = Zone {}
+            return true
+        }
+    }
+    return false
+}
+
+fn set_gap(c: *ZoneConfig, name: *const u8, gap_px: i64) -> bool {
+    if gap_px < 0 || gap_px > MAX_GAP_PX { return false }
+    let idx = find_output(c, name)
+    if idx < 0 { return false }
+    c.outputs[idx].gap_px = gap_px
+    return true
+}
+
+fn set_drag_mods(c: *ZoneConfig, mods: u16) -> bool {
+    if c == null || (mods & ~MOD_MASK) != 0 || mods == 0 { return false }
+    c.drag_mods = mods
+    return true
+}
+
+// Resolves a zone's pixel rectangle strictly inside `work` (panel struts excluded),
+// applying outer/inner gaps and honoring client minimum dimensions (`min_w`/`min_h`).
+fn resolve_zone_rect(oz: *const OutputZones, zone_idx: i64, work: Rect,
+                     min_w: i64, min_h: i64, out: *Rect) -> bool {
+    if oz == null || out == null || zone_idx < 0 || zone_idx >= oz.count { return false }
+    if work.w <= 0 || work.h <= 0 { return false }
+    let z = &oz.zones[zone_idx]
+    if !valid_zone(z) { return false }
+    let gap = oz.gap_px
+    var rx = work.x + (work.w * z.x_pm) / 10000
+    var ry = work.y + (work.h * z.y_pm) / 10000
+    var rw = (work.w * z.w_pm) / 10000
+    var rh = (work.h * z.h_pm) / 10000
+    // Apply half-gap along interior borders and full gap along work edges.
+    var gl = gap / 2
+    var gr = gap - gl
+    var gt = gap / 2
+    var gb = gap - gt
+    if z.x_pm == 0 { gl = gap }
+    if z.x_pm + z.w_pm == 10000 { gr = gap }
+    if z.y_pm == 0 { gt = gap }
+    if z.y_pm + z.h_pm == 10000 { gb = gap }
+    rx += gl
+    ry += gt
+    rw -= gl + gr
+    rh -= gt + gb
+    if rw < 1 { rw = 1 }
+    if rh < 1 { rh = 1 }
+    // Honor app minima without overflowing work area.
+    if min_w > 0 && rw < min_w {
+        rw = min_w
+        if rw > work.w { rw = work.w }
+    }
+    if min_h > 0 && rh < min_h {
+        rh = min_h
+        if rh > work.h { rh = work.h }
+    }
+    if rx + rw > work.x + work.w { rx = work.x + work.w - rw }
+    if ry + rh > work.y + work.h { ry = work.y + work.h - rh }
+    if rx < work.x { rx = work.x }
+    if ry < work.y { ry = work.y }
+    *out = Rect { x: rx, y: ry, w: rw, h: rh }
+    return true
+}
+
+// Finds the zone under cursor (px, py) when drag modifier matches `mods`.
+fn hit_test_drag(c: *const ZoneConfig, output_name: *const u8, work: Rect,
+                 px: i64, py: i64, mods: u16) -> i64 {
+    if c == null || (mods & c.drag_mods) != c.drag_mods { return -1 }
+    let idx = find_output(c, output_name)
+    if idx < 0 { return -1 }
+    let oz = &c.outputs[idx]
+    for i in 0..oz.count {
+        var r: Rect
+        if !resolve_zone_rect(oz, i, work, 0, 0, &r) { continue }
+        if px >= r.x && py >= r.y && px < r.x + r.w && py < r.y + r.h {
+            return i
+        }
+    }
+    return -1
+}
+
+fn find_by_shortcut(c: *const ZoneConfig, output_name: *const u8, slot: i64) -> i64 {
+    let idx = find_output(c, output_name)
+    if idx < 0 || slot < 0 || slot >= MAX_ZONES { return -1 }
+    let oz = &c.outputs[idx]
+    for i in 0..oz.count {
+        if oz.zones[i].shortcut_slot == slot { return i }
+    }
+    return -1
+}
+
+// Manual snap: saves exact floating rect ONLY if not already snapped, so chaining
+// zones never overwrites the original floating geometry.
+fn snap_window(c: *const ZoneConfig, output_name: *const u8, zone_idx: i64, work: Rect,
+               win_id: u32, cur_geom: Rect, min_w: i64, min_h: i64,
+               saved: *SavedFloat, out_geom: *Rect) -> bool {
+    if c == null || saved == null || out_geom == null || win_id == 0 { return false }
+    let idx = find_output(c, output_name)
+    if idx < 0 { return false }
+    let oz = &c.outputs[idx]
+    if !resolve_zone_rect(oz, zone_idx, work, min_w, min_h, out_geom) { return false }
+    if !saved.active || saved.window_id != win_id {
+        saved.window_id = win_id
+        saved.floating = cur_geom
+        saved.active = true
+    }
+    saved.zone_id = oz.zones[zone_idx].id
+    let _ = sz_copy_name(&saved.output_name[0], MAX_NAME + 1, output_name)
+    return true
+}
+
+// Restores exact saved floating geometry (clamped into `fallback_work` if detached).
+fn unsnap_window(saved: *SavedFloat, fallback_work: Rect, out_geom: *Rect) -> bool {
+    if saved == null || !saved.active || out_geom == null { return false }
+    var r = saved.floating
+    if fallback_work.w > 0 && fallback_work.h > 0 {
+        if r.w > fallback_work.w { r.w = fallback_work.w }
+        if r.h > fallback_work.h { r.h = fallback_work.h }
+        if r.x < fallback_work.x { r.x = fallback_work.x }
+        if r.y < fallback_work.y { r.y = fallback_work.y }
+        if r.x + r.w > fallback_work.x + fallback_work.w { r.x = fallback_work.x + fallback_work.w - r.w }
+        if r.y + r.h > fallback_work.y + fallback_work.h { r.y = fallback_work.y + fallback_work.h - r.h }
+    }
+    *out_geom = r
+    *saved = SavedFloat {}
+    return true
+}
+
+// Counts outputs retained safely across unplug (zero data loss on detached outputs).
+fn active_output_count(c: *const ZoneConfig, connected_names: []const *const u8) -> i64 {
+    if c == null { return 0 }
+    var n: i64 = 0
+    for i in 0..c.output_count {
+        for cn in connected_names {
+            if cn != null && str_equal(&c.outputs[i].name[0], cn) { n += 1; break }
+        }
+    }
+    return n
+}
+
+fn put_u32(buf: *u8, off: i64, v: u32) {
+    buf[off] = (v & 255) as u8
+    buf[off + 1] = ((v >> 8) & 255) as u8
+    buf[off + 2] = ((v >> 16) & 255) as u8
+    buf[off + 3] = ((v >> 24) & 255) as u8
+}
+fn put_i32(buf: *u8, off: i64, v: i64) { put_u32(buf, off, (v as i32) as u32) }
+fn get_u32(buf: *const u8, off: i64) -> u32 {
+    return (buf[off] as u32) | ((buf[off + 1] as u32) << 8) | ((buf[off + 2] as u32) << 16) | ((buf[off + 3] as u32) << 24)
+}
+fn get_i32(buf: *const u8, off: i64) -> i64 { return (get_u32(buf, off) as i32) as i64 }
+fn fnv1a(buf: *const u8, len: i64) -> u32 {
+    var h: i64 = 2166136261
+    for i in 0..len { h = ((h ^ (buf[i] as i64)) * 16777619) & 4294967295 }
+    return h as u32
+}
+
+const HDR_LEN = 16
+const OUT_REC_HDR = MAX_NAME + 1 + 16
+const ZONE_REC = 24
+
+fn encode(c: *const ZoneConfig, buf: *u8, cap: i64) -> i64 {
+    if c == null || buf == null || c.version != FORMAT_VERSION || c.output_count < 0 || c.output_count > MAX_OUTPUTS {
+        return -1
+    }
+    if (c.drag_mods & ~MOD_MASK) != 0 || c.drag_mods == 0 { return -1 }
+    var pos: i64 = HDR_LEN
+    if pos + 4 > cap { return -1 }
+    mem_set_bytes(buf, 0, HDR_LEN)
+    put_u32(buf, 0, MAGIC)
+    put_u32(buf, 4, FORMAT_VERSION)
+    put_u32(buf, 8, c.drag_mods as u32)
+    put_u32(buf, 12, c.output_count as u32)
+    for i in 0..c.output_count {
+        let oz = &c.outputs[i]
+        if oz.gap_px < 0 || oz.gap_px > MAX_GAP_PX || oz.count < 0 || oz.count > MAX_ZONES { return -1 }
+        if pos + OUT_REC_HDR + oz.count * ZONE_REC + 4 > cap || pos + OUT_REC_HDR + oz.count * ZONE_REC + 4 > MAX_DOCUMENT {
+            return -1
+        }
+        mem_copy_bytes(buf + pos, &oz.name[0], MAX_NAME + 1); pos += MAX_NAME + 1
+        put_i32(buf, pos, oz.gap_px); pos += 4
+        put_i32(buf, pos, oz.count); pos += 4
+        put_u32(buf, pos, oz.next_id); pos += 4
+        put_u32(buf, pos, 0u32); pos += 4
+        for j in 0..oz.count {
+            let z = &oz.zones[j]
+            if !valid_zone(z) { return -1 }
+            put_u32(buf, pos, z.id); pos += 4
+            put_i32(buf, pos, z.x_pm); pos += 4
+            put_i32(buf, pos, z.y_pm); pos += 4
+            put_i32(buf, pos, z.w_pm); pos += 4
+            put_i32(buf, pos, z.h_pm); pos += 4
+            put_i32(buf, pos, z.shortcut_slot); pos += 4
+        }
+    }
+    put_u32(buf, pos, fnv1a(buf, pos))
+    return pos + 4
+}
+
+fn decode(data: []const u8, out: *ZoneConfig) -> bool {
+    if out == null || data.ptr == null || data.len < HDR_LEN + 4 || data.len > MAX_DOCUMENT { return false }
+    let buf = data.ptr
+    if get_u32(buf, 0) != MAGIC || get_u32(buf, 4) != FORMAT_VERSION { return false }
+    if get_u32(buf, data.len - 4) != fnv1a(buf, data.len - 4) { return false }
+    let dm = get_u32(buf, 8)
+    if dm == 0 || (dm & ~(MOD_MASK as u32)) != 0 { return false }
+    let oc = get_u32(buf, 12) as i64
+    if oc < 0 || oc > MAX_OUTPUTS { return false }
+    var next = ZoneConfig { version: FORMAT_VERSION, drag_mods: dm as u16, output_count: oc }
+    var pos: i64 = HDR_LEN
+    for i in 0..oc {
+        if pos + OUT_REC_HDR > data.len - 4 { return false }
+        if buf[pos + MAX_NAME] != 0 { return false }
+        var name_tmp: [MAX_NAME + 1]u8
+        if !sz_copy_name(&name_tmp[0], MAX_NAME + 1, buf + pos) { return false }
+        for k in 0..i { if str_equal(&next.outputs[k].name[0], &name_tmp[0]) { return false } }
+        pos += MAX_NAME + 1
+        let gap = get_i32(buf, pos); pos += 4
+        let cnt = get_i32(buf, pos); pos += 4
+        let nid = get_u32(buf, pos); pos += 4
+        let pad = get_u32(buf, pos); pos += 4
+        if pad != 0 || gap < 0 || gap > MAX_GAP_PX || cnt < 0 || cnt > MAX_ZONES || nid == 0 { return false }
+        if pos + cnt * ZONE_REC > data.len - 4 { return false }
+        var oz = OutputZones { name: name_tmp, gap_px: gap, count: cnt, next_id: nid }
+        for j in 0..cnt {
+            let z = Zone {
+                id: get_u32(buf, pos),
+                x_pm: get_i32(buf, pos + 4),
+                y_pm: get_i32(buf, pos + 8),
+                w_pm: get_i32(buf, pos + 12),
+                h_pm: get_i32(buf, pos + 16),
+                shortcut_slot: get_i32(buf, pos + 20),
+            }
+            pos += ZONE_REC
+            if !valid_zone(&z) { return false }
+            for k in 0..j {
+                if oz.zones[k].id == z.id { return false }
+                if z.shortcut_slot >= 0 && oz.zones[k].shortcut_slot == z.shortcut_slot { return false }
+            }
+            oz.zones[j] = z
+        }
+        next.outputs[i] = oz
+    }
+    if pos + 4 != data.len { return false }
+    *out = next
+    return true
+}
+
+fn save_file(path: *const u8, c: *const ZoneConfig) -> bool {
+    if path == null || path[0] == 0 { return false }
+    let buf = heap_alloc(MAX_DOCUMENT)
+    if buf == null { return false }
+    defer heap_free(buf)
+    let n = encode(c, buf, MAX_DOCUMENT)
+    if n <= 0 { return false }
+    return cfg.atomic_write(path, buf[..n])
+}
+
+// O_NOFOLLOW (0xa0800) + fs_fstat regular-file load. Returns 0=ok, 1=missing, -1=error.
+fn load_file(path: *const u8, out: *ZoneConfig) -> i64 {
+    if path == null || path[0] == 0 || out == null { return -1 }
+    let fd = os_open(path, 0xa0800, 0)
+    if fd < 0 {
+        *out = default_config()
+        if fd == -2 { return 1 }
+        return -1
+    }
+    defer os_close(fd)
+    var st: FsStat
+    if fs_fstat(fd, &st) != 0 || st.kind != FS_KIND_FILE || st.size <= 0 || st.size > MAX_DOCUMENT {
+        *out = default_config()
+        return -1
+    }
+    let buf = heap_alloc(MAX_DOCUMENT)
+    if buf == null { *out = default_config(); return -1 }
+    defer heap_free(buf)
+    var total: i64 = 0
+    while total < MAX_DOCUMENT {
+        let nr = os_read(fd, buf + total, MAX_DOCUMENT - total)
+        if nr < 0 { *out = default_config(); return -1 }
+        if nr == 0 { break }
+        total += nr
+    }
+    if total != st.size { *out = default_config(); return -1 }
+    var parsed: ZoneConfig
+    if !decode(buf[..total], &parsed) { *out = default_config(); return -1 }
+    *out = parsed
+    return 0
+}

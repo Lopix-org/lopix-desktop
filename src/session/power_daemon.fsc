@@ -1,0 +1,219 @@
+import lopix.x11.core as x
+import lopix.x11.events as ev
+import session.autostart as auto
+import session.children as ch
+import session.power_coordinator as pc
+import session.power_idle as idle
+import shared.idle_preferences as ip
+import std.env
+import std.fs
+import std.io
+import std.mem
+import std.os
+
+// Clean-room session power daemon .
+// Wires session.power_coordinator (XSync IDLETIME alarms, typed once-only
+// power_idle proposals, fresh power_inhibitors snapshots, idle_preferences
+// policy, and isolated brightness/backlight controller) into a standalone
+// event-loop binary with single-instance flock locking and graceful SIGTERM
+// shutdown. Default idle policy is OFF (display_ms=0, system_ms=0) and
+// lock_ready defaults false (fail closed for SystemSleep until  wires
+// a locker). No shell exec, no real DPMS/logind power execution: the default
+// sink emits typed events only.
+
+const DEFAULT_BACKLIGHT = "/sys/class/backlight"
+
+var pd_stopping: i32
+var pd_event_log: [4096]u8
+var pd_has_event_log: bool
+
+fn pd_on_sig(sig: i32) {
+    @atomic_store(&pd_stopping, 1, relaxed)
+}
+
+fn pd_copy(dst: *u8, cap: i64, src: *const u8) -> bool {
+    if dst == null || src == null || cap <= 0 { return false }
+    let n = str_len(src)
+    if n >= cap { return false }
+    mem_copy_bytes(dst, src, n)
+    dst[n] = 0
+    return true
+}
+
+fn pd_emit_line(line: *const u8) {
+    io_println(line)
+    if pd_has_event_log {
+        let fd = os_open(&pd_event_log[0], OS_O_WRONLY | OS_O_CREAT | OS_O_APPEND, 420)
+        if fd >= 0 {
+            let n = str_len(line)
+            if n > 0 { let _ = os_write(fd, line, n) }
+            let _ = os_write(fd, "\n", 1)
+            let _ = os_close(fd)
+        }
+    }
+}
+
+fn pd_sink(kind: idle.Kind, delay_present: bool, ctx: *void) -> bool {
+    if kind == idle.Kind.DisplaySleep {
+        if delay_present { pd_emit_line("DISPLAY_SLEEP delay=1") }
+        else { pd_emit_line("DISPLAY_SLEEP delay=0") }
+    } else {
+        if delay_present { pd_emit_line("SYSTEM_SLEEP delay=1") }
+        else { pd_emit_line("SYSTEM_SLEEP delay=0") }
+    }
+    return true
+}
+
+fn pd_load_idle_config(path: *const u8, out: *ip.IdlePreferences) -> bool {
+    *out = ip.defaults()
+    if path == null || path[0] == 0 { return true }
+    var st: FsStat
+    if fs_lstat(path, &st) != 0 || st.kind != FS_KIND_FILE { return false }
+    if st.size <= 0 || st.size > ip.MAX_DOCUMENT { return false }
+    var buf: [257]u8
+    let fd = os_open(path, OS_O_RDONLY, 0)
+    if fd < 0 { return false }
+    let nr = os_read(fd, &buf[0], ip.MAX_DOCUMENT)
+    let _ = os_close(fd)
+    if nr <= 0 || nr > ip.MAX_DOCUMENT { return false }
+    var parsed: ip.IdlePreferences
+    if !ip.decode_document(buf[..nr], &parsed) { return false }
+    *out = parsed
+    return true
+}
+
+fn pd_usage() {
+    io_println("usage: lopix-powerd [--backlight-root PATH] [--idle-config PATH] [--lock-path PATH] [--event-log PATH] [--lock-ready] [--once-ms MS]")
+}
+
+fn pd_parse_ms(s: *const u8, out: *i64) -> bool {
+    if s == null || s[0] == 0 { return false }
+    var v: i64 = 0
+    let n = str_len(s)
+    if n > 9 { return false }
+    for i in 0..n {
+        let c = s[i]
+        if c < '0' || c > '9' { return false }
+        v = v * 10 + (c - '0') as i64
+    }
+    *out = v
+    return true
+}
+
+fn main(argc: i64, argv: **u8) -> i64 {
+    var bl_root: [4096]u8
+    var cfg_path: [4096]u8
+    var lock_path: [4096]u8
+    var has_bl = false
+    var has_cfg = false
+    var has_lock = false
+    var lock_ready = false
+    var once_ms: i64 = 0
+
+    let _ = pd_copy(&bl_root[0], 4096, DEFAULT_BACKLIGHT)
+    var i: i64 = 1
+    while i < argc {
+        let a = argv[i]
+        if str_equal(a, "--help") || str_equal(a, "-h") { pd_usage(); return 0 }
+        else if str_equal(a, "--backlight-root") && i + 1 < argc {
+            if !pd_copy(&bl_root[0], 4096, argv[i + 1]) { return 1 }
+            has_bl = true; i += 2
+        } else if str_equal(a, "--idle-config") && i + 1 < argc {
+            if !pd_copy(&cfg_path[0], 4096, argv[i + 1]) { return 1 }
+            has_cfg = true; i += 2
+        } else if str_equal(a, "--lock-path") && i + 1 < argc {
+            if !pd_copy(&lock_path[0], 4096, argv[i + 1]) { return 1 }
+            has_lock = true; i += 2
+        } else if str_equal(a, "--event-log") && i + 1 < argc {
+            if !pd_copy(&pd_event_log[0], 4096, argv[i + 1]) { return 1 }
+            pd_has_event_log = true; i += 2
+        } else if str_equal(a, "--lock-ready") {
+            lock_ready = true; i += 1
+        } else if str_equal(a, "--once-ms") && i + 1 < argc {
+            if !pd_parse_ms(argv[i + 1], &once_ms) || once_ms <= 0 { return 1 }
+            i += 2
+        } else {
+            pd_usage(); return 1
+        }
+    }
+
+    let _ = ch.signal(15, pd_on_sig)
+    let _ = ch.signal(2, pd_on_sig)
+
+    // Optional single-instance lock (defaults to $XDG_RUNTIME_DIR/lopix-powerd.lock).
+    var lock: auto.SessionLock
+    var rt: [3900]u8
+    if !has_lock {
+        if env_get("XDG_RUNTIME_DIR", rt[..]) > 0 {
+            let rn = str_len(&rt[0])
+            if rn + 20 < 4096 {
+                mem_copy_bytes(&lock_path[0], &rt[0], rn)
+                mem_copy_bytes(&lock_path[rn], "/lopix-powerd.lock", 19)
+                has_lock = true
+            }
+        }
+    }
+    if has_lock {
+        if !auto.acquire_session_lock(&lock_path[0], &lock) {
+            io_println("lopix-powerd: already running")
+            return 2
+        }
+    }
+    defer auto.release_session_lock(&lock)
+
+    var prefs = ip.defaults()
+    if has_cfg && !pd_load_idle_config(&cfg_path[0], &prefs) {
+        io_println("lopix-powerd: invalid idle config; keeping timers OFF")
+        prefs = ip.defaults()
+    }
+
+    var d: x.Display
+    if !x.connect(null, &d) {
+        io_println("lopix-powerd: cannot open X11 display")
+        return 1
+    }
+    defer x.disconnect(&d)
+
+    var bl_arg: *const u8 = null
+    if fs_exists(&bl_root[0]) { bl_arg = &bl_root[0] }
+    else if has_bl {
+        io_println("lopix-powerd: backlight root absent; continuing without brightness control")
+    }
+
+    var coord: pc.Coordinator
+    if !pc.open(&coord, &d, bl_arg) {
+        io_println("lopix-powerd: power coordinator init failed")
+        return 1
+    }
+    defer pc.close(&coord)
+
+    pc.set_inputs(&coord, idle.Inputs {
+        active: true,
+        display_capable: true,
+        system_capable: true,
+        lock_ready: lock_ready,
+    })
+    pc.set_action_sink(&coord, pd_sink, null)
+    if !pc.apply_preferences(&coord, &prefs) {
+        io_println("lopix-powerd: failed to apply idle policy")
+        return 1
+    }
+    pd_emit_line("POWERD_READY")
+
+    var deadline: i64 = 0
+    if once_ms > 0 { deadline = os_clock_ns() + once_ms * 1000000 }
+    var ev_buf: ev.Event
+    while @atomic_load(&pd_stopping, relaxed) == 0 {
+        if once_ms > 0 && os_clock_ns() >= deadline { break }
+        let _ = pc.dispatch_services(&coord)
+        for _ in 0..32 {
+            let r = ev.next(&d, false, &ev_buf)
+            if r < 0 { return 1 }
+            if r == 0 { break }
+            let _ = pc.handle_x_event(&coord, &ev_buf)
+        }
+        let _ = pc.tick(&coord)
+        os_sleep_ms(20)
+    }
+    return 0
+}

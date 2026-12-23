@@ -1,0 +1,426 @@
+import std.mem
+
+// Independent window decoration preferences. Pure model/codec/validation/
+// preview descriptor only: no host UI, WM frame wiring, X11, D-Bus, or
+// startup changes. Client styling fields are opaque and independent:
+// decoration updates never read or write them except to copy them
+// unchanged into a preview snapshot. Button IDs align with
+// lopix-libs src/lopix/ui/title.fsc Caption (Minimize=0, Maximize=1,
+// Close=2) and extend with Shade=3, Sticky=4, Menu=5; Spacer=6 is a
+// layout-only token, never a button. The canonical default matches
+// src/wm/frame.fsc HEIGHT=36 with left empty and right
+// [Minimize, Maximize, Close]. Wire form is strict versioned v1:
+// 33 little-endian u32 words (132 bytes) with magic, version,
+// revision, geometry, enums, left/right counts and slots, and an
+// FNV-1a checksum over the first 128 bytes. Decode is transactional:
+// it builds a temporary value and writes *out only on full success.
+
+const FORMAT_VERSION = 1u32
+const MAGIC = 0x4F434544u32
+const WORD_COUNT = 33
+const ENCODED_LEN = 132
+const MAX_SLOTS = 8
+const MAX_REVISION = 4294967295u32
+const MIN_TITLEBAR_HEIGHT = 24
+const MAX_TITLEBAR_HEIGHT = 64
+const MIN_BUTTON_SIZE = 16
+const MAX_BUTTON_SIZE = 64
+const MIN_PADDING = 0
+const MAX_PADDING = 24
+const MIN_SPACING = 0
+const MAX_SPACING = 24
+const MIN_BORDER_WIDTH = 0
+const MAX_BORDER_WIDTH = 12
+const MIN_CORNER_RADIUS = 0
+const MAX_CORNER_RADIUS = 24
+const MAX_COLOR = 16777215
+
+enum DecorButton { Minimize = 0, Maximize = 1, Close = 2, Shade = 3, Sticky = 4, Menu = 5, Spacer = 6 }
+enum Treatment { Accented = 0, Neutral = 1, Muted = 2, BorderEmphasis = 3 }
+enum TitleAlign { Start = 0, Center = 1, End = 2 }
+enum DoubleClickAction { None = 0, ToggleMaximize = 1, ToggleShade = 2, Minimize = 3 }
+enum PreviewState { Active = 0, Inactive = 1, Hover = 2, Pressed = 3, Maximized = 4, Fullscreen = 5 }
+
+struct ClientStyle {
+    accent: u32, bg: u32, fg: u32, border: u32,
+    radius: i64, ring: i64, scale_permille: i64,
+}
+
+struct DecorationPrefs {
+    version: u32, revision: u32,
+    titlebar_height: i64, button_width: i64, button_height: i64,
+    padding: i64, spacing: i64, border_width: i64, corner_radius: i64,
+    active_treatment: i64, inactive_treatment: i64,
+    title_align: i64, double_click_action: i64,
+    left_count: i64, left: [MAX_SLOTS]i64,
+    right_count: i64, right: [MAX_SLOTS]i64,
+}
+
+struct DecorationState {
+    prefs: DecorationPrefs, client_style: ClientStyle,
+}
+
+struct ButtonPreview {
+    id: i64, visible: bool, enabled: bool,
+    label: [16]u8, label_len: i64, width: i64, height: i64,
+}
+
+struct Preview {
+    state: i64, effective_height: i64, effective_border: i64,
+    effective_radius: i64, inset: i64, treatment: i64,
+    title_align: i64, double_click_action: i64,
+    left_count: i64, right_count: i64,
+    left: [MAX_SLOTS]ButtonPreview, right: [MAX_SLOTS]ButtonPreview,
+    client_style: ClientStyle,
+}
+
+struct ApplyTx {
+    active: bool, previous: DecorationPrefs, candidate: DecorationPrefs,
+}
+
+fn defaults() -> DecorationPrefs {
+    var p: DecorationPrefs
+    p.version = FORMAT_VERSION
+    p.revision = 1
+    p.titlebar_height = 36
+    p.button_width = 44
+    p.button_height = 28
+    p.padding = 4
+    p.spacing = 4
+    p.border_width = 1
+    p.corner_radius = 6
+    p.active_treatment = Treatment.Accented
+    p.inactive_treatment = Treatment.Muted
+    p.title_align = TitleAlign.Center
+    p.double_click_action = DoubleClickAction.ToggleMaximize
+    p.left_count = 0
+    p.right_count = 3
+    p.right[0] = DecorButton.Minimize
+    p.right[1] = DecorButton.Maximize
+    p.right[2] = DecorButton.Close
+    return p
+}
+
+fn valid_client_style(s: *const ClientStyle) -> bool {
+    if s.accent > MAX_COLOR || s.bg > MAX_COLOR || s.fg > MAX_COLOR || s.border > MAX_COLOR { return false }
+    if s.radius < 0 || s.radius > 24 || s.ring < 0 || s.ring > 8 { return false }
+    if s.scale_permille < 100 || s.scale_permille > 400 { return false }
+    return true
+}
+
+fn same_client_style(a: *const ClientStyle, b: *const ClientStyle) -> bool {
+    return a.accent == b.accent && a.bg == b.bg && a.fg == b.fg && a.border == b.border &&
+        a.radius == b.radius && a.ring == b.ring && a.scale_permille == b.scale_permille
+}
+
+fn slot_at(p: *const DecorationPrefs, right_side: bool, i: i64) -> i64 {
+    var v: i64
+    if right_side { v = p.right[i] } else { v = p.left[i] }
+    return v
+}
+
+fn count_at(p: *const DecorationPrefs, right_side: bool) -> i64 {
+    var v: i64
+    if right_side { v = p.right_count } else { v = p.left_count }
+    return v
+}
+
+fn valid_side(p: *const DecorationPrefs, right_side: bool) -> bool {
+    let count = count_at(p, right_side)
+    if count < 0 || count > MAX_SLOTS { return false }
+    for i in 0..count {
+        let v = slot_at(p, right_side, i)
+        if v < DecorButton.Minimize || v > DecorButton.Spacer { return false }
+    }
+    if count > 0 && slot_at(p, right_side, 0) == DecorButton.Spacer { return false }
+    if count > 0 && slot_at(p, right_side, count - 1) == DecorButton.Spacer { return false }
+    for i in 1..count {
+        if slot_at(p, right_side, i) == DecorButton.Spacer && slot_at(p, right_side, i - 1) == DecorButton.Spacer { return false }
+    }
+    return true
+}
+
+fn has_duplicate(p: *const DecorationPrefs) -> bool {
+    for i in 0..p.left_count {
+        let a = p.left[i]
+        if a == DecorButton.Spacer { continue }
+        for j in 0..i { if p.left[j] == a { return true } }
+        for j in 0..p.right_count { if p.right[j] == a { return true } }
+    }
+    for i in 0..p.right_count {
+        let a = p.right[i]
+        if a == DecorButton.Spacer { continue }
+        for j in 0..i { if p.right[j] == a { return true } }
+    }
+    return false
+}
+
+fn button_count(p: *const DecorationPrefs) -> i64 {
+    var n: i64
+    for i in 0..p.left_count { if p.left[i] != DecorButton.Spacer { n += 1 } }
+    for i in 0..p.right_count { if p.right[i] != DecorButton.Spacer { n += 1 } }
+    return n
+}
+
+fn has_button(p: *const DecorationPrefs, id: i64) -> bool {
+    if id < DecorButton.Minimize || id > DecorButton.Menu { return false }
+    for i in 0..p.left_count { if p.left[i] == id { return true } }
+    for i in 0..p.right_count { if p.right[i] == id { return true } }
+    return false
+}
+
+fn valid_values(p: *const DecorationPrefs) -> bool {
+    if p.version != FORMAT_VERSION || p.revision < 1 || p.revision > MAX_REVISION { return false }
+    if p.titlebar_height < MIN_TITLEBAR_HEIGHT || p.titlebar_height > MAX_TITLEBAR_HEIGHT { return false }
+    if p.button_width < MIN_BUTTON_SIZE || p.button_width > MAX_BUTTON_SIZE ||
+        p.button_height < MIN_BUTTON_SIZE || p.button_height > MAX_BUTTON_SIZE { return false }
+    if p.padding < MIN_PADDING || p.padding > MAX_PADDING ||
+        p.spacing < MIN_SPACING || p.spacing > MAX_SPACING { return false }
+    if p.border_width < MIN_BORDER_WIDTH || p.border_width > MAX_BORDER_WIDTH ||
+        p.corner_radius < MIN_CORNER_RADIUS || p.corner_radius > MAX_CORNER_RADIUS { return false }
+    if p.active_treatment < Treatment.Accented || p.active_treatment > Treatment.BorderEmphasis ||
+        p.inactive_treatment < Treatment.Accented || p.inactive_treatment > Treatment.BorderEmphasis { return false }
+    if p.title_align < TitleAlign.Start || p.title_align > TitleAlign.End { return false }
+    if p.double_click_action < DoubleClickAction.None || p.double_click_action > DoubleClickAction.Minimize { return false }
+    if !valid_side(p, false) || !valid_side(p, true) { return false }
+    if has_duplicate(p) || button_count(p) < 1 { return false }
+    return true
+}
+
+fn same_values(a: *const DecorationPrefs, b: *const DecorationPrefs) -> bool {
+    if a.version != b.version || a.revision != b.revision ||
+        a.titlebar_height != b.titlebar_height || a.button_width != b.button_width ||
+        a.button_height != b.button_height || a.padding != b.padding || a.spacing != b.spacing ||
+        a.border_width != b.border_width || a.corner_radius != b.corner_radius ||
+        a.active_treatment != b.active_treatment || a.inactive_treatment != b.inactive_treatment ||
+        a.title_align != b.title_align || a.double_click_action != b.double_click_action ||
+        a.left_count != b.left_count || a.right_count != b.right_count { return false }
+    for i in 0..a.left_count { if a.left[i] != b.left[i] { return false } }
+    for i in 0..a.right_count { if a.right[i] != b.right[i] { return false } }
+    return true
+}
+
+fn write_u32_le(dst: []u8, offset: i64, value: u32) -> bool {
+    if offset < 0 || offset + 4 > dst.len { return false }
+    dst[offset] = (value & 255) as u8
+    dst[offset + 1] = ((value >> 8) & 255) as u8
+    dst[offset + 2] = ((value >> 16) & 255) as u8
+    dst[offset + 3] = ((value >> 24) & 255) as u8
+    return true
+}
+
+fn read_u32_le(data: []const u8, offset: i64) -> u32 {
+    var v: u32
+    if offset < 0 || offset + 4 > data.len { return 0 }
+    v = data[offset] as u32
+    v = v | ((data[offset + 1] as u32) << 8)
+    v = v | ((data[offset + 2] as u32) << 16)
+    v = v | ((data[offset + 3] as u32) << 24)
+    return v
+}
+
+fn compute_checksum(data: []const u8) -> u32 {
+    var h: i64 = 2166136261
+    var n: i64
+    if data.len < ENCODED_LEN - 4 { n = data.len } else { n = ENCODED_LEN - 4 }
+    for i in 0..n {
+        h = ((h ^ (data[i] as i64)) * 16777619) & 4294967295
+    }
+    return h as u32
+}
+
+fn refresh_checksum(dst: []u8) -> bool {
+    if dst.len != ENCODED_LEN { return false }
+    return write_u32_le(dst, ENCODED_LEN - 4, compute_checksum(dst[0..ENCODED_LEN - 4]))
+}
+
+fn encode(p: *const DecorationPrefs, dst: []u8) -> i64 {
+    if p == null || !valid_values(p) || dst.len != ENCODED_LEN { return -1 }
+    if !write_u32_le(dst, 0, MAGIC) || !write_u32_le(dst, 4, p.version) ||
+        !write_u32_le(dst, 8, p.revision) || !write_u32_le(dst, 12, p.titlebar_height as u32) ||
+        !write_u32_le(dst, 16, p.button_width as u32) || !write_u32_le(dst, 20, p.button_height as u32) ||
+        !write_u32_le(dst, 24, p.padding as u32) || !write_u32_le(dst, 28, p.spacing as u32) ||
+        !write_u32_le(dst, 32, p.border_width as u32) || !write_u32_le(dst, 36, p.corner_radius as u32) ||
+        !write_u32_le(dst, 40, p.active_treatment as u32) || !write_u32_le(dst, 44, p.inactive_treatment as u32) ||
+        !write_u32_le(dst, 48, p.title_align as u32) || !write_u32_le(dst, 52, p.double_click_action as u32) ||
+        !write_u32_le(dst, 56, p.left_count as u32) || !write_u32_le(dst, 60, p.right_count as u32) { return -1 }
+    for i in 0..MAX_SLOTS {
+        var v: u32
+        if i < p.left_count { v = p.left[i] as u32 } else { v = 0 }
+        if !write_u32_le(dst, 64 + i * 4, v) { return -1 }
+    }
+    for i in 0..MAX_SLOTS {
+        var v: u32
+        if i < p.right_count { v = p.right[i] as u32 } else { v = 0 }
+        if !write_u32_le(dst, 96 + i * 4, v) { return -1 }
+    }
+    if !refresh_checksum(dst) { return -1 }
+    return ENCODED_LEN
+}
+
+fn decode(data: []const u8, out: *DecorationPrefs) -> bool {
+    if out == null || data.len != ENCODED_LEN { return false }
+    if read_u32_le(data, 0) != MAGIC || read_u32_le(data, 4) != FORMAT_VERSION { return false }
+    if read_u32_le(data, ENCODED_LEN - 4) != compute_checksum(data[0..ENCODED_LEN - 4]) { return false }
+    var p: DecorationPrefs
+    p.version = read_u32_le(data, 4)
+    p.revision = read_u32_le(data, 8)
+    p.titlebar_height = read_u32_le(data, 12) as i64
+    p.button_width = read_u32_le(data, 16) as i64
+    p.button_height = read_u32_le(data, 20) as i64
+    p.padding = read_u32_le(data, 24) as i64
+    p.spacing = read_u32_le(data, 28) as i64
+    p.border_width = read_u32_le(data, 32) as i64
+    p.corner_radius = read_u32_le(data, 36) as i64
+    p.active_treatment = read_u32_le(data, 40) as i64
+    p.inactive_treatment = read_u32_le(data, 44) as i64
+    p.title_align = read_u32_le(data, 48) as i64
+    p.double_click_action = read_u32_le(data, 52) as i64
+    p.left_count = read_u32_le(data, 56) as i64
+    p.right_count = read_u32_le(data, 60) as i64
+    if p.left_count < 0 || p.left_count > MAX_SLOTS || p.right_count < 0 || p.right_count > MAX_SLOTS { return false }
+    for i in 0..MAX_SLOTS {
+        p.left[i] = read_u32_le(data, 64 + i * 4) as i64
+        p.right[i] = read_u32_le(data, 96 + i * 4) as i64
+    }
+    for i in 0..MAX_SLOTS {
+        if i >= p.left_count && p.left[i] != 0 { return false }
+        if i >= p.right_count && p.right[i] != 0 { return false }
+    }
+    if !valid_values(&p) { return false }
+    *out = p
+    return true
+}
+
+fn update_prefs(current: *DecorationPrefs, candidate: *const DecorationPrefs) -> bool {
+    if !valid_values(candidate) { return false }
+    *current = *candidate
+    return true
+}
+
+fn update_state(state: *DecorationState, candidate: *const DecorationPrefs) -> bool {
+    if !valid_values(candidate) { return false }
+    state.prefs = *candidate
+    return true
+}
+
+fn decode_into_state(state: *DecorationState, data: []const u8) -> bool {
+    var tmp: DecorationPrefs
+    if !decode(data, &tmp) { return false }
+    state.prefs = tmp
+    return true
+}
+
+fn begin_apply(tx: *ApplyTx, current: *const DecorationPrefs, candidate: *const DecorationPrefs) -> bool {
+    if !valid_values(current) || !valid_values(candidate) { return false }
+    tx.active = true
+    tx.previous = *current
+    tx.candidate = *candidate
+    return true
+}
+
+fn commit_apply(tx: *ApplyTx, out: *DecorationPrefs) -> bool {
+    if !tx.active { return false }
+    *out = tx.candidate
+    tx.active = false
+    return true
+}
+
+fn rollback_apply(tx: *ApplyTx, out: *DecorationPrefs) -> bool {
+    if !tx.active { return false }
+    *out = tx.previous
+    tx.active = false
+    return true
+}
+
+fn fill_label(dst: *u8, id: i64, maximized: bool) -> i64 {
+    if id == DecorButton.Minimize {
+        mem_copy_bytes(dst, "Minimize", 8)
+        return 8
+    } else if id == DecorButton.Maximize {
+        if maximized {
+            mem_copy_bytes(dst, "Restore", 7)
+            return 7
+        }
+        mem_copy_bytes(dst, "Maximize", 8)
+        return 8
+    } else if id == DecorButton.Close {
+        mem_copy_bytes(dst, "Close", 5)
+        return 5
+    } else if id == DecorButton.Shade {
+        mem_copy_bytes(dst, "Shade", 5)
+        return 5
+    } else if id == DecorButton.Sticky {
+        mem_copy_bytes(dst, "Sticky", 6)
+        return 6
+    } else if id == DecorButton.Menu {
+        mem_copy_bytes(dst, "Menu", 4)
+        return 4
+    }
+    return 0
+}
+
+fn fill_button_preview(p: *const DecorationPrefs, id: i64, state: i64, out: *ButtonPreview) -> bool {
+    if id < DecorButton.Minimize || id > DecorButton.Spacer { return false }
+    var b: ButtonPreview
+    b.id = id
+    if id == DecorButton.Spacer {
+        b.visible = false
+        b.enabled = false
+        b.label_len = 0
+        b.width = 0
+        b.height = 0
+    } else {
+        b.visible = state != PreviewState.Fullscreen
+        b.enabled = state != PreviewState.Inactive && state != PreviewState.Fullscreen
+        b.label_len = fill_label(&b.label[0], id, state == PreviewState.Maximized)
+        b.width = p.button_width
+        b.height = p.button_height
+    }
+    *out = b
+    return true
+}
+
+fn preview(p: *const DecorationPrefs, style: *const ClientStyle, state: i64, out: *Preview) -> bool {
+    if p == null || style == null || out == null || !valid_values(p) || !valid_client_style(style) || state < PreviewState.Active || state > PreviewState.Fullscreen { return false }
+    var pv: Preview
+    pv.state = state
+    pv.title_align = p.title_align
+    pv.double_click_action = p.double_click_action
+    pv.left_count = p.left_count
+    pv.right_count = p.right_count
+    pv.client_style = *style
+    if state == PreviewState.Fullscreen {
+        pv.effective_height = 0
+        pv.effective_border = 0
+        pv.effective_radius = 0
+        pv.inset = 0
+        pv.treatment = p.active_treatment
+    } else if state == PreviewState.Maximized {
+        pv.effective_height = p.titlebar_height
+        pv.effective_border = p.border_width
+        pv.effective_radius = 0
+        pv.inset = p.titlebar_height
+        pv.treatment = p.active_treatment
+    } else if state == PreviewState.Inactive {
+        pv.effective_height = p.titlebar_height
+        pv.effective_border = p.border_width
+        pv.effective_radius = p.corner_radius
+        pv.inset = p.titlebar_height
+        pv.treatment = p.inactive_treatment
+    } else {
+        pv.effective_height = p.titlebar_height
+        pv.effective_border = p.border_width
+        pv.effective_radius = p.corner_radius
+        pv.inset = p.titlebar_height
+        pv.treatment = p.active_treatment
+    }
+    for i in 0..p.left_count {
+        if !fill_button_preview(p, p.left[i], state, &pv.left[i]) { return false }
+    }
+    for i in 0..p.right_count {
+        if !fill_button_preview(p, p.right[i], state, &pv.right[i]) { return false }
+    }
+    *out = pv
+    return true
+}

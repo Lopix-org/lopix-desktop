@@ -1,0 +1,451 @@
+// Clean-room CUPS print service and background job controller boundary .
+// Synchronous, argv-only (std.process, never a shell string). Backend paths
+// default to /usr/bin/lpstat and /usr/bin/cancel and are caller-injected via
+// Config. Handles unavailable scheduler, missing printers, active job listing,
+// safe job cancellation with refresh readback, denial, malformed output, and
+// bounded stdout capture. Zero writes on open/refresh/close; no auto-replay.
+import std.mem
+import std.os
+import std.process
+
+enum Status { Closed, Unavailable, NoPrinters, Ready, Denied, Malformed, Failed }
+enum PrinterState { Unknown, Idle, Printing, Disabled }
+enum JobState { Queued, Printing }
+
+const MAX_PRINTERS = 16
+const MAX_JOBS = 32
+const MAX_OUT = 65536
+const MAX_NAME = 64
+const MAX_JOB_ID = 80
+
+struct Config {
+    lpstat: [256]u8,
+    cancel: [256]u8,
+    state_path: [256]u8,
+    timeout_ms: i64,
+    fixture_env: bool,
+}
+
+struct Printer {
+    name: [MAX_NAME]u8,
+    state: PrinterState,
+    enabled: bool,
+}
+
+struct PrintJob {
+    id: [MAX_JOB_ID]u8,
+    printer: [MAX_NAME]u8,
+    owner: [MAX_NAME]u8,
+    size_bytes: i64,
+    state: JobState,
+}
+
+struct Snapshot {
+    generation: u64,
+    service_available: bool,
+    printers: [MAX_PRINTERS]Printer,
+    printer_count: i64,
+    jobs: [MAX_JOBS]PrintJob,
+    job_count: i64,
+}
+
+struct Controller {
+    cfg: Config,
+    status: Status,
+    last_error: Status,
+    snapshot: Snapshot,
+    has_snapshot: bool,
+    generation: u64,
+}
+
+struct RunMeta {
+    spawn_failed: bool,
+    timed_out: bool,
+    overflow: bool,
+    exit_code: i64,
+    len: i64,
+}
+
+fn copy_cstr(dst: *u8, cap: i64, src: *const u8) -> bool {
+    if dst == null || src == null || src[0] == 0 || cap <= 1 { return false }
+    let n = str_len(src)
+    if n <= 0 || n >= cap { return false }
+    mem_set_bytes(dst, 0, cap)
+    mem_copy_bytes(dst, src, n)
+    dst[n] = 0
+    return true
+}
+
+fn copy_slice(dst: *u8, cap: i64, src: *const u8, len: i64) -> bool {
+    if dst == null || src == null || cap <= 1 || len <= 0 || len >= cap { return false }
+    mem_set_bytes(dst, 0, cap)
+    mem_copy_bytes(dst, src, len)
+    dst[len] = 0
+    return true
+}
+
+fn safe_ident(src: *const u8, len: i64) -> bool {
+    if src == null || len <= 0 || len >= MAX_JOB_ID { return false }
+    if src[0] == '-' || src[0] == '.' { return false }
+    for i in 0..len {
+        let b = src[i]
+        let ok = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') ||
+                 (b >= '0' && b <= '9') || b == '_' || b == '-' || b == '.'
+        if !ok { return false }
+        if i > 0 && src[i - 1] == '.' && b == '.' { return false }
+    }
+    return true
+}
+
+fn safe_job_id(id: *const u8, len: i64) -> bool {
+    if !safe_ident(id, len) { return false }
+    var dash: i64 = -1
+    for i in 0..len rev {
+        if id[i] == '-' { dash = i; break }
+    }
+    if dash <= 0 || dash >= len - 1 { return false }
+    for i in (dash + 1)..len {
+        if id[i] < '0' || id[i] > '9' { return false }
+    }
+    return true
+}
+
+fn str_eq(a: *const u8, b: *const u8) -> bool {
+    if a == null || b == null { return false }
+    let na = str_len(a)
+    let nb = str_len(b)
+    if na != nb { return false }
+    return mem_cmp_bytes(a, b, na) == 0
+}
+
+fn slice_eq(a: *const u8, alen: i64, lit: *const u8) -> bool {
+    let blen = str_len(lit)
+    if alen != blen { return false }
+    return mem_cmp_bytes(a, lit, alen) == 0
+}
+
+fn contains_lit(buf: *const u8, len: i64, lit: *const u8) -> bool {
+    let n = str_len(lit)
+    if buf == null || n <= 0 || len < n { return false }
+    for i in 0..(len - n + 1) {
+        if mem_cmp_bytes(buf + i, lit, n) == 0 { return true }
+    }
+    return false
+}
+
+fn default_config() -> Config {
+    var c = Config {}
+    let _ = copy_cstr(&c.lpstat[0], 256, "/usr/bin/lpstat")
+    let _ = copy_cstr(&c.cancel[0], 256, "/usr/bin/cancel")
+    c.timeout_ms = 2000
+    c.fixture_env = false
+    return c
+}
+
+fn open(c: *Controller, cfg: *const Config) -> bool {
+    if c == null || cfg == null || cfg.lpstat[0] == 0 || cfg.cancel[0] == 0 || cfg.timeout_ms <= 0 {
+        return false
+    }
+    if cfg.fixture_env && cfg.state_path[0] == 0 { return false }
+    *c = Controller { cfg: *cfg, status: Status.Closed, last_error: Status.Closed }
+    return true
+}
+
+fn close(c: *Controller) {
+    if c == null { return }
+    *c = Controller { status: Status.Closed, last_error: Status.Closed }
+}
+
+fn run_capture(c: *const Controller, argv: []const *const u8, mode: *const u8, buf: *u8, cap: i64, out: *RunMeta) -> bool {
+    *out = RunMeta {}
+    if c == null || argv.len == 0 || buf == null || cap <= 0 { return false }
+    var envs: [3]ProcEnvPair
+    var args_buf: [256]u8
+    var opts = ProcOpts { stdout_mode: PROC_STDIO_PIPE, stderr_mode: PROC_STDIO_NULL, stdin_mode: PROC_STDIO_NULL }
+    if c.cfg.fixture_env {
+        mem_set_bytes(&args_buf[0], 0, 256)
+        var alen: i64 = 0
+        for i in 1..argv.len {
+            if alen > 0 { args_buf[alen] = ' '; alen += 1 }
+            let n = str_len(argv[i])
+            if alen + n >= 256 { return false }
+            mem_copy_bytes(&args_buf[alen], argv[i], n)
+            alen += n
+        }
+        envs[0] = ProcEnvPair { key: "PRINT_MODE", val: mode }
+        envs[1] = ProcEnvPair { key: "PRINT_STATE", val: &c.cfg.state_path[0] }
+        envs[2] = ProcEnvPair { key: "PRINT_ARGS", val: &args_buf[0] }
+        opts.env_overrides = envs[..]
+    }
+    let p = proc_spawn(argv, &opts)
+    if p == null { out.spawn_failed = true; return false }
+    let deadline = os_clock_ns() + c.cfg.timeout_ms * 1000000
+    var done = false
+    var st = ProcStatus {}
+    while !done {
+        var chunk: [2048]u8
+        let r = proc_read_stdout(p, &chunk[0], 2048)
+        if r > 0 {
+            if out.len + r > cap {
+                proc_kill(p)
+                proc_wait(p, null)
+                out.overflow = true
+                return false
+            }
+            mem_copy_bytes(buf + out.len, &chunk[0], r)
+            out.len += r
+        } else {
+            if proc_try_wait(p, &st) == 1 { done = true }
+        }
+        if !done && os_clock_ns() > deadline {
+            proc_kill(p)
+            proc_wait(p, null)
+            out.timed_out = true
+            return false
+        }
+        if r == 0 && !done { os_sleep_ms(2) }
+    }
+    proc_close(p)
+    out.exit_code = st.exit_code
+    return st.exited
+}
+
+fn next_token(line: *const u8, len: i64, pos: *i64, tok_start: *i64, tok_len: *i64) -> bool {
+    var i = *pos
+    while i < len && (line[i] == ' ' || line[i] == '\t') { i += 1 }
+    if i >= len { *pos = i; return false }
+    let start = i
+    while i < len && line[i] != ' ' && line[i] != '\t' { i += 1 }
+    *tok_start = start
+    *tok_len = i - start
+    *pos = i
+    return true
+}
+
+fn parse_i64_slice(s: *const u8, len: i64, out: *i64) -> bool {
+    if s == null || len <= 0 || out == null { return false }
+    var v: i64 = 0
+    for i in 0..len {
+        let b = s[i]
+        if b < '0' || b > '9' { return false }
+        let d = (b - '0') as i64
+        if v > (9223372036854775807 - d) / 10 { return false }
+        v = v * 10 + d
+    }
+    *out = v
+    return true
+}
+
+fn parse_printers(buf: *const u8, len: i64, snap: *Snapshot) -> Status {
+    if len == 0 { return Status.NoPrinters }
+    if contains_lit(buf, len, "No destinations added") { return Status.NoPrinters }
+    if contains_lit(buf, len, "scheduler is not running") { return Status.Unavailable }
+    var i: i64 = 0
+    while i < len {
+        var end = i
+        while end < len && buf[end] != '\n' { end += 1 }
+        let line = buf + i
+        var llen = end - i
+        if llen > 0 && line[llen - 1] == '\r' { llen -= 1 }
+        i = end + 1
+        if llen == 0 { continue }
+        var pos: i64 = 0
+        var ts: i64 = 0
+        var tl: i64 = 0
+        if !next_token(line, llen, &pos, &ts, &tl) || !slice_eq(line + ts, tl, "printer") {
+            return Status.Malformed
+        }
+        var ns: i64 = 0
+        var nl: i64 = 0
+        if !next_token(line, llen, &pos, &ns, &nl) || !safe_ident(line + ns, nl) {
+            return Status.Malformed
+        }
+        if snap.printer_count >= MAX_PRINTERS { return Status.Malformed }
+        var pr = &snap.printers[snap.printer_count]
+        if !copy_slice(&pr.name[0], MAX_NAME, line + ns, nl) { return Status.Malformed }
+        if contains_lit(line, llen, "is idle") {
+            pr.state = PrinterState.Idle
+            pr.enabled = true
+        } else if contains_lit(line, llen, "now printing") {
+            pr.state = PrinterState.Printing
+            pr.enabled = true
+        } else if contains_lit(line, llen, "disabled") {
+            pr.state = PrinterState.Disabled
+            pr.enabled = false
+        } else {
+            return Status.Malformed
+        }
+        snap.printer_count += 1
+    }
+    if snap.printer_count == 0 { return Status.NoPrinters }
+    return Status.Ready
+}
+
+fn mark_job_states(snap: *Snapshot) {
+    for i in 0..snap.job_count {
+        var printing = false
+        for p in 0..snap.printer_count {
+            if str_eq(&snap.printers[p].name[0], &snap.jobs[i].printer[0]) &&
+               snap.printers[p].state == PrinterState.Printing && !printing {
+                printing = true
+            }
+        }
+        if printing { snap.jobs[i].state = JobState.Printing }
+        else { snap.jobs[i].state = JobState.Queued }
+    }
+}
+
+fn parse_jobs(buf: *const u8, len: i64, snap: *Snapshot) -> Status {
+    if len == 0 { return Status.Ready }
+    var i: i64 = 0
+    while i < len {
+        var end = i
+        while end < len && buf[end] != '\n' { end += 1 }
+        let line = buf + i
+        var llen = end - i
+        if llen > 0 && line[llen - 1] == '\r' { llen -= 1 }
+        i = end + 1
+        if llen == 0 { continue }
+        var pos: i64 = 0
+        var js: i64 = 0
+        var jl: i64 = 0
+        var os_: i64 = 0
+        var ol: i64 = 0
+        var ss: i64 = 0
+        var sl: i64 = 0
+        if !next_token(line, llen, &pos, &js, &jl) ||
+           !next_token(line, llen, &pos, &os_, &ol) ||
+           !next_token(line, llen, &pos, &ss, &sl) {
+            return Status.Malformed
+        }
+        if !safe_job_id(line + js, jl) || !safe_ident(line + os_, ol) { return Status.Malformed }
+        var size_b: i64 = 0
+        if !parse_i64_slice(line + ss, sl, &size_b) { return Status.Malformed }
+        if snap.job_count >= MAX_JOBS { return Status.Malformed }
+        var dash: i64 = -1
+        for k in 0..jl rev { if line[js + k] == '-' { dash = k; break } }
+        if dash <= 0 || dash >= MAX_NAME { return Status.Malformed }
+        var job = &snap.jobs[snap.job_count]
+        if !copy_slice(&job.id[0], MAX_JOB_ID, line + js, jl) { return Status.Malformed }
+        if !copy_slice(&job.printer[0], MAX_NAME, line + js, dash) { return Status.Malformed }
+        if !copy_slice(&job.owner[0], MAX_NAME, line + os_, ol) { return Status.Malformed }
+        job.size_bytes = size_b
+        job.state = JobState.Queued
+        snap.job_count += 1
+    }
+    mark_job_states(snap)
+    return Status.Ready
+}
+
+fn refresh(c: *Controller) -> Status {
+    if c == null { return Status.Failed }
+    if c.cfg.lpstat[0] == 0 { c.status = Status.Closed; return Status.Closed }
+    let buf = heap_alloc(MAX_OUT)
+    if buf == null { c.last_error = Status.Failed; return Status.Failed }
+    defer heap_free(buf)
+
+    var meta = RunMeta {}
+    let argv_p = [&c.cfg.lpstat[0] as *const u8, "-p"]
+    if !run_capture(c, argv_p[..], "lpstat-p", buf, MAX_OUT, &meta) {
+        if meta.spawn_failed { c.status = Status.Unavailable; c.last_error = Status.Unavailable; return Status.Unavailable }
+        if meta.overflow { c.last_error = Status.Malformed; return Status.Malformed }
+        c.status = Status.Failed
+        c.last_error = Status.Failed
+        return Status.Failed
+    }
+    if meta.exit_code == 2 || contains_lit(buf, meta.len, "scheduler is not running") {
+        c.status = Status.Unavailable
+        c.last_error = Status.Unavailable
+        return Status.Unavailable
+    }
+    if meta.exit_code == 13 {
+        c.status = Status.Denied
+        c.last_error = Status.Denied
+        return Status.Denied
+    }
+    if meta.exit_code != 0 && !contains_lit(buf, meta.len, "No destinations added") {
+        c.status = Status.Failed
+        c.last_error = Status.Failed
+        return Status.Failed
+    }
+
+    var next = Snapshot { generation: c.generation + 1, service_available: true }
+    let ps = parse_printers(buf, meta.len, &next)
+    if ps == Status.Unavailable || ps == Status.Malformed {
+        c.status = ps
+        c.last_error = ps
+        return ps
+    }
+    if ps == Status.NoPrinters {
+        c.generation += 1
+        next.generation = c.generation
+        c.snapshot = next
+        c.has_snapshot = true
+        c.status = Status.NoPrinters
+        c.last_error = Status.NoPrinters
+        return Status.NoPrinters
+    }
+
+    let argv_o = [&c.cfg.lpstat[0] as *const u8, "-o"]
+    if !run_capture(c, argv_o[..], "lpstat-o", buf, MAX_OUT, &meta) {
+        if meta.spawn_failed { c.status = Status.Unavailable; c.last_error = Status.Unavailable; return Status.Unavailable }
+        if meta.overflow { c.last_error = Status.Malformed; return Status.Malformed }
+        c.status = Status.Failed
+        c.last_error = Status.Failed
+        return Status.Failed
+    }
+    if meta.exit_code == 2 { c.status = Status.Unavailable; c.last_error = Status.Unavailable; return Status.Unavailable }
+    if meta.exit_code == 13 { c.status = Status.Denied; c.last_error = Status.Denied; return Status.Denied }
+    if meta.exit_code != 0 { c.status = Status.Failed; c.last_error = Status.Failed; return Status.Failed }
+    let js = parse_jobs(buf, meta.len, &next)
+    if js != Status.Ready {
+        c.status = js
+        c.last_error = js
+        return js
+    }
+    c.generation += 1
+    next.generation = c.generation
+    c.snapshot = next
+    c.has_snapshot = true
+    c.status = Status.Ready
+    c.last_error = Status.Ready
+    return Status.Ready
+}
+
+fn find_job(c: *const Controller, job_id: *const u8) -> i64 {
+    if c == null || !c.has_snapshot || job_id == null { return -1 }
+    for i in 0..c.snapshot.job_count {
+        if str_eq(&c.snapshot.jobs[i].id[0], job_id) { return i }
+    }
+    return -1
+}
+
+fn cancel_job(c: *Controller, job_id: *const u8) -> Status {
+    if c == null || job_id == null { return Status.Failed }
+    if !c.has_snapshot || c.status != Status.Ready { return c.status }
+    let n = str_len(job_id)
+    if !safe_job_id(job_id, n) || find_job(c, job_id) < 0 {
+        c.last_error = Status.Failed
+        return Status.Failed
+    }
+    let buf = heap_alloc(MAX_OUT)
+    if buf == null { c.last_error = Status.Failed; return Status.Failed }
+    defer heap_free(buf)
+    var meta = RunMeta {}
+    let argv = [&c.cfg.cancel[0] as *const u8, job_id]
+    if !run_capture(c, argv[..], "cancel", buf, MAX_OUT, &meta) {
+        if meta.spawn_failed { c.last_error = Status.Unavailable; return Status.Unavailable }
+        c.last_error = Status.Failed
+        return Status.Failed
+    }
+    if meta.exit_code == 2 { c.last_error = Status.Unavailable; return Status.Unavailable }
+    if meta.exit_code == 13 || contains_lit(buf, meta.len, "Forbidden") || contains_lit(buf, meta.len, "Permission denied") {
+        c.last_error = Status.Denied
+        return Status.Denied
+    }
+    if meta.exit_code != 0 {
+        c.last_error = Status.Failed
+        return Status.Failed
+    }
+    return refresh(c)
+}

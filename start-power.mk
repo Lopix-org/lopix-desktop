@@ -13,6 +13,9 @@ start-power-check: $(LIB_INPUTS)
 	$(SHELL_COMPILE) src/shell/main.fsc -o build/lopix-shell-check
 	! strings build/lopix-shell-check | grep -q mock-bin
 
+build/power-bus.conf: tests/power_inhibitors/bus.conf
+	cp $< $@
+
 build/sp-inhibitors-fixture: tests/power_inhibitors/fixture.fsc $(SP_INPUTS) | build
 	$(COMPILE) -I tests $< -o $@
 
@@ -25,6 +28,7 @@ build/sp-stage/lopix-locker: tests/lock_ctl/mock_locker.fsc $(SP_INPUTS) | build
 build/sp-stage/start-power-test: tests/start_power/run.fsc $(SP_INPUTS) | build/sp-stage
 	$(COMPILE) -I tests $< -o $@
 
+start-power-test: build/power-bus.conf
 start-power-test: PRIVATE_EXTRA = --bind "$(CURDIR)/build" /build
 start-power-test: start-power-check build/sp-inhibitors-fixture build/sp-stage/lopix-locker build/sp-stage/start-power-test
 	$(PRIVATE) timeout 60 dbus-run-session -- /build/sp-stage/start-power-test

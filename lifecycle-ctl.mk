@@ -10,6 +10,9 @@ lifecycle-ctl-check: $(LIB_INPUTS)
 	$(COMPILE) -I tests --check tests/power_inhibitors/fixture.fsc
 	$(COMPILE) -I tests --check tests/lock_ctl/mock_locker.fsc
 
+build/power-bus.conf: tests/power_inhibitors/bus.conf
+	cp $< $@
+
 build/lifecycle-inhibitors-fixture: tests/power_inhibitors/fixture.fsc $(LFC_INPUTS) | build
 	$(COMPILE) -I tests $< -o $@
 
@@ -19,5 +22,5 @@ build/lifecycle-mock-locker: tests/lock_ctl/mock_locker.fsc $(LFC_INPUTS) | buil
 build/lifecycle-ctl-test: tests/lifecycle_ctl/run.fsc $(LFC_INPUTS) | build
 	$(COMPILE) -I tests $< -o $@
 
-lifecycle-ctl-test: lifecycle-ctl-check build/lifecycle-inhibitors-fixture build/lifecycle-mock-locker build/lifecycle-ctl-test
+lifecycle-ctl-test: build/power-bus.conf lifecycle-ctl-check build/lifecycle-inhibitors-fixture build/lifecycle-mock-locker build/lifecycle-ctl-test
 	$(PRIVATE) timeout 60 dbus-run-session -- /build/lifecycle-ctl-test

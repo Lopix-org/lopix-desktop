@@ -9,7 +9,7 @@ build/retirement-protocol: tests/gallery_retirement/protocol.fsc tests/integrati
 
 protocol-lopix protocol-xvfb: PRIVATE_EXTRA = --bind "$(CURDIR)/build/$@" /capture --setenv LOPIX_ISOLATED 1
 protocol-lopix protocol-xvfb: build/retirement-protocol
-	mkdir build/$@
+	rm -rf build/$@; mkdir -p build/$@
 	$(FICSHC) --version >build/$@/trace 2>&1
 	echo '$@ $(FLAGS)' >>build/$@/trace
 	sha256sum "$(SERVER)" /usr/bin/Xvfb $< >>build/$@/trace

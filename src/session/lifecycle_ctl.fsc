@@ -2,27 +2,40 @@ import lopix.service.client as svc
 import lopix.x11.core as x
 import session.lock_ctl as lct
 import session.session_lifecycle as sl
+import shared.power_actions as pa
 import shared.power_inhibitors as pi
 import std.os
 
 // Session sleep, restart, poweroff and logout controller .
-// Wraps session.session_lifecycle, session.lock_ctl  and
-// shared.power_inhibitors into one transactional controller enforcing:
+// Wraps session.session_lifecycle, session.lock_ctl ,
+// shared.power_inhibitors and shared.power_actions into one
+// transactional controller enforcing:
 //   - confirmation tokens bound to action, generation and deadline
 //   - unsaved-work deferral (SavingWork) unless cleared or force_unsaved=true
 //   - fresh logind inhibitor snapshots (block/weak-block/delay)
-//   - lock-before-sleep verification via session.lock_ctl before Suspend exec
+//   - lock-before-sleep verification via session.lock_ctl before Suspend
+//   - exactly one queued logind call (Reboot/PowerOff/Suspend) or one
+//     Session LogOut call, decided only from its reply via poll_power
 //   - non-replay after Cancelled, Blocked, Failed or Executed
 //   - resume preserving registered client apps and explicit unlock token check
-// Default execute sink emits typed actions only (zero destructive host calls).
+// The execute sink only queues the real call; poll_power consumes the
+// reply without blocking the UI loop.
 
 extern "libc.so.6" fn poll(fds: *PollFd, n: u64, ms: i32) -> i32
 struct PollFd { fd: i32, events: i16, returned: i16 }
+
+const POWER_TIMEOUT_MS = 5000
+const LOGOUT_TIMEOUT_MS = 5000
+const KIND_NONE = 0
+const KIND_POWER = 1
+const KIND_LOGOUT = 2
 
 struct Controller {
     life: sl.Lifecycle,
     lock: lct.Controller,
     inhibitors: pi.Adapter,
+    power: pa.Adapter,
+    logout_client: svc.Client,
     has_inhibitors: bool,
     lock_ready: bool,
     last_exec_action: sl.Action,
@@ -33,6 +46,10 @@ struct Controller {
     last_exec_seq: i64,
     seq: i64,
     last_lock_tok: u64,
+    pending_kind: i64,
+    last_kind: i64,
+    last_pa_err: pa.Err,
+    last_svc_err: svc.Error,
 }
 
 fn lock_before_sleep_cb(ctx: *void) -> bool {
@@ -44,6 +61,46 @@ fn lock_before_sleep_cb(ctx: *void) -> bool {
     return lct.can_sleep(&c.lock)
 }
 
+fn pump_power(c: *Controller) {
+    let end = os_clock_ns() + 2000000000
+    loop {
+        if !pa.dispatch(&c.power) { break }
+        if pa.available(&c.power) { break }
+        if os_clock_ns() >= end { break }
+        var w: svc.Interest
+        if !pa.interest(&c.power, &w) { break }
+        var wait_ms: i32 = 10
+        if w.deadline_us != 0xffffffffffffffffu64 {
+            let rem = w.deadline_us as i64 - os_clock_ns() / 1000
+            if rem <= 0 { continue }
+            wait_ms = ((rem + 999) / 1000) as i32
+            if wait_ms > 50 { wait_ms = 50 }
+        }
+        var fds = [PollFd { fd: w.fd, events: w.events, returned: 0 }]
+        if poll(&fds[0], 1, wait_ms) < 0 { break }
+    }
+}
+
+fn pump_logout(c: *Controller) {
+    let end = os_clock_ns() + 2000000000
+    loop {
+        if svc.dispatch(&c.logout_client) < 0 { break }
+        if svc.available(&c.logout_client) { break }
+        if os_clock_ns() >= end { break }
+        var w: svc.Interest
+        if !svc.interest(&c.logout_client, &w) { break }
+        var wait_ms: i32 = 10
+        if w.deadline_us != 0xffffffffffffffffu64 {
+            let rem = w.deadline_us as i64 - os_clock_ns() / 1000
+            if rem <= 0 { continue }
+            wait_ms = ((rem + 999) / 1000) as i32
+            if wait_ms > 50 { wait_ms = 50 }
+        }
+        var fds = [PollFd { fd: w.fd, events: w.events, returned: 0 }]
+        if poll(&fds[0], 1, wait_ms) < 0 { break }
+    }
+}
+
 fn typed_exec_cb(action: sl.Action, delay_present: bool, ctx: *void) -> bool {
     if ctx == null { return false }
     let c = ctx as *Controller
@@ -52,7 +109,100 @@ fn typed_exec_cb(action: sl.Action, delay_present: bool, ctx: *void) -> bool {
     c.last_exec_seq = c.seq
     c.last_exec_action = action
     c.last_exec_delay = delay_present
+    c.pending_kind = KIND_NONE
+    if action == sl.Action.Logout {
+        pump_logout(c)
+        if !svc.available(&c.logout_client) { c.last_kind = KIND_LOGOUT; c.last_svc_err = svc.Error.Unavailable; return false }
+        let method = svc.Method { path: "/org/lopix/Session1", interface: "org.lopix.Session1", member: "LogOut", signature: "", encode: null, data: null }
+        let rc = svc.request(&c.logout_client, method, LOGOUT_TIMEOUT_MS)
+        if rc != svc.Error.None { c.last_kind = KIND_LOGOUT; c.last_svc_err = rc; return false }
+        c.pending_kind = KIND_LOGOUT
+        c.last_kind = KIND_LOGOUT
+        c.last_svc_err = svc.Error.None
+        return true
+    }
+    var member: *const u8 = ""
+    if action == sl.Action.Reboot { member = "Reboot" }
+    else if action == sl.Action.PowerOff { member = "PowerOff" }
+    else if action == sl.Action.Suspend { member = "Suspend" }
+    else { return false }
+    pump_power(c)
+    if !pa.request(&c.power, member, delay_present, POWER_TIMEOUT_MS) {
+        c.last_kind = KIND_POWER
+        c.last_pa_err = pa.last_error(&c.power)
+        return false
+    }
+    c.pending_kind = KIND_POWER
+    c.last_kind = KIND_POWER
+    c.last_pa_err = pa.Err.None
     return true
+}
+
+fn power_pending(c: *const Controller) -> bool {
+    return c != null && c.pending_kind != KIND_NONE && c.life.phase == sl.Phase.PendingExecution
+}
+
+fn power_error_text(c: *const Controller) -> *const u8 {
+    if c == null { return "The system did not allow this action. Try again." }
+    if c.last_kind == KIND_LOGOUT {
+        if c.last_svc_err == svc.Error.Unavailable { return "The session service is not available. Try again." }
+        if c.last_svc_err == svc.Error.Denied { return "This action was not allowed. Try again." }
+        if c.last_svc_err == svc.Error.Timeout { return "Timed out. Try again." }
+        return "The system did not allow this action. Try again."
+    }
+    if c.last_kind == KIND_POWER {
+        if c.last_pa_err == pa.Err.Absent { return "The system service is not available. Try again." }
+        if c.last_pa_err == pa.Err.Denied { return "This action was not allowed. Try again." }
+        if c.last_pa_err == pa.Err.Timeout { return "Timed out. Try again." }
+        return "The system did not allow this action. Try again."
+    }
+    return "The system did not allow this action. Try again."
+}
+
+// One non-blocking dispatch step. Consumes a reply only when the
+// client reports Complete; success is decided by complete_execution.
+fn poll_power(c: *Controller, now_ms: u64) -> bool {
+    if c == null || c.pending_kind == KIND_NONE { return false }
+    if c.life.phase == sl.Phase.PendingExecution && now_ms > c.life.deadline_ms {
+        if c.pending_kind == KIND_POWER { let _ = pa.cancel(&c.power) }
+        else { svc.cancel(&c.logout_client) }
+        c.pending_kind = KIND_NONE
+        let _ = sl.complete_execution(&c.life, false)
+        return true
+    }
+    if c.pending_kind == KIND_POWER {
+        if !pa.dispatch(&c.power) {
+            c.last_kind = KIND_POWER
+            c.last_pa_err = pa.Err.Transport
+            c.pending_kind = KIND_NONE
+            let _ = sl.complete_execution(&c.life, false)
+            return true
+        }
+        if pa.pending(&c.power) && c.power.client.state == svc.State.Complete {
+            let _ = pa.complete(&c.power)
+            c.last_kind = KIND_POWER
+            c.last_pa_err = pa.last_error(&c.power)
+            c.pending_kind = KIND_NONE
+            let _ = sl.complete_execution(&c.life, pa.succeeded(&c.power))
+            return true
+        }
+        return false
+    }
+    if svc.dispatch(&c.logout_client) < 0 {
+        c.last_kind = KIND_LOGOUT
+        c.last_svc_err = svc.Error.Transport
+        c.pending_kind = KIND_NONE
+        let _ = sl.complete_execution(&c.life, false)
+        return true
+    }
+    if c.logout_client.state == svc.State.Complete {
+        c.last_kind = KIND_LOGOUT
+        c.last_svc_err = c.logout_client.error
+        c.pending_kind = KIND_NONE
+        let _ = sl.complete_execution(&c.life, c.logout_client.error == svc.Error.None)
+        return true
+    }
+    return false
 }
 
 fn init(c: *Controller, lock_cfg: *const lct.Config, use_system_bus: bool) -> bool {
@@ -65,6 +215,17 @@ fn init(c: *Controller, lock_cfg: *const lct.Config, use_system_bus: bool) -> bo
         lct.close(&c.lock)
         return false
     }
+    if !pa.open(&c.power, use_system_bus) {
+        pi.close(&c.inhibitors)
+        lct.close(&c.lock)
+        return false
+    }
+    if svc.open(&c.logout_client, "org.lopix.Session1", false) != svc.Error.None {
+        pa.close(&c.power)
+        pi.close(&c.inhibitors)
+        lct.close(&c.lock)
+        return false
+    }
     c.has_inhibitors = true
     sl.set_lock_fn(&c.life, lock_before_sleep_cb, c as *void)
     sl.set_execute_fn(&c.life, typed_exec_cb, c as *void)
@@ -73,6 +234,11 @@ fn init(c: *Controller, lock_cfg: *const lct.Config, use_system_bus: bool) -> bo
 
 fn close(c: *Controller) {
     if c == null { return }
+    if c.pending_kind == KIND_POWER { let _ = pa.cancel(&c.power) }
+    else if c.pending_kind == KIND_LOGOUT { svc.cancel(&c.logout_client) }
+    c.pending_kind = KIND_NONE
+    pa.close(&c.power)
+    svc.close(&c.logout_client)
     if c.has_inhibitors {
         pi.close(&c.inhibitors)
         c.has_inhibitors = false
@@ -145,6 +311,11 @@ fn confirm(c: *Controller, tok: u64, force_unsaved: bool, now_ms: u64) -> bool {
 
 fn cancel(c: *Controller, tok: u64) -> bool {
     if c == null { return false }
+    if c.pending_kind != KIND_NONE && tok == c.life.token {
+        if c.pending_kind == KIND_POWER { let _ = pa.cancel(&c.power) }
+        else { svc.cancel(&c.logout_client) }
+        c.pending_kind = KIND_NONE
+    }
     return sl.cancel(&c.life, tok)
 }
 

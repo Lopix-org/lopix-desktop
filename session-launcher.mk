@@ -19,5 +19,5 @@ build/sl-auto-helper: tests/session_launcher/auto_helper.fsc | build
 build/session-launcher-test: tests/session_launcher/run.fsc $(SHARED_INPUTS) | build
 	$(COMPILE) -I tests $< -o $@
 
-session-launcher-test: session-launcher-check build/lopix-session-launcher build/sl-fake-session build/sl-auto-helper build/session-launcher-test
-	$(PRIVATE) timeout 60 /build/session-launcher-test
+session-launcher-test: session-launcher-check build/lopix-session-launcher build/sl-fake-session build/sl-auto-helper build/session-launcher-test build/lopix-session build/lopix-wm build/lopix-shell
+	$(PRIVATE) timeout 180 /build/session-launcher-test

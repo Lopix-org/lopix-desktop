@@ -1,0 +1,382 @@
+// Pure clean-room screenshot state machine, geometry, target selector,
+// filename validator and capture/save/copy handoff coordinator.
+// No host display capture, X11 calls, clipboard writes, disk writes, UI,
+// shortcut grabs or startup wiring. The parent  supplies those.
+// CompositorMode is explicit: Plain and Composited are both supported and
+// neither is required. The mode is recorded but never gates geometry or
+// state transitions in this pure module.
+import std.mem
+
+const MAX_MONITORS = 8
+const MIN_REGION_SIZE = 4
+const MAX_IMAGE_BYTES = 268435456u64
+const MIN_TIMEOUT_MS = 500u64
+const MAX_TIMEOUT_MS = 30000u64
+const MAX_FILENAME_BYTES = 127
+
+enum TargetKind { FullVirtualDesktop = 0, Display = 1, Region = 2, Window = 3 }
+enum Destination { CopyClipboard = 0, SaveFile = 1, Both = 2 }
+enum Phase { Idle = 0, Selecting = 1, Capturing = 2, Delivering = 3, Done = 4, Cancelled = 5, Failed = 6 }
+enum CompositorMode { Plain = 0, Composited = 1 }
+
+struct MonitorRect { id: u32, x: i64, y: i64, w: i64, h: i64 }
+struct Rect { x: i64, y: i64, w: i64, h: i64 }
+// Region uses x0, y0, x1, y1 (drag endpoints, any direction).
+// Window uses x, y, w, h. Display uses monitor_id. FullVirtualDesktop
+// uses no target fields.
+struct Target { kind: TargetKind, monitor_id: u32, window_id: u32,
+    x: i64, y: i64, w: i64, h: i64, x0: i64, y0: i64, x1: i64, y1: i64 }
+struct State {
+    phase: Phase, token: u64, next_token: u64,
+    target: Target, dest: Destination,
+    filename: [128]u8, has_filename: bool,
+    compositor_mode: CompositorMode,
+    issued_ms: u64, last_seen_ms: u64, timeout_ms: u64,
+    has_draft: bool, draft: Rect,
+    has_resolved: bool, resolved: Rect,
+    has_capture: bool, captured_w: i64, captured_h: i64, captured_bytes: u64,
+}
+
+fn larger_i64(a: i64, b: i64) -> i64 {
+    if a > b { return a }
+    return b
+}
+fn smaller_i64(a: i64, b: i64) -> i64 {
+    if a < b { return a }
+    return b
+}
+fn add_overflow_i64(a: i64, b: i64) -> bool {
+    if b > 0 && a > 9223372036854775807 - b { return true }
+    if b < 0 && a < -9223372036854775808 - b { return true }
+    return false
+}
+fn sub_overflow_i64(a: i64, b: i64) -> bool {
+    if b < 0 && a > 9223372036854775807 + b { return true }
+    if b > 0 && a < -9223372036854775808 + b { return true }
+    return false
+}
+
+fn init_state(s: *State) {
+    if s == null { return }
+    *s = State {}
+    s.next_token = 1
+}
+
+fn validate_monitors(monitors: *const MonitorRect, count: i64) -> bool {
+    if monitors == null || count < 1 || count > MAX_MONITORS { return false }
+    var i: i64 = 0
+    while i < count {
+        let m = &monitors[i]
+        if m.id == 0 || m.w <= 0 || m.h <= 0 { return false }
+        if add_overflow_i64(m.x, m.w) || add_overflow_i64(m.y, m.h) { return false }
+        var j: i64 = 0
+        while j < i {
+            if monitors[j].id == m.id { return false }
+            j += 1
+        }
+        i += 1
+    }
+    return true
+}
+
+fn virtual_bounds(monitors: *const MonitorRect, count: i64, out: *Rect) -> bool {
+    if out == null || !validate_monitors(monitors, count) { return false }
+    var min_x = monitors[0].x
+    var min_y = monitors[0].y
+    var max_right = monitors[0].x + monitors[0].w
+    var max_bottom = monitors[0].y + monitors[0].h
+    var i: i64 = 1
+    while i < count {
+        let m = &monitors[i]
+        if m.x < min_x { min_x = m.x }
+        if m.y < min_y { min_y = m.y }
+        let r = m.x + m.w
+        let b = m.y + m.h
+        if r > max_right { max_right = r }
+        if b > max_bottom { max_bottom = b }
+        i += 1
+    }
+    if sub_overflow_i64(max_right, min_x) || sub_overflow_i64(max_bottom, min_y) { return false }
+    *out = Rect { x: min_x, y: min_y, w: max_right - min_x, h: max_bottom - min_y }
+    return true
+}
+
+// Normalize a drag in any direction. Returns false only on null or
+// i64 overflow in the width/height computation.
+fn normalize_rect(x0: i64, y0: i64, x1: i64, y1: i64, out: *Rect) -> bool {
+    if out == null { return false }
+    var lo_x = x0
+    var hi_x = x1
+    if hi_x < lo_x { lo_x = x1; hi_x = x0 }
+    var lo_y = y0
+    var hi_y = y1
+    if hi_y < lo_y { lo_y = y1; hi_y = y0 }
+    if sub_overflow_i64(hi_x, lo_x) || sub_overflow_i64(hi_y, lo_y) { return false }
+    *out = Rect { x: lo_x, y: lo_y, w: hi_x - lo_x, h: hi_y - lo_y }
+    return true
+}
+
+// Clamp rect to the union bounding box of live monitors. Rejects
+// zero-area input and zero overlap. The result must be at least 1x1;
+// Region callers additionally require MIN_REGION_SIZE.
+fn clamp_to_virtual_bounds(monitors: *const MonitorRect, count: i64, rect: Rect, out: *Rect) -> bool {
+    if out == null || rect.w <= 0 || rect.h <= 0 { return false }
+    if add_overflow_i64(rect.x, rect.w) || add_overflow_i64(rect.y, rect.h) { return false }
+    var bounds: Rect
+    if !virtual_bounds(monitors, count, &bounds) { return false }
+    let x = larger_i64(rect.x, bounds.x)
+    let y = larger_i64(rect.y, bounds.y)
+    let right = smaller_i64(rect.x + rect.w, bounds.x + bounds.w)
+    let bottom = smaller_i64(rect.y + rect.h, bounds.y + bounds.h)
+    if sub_overflow_i64(right, x) || sub_overflow_i64(bottom, y) { return false }
+    let w = right - x
+    let h = bottom - y
+    if w < 1 || h < 1 { return false }
+    *out = Rect { x: x, y: y, w: w, h: h }
+    return true
+}
+
+fn resolve_target_rect(monitors: *const MonitorRect, count: i64, target: Target, out: *Rect) -> bool {
+    if out == null || !validate_monitors(monitors, count) { return false }
+    if target.kind == TargetKind.FullVirtualDesktop {
+        return virtual_bounds(monitors, count, out)
+    }
+    if target.kind == TargetKind.Display {
+        if target.monitor_id == 0 { return false }
+        var i: i64 = 0
+        while i < count {
+            if monitors[i].id == target.monitor_id {
+                *out = Rect { x: monitors[i].x, y: monitors[i].y, w: monitors[i].w, h: monitors[i].h }
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+    if target.kind == TargetKind.Region {
+        var normalized: Rect
+        if !normalize_rect(target.x0, target.y0, target.x1, target.y1, &normalized) { return false }
+        var clamped: Rect
+        if !clamp_to_virtual_bounds(monitors, count, normalized, &clamped) { return false }
+        if clamped.w < MIN_REGION_SIZE || clamped.h < MIN_REGION_SIZE { return false }
+        *out = clamped
+        return true
+    }
+    if target.kind == TargetKind.Window {
+        if target.window_id == 0 || target.w <= 0 || target.h <= 0 { return false }
+        return clamp_to_virtual_bounds(monitors, count,
+            Rect { x: target.x, y: target.y, w: target.w, h: target.h }, out)
+    }
+    return false
+}
+
+// Safe relative basename only: [A-Za-z0-9._-], 1..127 bytes, no / or
+// backslash, no "..", no bare ".", no leading "-", no control or shell
+// metacharacters, and a ".png" extension only (v1). Empty is allowed
+// only for CopyClipboard. A non-empty name is validated for every
+// destination. Null is treated as empty.
+fn validate_filename(dest: Destination, filename: *const u8) -> bool {
+    if dest != Destination.CopyClipboard && dest != Destination.SaveFile && dest != Destination.Both {
+        return false
+    }
+    if filename == null { return dest == Destination.CopyClipboard }
+    let len = str_len(filename)
+    if len == 0 { return dest == Destination.CopyClipboard }
+    if len > MAX_FILENAME_BYTES { return false }
+    if filename[0] == '-' || filename[0] == '.' { return false }
+    var i: i64 = 0
+    while i + 1 < len {
+        if filename[i] == '.' && filename[i + 1] == '.' { return false }
+        i += 1
+    }
+    i = 0
+    while i < len {
+        let c = filename[i]
+        let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) ||
+            c == '.' || c == '_' || c == '-'
+        if !ok { return false }
+        i += 1
+    }
+    if len < 5 || filename[len - 4] != '.' || filename[len - 3] != 'p' ||
+        filename[len - 2] != 'n' || filename[len - 1] != 'g' { return false }
+    return true
+}
+
+fn fail_state(s: *State) {
+    if s == null { return }
+    s.phase = Phase.Failed
+    s.token = 0
+    s.has_draft = false
+    s.has_resolved = false
+    s.has_capture = false
+}
+
+fn expired(s: *const State, now_ms: u64) -> bool {
+    if s == null { return true }
+    if now_ms < s.issued_ms { return true }
+    return now_ms - s.issued_ms > s.timeout_ms
+}
+
+// Begin from Idle, Done, Cancelled or Failed only. Validates everything
+// before leaving the start phase and before issuing a token. Region
+// goes to Selecting; Display, Window and FullVirtualDesktop resolve
+// immediately and go directly to Capturing (confirm_selection is then
+// not used). Tokens are strictly monotonic and nonzero.
+fn begin_capture(s: *State, monitors: *const MonitorRect, count: i64,
+    target: Target, dest: Destination, filename: *const u8,
+    compositor_mode: CompositorMode, now_ms: u64, timeout_ms: u64, tok_out: *u64) -> bool {
+    if s == null || tok_out == null { return false }
+    if s.phase != Phase.Idle && s.phase != Phase.Done && s.phase != Phase.Cancelled && s.phase != Phase.Failed {
+        return false
+    }
+    if now_ms < s.last_seen_ms { return false }
+    if timeout_ms < MIN_TIMEOUT_MS || timeout_ms > MAX_TIMEOUT_MS { return false }
+    if compositor_mode != CompositorMode.Plain && compositor_mode != CompositorMode.Composited { return false }
+    if dest != Destination.CopyClipboard && dest != Destination.SaveFile && dest != Destination.Both {
+        return false
+    }
+    if target.kind != TargetKind.FullVirtualDesktop && target.kind != TargetKind.Display &&
+        target.kind != TargetKind.Region && target.kind != TargetKind.Window { return false }
+    if !validate_monitors(monitors, count) { return false }
+    if !validate_filename(dest, filename) { return false }
+    var resolved: Rect
+    var has_resolved = false
+    if target.kind != TargetKind.Region {
+        if !resolve_target_rect(monitors, count, target, &resolved) { return false }
+        has_resolved = true
+    }
+    var tok = s.next_token
+    if tok == 0 { tok = 1 }
+    if tok == 18446744073709551615u64 { return false }
+    mem_set_bytes(&s.filename, 0, 128)
+    s.has_filename = false
+    if filename != null && str_len(filename) > 0 {
+        mem_copy_bytes(&s.filename, filename, str_len(filename) + 1)
+        s.has_filename = true
+    }
+    s.target = target
+    s.dest = dest
+    s.compositor_mode = compositor_mode
+    s.issued_ms = now_ms
+    s.last_seen_ms = now_ms
+    s.timeout_ms = timeout_ms
+    s.has_draft = false
+    s.draft = Rect {}
+    s.has_resolved = has_resolved
+    s.resolved = resolved
+    s.has_capture = false
+    s.captured_w = 0
+    s.captured_h = 0
+    s.captured_bytes = 0
+    s.token = tok
+    s.next_token = tok + 1
+    *tok_out = tok
+    if target.kind == TargetKind.Region { s.phase = Phase.Selecting }
+    else { s.phase = Phase.Capturing }
+    return true
+}
+
+fn update_selection(s: *State, tok: u64, x0: i64, y0: i64, x1: i64, y1: i64) -> bool {
+    if s == null || tok == 0 || tok != s.token || s.phase != Phase.Selecting { return false }
+    var draft: Rect
+    if !normalize_rect(x0, y0, x1, y1, &draft) { return false }
+    s.draft = draft
+    s.has_draft = true
+    return true
+}
+
+// Only for Region in Selecting. Validates the draft against live
+// monitors (normalized, clamped, >= MIN_REGION_SIZE). Invalid or
+// expired input fails closed to Failed and invalidates the token.
+// Non-interactive targets already entered Capturing at begin_capture,
+// so confirm_selection returns false for them without changing state.
+fn confirm_selection(s: *State, tok: u64, monitors: *const MonitorRect, count: i64, now_ms: u64) -> bool {
+    if s == null || tok == 0 || tok != s.token || s.phase != Phase.Selecting { return false }
+    if now_ms < s.last_seen_ms { return false }
+    if expired(s, now_ms) { fail_state(s); return false }
+    if !s.has_draft { fail_state(s); return false }
+    if add_overflow_i64(s.draft.x, s.draft.w) || add_overflow_i64(s.draft.y, s.draft.h) {
+        fail_state(s); return false
+    }
+    var t = s.target
+    t.kind = TargetKind.Region
+    t.x0 = s.draft.x
+    t.y0 = s.draft.y
+    t.x1 = s.draft.x + s.draft.w
+    t.y1 = s.draft.y + s.draft.h
+    var resolved: Rect
+    if !resolve_target_rect(monitors, count, t, &resolved) { fail_state(s); return false }
+    s.resolved = resolved
+    s.has_resolved = true
+    s.last_seen_ms = now_ms
+    s.phase = Phase.Capturing
+    return true
+}
+
+// From Selecting, Capturing or Delivering with the matching token.
+// Invalidates the token so can_deliver is false and stale
+// complete_capture / finish_delivery calls are rejected.
+fn cancel(s: *State, tok: u64) -> bool {
+    if s == null || tok == 0 || tok != s.token { return false }
+    if s.phase != Phase.Selecting && s.phase != Phase.Capturing && s.phase != Phase.Delivering {
+        return false
+    }
+    s.phase = Phase.Cancelled
+    s.token = 0
+    s.has_draft = false
+    s.has_resolved = false
+    s.has_capture = false
+    return true
+}
+
+// Returns true only when now_ms is monotonic and the request is still
+// active and unexpired. Non-monotonic input is rejected without
+// changing state. Past the deadline the request enters Failed and its
+// token is invalidated. Inactive phases return false.
+fn tick(s: *State, now_ms: u64) -> bool {
+    if s == null { return false }
+    if now_ms < s.last_seen_ms { return false }
+    if s.phase != Phase.Selecting && s.phase != Phase.Capturing && s.phase != Phase.Delivering {
+        return false
+    }
+    if expired(s, now_ms) { fail_state(s); return false }
+    s.last_seen_ms = now_ms
+    return true
+}
+
+fn complete_capture(s: *State, tok: u64, width: i64, height: i64, byte_len: u64, now_ms: u64) -> bool {
+    if s == null || tok == 0 || tok != s.token || s.phase != Phase.Capturing { return false }
+    if now_ms < s.last_seen_ms { return false }
+    if expired(s, now_ms) { fail_state(s); return false }
+    if width <= 0 || height <= 0 || byte_len == 0 || byte_len > MAX_IMAGE_BYTES {
+        fail_state(s); return false
+    }
+    s.captured_w = width
+    s.captured_h = height
+    s.captured_bytes = byte_len
+    s.has_capture = true
+    s.last_seen_ms = now_ms
+    s.phase = Phase.Delivering
+    return true
+}
+
+// Requires Delivering and the matching token. Flags must match dest:
+// CopyClipboard needs copied, SaveFile needs saved, Both needs both.
+// A flag mismatch with the correct token fails closed to Failed and
+// clears the token. Wrong phase or token returns false without change.
+fn finish_delivery(s: *State, tok: u64, copied: bool, saved: bool) -> bool {
+    if s == null || tok == 0 || tok != s.token || s.phase != Phase.Delivering { return false }
+    var ok = false
+    if s.dest == Destination.CopyClipboard { ok = copied }
+    else if s.dest == Destination.SaveFile { ok = saved }
+    else if s.dest == Destination.Both { ok = copied && saved }
+    if !ok { fail_state(s); return false }
+    s.phase = Phase.Done
+    s.token = 0
+    return true
+}
+
+fn can_deliver(s: *const State, tok: u64) -> bool {
+    if s == null || tok == 0 || tok != s.token { return false }
+    return s.phase == Phase.Delivering
+}

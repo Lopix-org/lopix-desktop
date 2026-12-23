@@ -1,0 +1,378 @@
+import std.mem
+
+// Pure clean-room panel-behavior model, codec, visibility transition
+// machine, and strut-reservation calculator. No host UI, panel
+// rendering, X11, DBus, or startup wiring.
+//
+// Alignment with src/shared/layout.fsc (declared locally, not imported,
+// to keep this module lightweight and clean-room): MAX_PANELS = 4,
+// positive unique panel_id, PanelEdge Bottom=1, Top=2, Left=3,
+// Right=4. PanelEdge values are identical to layout.fsc.
+//
+// float_margin: 0..24 px. Must be 0 when style == Attached; non-zero
+// is allowed only for Floating. opacity_permille defaults to 1000,
+// item_spacing defaults to 4, reveal_edge_px defaults to 2,
+// keyboard_reveal_enabled defaults to true.
+//
+// AlwaysVisible stays visible except when fullscreen_active is true
+// (documented exception). Keyboard reveal pins visibility until an
+// explicit keyboard_dismiss or a keyboard_reveal_toggle off; overlap
+// never silently unpins it.
+
+const FORMAT_VERSION = 1
+const MAX_PANELS = 4
+const MAX_DOCUMENT = 2048
+const MAX_PANEL_ID = 4294967295
+const MAX_FLOAT_MARGIN = 24
+const MAX_DELAY_MS = 5000
+const MIN_OPACITY = 200
+const MAX_OPACITY = 1000
+const MAX_ITEM_SPACING = 24
+const MIN_REVEAL_EDGE = 1
+const MAX_REVEAL_EDGE = 8
+
+enum PanelStyle { Attached = 0, Floating = 1 }
+enum VisibilityMode { AlwaysVisible = 0, AutoHide = 1, DodgeWindows = 2, DodgeActive = 3 }
+enum PanelEdge { Bottom = 1, Top = 2, Left = 3, Right = 4 }
+
+struct Behavior {
+    panel_id: i64, style: i64, float_margin: i64, visibility: i64,
+    reveal_delay_ms: i64, hide_delay_ms: i64, opacity_permille: i64,
+    item_spacing: i64, reveal_edge_px: i64, keyboard_reveal_enabled: bool,
+}
+struct Document {
+    version: i64, count: i64, entries: [MAX_PANELS]Behavior,
+}
+struct Inputs {
+    any_window_overlap: bool, active_window_overlap: bool,
+    pointer_on_panel: bool, pointer_on_edge: bool,
+    keyboard_reveal_toggle: bool, keyboard_dismiss: bool,
+    fullscreen_active: bool,
+}
+struct RuntimeState {
+    visible: bool, hovered: bool, keyboard_pinned: bool,
+    pending_reveal: bool, pending_hide: bool, state_since_ms: i64,
+}
+struct Strut { left: i64, right: i64, top: i64, bottom: i64 }
+
+fn valid_behavior(b: *const Behavior) -> bool {
+    if b == null { return false }
+    if b.panel_id < 1 || b.panel_id > MAX_PANEL_ID { return false }
+    if b.style < PanelStyle.Attached || b.style > PanelStyle.Floating { return false }
+    if b.float_margin < 0 || b.float_margin > MAX_FLOAT_MARGIN { return false }
+    if b.style == PanelStyle.Attached && b.float_margin != 0 { return false }
+    if b.visibility < VisibilityMode.AlwaysVisible || b.visibility > VisibilityMode.DodgeActive { return false }
+    if b.reveal_delay_ms < 0 || b.reveal_delay_ms > MAX_DELAY_MS { return false }
+    if b.hide_delay_ms < 0 || b.hide_delay_ms > MAX_DELAY_MS { return false }
+    if b.opacity_permille < MIN_OPACITY || b.opacity_permille > MAX_OPACITY { return false }
+    if b.item_spacing < 0 || b.item_spacing > MAX_ITEM_SPACING { return false }
+    if b.reveal_edge_px < MIN_REVEAL_EDGE || b.reveal_edge_px > MAX_REVEAL_EDGE { return false }
+    return true
+}
+fn valid_document(d: *const Document) -> bool {
+    if d == null || d.version != FORMAT_VERSION || d.count < 0 || d.count > MAX_PANELS { return false }
+    for i in 0..d.count {
+        if !valid_behavior(&d.entries[i]) { return false }
+        for j in 0..i { if d.entries[j].panel_id == d.entries[i].panel_id { return false } }
+    }
+    return true
+}
+fn same_behavior(a: *const Behavior, b: *const Behavior) -> bool {
+    return a.panel_id == b.panel_id && a.style == b.style && a.float_margin == b.float_margin &&
+        a.visibility == b.visibility && a.reveal_delay_ms == b.reveal_delay_ms &&
+        a.hide_delay_ms == b.hide_delay_ms && a.opacity_permille == b.opacity_permille &&
+        a.item_spacing == b.item_spacing && a.reveal_edge_px == b.reveal_edge_px &&
+        a.keyboard_reveal_enabled == b.keyboard_reveal_enabled
+}
+fn same_document(a: *const Document, b: *const Document) -> bool {
+    if a.version != b.version || a.count != b.count { return false }
+    for i in 0..a.count { if !same_behavior(&a.entries[i], &b.entries[i]) { return false } }
+    return true
+}
+fn default_behavior(panel_id: i64) -> Behavior {
+    var b: Behavior
+    if panel_id < 1 || panel_id > MAX_PANEL_ID { return b }
+    b.panel_id = panel_id
+    b.style = PanelStyle.Attached
+    b.float_margin = 0
+    b.visibility = VisibilityMode.AlwaysVisible
+    b.reveal_delay_ms = 0
+    b.hide_delay_ms = 0
+    b.opacity_permille = MAX_OPACITY
+    b.item_spacing = 4
+    b.reveal_edge_px = 2
+    b.keyboard_reveal_enabled = true
+    return b
+}
+fn defaults() -> Document {
+    var d: Document
+    d.version = FORMAT_VERSION
+    d.count = 1
+    d.entries[0] = default_behavior(1)
+    return d
+}
+fn initial_state(now_ms: i64) -> RuntimeState {
+    var s: RuntimeState
+    s.visible = true
+    s.state_since_ms = now_ms
+    return s
+}
+
+fn step_visibility(b: *const Behavior, state: *const RuntimeState, inputs: *const Inputs, now_ms: i64, next: *RuntimeState) -> bool {
+    if b == null || state == null || inputs == null || next == null || !valid_behavior(b) { return false }
+    if now_ms < 0 || now_ms < state.state_since_ms { return false }
+    var n = *state
+    n.hovered = inputs.pointer_on_panel
+    n.pending_reveal = false
+    n.pending_hide = false
+    var pinned = state.keyboard_pinned
+    var force_visible = false
+    if inputs.keyboard_dismiss {
+        pinned = false
+    } else if inputs.keyboard_reveal_toggle && b.keyboard_reveal_enabled {
+        if pinned {
+            pinned = false
+        } else {
+            pinned = true
+            force_visible = true
+        }
+    }
+    n.keyboard_pinned = pinned
+    if pinned {
+        n.visible = true
+        n.pending_reveal = false
+        n.pending_hide = false
+        if !state.visible || !state.keyboard_pinned { n.state_since_ms = now_ms }
+        *next = n
+        return true
+    }
+    if force_visible {
+        n.visible = true
+        *next = n
+        return true
+    }
+    if b.visibility == VisibilityMode.AlwaysVisible {
+        if inputs.fullscreen_active {
+            if state.visible { n.state_since_ms = now_ms }
+            n.visible = false
+        } else {
+            if !state.visible { n.state_since_ms = now_ms }
+            n.visible = true
+        }
+        *next = n
+        return true
+    }
+    if b.visibility == VisibilityMode.AutoHide {
+        if state.visible {
+            if inputs.pointer_on_panel {
+                n.visible = true
+            } else if state.pending_hide {
+                if now_ms - state.state_since_ms >= b.hide_delay_ms {
+                    n.visible = false
+                    n.state_since_ms = now_ms
+                } else {
+                    n.visible = true
+                    n.pending_hide = true
+                    n.state_since_ms = state.state_since_ms
+                }
+            } else {
+                if b.hide_delay_ms == 0 {
+                    n.visible = false
+                    n.state_since_ms = now_ms
+                } else {
+                    n.visible = true
+                    n.pending_hide = true
+                    n.state_since_ms = now_ms
+                }
+            }
+        } else {
+            if inputs.pointer_on_edge {
+                if state.pending_reveal {
+                    if now_ms - state.state_since_ms >= b.reveal_delay_ms {
+                        n.visible = true
+                        n.state_since_ms = now_ms
+                    } else {
+                        n.visible = false
+                        n.pending_reveal = true
+                        n.state_since_ms = state.state_since_ms
+                    }
+                } else {
+                    if b.reveal_delay_ms == 0 {
+                        n.visible = true
+                        n.state_since_ms = now_ms
+                    } else {
+                        n.visible = false
+                        n.pending_reveal = true
+                        n.state_since_ms = now_ms
+                    }
+                }
+            } else {
+                n.visible = false
+            }
+        }
+        *next = n
+        return true
+    }
+    if b.visibility == VisibilityMode.DodgeWindows {
+        if inputs.any_window_overlap && !inputs.pointer_on_panel {
+            if state.visible { n.state_since_ms = now_ms }
+            n.visible = false
+        } else {
+            if !state.visible { n.state_since_ms = now_ms }
+            n.visible = true
+        }
+        *next = n
+        return true
+    }
+    // DodgeActive
+    if inputs.active_window_overlap && !inputs.pointer_on_panel {
+        if state.visible { n.state_since_ms = now_ms }
+        n.visible = false
+    } else {
+        if !state.visible { n.state_since_ms = now_ms }
+        n.visible = true
+    }
+    *next = n
+    return true
+}
+
+fn reserve_strut(b: *const Behavior, edge: i64, thickness: i64, screen_w: i64, screen_h: i64, visible: bool, out: *Strut) -> bool {
+    if b == null || out == null || !valid_behavior(b) { return false }
+    if edge < PanelEdge.Bottom || edge > PanelEdge.Right || thickness <= 0 || screen_w <= 0 || screen_h <= 0 { return false }
+    if !visible {
+        *out = Strut {}
+        return true
+    }
+    var amount = thickness
+    if b.style == PanelStyle.Floating { amount += b.float_margin }
+    var axis = screen_h
+    if edge == PanelEdge.Left || edge == PanelEdge.Right { axis = screen_w }
+    var limit = axis / 2
+    if amount > limit { amount = limit }
+    var s = Strut {}
+    if edge == PanelEdge.Bottom { s.bottom = amount }
+    else if edge == PanelEdge.Top { s.top = amount }
+    else if edge == PanelEdge.Left { s.left = amount }
+    else { s.right = amount }
+    *out = s
+    return true
+}
+
+fn append_number(dst: []u8, pos: *i64, value: i64) -> bool {
+    if value < 0 || *pos >= dst.len { return false }
+    if value >= 10 && !append_number(dst, pos, value / 10) { return false }
+    if *pos >= dst.len { return false }
+    dst[*pos] = ((value % 10) + 48) as u8
+    *pos += 1
+    return true
+}
+fn append_text(dst: []u8, pos: *i64, text: *const u8) -> bool {
+    let n = str_len(text)
+    if *pos + n > dst.len { return false }
+    mem_copy_bytes(dst.ptr + *pos, text, n)
+    *pos += n
+    return true
+}
+fn append_line_num(dst: []u8, pos: *i64, key: *const u8, value: i64) -> bool {
+    if !append_text(dst, pos, key) || !append_text(dst, pos, "=") || !append_number(dst, pos, value) { return false }
+    if *pos >= dst.len { return false }
+    dst[*pos] = 10; *pos += 1
+    return true
+}
+fn build_key(buf: *u8, idx: i64, suffix: *const u8) -> bool {
+    var pos: i64
+    if !append_text(buf[0..64], &pos, "panel") || !append_number(buf[0..64], &pos, idx) || !append_text(buf[0..64], &pos, suffix) { return false }
+    if pos >= 64 { return false }
+    buf[pos] = 0
+    return true
+}
+fn encode_entry(dst: []u8, pos: *i64, idx: i64, b: *const Behavior) -> bool {
+    var key: [64]u8
+    if !build_key(&key[0], idx, "_panel_id") || !append_line_num(dst, pos, &key[0], b.panel_id) { return false }
+    if !build_key(&key[0], idx, "_style") || !append_line_num(dst, pos, &key[0], b.style) { return false }
+    if !build_key(&key[0], idx, "_float_margin") || !append_line_num(dst, pos, &key[0], b.float_margin) { return false }
+    if !build_key(&key[0], idx, "_visibility") || !append_line_num(dst, pos, &key[0], b.visibility) { return false }
+    if !build_key(&key[0], idx, "_reveal_delay_ms") || !append_line_num(dst, pos, &key[0], b.reveal_delay_ms) { return false }
+    if !build_key(&key[0], idx, "_hide_delay_ms") || !append_line_num(dst, pos, &key[0], b.hide_delay_ms) { return false }
+    if !build_key(&key[0], idx, "_opacity_permille") || !append_line_num(dst, pos, &key[0], b.opacity_permille) { return false }
+    if !build_key(&key[0], idx, "_item_spacing") || !append_line_num(dst, pos, &key[0], b.item_spacing) { return false }
+    if !build_key(&key[0], idx, "_reveal_edge_px") || !append_line_num(dst, pos, &key[0], b.reveal_edge_px) { return false }
+    var kb_val: i64
+    if b.keyboard_reveal_enabled { kb_val = 1 } else { kb_val = 0 }
+    if !build_key(&key[0], idx, "_keyboard_reveal_enabled") || !append_line_num(dst, pos, &key[0], kb_val) { return false }
+    return true
+}
+fn encode(d: *const Document, dst: []u8) -> i64 {
+    if d == null || !valid_document(d) || dst.len <= MAX_DOCUMENT { return -1 }
+    var pos: i64
+    if !append_line_num(dst, &pos, "version", d.version) || !append_line_num(dst, &pos, "count", d.count) { return -1 }
+    for i in 0..d.count { if !encode_entry(dst, &pos, i, &d.entries[i]) { return -1 } }
+    if !append_text(dst, &pos, "end\n") { return -1 }
+    return pos
+}
+fn parse_number(data: []const u8, pos: *i64, max: i64, out: *i64) -> bool {
+    if *pos >= data.len || data[*pos] < 48 || data[*pos] > 57 { return false }
+    if data[*pos] == 48 && *pos + 1 < data.len && data[*pos + 1] >= 48 && data[*pos + 1] <= 57 { return false }
+    var value: i64
+    while *pos < data.len && data[*pos] >= 48 && data[*pos] <= 57 {
+        let digit = (data[*pos] - 48) as i64
+        if digit > max || value > (max - digit) / 10 { return false }
+        value = value * 10 + digit
+        *pos += 1
+    }
+    *out = value
+    return true
+}
+fn expect_literal(data: []const u8, pos: *i64, text: *const u8) -> bool {
+    let n = str_len(text)
+    if *pos + n > data.len || mem_cmp_bytes(data.ptr + *pos, text, n) != 0 { return false }
+    *pos += n
+    return true
+}
+fn parse_line_num(data: []const u8, pos: *i64, key: *const u8, max: i64, out: *i64) -> bool {
+    if !expect_literal(data, pos, key) || !parse_number(data, pos, max, out) { return false }
+    if *pos >= data.len || data[*pos] != 10 { return false }
+    *pos += 1
+    return true
+}
+fn parse_entry_num(data: []const u8, pos: *i64, idx: i64, suffix: *const u8, max: i64, out: *i64) -> bool {
+    var key: [64]u8
+    if !build_key(&key[0], idx, suffix) { return false }
+    var with_eq: [65]u8
+    var p: i64
+    if !append_text(with_eq[0..65], &p, &key[0]) || !append_text(with_eq[0..65], &p, "=") { return false }
+    if p >= 65 { return false }
+    with_eq[p] = 0
+    return parse_line_num(data, pos, &with_eq[0], max, out)
+}
+fn decode(data: []const u8, out: *Document) -> bool {
+    if out == null || data.len < 20 || data.len > MAX_DOCUMENT { return false }
+    for i in 0..data.len { if data[i] == 0 { return false } }
+    var pos: i64
+    var d: Document
+    var version: i64
+    if !parse_line_num(data, &pos, "version=", 1000000, &version) || version != FORMAT_VERSION { return false }
+    d.version = version
+    if !parse_line_num(data, &pos, "count=", MAX_PANELS, &d.count) { return false }
+    for i in 0..d.count {
+        var b: Behavior
+        if !parse_entry_num(data, &pos, i, "_panel_id", MAX_PANEL_ID, &b.panel_id) { return false }
+        if !parse_entry_num(data, &pos, i, "_style", PanelStyle.Floating, &b.style) { return false }
+        if !parse_entry_num(data, &pos, i, "_float_margin", MAX_FLOAT_MARGIN, &b.float_margin) { return false }
+        if !parse_entry_num(data, &pos, i, "_visibility", VisibilityMode.DodgeActive, &b.visibility) { return false }
+        if !parse_entry_num(data, &pos, i, "_reveal_delay_ms", MAX_DELAY_MS, &b.reveal_delay_ms) { return false }
+        if !parse_entry_num(data, &pos, i, "_hide_delay_ms", MAX_DELAY_MS, &b.hide_delay_ms) { return false }
+        if !parse_entry_num(data, &pos, i, "_opacity_permille", MAX_OPACITY, &b.opacity_permille) { return false }
+        if !parse_entry_num(data, &pos, i, "_item_spacing", MAX_ITEM_SPACING, &b.item_spacing) { return false }
+        if !parse_entry_num(data, &pos, i, "_reveal_edge_px", MAX_REVEAL_EDGE, &b.reveal_edge_px) { return false }
+        var kb: i64
+        if !parse_entry_num(data, &pos, i, "_keyboard_reveal_enabled", 1, &kb) { return false }
+        b.keyboard_reveal_enabled = kb == 1
+        if !valid_behavior(&b) { return false }
+        d.entries[i] = b
+    }
+    if pos + 4 != data.len || mem_cmp_bytes(data.ptr + pos, "end\n", 4) != 0 { return false }
+    if !valid_document(&d) { return false }
+    *out = d
+    return true
+}

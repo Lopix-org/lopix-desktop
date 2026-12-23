@@ -28,8 +28,11 @@ clean:
 	rm -rf build
 
 # The test has its own network, X sockets, home, devices and PID namespace.
+# Without the system font cache every program scans all fonts at its first
+# text. Under load that holds the WM for seconds at the first window.
 PRIVATE = bwrap --unshare-all --die-with-parent --new-session --clearenv \
 	--ro-bind /usr /usr --ro-bind /etc /etc --symlink usr/bin /bin \
+	--ro-bind-try /var/cache/fontconfig /var/cache/fontconfig \
 	--symlink usr/lib /lib --symlink usr/lib64 /lib64 --dev /dev --proc /proc \
 	--tmpfs /tmp --perms 1777 --dir /tmp/.X11-unix --dir /tmp/home \
 	--setenv PATH /usr/bin:/bin --setenv HOME /tmp/home --setenv LANG C.UTF-8 \

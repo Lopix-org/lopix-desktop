@@ -6,15 +6,25 @@ SCALE ?= 100
 LOPIX_CONCEPT ?= build/references
 UX_OUT := build/ux
 UX_BIN := build/ux-bin
-UX_SCENES := $(patsubst tests/ux/%.fsc,%,$(filter-out tests/ux/app.fsc tests/ux/clock.fsc tests/ux/stage.fsc tests/ux/stress.fsc,$(wildcard tests/ux/*.fsc)))
+UX_SCENES := $(patsubst tests/ux/%.fsc,%,$(filter-out tests/ux/app.fsc tests/ux/clock.fsc tests/ux/hardware.fsc tests/ux/hardware_check.fsc tests/ux/stage.fsc tests/ux/stress.fsc,$(wildcard tests/ux/*.fsc)))
+# Stand-in hardware, see tests/ux/hardware.fsc.
+UX_SERVICES := $(addprefix $(UX_BIN)/,fake-network fake-bluetooth fake-audio fake-battery fake-power-profiles)
 UX_SUFFIX := $(if $(filter silver,$(THEME)),-silver)$(if $(filter 200,$(SCALE)),-200)
-UX_DESKTOP = $(addprefix $(LIVE_STAGE)/,lopix-wm lopix-session lopix-shell lopix-settings lopix-notifications lopix-powerd lopix-composite) build/live-logind $(UX_BIN)/ux-app $(UX_BIN)/clock.so
+UX_DESKTOP = $(addprefix $(LIVE_STAGE)/,lopix-wm lopix-session lopix-shell lopix-settings lopix-notifications lopix-powerd lopix-composite) build/live-logind $(UX_BIN)/ux-app $(UX_BIN)/clock.so $(UX_SERVICES)
 UX_RUN = bash -c 'DBUS_SYSTEM_BUS_ADDRESS="$$DBUS_SESSION_BUS_ADDRESS" exec /opt/ux/$(1)'
+
+$(UX_BIN)/fake-network: tests/network/fixture.fsc
+$(UX_BIN)/fake-bluetooth: tests/bluetooth/fixture.fsc
+$(UX_BIN)/fake-audio: tests/audio/fixture.fsc
+$(UX_BIN)/fake-battery: tests/battery/mock.fsc
+$(UX_BIN)/fake-power-profiles: tests/power_profiles/fixture.fsc
+$(UX_SERVICES): ux-review.mk $(LIB_INPUTS) $(LIVE_STAMP) | $(UX_BIN)
+	$(COMPILE) -I tests $(firstword $(filter tests/%,$^)) -o $@
 
 .PHONY: ux-shot ux-review-test stress
 
 # The recipe sets the shell variable out to the directory the pictures go to.
-ux-shot ux-review-test: private PRIVATE_EXTRA = --bind "$(CURDIR)/$(LIVE_STAGE)" /opt/lopix/bin --ro-bind "$(CURDIR)/$(UX_BIN)" /opt/ux --bind "$$out" /out --setenv UX_THEME $(THEME) --setenv UX_SCALE $(SCALE)
+ux-shot ux-review-test: private PRIVATE_EXTRA = --bind "$(CURDIR)/$(LIVE_STAGE)" /opt/lopix/bin --ro-bind "$(CURDIR)/$(UX_BIN)" /opt/ux --bind "$$out" /out --ro-bind "$(CURDIR)/$(UX_BIN)/fake-audio" /usr/bin/pw-dump --ro-bind "$(CURDIR)/$(UX_BIN)/fake-audio" /usr/bin/wpctl --setenv UX_THEME $(THEME) --setenv UX_SCALE $(SCALE)
 
 $(UX_BIN) $(UX_OUT):
 	mkdir -p $@
@@ -25,11 +35,12 @@ $(UX_BIN)/ux-app: tests/ux/app.fsc ux-review.mk $(LIB_INPUTS) $(LIVE_STAMP) | $(
 $(UX_BIN)/clock.so: tests/ux/clock.fsc ux-review.mk $(LIVE_STAMP) | $(UX_BIN)
 	$(COMPILE) --shared $< -o $@
 
-$(UX_BIN)/%: tests/ux/%.fsc tests/ux/stage.fsc tests/live/harness.fsc $(wildcard tests/integration/*.fsc) src/shared/workspaces.fsc ux-review.mk $(LIB_INPUTS) $(LIVE_STAMP) | $(UX_BIN)
+$(UX_BIN)/%: tests/ux/%.fsc tests/ux/stage.fsc tests/ux/hardware.fsc tests/live/harness.fsc $(wildcard tests/integration/*.fsc) src/shared/workspaces.fsc ux-review.mk $(LIB_INPUTS) $(LIVE_STAMP) | $(UX_BIN)
 	$(COMPILE) -I tests $< -o $@
 
 # One picture: build/ux/SCENE-real.png beside the concept in SCENE-compare.png.
 ux-shot: $(if $(filter $(SCENE),$(UX_SCENES)),$(UX_DESKTOP) $(UX_BIN)/$(SCENE)) | $(UX_OUT)
+	@test -e /usr/bin/pw-dump && test -e /usr/bin/wpctl || { echo "ux-review: the stand-in sound programs are mounted over /usr/bin/pw-dump and /usr/bin/wpctl, which are missing here"; exit 1; }
 	@test -f "tests/ux/$(SCENE).fsc" && test -n "$(filter $(SCENE),$(UX_SCENES))" || { echo "ux-shot: scene '$(SCENE)' cannot be reached yet: there is no tests/ux/$(SCENE).fsc (scenes: $(UX_SCENES))"; exit 1; }
 	@test "$(THEME)" = graphite || test "$(THEME)" = silver || { echo "ux-shot: THEME is graphite or silver"; exit 1; }
 	@test "$(SCALE)" = 100 || test "$(SCALE)" = 200 || { echo "ux-shot: SCALE is 100 or 200"; exit 1; }
@@ -47,9 +58,12 @@ ux-shot: $(if $(filter $(SCENE),$(UX_SCENES)),$(UX_DESKTOP) $(UX_BIN)/$(SCENE)) 
 	@why="$(UX_OUT)/.run-$(SCENE)$(UX_SUFFIX)/unreachable"; \
 	test ! -f "$$why" || { echo "ux-shot: scene '$(SCENE)' cannot be reached yet: $$(cat "$$why")"; exit 1; }
 
-# The same scene twice must give the same bytes. Needs no concept pictures.
-ux-review-test: $(UX_DESKTOP) $(UX_BIN)/start | $(UX_OUT)
+# The stand-in hardware must read as pictured, and the same scene twice must
+# give the same bytes. Needs no concept pictures.
+ux-review-test: $(UX_DESKTOP) $(UX_BIN)/start $(UX_BIN)/hardware_check | $(UX_OUT)
+	@test -e /usr/bin/pw-dump && test -e /usr/bin/wpctl || { echo "ux-review: the stand-in sound programs are mounted over /usr/bin/pw-dump and /usr/bin/wpctl, which are missing here"; exit 1; }
 	@set -e; d=$$(mktemp -d "$(CURDIR)/$(UX_OUT)/.test.XXXXXX"); \
+	out="$$d"; $(PRIVATE) timeout 30 dbus-run-session -- $(call UX_RUN,hardware_check); \
 	for run in 1 2; do mkdir "$$d/$$run"; \
 		out="$$d/$$run"; $(PRIVATE) timeout 90 dbus-run-session -- $(call UX_RUN,start) > "$$d/$$run.log" 2>&1 || { tail -n 30 "$$d/$$run.log"; exit 1; }; \
 	done; \

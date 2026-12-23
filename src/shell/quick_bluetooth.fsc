@@ -1,0 +1,1121 @@
+import shared.bluetooth as bt
+import shell.bluetooth_agent as ba
+import lopix.service.client as svc
+import lopix.service.bus as sd
+import std.env as env
+import std.fs
+import std.mem
+import std.os as os
+import std.sync
+
+extern "libc.so.6" fn eventfd(initial: u32, flags: i32) -> i32
+@link_name("close")
+extern "libc.so.6" fn fd_close(fd: i32) -> i32
+extern "libc.so.6" fn poll(fds: *PollFd, n: i64, timeout: i32) -> i32
+extern "libsystemd.so.0" fn sd_bus_message_get_error(m: *void) -> *const sd.BusError
+
+struct PollFd { fd: i32, events: i16, ready: i16 }
+
+const CMD_NONE = 0
+const CMD_REFRESH = 1
+const CMD_SET_POWERED = 2
+const CMD_START_SCAN = 3
+const CMD_STOP_SCAN = 4
+const CMD_PAIR = 5
+const CMD_CONNECT = 6
+const CMD_DISCONNECT = 7
+const CMD_FORGET = 8
+const CMD_PROMPT_ACCEPT = 9
+const CMD_PROMPT_REJECT = 10
+
+const TEXT_MAX = 192
+const NAME_MAX = 128
+const TYPE_MAX = 48
+const MAX_DEVICES = 64
+const DEFAULT_SCAN_MS = 8000
+const DEFAULT_PROMPT_MS = 60000
+
+enum PanelStatus {
+    Closed = 0,
+    NoBus = 1,
+    Absent = 2,
+    NoAdapter = 3,
+    Checking = 4,
+    Ready = 5,
+}
+
+struct DeviceView {
+    path: [256]u8,
+    adapter_path: [256]u8,
+    address: [64]u8,
+    name: [NAME_MAX]u8,
+    type_label: [TYPE_MAX]u8,
+    icon: [128]u8,
+    paired: bool,
+    connected: bool,
+    trusted: bool,
+    has_battery: bool,
+    battery_pct: u8,
+}
+
+struct Snapshot {
+    generation: u64,
+    revision: u64,
+    status: i64,
+    entry_enabled: bool,
+    entry_text: [TEXT_MAX]u8,
+    has_adapter: bool,
+    adapter_powered: bool,
+    adapter_discovering: bool,
+    adapter_name: [NAME_MAX]u8,
+    device_count: i64,
+    devices: [MAX_DEVICES]DeviceView,
+    device_total: i64,
+    devices_truncated: bool,
+    pending: bool,
+    pending_text: [TEXT_MAX]u8,
+    notice: [TEXT_MAX]u8,
+    notice_error: bool,
+    scan_active: bool,
+    prompt_active: bool,
+    prompt_kind: i64,
+    prompt_id: u64,
+    prompt_device_path: [256]u8,
+    prompt_device_name: [NAME_MAX]u8,
+    prompt_pin: [64]u8,
+    prompt_passkey: u32,
+    prompt_entered: u16,
+    prompt_uuid: [128]u8,
+}
+
+struct Controller {
+    mutex: Mutex,
+    wake: i32,
+    notify: i32,
+    worker: Thread,
+    started: bool,
+    stopping: bool,
+    done: bool,
+    use_system_bus: bool,
+    cmd_active: bool,
+    cmd_kind: i64,
+    cmd_powered: bool,
+    cmd_path: [256]u8,
+    cmd_prompt_id: u64,
+    cmd_input: [64]u8,
+    panel_close: bool,
+    pub: Snapshot,
+    publish_count: u64,
+}
+
+struct Worker {
+    adapter: bt.Adapter,
+    agent: ba.Agent,
+    dead: bool,
+    no_bus: bool,
+    prev_generation: u64,
+    have_raw: bool,
+    raw: bt.Snapshot,
+    order: [MAX_DEVICES][256]u8,
+    order_count: i64,
+    scan_ms: i64,
+    scan_deadline_ns: i64,
+    want_stop_scan: bool,
+    pending_kind: i64,
+    pending_device: [256]u8,
+    pending_name: [NAME_MAX]u8,
+    notice: [TEXT_MAX]u8,
+    notice_error: bool,
+    pending_text: [TEXT_MAX]u8,
+    had_action: bool,
+    revision: u64,
+    generation: u64,
+    seen_removed_serial: u64,
+    // Prompt whose device has been in the list, so that leaving it means removal.
+    listed_prompt_id: u64,
+}
+
+fn qbt_signal_wake(c: *Controller) {
+    let one = 1i64
+    if c.wake >= 0 { os.os_write(c.wake as i64, &one as *const u8, 8) }
+}
+
+fn qbt_notify_host(c: *Controller) {
+    let one = 1i64
+    if c.notify >= 0 { os.os_write(c.notify as i64, &one as *const u8, 8) }
+}
+
+fn qbt_drain_fd(fd: i32) {
+    var value: i64 = 0
+    if fd >= 0 { os.os_read(fd as i64, &value as *u8, 8) }
+}
+
+fn set_text(dst: *u8, cap: i64, src: *const u8) {
+    if dst == null || cap <= 0 { return }
+    if src == null { dst[0] = 0; return }
+    var i: i64 = 0
+    while i < cap - 1 && src[i] != 0 { dst[i] = src[i]; i += 1 }
+    dst[i] = 0
+}
+
+fn append_text(dst: *u8, cap: i64, pos: *i64, src: *const u8) {
+    if src == null { return }
+    var i: i64 = 0
+    while src[i] != 0 && *pos < cap - 1 { dst[*pos] = src[i]; *pos += 1; i += 1 }
+    dst[*pos] = 0
+}
+
+fn wipe_buf(buf: *u8, cap: i64) {
+    if buf == null || cap <= 0 { return }
+    for i in 0..cap { @atomic_store(buf + i, 0 as u8, seq_cst) }
+}
+
+fn str_eq_ci(a: *const u8, b: *const u8) -> bool {
+    if a == null || b == null { return false }
+    let an = str_len(a)
+    let bn = str_len(b)
+    if an != bn { return false }
+    for i in 0..an {
+        var x = a[i]
+        var y = b[i]
+        if x >= 'A' && x <= 'Z' { x = x + 32 }
+        if y >= 'A' && y <= 'Z' { y = y + 32 }
+        if x != y { return false }
+    }
+    return true
+}
+
+fn contains_ci(hay: *const u8, needle: *const u8) -> bool {
+    if hay == null || needle == null { return false }
+    let hn = str_len(hay)
+    let nn = str_len(needle)
+    if nn <= 0 || hn < nn { return false }
+    for i in 0..(hn - nn + 1) {
+        var ok = true
+        for j in 0..nn {
+            var x = hay[i + j]
+            var y = needle[j]
+            if x >= 'A' && x <= 'Z' { x = x + 32 }
+            if y >= 'A' && y <= 'Z' { y = y + 32 }
+            if x != y { ok = false; break }
+        }
+        if ok { return true }
+    }
+    return false
+}
+
+fn type_label_for(icon: *const u8, out: *u8) {
+    if contains_ci(icon, "headset") { set_text(out, TYPE_MAX, "Headset"); return }
+    if contains_ci(icon, "headphone") { set_text(out, TYPE_MAX, "Headphones"); return }
+    if contains_ci(icon, "speaker") || contains_ci(icon, "audio-card") { set_text(out, TYPE_MAX, "Speaker"); return }
+    if contains_ci(icon, "keyboard") { set_text(out, TYPE_MAX, "Keyboard"); return }
+    if contains_ci(icon, "mouse") { set_text(out, TYPE_MAX, "Mouse"); return }
+    if contains_ci(icon, "phone") { set_text(out, TYPE_MAX, "Phone"); return }
+    if contains_ci(icon, "computer") { set_text(out, TYPE_MAX, "Computer"); return }
+    if contains_ci(icon, "printer") { set_text(out, TYPE_MAX, "Printer"); return }
+    if contains_ci(icon, "camera") { set_text(out, TYPE_MAX, "Camera"); return }
+    if contains_ci(icon, "video") { set_text(out, TYPE_MAX, "Video device"); return }
+    if contains_ci(icon, "audio") { set_text(out, TYPE_MAX, "Audio device"); return }
+    if contains_ci(icon, "input") { set_text(out, TYPE_MAX, "Input device"); return }
+    set_text(out, TYPE_MAX, "Device")
+}
+
+fn bus_present(system: bool) -> bool {
+    if system {
+        if fs_exists("/run/dbus/system_bus_socket") { return true }
+        return env.env_has("DBUS_SYSTEM_BUS_ADDRESS")
+    }
+    return env.env_has("DBUS_SESSION_BUS_ADDRESS")
+}
+
+fn env_int(name: *const u8, def: i64, min_v: i64, max_v: i64) -> i64 {
+    var buf: [32]u8
+    let n = env.env_get(name, buf[..31])
+    if n <= 0 || n > 31 { return def }
+    var v: i64 = 0
+    for i in 0..n {
+        let c = buf[i]
+        if c < '0' || c > '9' { return def }
+        v = v * 10 + (c - '0') as i64
+        if v > max_v { return max_v }
+    }
+    if v < min_v { return min_v }
+    return v
+}
+
+fn raw_find_device(s: *const bt.Snapshot, path: *const u8) -> i64 {
+    if path == null { return -1 }
+    for i in 0..s.device_count {
+        if str_equal(&s.devices[i].path[0], path) { return i }
+    }
+    return -1
+}
+
+fn order_has(w: *const Worker, path: *const u8) -> bool {
+    for i in 0..w.order_count {
+        if str_equal(&w.order[i][0], path) { return true }
+    }
+    return false
+}
+
+fn rebuild_order(w: *Worker) {
+    if w == null { return }
+    var next: [MAX_DEVICES][256]u8
+    var n: i64 = 0
+    // Three stable groups in priority order: connected, paired, available.
+    for group in 0..3 {
+        // Existing devices keep their relative position while scanning.
+        for i in 0..w.order_count {
+            let path = &w.order[i][0]
+            let idx = raw_find_device(&w.raw, path)
+            if idx < 0 { continue }
+            let d = &w.raw.devices[idx]
+            var g: i64 = 2
+            if d.connected { g = 0 } else if d.paired { g = 1 }
+            if g != group { continue }
+            if n < MAX_DEVICES {
+                mem_copy_bytes(&next[n][0], path, 256)
+                n += 1
+            }
+        }
+        for i in 0..w.raw.device_count {
+            let path = &w.raw.devices[i].path[0]
+            if order_has(w, path) { continue }
+            let d = &w.raw.devices[i]
+            var g: i64 = 2
+            if d.connected { g = 0 } else if d.paired { g = 1 }
+            if g != group { continue }
+            if n < MAX_DEVICES {
+                mem_copy_bytes(&next[n][0], path, 256)
+                n += 1
+            }
+        }
+    }
+    w.order = next
+    w.order_count = n
+}
+
+fn device_display_name(d: *const bt.DeviceInfo, out: *u8) {
+    if d.alias[0] != 0 && !str_equal(&d.alias[0], &d.address[0]) && !str_eq_ci(&d.alias[0], &d.address[0]) {
+        set_text(out, NAME_MAX, &d.alias[0])
+    } else if d.address[0] != 0 {
+        set_text(out, NAME_MAX, &d.address[0])
+    } else {
+        set_text(out, NAME_MAX, "Unknown device")
+    }
+    if out[0] == 0 { set_text(out, NAME_MAX, "Unknown device") }
+}
+
+fn name_for_path(w: *Worker, path: *const u8, out: *u8) {
+    set_text(out, NAME_MAX, "")
+    let idx = raw_find_device(&w.raw, path)
+    if idx < 0 { set_text(out, NAME_MAX, "device"); return }
+    device_display_name(&w.raw.devices[idx], out)
+}
+
+fn snapshot_eq(a: *const Snapshot, b: *const Snapshot) -> bool {
+    if a.generation != b.generation || a.status != b.status ||
+       a.entry_enabled != b.entry_enabled || a.has_adapter != b.has_adapter ||
+       a.adapter_powered != b.adapter_powered || a.adapter_discovering != b.adapter_discovering ||
+       a.device_count != b.device_count || a.device_total != b.device_total ||
+       a.devices_truncated != b.devices_truncated || a.pending != b.pending ||
+       a.notice_error != b.notice_error || a.scan_active != b.scan_active ||
+       a.prompt_active != b.prompt_active ||
+       a.prompt_kind != b.prompt_kind || a.prompt_id != b.prompt_id ||
+       a.prompt_passkey != b.prompt_passkey || a.prompt_entered != b.prompt_entered {
+        return false
+    }
+    if !str_equal(&a.entry_text[0], &b.entry_text[0]) ||
+       !str_equal(&a.adapter_name[0], &b.adapter_name[0]) ||
+       !str_equal(&a.pending_text[0], &b.pending_text[0]) ||
+       !str_equal(&a.notice[0], &b.notice[0]) ||
+       !str_equal(&a.prompt_device_path[0], &b.prompt_device_path[0]) ||
+       !str_equal(&a.prompt_device_name[0], &b.prompt_device_name[0]) ||
+       !str_equal(&a.prompt_pin[0], &b.prompt_pin[0]) ||
+       !str_equal(&a.prompt_uuid[0], &b.prompt_uuid[0]) { return false }
+    for i in 0..a.device_count {
+        let x = &a.devices[i]
+        let y = &b.devices[i]
+        if x.paired != y.paired || x.connected != y.connected || x.trusted != y.trusted ||
+           x.has_battery != y.has_battery || x.battery_pct != y.battery_pct ||
+           !str_equal(&x.path[0], &y.path[0]) || !str_equal(&x.adapter_path[0], &y.adapter_path[0]) ||
+           !str_equal(&x.address[0], &y.address[0]) || !str_equal(&x.name[0], &y.name[0]) ||
+           !str_equal(&x.type_label[0], &y.type_label[0]) || !str_equal(&x.icon[0], &y.icon[0]) {
+            return false
+        }
+    }
+    return true
+}
+
+fn snapshot_copy(out: *Snapshot, s: *const Snapshot) {
+    out[0] = s[0]
+}
+
+fn build_devices(w: *Worker, out: *Snapshot) {
+    out.device_count = 0
+    out.device_total = 0
+    out.devices_truncated = false
+    if !w.have_raw { return }
+    out.device_total = w.raw.device_total
+    out.devices_truncated = w.raw.devices_truncated
+    for i in 0..w.order_count {
+        if out.device_count >= MAX_DEVICES { break }
+        let idx = raw_find_device(&w.raw, &w.order[i][0])
+        if idx < 0 { continue }
+        let d = &w.raw.devices[idx]
+        var dv = DeviceView {
+            paired: d.paired, connected: d.connected, trusted: d.trusted,
+            has_battery: d.has_battery, battery_pct: d.battery_pct,
+        }
+        mem_copy_bytes(&dv.path[0], &d.path[0], 256)
+        mem_copy_bytes(&dv.adapter_path[0], &d.adapter_path[0], 256)
+        mem_copy_bytes(&dv.address[0], &d.address[0], 64)
+        mem_copy_bytes(&dv.icon[0], &d.icon[0], 128)
+        device_display_name(d, &dv.name[0])
+        type_label_for(&d.icon[0], &dv.type_label[0])
+        out.devices[out.device_count] = dv
+        out.device_count += 1
+    }
+}
+
+fn set_entry_text(out: *Snapshot) {
+    if !out.entry_enabled { out.entry_text[0] = 0; return }
+    if out.status == PanelStatus.Absent { set_text(&out.entry_text[0], TEXT_MAX, "Bluetooth service not running"); return }
+    if out.status == PanelStatus.NoAdapter { set_text(&out.entry_text[0], TEXT_MAX, "No Bluetooth adapter"); return }
+    if out.status == PanelStatus.Checking { set_text(&out.entry_text[0], TEXT_MAX, "Checking Bluetooth"); return }
+    if out.status != PanelStatus.Ready {
+        out.entry_text[0] = 0
+        return
+    }
+    if !out.adapter_powered { set_text(&out.entry_text[0], TEXT_MAX, "Bluetooth off"); return }
+    var pos: i64 = 0
+    append_text(&out.entry_text[0], TEXT_MAX, &pos, "Bluetooth on")
+    append_text(&out.entry_text[0], TEXT_MAX, &pos, " · ")
+    var digits: [24]u8
+    format_digits(&digits[0], out.device_total)
+    append_text(&out.entry_text[0], TEXT_MAX, &pos, &digits[0])
+    if out.device_total == 1 { append_text(&out.entry_text[0], TEXT_MAX, &pos, " device") }
+    else { append_text(&out.entry_text[0], TEXT_MAX, &pos, " devices") }
+}
+
+fn format_digits(out: *u8, value: i64) {
+    var digits: [24]u8
+    var n: i64 = 0
+    var v = value
+    if v < 0 { v = 0 }
+    if v == 0 { digits[0] = '0' as u8; n = 1 }
+    else { while v > 0 { digits[n] = (48 + (v % 10)) as u8; n += 1; v /= 10 } }
+    var p: i64 = 0
+    while n > 0 { n -= 1; out[p] = digits[n]; p += 1 }
+    out[p] = 0
+}
+
+fn publish(c: *Controller, w: *Worker) {
+    var next = Snapshot {}
+    next.generation = w.generation
+    let bt_avail = !w.dead && !w.no_bus && bt.available(&w.adapter)
+    if w.no_bus {
+        next.status = PanelStatus.NoBus
+        next.entry_enabled = false
+    } else if w.dead {
+        next.status = PanelStatus.Absent
+        next.entry_enabled = true
+    } else if !bt.available(&w.adapter) {
+        next.status = PanelStatus.Absent
+        next.entry_enabled = true
+        w.have_raw = false
+        w.order_count = 0
+        w.scan_deadline_ns = 0
+    } else if w.have_raw && w.raw.adapter_count > 0 {
+        next.status = PanelStatus.Ready
+        next.entry_enabled = true
+    } else if w.adapter.status == bt.Status.Ready && w.adapter.has_snapshot && w.have_raw {
+        next.status = PanelStatus.NoAdapter
+        next.entry_enabled = true
+    } else if w.adapter.phase != bt.Phase.Idle || w.raw.adapter_count > 0 {
+        next.status = PanelStatus.Ready
+        next.entry_enabled = true
+    } else {
+        next.status = PanelStatus.Checking
+        next.entry_enabled = true
+    }
+    if w.have_raw && w.raw.adapter_count > 0 {
+        let ad = &w.raw.adapters[0]
+        next.has_adapter = true
+        next.adapter_powered = ad.powered
+        next.adapter_discovering = ad.discovering
+        if ad.alias[0] != 0 { set_text(&next.adapter_name[0], NAME_MAX, &ad.alias[0]) }
+        else { set_text(&next.adapter_name[0], NAME_MAX, &ad.address[0]) }
+    }
+    build_devices(w, &next)
+    // Only what the user asked for is pending; reading the list again is not.
+    next.pending = !w.dead && !w.no_bus && w.had_action && bt.pending(&w.adapter)
+    if next.pending { set_text(&next.pending_text[0], TEXT_MAX, &w.pending_text[0]) }
+    set_text(&next.notice[0], TEXT_MAX, &w.notice[0])
+    next.notice_error = w.notice_error
+    next.scan_active = next.has_adapter && next.adapter_discovering
+    if !w.dead && !w.no_bus && w.agent.prompt.active {
+        next.prompt_active = true
+        next.prompt_id = w.agent.prompt.id
+        next.prompt_kind = w.agent.prompt.kind
+        mem_copy_bytes(&next.prompt_device_path[0], &w.agent.prompt.device_path[0], 256)
+        name_for_path(w, &w.agent.prompt.device_path[0], &next.prompt_device_name[0])
+        set_text(&next.prompt_pin[0], 64, &w.agent.prompt.pin[0])
+        next.prompt_passkey = w.agent.prompt.passkey
+        next.prompt_entered = w.agent.prompt.entered
+        set_text(&next.prompt_uuid[0], 128, &w.agent.prompt.uuid[0])
+    }
+    set_entry_text(&next)
+    mutex_lock(&c.mutex)
+    if c.stopping { mutex_unlock(&c.mutex); return }
+    if !snapshot_eq(&c.pub, &next) {
+        next.revision = c.pub.revision + 1
+        if next.revision == 0 { next.revision = 1 }
+        c.pub = next
+        c.publish_count += 1
+        mutex_unlock(&c.mutex)
+        qbt_notify_host(c)
+        return
+    }
+    mutex_unlock(&c.mutex)
+}
+
+fn set_notice(w: *Worker, text: *const u8, is_error: bool) {
+    set_text(&w.notice[0], TEXT_MAX, text)
+    w.notice_error = is_error
+}
+
+fn clear_notice(w: *Worker) {
+    w.notice[0] = 0
+    w.notice_error = false
+}
+
+fn error_name_of(adapter: *bt.Adapter) -> *const u8 {
+    if adapter == null { return null }
+    if adapter.client.reply == null { return null }
+    let e = sd_bus_message_get_error(adapter.client.reply)
+    if e == null { return null }
+    return e.name
+}
+
+fn map_action_error(w: *Worker, kind: i64, prior_status: bt.Status) {
+    let st = w.adapter.status
+    var text: *const u8 = "Bluetooth action failed. Check the device and try again."
+    if st == bt.Status.Blocked {
+        text = "Bluetooth is blocked. Turn off airplane mode or enable the hardware switch, then try again."
+    } else if st == bt.Status.Denied {
+        text = "Bluetooth permission denied. Check system permissions, then try again."
+    } else if st == bt.Status.Busy {
+        text = "Bluetooth is busy. Wait a moment, then try again."
+    } else if st == bt.Status.Absent {
+        text = "Bluetooth service is not running. Start the Bluetooth service, then retry."
+    } else if st == bt.Status.Malformed {
+        text = "Bluetooth returned an unexpected reply. Refresh to try again."
+    } else if st == bt.Status.Failed {
+        let name = error_name_of(&w.adapter)
+        if name != null && str_equal(name, "org.bluez.Error.AuthenticationFailed") {
+            text = "Pairing failed. Check the PIN or passkey and try again."
+        } else if name != null && (str_equal(name, "org.bluez.Error.AuthenticationRejected") ||
+            str_equal(name, "org.bluez.Error.AuthenticationCanceled")) {
+            text = "Pairing was rejected or cancelled. Start pairing again and confirm on the device."
+        } else if name != null && str_equal(name, "org.bluez.Error.NotReady") {
+            text = "Bluetooth adapter is not ready. Turn Bluetooth on and try again."
+        } else if name != null && str_equal(name, "org.bluez.Error.DoesNotExist") {
+            text = "The device is no longer available. Refresh the list and try again."
+        } else if name != null && str_equal(name, "org.bluez.Error.NotAvailable") {
+            text = "Bluetooth is unavailable. Check that the adapter is on and try again."
+        } else if name != null && str_equal(name, "org.bluez.Error.Blocked") {
+            text = "Bluetooth is blocked. Turn off airplane mode or enable the hardware switch, then try again."
+        } else if kind == CMD_PAIR {
+            text = "Pairing failed. Check the device is nearby, then try again."
+        } else if kind == CMD_CONNECT {
+            text = "Could not connect the device. Make sure it is on and nearby, then try again."
+        } else if kind == CMD_DISCONNECT {
+            text = "Could not disconnect the device. Try again."
+        } else if kind == CMD_FORGET {
+            text = "Could not forget the device. Try again."
+        } else if kind == CMD_SET_POWERED {
+            text = "Could not change Bluetooth power. Try again."
+        } else if kind == CMD_START_SCAN || kind == CMD_STOP_SCAN {
+            text = "Could not update scanning. Try again."
+        }
+    }
+    set_notice(w, text, true)
+}
+
+fn set_pending(w: *Worker, kind: i64, path: *const u8, name: *const u8) {
+    w.pending_kind = kind
+    w.pending_text[0] = 0
+    var pos: i64 = 0
+    if kind == CMD_SET_POWERED {
+        // completed by caller
+    } else if kind == CMD_START_SCAN { set_text(&w.pending_text[0], TEXT_MAX, "Starting scan…") }
+    else if kind == CMD_STOP_SCAN { set_text(&w.pending_text[0], TEXT_MAX, "Stopping scan…") }
+    else if kind == CMD_PAIR { append_text(&w.pending_text[0], TEXT_MAX, &pos, "Pairing ") }
+    else if kind == CMD_CONNECT { append_text(&w.pending_text[0], TEXT_MAX, &pos, "Connecting ") }
+    else if kind == CMD_DISCONNECT { append_text(&w.pending_text[0], TEXT_MAX, &pos, "Disconnecting ") }
+    else if kind == CMD_FORGET { append_text(&w.pending_text[0], TEXT_MAX, &pos, "Forgetting ") }
+    if kind == CMD_PAIR || kind == CMD_CONNECT || kind == CMD_DISCONNECT || kind == CMD_FORGET {
+        if name != null && name[0] != 0 { append_text(&w.pending_text[0], TEXT_MAX, &pos, name) }
+        else { append_text(&w.pending_text[0], TEXT_MAX, &pos, "device") }
+        append_text(&w.pending_text[0], TEXT_MAX, &pos, "…")
+    }
+    w.had_action = true
+    w.pending_device[0] = 0
+    if path != null { set_text(&w.pending_device[0], 256, path) }
+}
+
+fn observe_adapter_ok(w: *Worker, obs: *bt.Observation) -> bool {
+    if !bt.snapshot(&w.adapter, &w.raw) { return false }
+    if w.raw.adapter_count <= 0 { return false }
+    return bt.observe_adapter(&w.adapter, 0, obs) && bt.current(&w.adapter, obs)
+}
+
+fn do_action_failed(w: *Worker, kind: i64) {
+    w.had_action = false
+    let prior = w.adapter.status
+    map_action_error(w, kind, prior)
+}
+
+fn do_command(w: *Worker, kind: i64, powered: bool, path: *const u8,
+              prompt_id: u64, input: *const u8) {
+    if kind == CMD_PROMPT_ACCEPT {
+        let ok = ba.prompt_accept(&w.agent, prompt_id, input)
+        if !ok { set_notice(w, "That pairing prompt is no longer active.", true) }
+        return
+    }
+    if kind == CMD_PROMPT_REJECT {
+        if ba.agent_reject(&w.agent, prompt_id, ba.BT_ERR_REJECTED, "Pairing was cancelled") {
+            set_notice(w, "Pairing was cancelled. Start pairing again when ready.", true)
+        }
+        return
+    }
+    if kind == CMD_REFRESH {
+        clear_notice(w)
+        if !w.dead && !w.no_bus && bt.available(&w.adapter) && !bt.pending(&w.adapter) {
+            let _ = bt.refresh(&w.adapter)
+        }
+        return
+    }
+    if w.dead || w.no_bus || !bt.available(&w.adapter) {
+        set_notice(w, "Bluetooth service is not running. Start the Bluetooth service, then retry.", true)
+        return
+    }
+    if bt.pending(&w.adapter) {
+        set_notice(w, "Bluetooth is busy. Wait a moment, then try again.", true)
+        return
+    }
+    var obs: bt.Observation
+    if kind == CMD_SET_POWERED {
+        if !observe_adapter_ok(w, &obs) { set_notice(w, "Bluetooth state changed. Try again.", true); return }
+        if w.raw.adapters[0].powered == powered {
+            set_notice(w, "Bluetooth power is already in that state.", false)
+            return
+        }
+        clear_notice(w)
+        if bt.set_powered(&w.adapter, &obs, powered) {
+            set_pending(w, kind, null, null)
+            set_text(&w.pending_text[0], TEXT_MAX, "")
+            if powered { set_text(&w.pending_text[0], TEXT_MAX, "Turning Bluetooth on…") }
+            else { set_text(&w.pending_text[0], TEXT_MAX, "Turning Bluetooth off…") }
+            if !powered { w.scan_deadline_ns = 0 }
+        } else { do_action_failed(w, kind) }
+        return
+    }
+    if kind == CMD_START_SCAN {
+        if !observe_adapter_ok(w, &obs) { set_notice(w, "Bluetooth state changed. Try again.", true); return }
+        if !w.raw.adapters[0].powered {
+            set_notice(w, "Turn Bluetooth on to scan for devices.", true); return
+        }
+        if w.raw.adapters[0].discovering {
+            w.scan_deadline_ns = os.os_clock_ns() + w.scan_ms * 1000000
+            clear_notice(w); return
+        }
+        clear_notice(w)
+        if bt.start_discovery(&w.adapter, &obs) {
+            set_pending(w, kind, null, null)
+            w.scan_deadline_ns = os.os_clock_ns() + w.scan_ms * 1000000
+        } else { do_action_failed(w, kind) }
+        return
+    }
+    if kind == CMD_STOP_SCAN {
+        if !observe_adapter_ok(w, &obs) { set_notice(w, "Bluetooth state changed. Try again.", true); return }
+        if !w.raw.adapters[0].discovering {
+            w.scan_deadline_ns = 0; clear_notice(w); return
+        }
+        clear_notice(w)
+        w.scan_deadline_ns = 0
+        if bt.stop_discovery(&w.adapter, &obs) { set_pending(w, kind, null, null) }
+        else { do_action_failed(w, kind) }
+        return
+    }
+    if kind == CMD_PAIR || kind == CMD_CONNECT || kind == CMD_DISCONNECT || kind == CMD_FORGET {
+        if !w.have_raw || w.raw.adapter_count <= 0 { set_notice(w, "Bluetooth adapter is not available. Refresh and try again.", true); return }
+        // Take the newest list first: an index into an older one could name
+        // another device.
+        if !observe_adapter_ok(w, &obs) { set_notice(w, "Bluetooth state changed. Try again.", true); return }
+        let idx = raw_find_device(&w.raw, path)
+        if idx < 0 { set_notice(w, "The device is no longer available. Refresh the list and try again.", true); return }
+        let d = &w.raw.devices[idx]
+        var name: [NAME_MAX]u8
+        device_display_name(d, &name[0])
+        if kind == CMD_PAIR {
+            if d.paired { set_notice(w, "The device is already paired.", false); return }
+            if !w.raw.adapters[0].powered { set_notice(w, "Turn Bluetooth on to pair a device.", true); return }
+        } else if kind == CMD_CONNECT {
+            if !d.paired { set_notice(w, "Pair the device before connecting.", true); return }
+            if d.connected { set_notice(w, "The device is already connected.", false); return }
+            if !w.raw.adapters[0].powered { set_notice(w, "Turn Bluetooth on to connect.", true); return }
+        } else if kind == CMD_DISCONNECT {
+            if !d.connected { set_notice(w, "The device is not connected.", false); return }
+        }
+        var dobs: bt.Observation
+        if !bt.observe_device(&w.adapter, idx, &dobs) || !bt.current(&w.adapter, &dobs) {
+            set_notice(w, "Bluetooth state changed. Try again.", true); return
+        }
+        clear_notice(w)
+        var ok = false
+        if kind == CMD_PAIR { ok = bt.pair(&w.adapter, &dobs) }
+        else if kind == CMD_CONNECT { ok = bt.connect(&w.adapter, &dobs) }
+        else if kind == CMD_DISCONNECT { ok = bt.disconnect(&w.adapter, &dobs) }
+        else { ok = bt.remove_device(&w.adapter, &obs, &dobs) }
+        if ok { set_pending(w, kind, path, &name[0]) }
+        else { do_action_failed(w, kind) }
+        return
+    }
+}
+
+fn handle_panel_closed(w: *Worker) {
+    if w.agent.prompt.active {
+        ba.agent_reject(&w.agent, w.agent.prompt.id, ba.BT_ERR_REJECTED, "Bluetooth panel closed")
+        set_notice(w, "Pairing was cancelled because the Bluetooth panel closed.", true)
+    }
+    if w.have_raw && w.raw.adapter_count > 0 && w.raw.adapters[0].discovering {
+        w.want_stop_scan = true
+    }
+    w.scan_deadline_ns = 0
+}
+
+fn sync_from_adapter(w: *Worker) {
+    if w.dead || w.no_bus { return }
+    let gen = w.adapter.client.generation
+    if gen != w.prev_generation {
+        if w.prev_generation != 0 {
+            w.have_raw = false
+            w.order_count = 0
+            w.scan_deadline_ns = 0
+            w.generation += 1
+            // The service is back, so an earlier failure no longer applies.
+            if bt.available(&w.adapter) { clear_notice(w) }
+            if w.agent.prompt.active { ba.agent_reject(&w.agent, w.agent.prompt.id, ba.BT_ERR_REJECTED, "Bluetooth service restarted") }
+        }
+        w.prev_generation = gen
+    }
+    if !bt.available(&w.adapter) {
+        if w.have_raw {
+            w.have_raw = false
+            w.order_count = 0
+            w.scan_deadline_ns = 0
+        }
+        return
+    }
+    if w.adapter.status == bt.Status.Ready && w.adapter.has_snapshot {
+        if bt.snapshot(&w.adapter, &w.raw) {
+            w.have_raw = true
+            rebuild_order(w)
+        }
+    }
+    if w.have_raw && w.raw.adapter_count > 0 && w.raw.adapters[0].discovering && !bt.pending(&w.adapter) {
+        if w.scan_deadline_ns == 0 { w.scan_deadline_ns = os.os_clock_ns() + w.scan_ms * 1000000 }
+    }
+    if w.have_raw && w.raw.adapter_count > 0 && !w.raw.adapters[0].discovering && !bt.pending(&w.adapter) {
+        w.scan_deadline_ns = 0
+        w.want_stop_scan = false
+    }
+}
+
+fn check_prompt_device(w: *Worker) {
+    if w.dead || w.no_bus || !w.agent.prompt.active { return }
+    // Nothing to compare with yet. A service that goes away is the agent's
+    // owner change.
+    if !w.have_raw { return }
+    if w.raw.adapter_count <= 0 {
+        ba.agent_reject(&w.agent, w.agent.prompt.id, ba.BT_ERR_REJECTED, "Bluetooth adapter was removed")
+        set_notice(w, "Pairing was cancelled because the device or adapter was removed.", true)
+        return
+    }
+    let idx = raw_find_device(&w.raw, &w.agent.prompt.device_path[0])
+    if idx >= 0 {
+        w.listed_prompt_id = w.agent.prompt.id
+        if ba.is_display(w.agent.prompt.kind) && w.raw.devices[idx].paired {
+            ba.end_pairing(&w.agent, &w.agent.prompt.device_path[0])
+        }
+        return
+    }
+    // BlueZ can ask about a device before the list has read it.
+    if w.listed_prompt_id == w.agent.prompt.id && !w.raw.devices_truncated {
+        ba.agent_reject(&w.agent, w.agent.prompt.id, ba.BT_ERR_REJECTED, "Bluetooth device was removed")
+        set_notice(w, "Pairing was cancelled because the device was removed.", true)
+    }
+}
+
+fn finish_action_if_done(w: *Worker) {
+    if !w.had_action { return }
+    if w.dead || w.no_bus { w.had_action = false; return }
+    if bt.pending(&w.adapter) { return }
+    let kind = w.pending_kind
+    w.had_action = false
+    w.pending_text[0] = 0
+    w.pending_kind = CMD_NONE
+    // Pair is over, whatever its result: a question still up is stale.
+    if kind == CMD_PAIR {
+        // No answer in time means BlueZ may still be pairing.
+        if w.adapter.status != bt.Status.Ready && w.adapter.client.error == svc.Error.Timeout {
+            ba.cancel_pairing(&w.agent, &w.pending_device[0])
+        }
+        ba.end_pairing(&w.agent, &w.pending_device[0])
+    }
+    if w.adapter.status != bt.Status.Ready {
+        if kind == CMD_START_SCAN { w.scan_deadline_ns = 0 }
+        map_action_error(w, kind, w.adapter.status)
+    } else {
+        if kind == CMD_START_SCAN {
+            // Scan deadline is already set.
+        } else if kind == CMD_STOP_SCAN {
+            w.scan_deadline_ns = 0
+        }
+        // Notice text from earlier failure stays until the next action or refresh.
+    }
+}
+
+fn fire_deadlines(w: *Worker) {
+    let now = os.os_clock_ns()
+    if w.scan_deadline_ns > 0 && now >= w.scan_deadline_ns && !bt.pending(&w.adapter) {
+        w.scan_deadline_ns = 0
+        w.want_stop_scan = true
+    }
+    if w.want_stop_scan && !bt.pending(&w.adapter) && !w.dead && !w.no_bus && bt.available(&w.adapter) {
+        w.want_stop_scan = false
+        if w.have_raw && w.raw.adapter_count > 0 && w.raw.adapters[0].discovering {
+            var obs: bt.Observation
+            if observe_adapter_ok(w, &obs) {
+                if bt.stop_discovery(&w.adapter, &obs) {
+                    w.scan_deadline_ns = 0
+                } else {
+                    map_action_error(w, CMD_STOP_SCAN, w.adapter.status)
+                }
+            }
+        }
+    }
+}
+
+fn worker(ctx: *Controller) {
+    let c = ctx
+    var w: Worker
+    w.scan_ms = env_int("LOPIX_BLUETOOTH_SCAN_MS", DEFAULT_SCAN_MS, 100, 600000)
+    var prompt_ms = env_int("LOPIX_BLUETOOTH_PROMPT_TIMEOUT_MS", DEFAULT_PROMPT_MS, 50, 600000)
+    if !bus_present(c.use_system_bus) {
+        w.no_bus = true
+        publish(c, &w)
+        mutex_lock(&c.mutex); c.done = true; mutex_unlock(&c.mutex)
+        qbt_notify_host(c)
+        return
+    }
+    if !bt.open(&w.adapter, c.use_system_bus) {
+        w.dead = true
+    }
+    let _ = ba.open(&w.agent, prompt_ms)
+    loop {
+        mutex_lock(&c.mutex)
+        let stop = c.stopping
+        var have = false
+        var kind: i64 = CMD_NONE
+        var powered = false
+        var path: [256]u8
+        var prompt_id: u64 = 0
+        var input: [64]u8
+        let closed = c.panel_close
+        if closed { c.panel_close = false }
+        // BlueZ signals start a re-read at any moment. An action waits for it to
+        // end; an answer to a prompt does not.
+        let reading = !w.dead && !w.had_action && bt.pending(&w.adapter) &&
+            c.cmd_kind != CMD_PROMPT_ACCEPT && c.cmd_kind != CMD_PROMPT_REJECT
+        if !stop && c.cmd_active && !reading {
+            have = true
+            kind = c.cmd_kind
+            powered = c.cmd_powered
+            mem_copy_bytes(&path[0], &c.cmd_path[0], 256)
+            prompt_id = c.cmd_prompt_id
+            mem_copy_bytes(&input[0], &c.cmd_input[0], 64)
+            c.cmd_active = false
+            c.cmd_kind = CMD_NONE
+            c.cmd_powered = false
+            c.cmd_path[0] = 0
+            c.cmd_prompt_id = 0
+            wipe_buf(&c.cmd_input[0], 64)
+        }
+        mutex_unlock(&c.mutex)
+        if stop { break }
+        if closed { handle_panel_closed(&w) }
+        if !w.dead {
+            if bt.dispatch(&w.adapter) < 0 {
+                // Nobody is left to ask or answer: drop the prompt with the bus.
+                w.dead = true; w.have_raw = false; w.order_count = 0; w.scan_deadline_ns = 0
+                bt.close(&w.adapter)
+                ba.close(&w.agent)
+            }
+            else {
+                while bt.pending(&w.adapter) && w.adapter.client.state == svc.State.Complete {
+                    if !bt.complete(&w.adapter) { break }
+                }
+            }
+            if ba.pump(&w.agent) < 0 { ba.close(&w.agent) }
+            if have {
+                do_command(&w, kind, powered, &path[0], prompt_id, &input[0])
+            }
+            wipe_buf(&input[0], 64)
+            sync_from_adapter(&w)
+            finish_action_if_done(&w)
+            check_prompt_device(&w)
+            if w.adapter.removed_serial != w.seen_removed_serial {
+                w.seen_removed_serial = w.adapter.removed_serial
+                if w.agent.prompt.active {
+                    let rp = &w.adapter.removed_path[0]
+                    let pp = &w.agent.prompt.device_path[0]
+                    if str_equal(rp, pp) || (w.have_raw && w.raw.adapter_count > 0 && str_equal(rp, &w.raw.adapters[0].path[0])) {
+                        ba.agent_reject(&w.agent, w.agent.prompt.id, ba.BT_ERR_REJECTED, "Bluetooth device or adapter was removed")
+                        set_notice(&w, "Pairing was cancelled because the device or adapter was removed.", true)
+                    }
+                }
+            }
+            let _ = ba.tick(&w.agent)
+            fire_deadlines(&w)
+            if !bt.pending(&w.adapter) && bt.available(&w.adapter) &&
+               (w.adapter.need_refresh || !w.adapter.has_snapshot) &&
+               w.adapter.client.generation == w.prev_generation {
+                let _ = bt.refresh(&w.adapter)
+            }
+        } else if have {
+            // Service connection failed; report an actionable notice.
+            set_notice(&w, "Bluetooth service is not running. Start the Bluetooth service, then retry.", true)
+        }
+        publish(c, &w)
+        var fds: [3]PollFd
+        var n: i64 = 1
+        fds[0] = PollFd { fd: c.wake, events: 1 }
+        var timeout: i32 = -1
+        let now_us = (os.os_clock_ns() / 1000) as u64
+        if !w.dead {
+            var ni: svc.Interest
+            if bt.interest(&w.adapter, &ni) {
+                fds[n] = PollFd { fd: ni.fd, events: ni.events }
+                n += 1
+                if ni.deadline_us != 0xffffffffffffffffu64 {
+                    var ms: i32 = 0
+                    if ni.deadline_us > now_us { ms = (((ni.deadline_us - now_us) + 999) / 1000) as i32 }
+                    if timeout < 0 || ms < timeout { timeout = ms }
+                }
+            } else { timeout = 0 }
+            var afd: i32 = -1
+            var aev: i16 = 0
+            var adl: u64 = 0xffffffffffffffffu64
+            if ba.interest(&w.agent, &afd, &aev, &adl) && afd >= 0 {
+                fds[n] = PollFd { fd: afd, events: aev }
+                n += 1
+                if adl != 0xffffffffffffffffu64 {
+                    var ms: i32 = 0
+                    if adl > now_us { ms = (((adl - now_us) + 999) / 1000) as i32 }
+                    if timeout < 0 || ms < timeout { timeout = ms }
+                }
+            }
+        }
+        if w.scan_deadline_ns > 0 {
+            let rem_us = (w.scan_deadline_ns - os.os_clock_ns()) / 1000
+            var ms: i32 = 0
+            if rem_us > 0 { ms = ((rem_us + 999) / 1000) as i32 }
+            if timeout < 0 || ms < timeout { timeout = ms }
+        }
+        if w.agent.prompt.active {
+            let rem_us = ((w.agent.prompt.deadline_ns as i64) - os.os_clock_ns()) / 1000
+            var ms: i32 = 0
+            if rem_us > 0 { ms = ((rem_us + 999) / 1000) as i32 }
+            if timeout < 0 || ms < timeout { timeout = ms }
+        }
+        let rc = poll(&fds[0], n, timeout)
+        if rc >= 0 && (fds[0].ready & 1) != 0 { qbt_drain_fd(c.wake) }
+    }
+    if !w.dead { bt.close(&w.adapter) }
+    ba.close(&w.agent)
+    mutex_lock(&c.mutex)
+    c.done = true
+    mutex_unlock(&c.mutex)
+}
+
+fn open_with_bus(c: *Controller, system: bool) -> bool {
+    if c == null { return false }
+    if c.started { return true }
+    *c = Controller {}
+    c.wake = eventfd(0, 0x80800)
+    if c.wake < 0 { c.wake = -1; return false }
+    c.notify = eventfd(0, 0x80800)
+    if c.notify < 0 { fd_close(c.wake); c.wake = -1; return false }
+    c.use_system_bus = system
+    if bus_present(system) { c.pub = Snapshot { status: PanelStatus.Checking, entry_enabled: true } }
+    else { c.pub = Snapshot { status: PanelStatus.NoBus, entry_enabled: false } }
+    c.worker = thread_spawn(worker, c)
+    if !thread_valid(c.worker) {
+        fd_close(c.wake); fd_close(c.notify); *c = Controller {}; return false
+    }
+    c.started = true
+    return true
+}
+
+fn open(c: *Controller) -> bool { return open_with_bus(c, true) }
+
+fn request_stop(c: *Controller) {
+    if c == null || !c.started { return }
+    mutex_lock(&c.mutex)
+    if !c.stopping {
+        c.stopping = true
+        c.cmd_active = false
+        c.cmd_kind = CMD_NONE
+        wipe_buf(&c.cmd_input[0], 64)
+    }
+    mutex_unlock(&c.mutex)
+    qbt_signal_wake(c)
+}
+
+fn finished(c: *Controller) -> bool {
+    if c == null || !c.started { return true }
+    mutex_lock(&c.mutex)
+    let done = c.done
+    mutex_unlock(&c.mutex)
+    return done
+}
+
+fn close(c: *Controller) {
+    if c == null || !c.started { return }
+    request_stop(c)
+    if thread_valid(c.worker) { thread_join(&c.worker) }
+    if c.wake >= 0 { fd_close(c.wake) }
+    if c.notify >= 0 { fd_close(c.notify) }
+    wipe_buf(&c.cmd_input[0], 64)
+    *c = Controller {}
+}
+
+fn enqueue(c: *Controller, kind: i64, powered: bool, path: *const u8, prompt_id: u64,
+           input: *const u8, allow_pending: bool) -> bool {
+    if c == null || !c.started { return false }
+    mutex_lock(&c.mutex)
+    if c.stopping { mutex_unlock(&c.mutex); return false }
+    if c.cmd_active { mutex_unlock(&c.mutex); return false }
+    if !allow_pending && (c.pub.pending || c.pub.status != PanelStatus.Ready) {
+        mutex_unlock(&c.mutex); return false
+    }
+    if kind == CMD_PROMPT_ACCEPT || kind == CMD_PROMPT_REJECT {
+        if !c.pub.prompt_active || prompt_id == 0 || prompt_id != c.pub.prompt_id {
+            mutex_unlock(&c.mutex); return false
+        }
+    }
+    c.cmd_active = true
+    c.cmd_kind = kind
+    c.cmd_powered = powered
+    c.cmd_path[0] = 0
+    if path != null { set_text(&c.cmd_path[0], 256, path) }
+    c.cmd_prompt_id = prompt_id
+    wipe_buf(&c.cmd_input[0], 64)
+    if input != null { set_text(&c.cmd_input[0], 64, input) }
+    mutex_unlock(&c.mutex)
+    qbt_signal_wake(c)
+    return true
+}
+
+fn refresh(c: *Controller) -> bool {
+    return enqueue(c, CMD_REFRESH, false, null, 0, null, true)
+}
+
+fn request_power(c: *Controller, on: bool) -> bool {
+    return enqueue(c, CMD_SET_POWERED, on, null, 0, null, false)
+}
+
+fn request_scan(c: *Controller) -> bool {
+    return enqueue(c, CMD_START_SCAN, false, null, 0, null, false)
+}
+
+fn request_stop_scan(c: *Controller) -> bool {
+    return enqueue(c, CMD_STOP_SCAN, false, null, 0, null, false)
+}
+
+fn request_pair(c: *Controller, path: *const u8) -> bool {
+    if path == null || path[0] == 0 { return false }
+    return enqueue(c, CMD_PAIR, false, path, 0, null, false)
+}
+
+fn request_connect(c: *Controller, path: *const u8) -> bool {
+    if path == null || path[0] == 0 { return false }
+    return enqueue(c, CMD_CONNECT, false, path, 0, null, false)
+}
+
+fn request_disconnect(c: *Controller, path: *const u8) -> bool {
+    if path == null || path[0] == 0 { return false }
+    return enqueue(c, CMD_DISCONNECT, false, path, 0, null, false)
+}
+
+fn request_forget(c: *Controller, path: *const u8) -> bool {
+    if path == null || path[0] == 0 { return false }
+    return enqueue(c, CMD_FORGET, false, path, 0, null, false)
+}
+
+fn prompt_accept(c: *Controller, id: u64, input: *const u8) -> bool {
+    return enqueue(c, CMD_PROMPT_ACCEPT, false, null, id, input, true)
+}
+
+fn prompt_reject(c: *Controller, id: u64) -> bool {
+    return enqueue(c, CMD_PROMPT_REJECT, false, null, id, null, true)
+}
+
+fn request_panel_closed(c: *Controller) -> bool {
+    if c == null || !c.started { return false }
+    mutex_lock(&c.mutex)
+    if c.stopping { mutex_unlock(&c.mutex); return false }
+    c.panel_close = true
+    mutex_unlock(&c.mutex)
+    qbt_signal_wake(c)
+    return true
+}
+
+fn snapshot(c: *Controller, out: *Snapshot) -> bool {
+    if c == null || out == null || !c.started { return false }
+    mutex_lock(&c.mutex)
+    out[0] = c.pub
+    mutex_unlock(&c.mutex)
+    return true
+}
+
+// The Shell asks these on every pass, so they do not copy the device list.
+fn changed(c: *Controller, revision: u64, generation: u64) -> bool {
+    if c == null || !c.started { return false }
+    mutex_lock(&c.mutex)
+    let yes = c.pub.revision != revision || c.pub.generation != generation
+    mutex_unlock(&c.mutex)
+    return yes
+}
+
+fn entry(c: *Controller, out: *u8, cap: i64) -> bool {
+    if c == null || !c.started { return false }
+    mutex_lock(&c.mutex)
+    let enabled = c.pub.entry_enabled
+    if out != null { set_text(out, cap, &c.pub.entry_text[0]) }
+    mutex_unlock(&c.mutex)
+    return enabled
+}
+
+fn event_fd(c: *Controller) -> i32 {
+    if c == null || !c.started { return -1 }
+    return c.notify
+}
+
+fn take_event(c: *Controller) {
+    if c == null || !c.started { return }
+    qbt_drain_fd(c.notify)
+}

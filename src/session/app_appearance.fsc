@@ -1,0 +1,204 @@
+import shared.appearance as app_snap
+import shared.appearance_portal as ap
+import shared.bus as bus_api
+import shared.preferences as prefs
+import shared.theme as th
+import shared.xsettings as xs
+import shared.xsettings_wire as xw
+import lopix.config.file as cfg_file
+import lopix.config.values as cfg_val
+import lopix.theme.layers as layers
+import std.fs
+import std.mem
+
+// Coordinates committed application appearance publication via XSettings and
+// org.freedesktop.portal.Settings. Uncommitted previews never publish.
+// Existing XSettings or portal owners are left untouched.
+const APP_APPEARANCE_FILE = "app-appearance.conf"
+
+struct AppAppearance {
+    path: [4096]u8, has_path: bool,
+    extras: xw.Extras,
+    xsettings: xs.Manager, xsettings_gen: u64, has_xsettings: bool,
+    portal: ap.Portal,
+    sequence: u64, portal_rev: u64,
+    seen_base_seq: u64, seen_theme_seq: u64, seen_reload_seq: u64,
+}
+
+fn copy_extra_string(dst: *u8, len_out: *i64, value: []const u8) -> bool {
+    if value.len < 1 || value.len > 31 { return false }
+    var tmp: [32]u8
+    mem_copy_bytes(&tmp[0], value.ptr, value.len)
+    tmp[value.len] = 0
+    if !xw.extra_name_valid(&tmp[0], value.len) { return false }
+    mem_copy_bytes(dst, &tmp[0], value.len)
+    dst[value.len] = 0
+    *len_out = value.len
+    return true
+}
+
+// Parse optional <config_dir>/app-appearance.conf.
+// Missing file succeeds with empty extras. Damaged/symlink/oversized files fail
+// without mutating *out.
+fn load_app_extras(path: *const u8, out: *xw.Extras) -> bool {
+    var st: FsStat
+    let status = fs_lstat(path, &st)
+    if status == -2 { *out = xw.Extras {}; return true }
+    if status != 0 || st.kind != FS_KIND_FILE { return false }
+    var data: [512]u8
+    let n = cfg_file.read_file(path, data[..])
+    if n < 0 { return false }
+    var parsed: xw.Extras
+    var seen_icon = false
+    var seen_cursor = false
+    var seen_size = false
+    var seen_gtk = false
+    var pos: i64 = 0
+    while pos < n {
+        var end = pos
+        while end < n && data[end] != 10 { end += 1 }
+        if end == pos { pos = end + 1; continue }
+        var e: cfg_val.Entry
+        if !cfg_val.entry(data[pos..end], &e) { return false }
+        if cfg_val.equal(e.key, "icon_theme"[..]) {
+            if seen_icon || !copy_extra_string(&parsed.icon_theme[0], &parsed.icon_len, e.value) { return false }
+            seen_icon = true
+        } else if cfg_val.equal(e.key, "cursor_theme"[..]) {
+            if seen_cursor || !copy_extra_string(&parsed.cursor_theme[0], &parsed.cursor_len, e.value) { return false }
+            seen_cursor = true
+        } else if cfg_val.equal(e.key, "cursor_size"[..]) {
+            var sz: i64
+            if seen_size || !cfg_val.decimal(e.value, 12, 128, &sz) { return false }
+            parsed.cursor_size = sz as u32
+            seen_size = true
+        } else if cfg_val.equal(e.key, "gtk_theme"[..]) {
+            if seen_gtk || !copy_extra_string(&parsed.gtk_theme[0], &parsed.gtk_len, e.value) { return false }
+            seen_gtk = true
+        } else {
+            return false
+        }
+        pos = end + 1
+    }
+    if !xw.valid_extras(&parsed) { return false }
+    *out = parsed
+    return true
+}
+
+fn build_portal_bundle(base: *const app_snap.Snapshot, styles: *const th.ThemeSnapshot,
+                       extras: *const xw.Extras, revision: u64, out: *ap.Bundle) -> bool {
+    if revision == 0 || !xw.valid_extras(extras) { return false }
+    var resolved: th.DesktopTheme
+    if !th.resolve_theme(base, styles, &resolved) { return false }
+    var v: xw.Values
+    if !xw.project(base, styles, &v) { return false }
+    let app_style = &styles.styles[th.Surface.Application]
+    let light = layers.scheme_light(app_style.scheme, base.words[prefs.Word.Light] == 1)
+    var scheme: u32 = ap.ColorScheme.PreferDark
+    if light { scheme = ap.ColorScheme.PreferLight }
+    var b = ap.Bundle {
+        color_scheme: scheme,
+        has_accent: true,
+        accent_rgb: resolved.application.action & 0xFFFFFF,
+        cursor_size: extras.cursor_size,
+        revision: revision,
+    }
+    let fn_len = str_len(&v.font[0])
+    if fn_len < 1 || fn_len > 63 { return false }
+    mem_copy_bytes(&b.font_name[0], &v.font[0], fn_len)
+    b.font_name[fn_len] = 0
+    b.font_len = fn_len
+    if extras.icon_len > 0 {
+        mem_copy_bytes(&b.icon_theme[0], &extras.icon_theme[0], extras.icon_len)
+        b.icon_theme[extras.icon_len] = 0
+        b.icon_len = extras.icon_len
+    }
+    if extras.cursor_len > 0 {
+        mem_copy_bytes(&b.cursor_theme[0], &extras.cursor_theme[0], extras.cursor_len)
+        b.cursor_theme[extras.cursor_len] = 0
+        b.cursor_len = extras.cursor_len
+    }
+    if extras.gtk_len > 0 {
+        mem_copy_bytes(&b.gtk_theme[0], &extras.gtk_theme[0], extras.gtk_len)
+        b.gtk_theme[extras.gtk_len] = 0
+        b.gtk_len = extras.gtk_len
+    }
+    if !ap.validate_bundle(&b) { return false }
+    *out = b
+    return true
+}
+
+fn start_app_appearance(a: *AppAppearance, desktop: *const u8, bus: *void,
+                        base: *const app_snap.Snapshot, styles: *const th.ThemeSnapshot,
+                        base_seq: u64, theme_seq: u64, reload_seq: u64) {
+    *a = AppAppearance { seen_base_seq: base_seq, seen_theme_seq: theme_seq, seen_reload_seq: reload_seq }
+    let dir = str_len(desktop) - str_len("desktop.conf")
+    let fname_len = str_len(APP_APPEARANCE_FILE)
+    if dir >= 1 && dir + fname_len + 1 <= 4096 {
+        mem_copy_bytes(&a.path[0], desktop, dir)
+        mem_copy_bytes(&a.path[dir], APP_APPEARANCE_FILE, fname_len + 1)
+        a.has_path = true
+        var loaded: xw.Extras
+        if load_app_extras(&a.path[0], &loaded) { a.extras = loaded }
+    }
+    a.sequence = 1
+    let input = xs.Input { committed: true, sequence: a.sequence, base: *base, styles: *styles }
+    if xs.start_extended(&a.xsettings, null, &input, &a.extras) == xs.Result.Published {
+        a.xsettings_gen = a.xsettings.generation
+        a.has_xsettings = true
+    }
+    a.portal_rev = 1
+    var bundle: ap.Bundle
+    if bus != null && build_portal_bundle(base, styles, &a.extras, a.portal_rev, &bundle) {
+        ap.open_portal(&a.portal, bus, &bundle)
+    }
+}
+
+fn sync_app_appearance(a: *AppAppearance, base: *const app_snap.Snapshot, styles: *const th.ThemeSnapshot,
+                       base_seq: u64, theme_seq: u64, reload_seq: u64) {
+    if base_seq == a.seen_base_seq && theme_seq == a.seen_theme_seq && reload_seq == a.seen_reload_seq { return }
+    if reload_seq != a.seen_reload_seq && a.has_path {
+        var loaded: xw.Extras
+        if load_app_extras(&a.path[0], &loaded) { a.extras = loaded }
+    }
+    a.seen_base_seq = base_seq
+    a.seen_theme_seq = theme_seq
+    a.seen_reload_seq = reload_seq
+    if !a.has_xsettings && !a.portal.ready { return }
+    if a.has_xsettings {
+        a.sequence += 1
+        let input = xs.Input { committed: true, sequence: a.sequence, base: *base, styles: *styles }
+        let res = xs.update_extended(&a.xsettings, a.xsettings_gen, &input, &a.extras)
+        if res == xs.Result.Lost || res == xs.Result.Failed || res == xs.Result.Stale {
+            a.has_xsettings = false
+        }
+    }
+    if a.portal.ready {
+        a.portal_rev += 1
+        var bundle: ap.Bundle
+        if build_portal_bundle(base, styles, &a.extras, a.portal_rev, &bundle) {
+            if ap.commit(&a.portal, &bundle) == ap.Commit.Changed {
+                bus_api.dbus_connection_flush(a.portal.bus)
+            }
+        }
+    }
+}
+
+fn dispatch_app_portal(a: *AppAppearance, m: *void) -> bool {
+    if !a.portal.ready || bus_api.dbus_message_has_path(m, ap.PORTAL_PATH) == 0 { return false }
+    ap.dispatch_portal(&a.portal, m)
+    bus_api.dbus_connection_flush(a.portal.bus)
+    return true
+}
+
+fn tick_app_appearance(a: *AppAppearance) {
+    if !a.has_xsettings { return }
+    if xs.dispatch(&a.xsettings, a.xsettings_gen) < 0 { a.has_xsettings = false }
+}
+
+fn stop_app_appearance(a: *AppAppearance) {
+    if a.has_xsettings {
+        xs.stop(&a.xsettings, a.xsettings_gen)
+        a.has_xsettings = false
+    }
+    ap.close_portal(&a.portal)
+}

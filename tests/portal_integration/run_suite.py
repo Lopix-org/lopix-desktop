@@ -7,6 +7,7 @@ import time
 
 SERVER = "/server"
 PROBE = "/build/app-portal-probe"
+SESSION_BIN = "/build/lopix-session"
 CONF_SRC = "/lopix-portals.conf"
 XAUTH = "/tmp/pi.auth"
 DISP = ":91"
@@ -127,11 +128,18 @@ def main():
     )
     gtk_p = None
     xdp_p = None
+    sess_p = None
     try:
         for _ in range(40):
             if os.path.exists(f"/tmp/.X11-unix/X{DISP[1:]}") and os.path.exists(XAUTH) and os.path.getsize(XAUTH) > 0:
                 break
             time.sleep(0.1)
+
+        # Start lopix-session BEFORE xdg-desktop-portal (default env, no opt-in)
+        # and verify it does NOT claim org.freedesktop.portal.Desktop.
+        sess_p = subprocess.Popen([SESSION_BIN, "--preferences-only"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        check(dbus_wait_owner("org.lopix.Session1", env, 5.0), "lopix-session registered org.lopix.Session1")
+        check(not dbus_wait_owner("org.freedesktop.portal.Desktop", env, 0.5), "lopix-session leaves org.freedesktop.portal.Desktop unowned")
 
         # Start GTK backend first, then portal frontend.
         gtk_p = subprocess.Popen([GTK_BACKEND], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -139,6 +147,7 @@ def main():
         xdp_p = subprocess.Popen([PORTAL_BIN], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         xdp_up = dbus_wait_owner("org.freedesktop.portal.Desktop", env, 6.0)
         check(xdp_up, "xdg-desktop-portal registered with lopix-portals.conf")
+        check(sess_p.poll() is None, "lopix-session stayed alive alongside xdg-desktop-portal")
         if not xdp_up:
             print("GTK_ERR:", gtk_p.stderr.read().decode("utf-8", "replace")[:800] if gtk_p.poll() is not None else "(running)")
             print("XDP_ERR:", xdp_p.stderr.read().decode("utf-8", "replace")[:800] if xdp_p.poll() is not None else "(running)")
@@ -180,6 +189,7 @@ def main():
     finally:
         stop_proc(xdp_p)
         stop_proc(gtk_p)
+        stop_proc(sess_p)
         stop_proc(srv)
 
     print(f"APP03 passed={passed} failed={failed}")

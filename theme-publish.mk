@@ -7,7 +7,7 @@ theme-publish-check: $(LIB_INPUTS)
 	$(COMPILE) --check src/shared/xsettings.fsc
 	$(COMPILE) --check src/shared/appearance_portal.fsc
 
-theme-publish-test: PRIVATE_EXTRA = --setenv GDK_BACKEND x11 --setenv GSETTINGS_BACKEND memory --setenv NO_AT_BRIDGE 1
+theme-publish-test: PRIVATE_EXTRA = --setenv GDK_BACKEND x11 --setenv GSETTINGS_BACKEND memory --setenv NO_AT_BRIDGE 1 --setenv LOPIX_APPEARANCE_PORTAL 1
 theme-publish-test: theme-publish-check build/lopix-session build/theme-publish-test
 	$(PRIVATE) timeout 40 dbus-run-session -- /build/theme-publish-test
 

@@ -17,7 +17,8 @@ import threading
 from collections import namedtuple
 from pathlib import Path
 
-TARGET_RE = re.compile(r'^([a-z0-9][a-z0-9-]*-test):', re.M)
+RULE_RE = re.compile(r'^([a-z0-9][a-z0-9 -]*):(?![=:])', re.M)
+INCLUDE_RE = re.compile(r'^include\s', re.M)
 LEGACY_RE = re.compile(r'^\s*SETTINGS_HOST\s*:?=\s*legacy', re.M)
 TASK_RE = re.compile(r'^[A-Z]+-[0-9]+\b')
 TABLE = 'feature-suites.tsv'
@@ -28,8 +29,11 @@ TOOLS = {
     'ORCA_ROOT': None, 'DUMMY_DRIVERS': None, 'XCOMPMGR': None, 'XINIT': None,
     'XEPHYR': None, 'XLIBRE': None, 'FEATHERPAD_ROOT': None,
 }
-COMMON = ['all', 'build/lopix-shell', 'build/lopix-notifications']
-Suite = namedtuple('Suite', 'mk targets known legacy')
+# Other folders the makefiles find beside this one.
+BESIDE = {'LOPIX_LIBS_REPO': '../lopix-libs', 'COMPOSITE_REPO': '../lopix-composite',
+          'LOPIX_CONCEPT': 'build/references'}
+COMMON = ['all', 'build/lopix-shell']
+Suite = namedtuple('Suite', 'mk targets known legacy files')
 Result = namedtuple('Result', 'suite rc seconds log again')
 
 
@@ -46,6 +50,8 @@ def load(root):
         if not line or line.startswith('#'):
             continue
         parts = line.split('\t')
+        if len(parts) == 3:
+            parts.append('')
         if len(parts) != 4 or parts[1] not in ('run', 'known', 'skip'):
             errors.append(f'{TABLE}:{number}: expected file, run|known|skip, targets, note')
             continue
@@ -62,7 +68,10 @@ def load(root):
     for file in sorted(root.glob('*.mk')):
         text = file.read_text()
         legacy = bool(LEGACY_RE.search(text))
-        run = sorted(set(TARGET_RE.findall(text)))
+        files = ['-f', file.name]
+        if not INCLUDE_RE.search(text):
+            files = ['-f', 'Makefile', *files]
+        run = sorted({t for rule in RULE_RE.findall(text) for t in rule.split() if t.endswith('-test')})
         listed = rows.get(file.name, [])
         if not run and not listed:
             errors.append(f'{file.name}: no *-test target and not in {TABLE}')
@@ -71,11 +80,11 @@ def load(root):
             if action == 'skip':
                 left.append((file.name, targets, note))
             elif action == 'known':
-                suites.append(Suite(file.name, targets, note, legacy))
+                suites.append(Suite(file.name, targets, note, legacy, files))
             else:
                 run += targets
         if run:
-            suites.append(Suite(file.name, run, None, legacy))
+            suites.append(Suite(file.name, run, None, legacy, files))
     return suites, left, errors
 
 
@@ -99,7 +108,7 @@ def unavailable(root, suite, env, missing):
         return None
     # Ask Make for the commands with a marker in place of each missing program.
     marks = [f'{name}=/missing-{name}' for name in missing]
-    plan = subprocess.run(['make', '-n', '-k', '-f', suite.mk, *suite.targets, *marks], cwd=root, env=env,
+    plan = subprocess.run(['make', '-n', '-k', *suite.files, *suite.targets, *marks], cwd=root, env=env,
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace').stdout
     used = [name for name in missing if f'/missing-{name}' in plan]
     return 'needs ' + ' and '.join(used) if used else None
@@ -125,7 +134,7 @@ class Sweep:
             name += '.known'
         log = Path(self.args.log_dir) / f'{name}.log'
         start = os.times().elapsed
-        rc = self.make(tree, ['-k', '-f', suite.mk, *suite.targets], log)
+        rc = self.make(tree, ['-k', *suite.files, *suite.targets], log)
         result = Result(suite, rc, os.times().elapsed - start, log, again)
         word = 'PASS' if rc == 0 else 'KNOWN' if suite.known else 'FAIL'
         with self.lock:
@@ -144,9 +153,25 @@ class Sweep:
                     self.results.append(result)
 
 
+def absolute_paths(root, env):
+    """A copy of the tree lies elsewhere, so paths beside the root must not be relative."""
+    for name, default in {**TOOLS, **BESIDE}.items():
+        value = env.get(name) or default
+        if value and not Path(value).is_absolute():
+            path = (root / value).resolve()
+            if path.exists():
+                env[name] = str(path)
+
+
 def copy_tree(root, lane):
+    """Copy the sources and the programs from COMMON, not what suites have built or written."""
     lane.mkdir()
-    subprocess.check_call(['cp', '-a', '--reflink=auto', f'{root}/.', str(lane)])
+    (lane / 'build').mkdir()
+    build = root / 'build'
+    parts = [p for p in root.iterdir() if p.name not in ('build', '.git')]
+    kept = [p for p in build.iterdir() if p.name.startswith(('lopix-', '.settings-'))]
+    for items, to in ((parts, lane), (kept, lane / 'build')):
+        subprocess.check_call(['cp', '-a', '--reflink=auto', '-t', str(to), *map(str, items)])
 
 
 def main():
@@ -180,6 +205,7 @@ def main():
     env = os.environ.copy()
     env.pop('MAKEFLAGS', None)
     env.pop('MFLAGS', None)
+    absolute_paths(root, env)
     sweep = Sweep(args, env)
     start = os.times().elapsed
 

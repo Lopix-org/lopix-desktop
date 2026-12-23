@@ -35,7 +35,11 @@ COMPOSITE_REPO=$(abs "$COMPOSITE_REPO")
 DESKTOP_REPO=$(abs "$DESKTOP_REPO")
 
 fail() { printf 'package: %s\n' "$1" >&2; exit 1; }
-is_git() { git -C "$1" rev-parse --is-inside-work-tree >/dev/null 2>&1; }
+is_git() {
+    git -C "$1" rev-parse --is-inside-work-tree >/dev/null 2>&1 || return 1
+    top=$(git -C "$1" rev-parse --show-toplevel 2>/dev/null) || return 1
+    [ "$(cd "$1" && pwd -P)" = "$(cd "$top" && pwd -P)" ]
+}
 
 command -v git >/dev/null 2>&1 || fail "git not found"
 command -v tar >/dev/null 2>&1 || fail "tar not found"

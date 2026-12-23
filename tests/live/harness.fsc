@@ -1,0 +1,715 @@
+// Live-session harness: drives the real lopix-server, lopix-session
+// (WM, Shell, notifications, composite, powerd) and lopix-settings
+// through an independent XTest client connection. All waits poll a
+// condition with a deadline; no blind sleeps are used as synchronisation.
+// Input is synthetic (XTest), so guarded-key Super presses are ignored
+// by the session; Start is opened by clicking
+// the panel button.
+import integration.xlib
+import integration.observer
+import integration.process
+import std.io
+import std.os
+import std.fs
+import std.mem
+import std.env
+import std.collections
+import lopix.service.bus as sd
+
+extern "libX11.so.6" fn XStringToKeysym(s: *const u8) -> i64
+extern "libX11.so.6" fn XGetWindowProperty(d: *void, id: i64, key: i64, offset: i64, n: i64, del: i32, typ: i64, actual: *i64, bits: *i32, count: *i64, left: *i64, data: **i64) -> i32
+extern "libc.so.6" fn readlink(path: *const u8, buf: *u8, n: i64) -> i64
+extern "libc.so.6" fn kill(pid: i32, sig: i32) -> i32
+extern "libsystemd.so.0" fn sd_bus_call(bus: *void, m: *void, us: u64, err: *void, reply: **void) -> i32
+
+const STAGE = "/opt/lopix/bin"
+const LOGIND_CALLS = "/tmp/logind-calls"
+const CAPTURES = "/captures"
+const PATH = "/org/freedesktop/login1"
+const MANAGER = "org.freedesktop.login1.Manager"
+
+fn start_present() -> bool { return mapped(find_window_by_name("Lopix Start")) }
+fn panel_present() -> bool { return find_window_by_name("Lopix Panel") != 0 }
+
+struct ProcSample { cpu_ticks: i64, rss_bytes: i64, voluntary: i64, nonvoluntary: i64 }
+
+fn wait_for_ms(ms: i64, check: fn() -> bool) -> bool {
+    let end = os_clock_ns() + ms * 1000000
+    loop {
+        if check() { return true }
+        if os_clock_ns() >= end { return false }
+        os_sleep_ms(10)
+    }
+}
+
+fn wait_window_name(name: *const u8, ms: i64) -> i64 {
+    var found: i64 = 0
+    let end = os_clock_ns() + ms * 1000000
+    while os_clock_ns() < end {
+        found = find_window_by_name(name)
+        if found != 0 { return found }
+        os_sleep_ms(10)
+    }
+    return 0
+}
+
+fn read_prop_string(id: i64, key: i64, buf: *u8, cap: i64) -> i64 {
+    var actual: i64
+    var bits: i32
+    var count: i64
+    var left: i64
+    var data: *i64
+    if XGetWindowProperty(display, id, key, 0, cap, 0, 0, &actual, &bits, &count, &left, &data) != 0 || data == null { return -1 }
+    defer XFree(data)
+    if count >= cap { return -1 }
+    mem_set_bytes(buf, 0, cap)
+    mem_copy_bytes(buf, data as *u8, count)
+    buf[count] = 0
+    return count
+}
+
+fn dump_windows() {
+    var stack: [128]i64
+    var sp: i64 = 0
+    stack[sp] = root; sp += 1
+    while sp > 0 {
+        sp -= 1
+        let id = stack[sp]
+        var buf: [128]u8
+        var n = read_prop_string(id, atom("_NET_WM_NAME"), &buf, 128)
+        if n < 0 { let n2 = read_prop_string(id, atom("WM_NAME"), &buf, 128); if n2 >= 0 { n = n2 } }
+        io_print("  id="); io_print_i64(id); io_print(" name_len="); io_print_i64(n)
+        if n > 0 { io_print(" name="); io_print(&buf); io_println("") } else { io_println("") }
+        var parent: i64
+        var top: i64
+        var children: *i64
+        var count: i32
+        if XQueryTree(display, id, &top, &parent, &children, &count) != 0 && children != null {
+            for i in 0..(count as i64) { if sp < 128 { stack[sp] = children[i]; sp += 1 } }
+            XFree(children)
+        }
+    }
+}
+
+fn dump_geometry(name: *const u8) {
+    let id = find_window_by_name(name)
+    var a: Attributes
+    if id != 0 && XGetWindowAttributes(display, id, &a) != 0 {
+        io_print(name); io_print(" id="); io_print_i64(id); io_print(" rect="); io_print_i64(a.rect.x as i64); io_print(","); io_print_i64(a.rect.y as i64); io_print(","); io_print_i64(a.rect.w as i64); io_print(","); io_print_i64(a.rect.h as i64); io_print(" mapped="); io_print_i64(a.mapped as i64); io_println("")
+    } else { io_print(name); io_print(" missing"); io_println("") }
+}
+
+fn find_window_by_name(name: *const u8) -> i64 {
+    var stack: [128]i64
+    var sp: i64 = 0
+    stack[sp] = root; sp += 1
+    while sp > 0 {
+        sp -= 1
+        let id = stack[sp]
+        var buf: [128]u8
+        if read_prop_string(id, atom("_NET_WM_NAME"), &buf, 128) == str_len(name) && str_equal(&buf, name) { return id }
+        if read_prop_string(id, atom("WM_NAME"), &buf, 128) == str_len(name) && str_equal(&buf, name) { return id }
+        var parent: i64
+        var top: i64
+        var children: *i64
+        var count: i32
+        if XQueryTree(display, id, &top, &parent, &children, &count) != 0 && children != null {
+            for i in 0..(count as i64) { if sp < 128 { stack[sp] = children[i]; sp += 1 } }
+            XFree(children)
+        }
+    }
+    return 0
+}
+
+fn find_window_by_type(type_name: *const u8) -> i64 {
+    let key = atom("_NET_WM_WINDOW_TYPE")
+    let want = atom(type_name)
+    var stack: [128]i64
+    var sp: i64 = 0
+    stack[sp] = root; sp += 1
+    while sp > 0 {
+        sp -= 1
+        let id = stack[sp]
+        var vals: [8]i64
+        let n = read32(id, key, ATOM, vals[..])
+        if n > 0 {
+            for j in 0..n { if vals[j] == want { return id } }
+        }
+        var parent: i64
+        var top: i64
+        var children: *i64
+        var count: i32
+        if XQueryTree(display, id, &top, &parent, &children, &count) != 0 && children != null {
+            for i in 0..(count as i64) { if sp < 128 { stack[sp] = children[i]; sp += 1 } }
+            XFree(children)
+        }
+    }
+    return 0
+}
+
+fn read_prop_raw(id: i64, key: i64, buf: *u8, cap: i64) -> i64 {
+    var actual: i64
+    var bits: i32
+    var count: i64
+    var left: i64
+    var data: *i64
+    if XGetWindowProperty(display, id, key, 0, cap, 0, 0, &actual, &bits, &count, &left, &data) != 0 || data == null { return -1 }
+    defer XFree(data)
+    if count > cap { return -1 }
+    mem_copy_bytes(buf, data as *u8, count)
+    return count
+}
+
+fn find_window_by_class(class_name: *const u8) -> i64 {
+    let key = atom("WM_CLASS")
+    var stack: [128]i64
+    var sp: i64 = 0
+    stack[sp] = root; sp += 1
+    while sp > 0 {
+        sp -= 1
+        let id = stack[sp]
+        var buf: [256]u8
+        let n = read_prop_raw(id, key, &buf, 256)
+        if n >= 0 {
+            var start: i64 = 0
+            for j in 0..n {
+                if buf[j] == 0 {
+                    if j > start && j - start == str_len(class_name) && mem_cmp_bytes(&buf[start], class_name, j - start) == 0 { return id }
+                    start = j + 1
+                }
+            }
+            if start < n && n - start == str_len(class_name) && mem_cmp_bytes(&buf[start], class_name, n - start) == 0 { return id }
+        }
+        var parent: i64
+        var top: i64
+        var children: *i64
+        var count: i32
+        if XQueryTree(display, id, &top, &parent, &children, &count) != 0 && children != null {
+            for i in 0..(count as i64) { if sp < 128 { stack[sp] = children[i]; sp += 1 } }
+            XFree(children)
+        }
+    }
+    return 0
+}
+
+fn move(x: i32, y: i32) {
+    XTestFakeMotionEvent(display, 0, x, y, 0)
+    XSync(display, 0)
+}
+
+fn click(x: i32, y: i32, button: i32) {
+    move(x, y)
+    XTestFakeButtonEvent(display, button, 1, 0)
+    XTestFakeButtonEvent(display, button, 0, 0)
+    XSync(display, 0)
+}
+
+fn press_key(sym: i64) {
+    let code = XKeysymToKeycode(display, sym) as i32
+    if code == 0 { return }
+    XTestFakeKeyEvent(display, code, 1, 0)
+    XTestFakeKeyEvent(display, code, 0, 0)
+    XSync(display, 0)
+}
+
+fn chord(mod_sym: i64, sym: i64) {
+    let mod = XKeysymToKeycode(display, mod_sym) as i32
+    if mod == 0 { press_key(sym); return }
+    XTestFakeKeyEvent(display, mod, 1, 0)
+    press_key(sym)
+    XTestFakeKeyEvent(display, mod, 0, 0)
+    XSync(display, 0)
+}
+
+fn is_shifted(c: u8) -> bool {
+    if c >= 'A' && c <= 'Z' { return true }
+    return c == '!' || c == '"' || c == '#' || c == '$' || c == '%' || c == '&' || c == '*' || c == '+' || c == '<' || c == '>' || c == '?' || c == '@' || c == '^' || c == '_' || c == '{' || c == '|' || c == '}' || c == '~'
+}
+
+fn type_text(text: []const u8) -> bool {
+    for c in text {
+        if c == '\n' as u8 || c == '\r' as u8 { press_key(0xff0d); continue }
+        if c < 32 || c > 126 { return false }
+        let sym = c as i64
+        if XKeysymToKeycode(display, sym) == 0 { return false }
+        if is_shifted(c) { chord(0xffe1, sym) } else { press_key(sym) }
+    }
+    return true
+}
+
+fn screen_size(out: *Rect) -> bool {
+    var a: Attributes
+    if XGetWindowAttributes(display, root, &a) == 0 { return false }
+    *out = a.rect
+    return true
+}
+
+fn panel_height() -> i64 {
+    var area: [4]i64
+    var sz: Rect
+    if !screen_size(&sz) || read32(root, atom("_NET_WORKAREA"), CARDINAL, area[..]) != 4 { return 48 }
+    return sz.h as i64 - area[3]
+}
+
+fn start_button_y() -> i32 {
+    var sz: Rect
+    if !screen_size(&sz) { return 576 }
+    return (sz.h as i64 - panel_height() / 2) as i32
+}
+
+fn open_start() -> bool {
+    click(20, start_button_y(), 1)
+    return wait_for_ms(3000, start_present)
+}
+
+fn mapped(id: i64) -> bool {
+    var a: Attributes
+    return id != 0 && XGetWindowAttributes(display, id, &a) != 0 && a.mapped == 2
+}
+
+fn start_search(query: *const u8) -> bool {
+    if !start_present() && !open_start() { return false }
+    if !type_text(query[0..str_len(query)]) { return false }
+    press_key(0xff0d)
+    return true
+}
+
+fn open_settings() -> i64 {
+    if !start_search("Settings") { return 0 }
+    return wait_window_name("Lopix Settings", 5000)
+}
+
+fn pixel_at(x: i32, y: i32) -> i64 {
+    let image = XGetImage(display, root, x, y, 1, 1, 0xffffffff, 2)
+    if image == null { return -1 }
+    defer XDestroyImage(image)
+    return XGetPixel(image, 0, 0) & 0xffffff
+}
+
+fn region_sum(x: i32, y: i32, w: i32, h: i32) -> i64 { return pixels(root, x, y, w, h) }
+
+fn region_nonblank(x: i32, y: i32, w: i32, h: i32) -> bool {
+    var seen: [4]i64
+    var n: i64 = 0
+    for dy in 0..(h as i64) by 8 {
+        for dx in 0..(w as i64) by 8 {
+            let p = pixel_at(x + dx as i32, y + dy as i32)
+            if p < 0 { return false }
+            var dup = false
+            for k in 0..n { if seen[k] == p { dup = true } }
+            if !dup && n < 4 { seen[n] = p; n += 1 }
+        }
+    }
+    return n >= 2
+}
+
+fn region_hash(x: i32, y: i32, w: i32, h: i32) -> i64 {
+    if w <= 0 || h <= 0 { return -1 }
+    let image = XGetImage(display, root, x, y, w, h, 0xffffffff, 2)
+    if image == null { return -1 }
+    defer XDestroyImage(image)
+    var hash: u64 = 14695981039346656037
+    var distinct: [4]i64
+    var n: i64 = 0
+    for yy in 0..(h as i64) {
+        for xx in 0..(w as i64) {
+            let px = XGetPixel(image, xx as i32, yy as i32) & 0xffffff
+            hash ^= px as u64
+            hash = hash * 1099511628211
+            var dup = false
+            for k in 0..n { if distinct[k] == px { dup = true } }
+            if !dup && n < 4 { distinct[n] = px; n += 1 }
+        }
+    }
+    return hash as i64
+}
+
+fn window_rect(id: i64, out: *Rect) -> bool {
+    var a: Attributes
+    if id == 0 || XGetWindowAttributes(display, id, &a) == 0 { return false }
+    *out = a.rect
+    return true
+}
+
+fn wait_painted_rect(id: i64, ms: i64) -> bool {
+    var rect: Rect
+    if !window_rect(id, &rect) || rect.w <= 0 || rect.h <= 0 { return false }
+    let end = os_clock_ns() + ms * 1000000
+    var prev: i64 = 0
+    var have_prev = false
+    while os_clock_ns() < end {
+        if !mapped(id) { os_sleep_ms(10); continue }
+        if !region_nonblank(rect.x, rect.y, rect.w, rect.h) { os_sleep_ms(10); continue }
+        let h = region_hash(rect.x, rect.y, rect.w, rect.h)
+        if have_prev && h == prev { return true }
+        prev = h
+        have_prev = true
+        os_sleep_ms(100)
+    }
+    return false
+}
+
+fn wait_painted_name(name: *const u8, ms: i64) -> bool {
+    let end = os_clock_ns() + ms * 1000000
+    while os_clock_ns() < end {
+        let id = find_window_by_name(name)
+        if id != 0 && wait_painted_rect(id, 2000) { return true }
+        os_sleep_ms(10)
+    }
+    return false
+}
+
+fn wait_unmapped(id: i64, ms: i64) -> bool {
+    let end = os_clock_ns() + ms * 1000000
+    while os_clock_ns() < end {
+        if !mapped(id) { return true }
+        os_sleep_ms(10)
+    }
+    return !mapped(id)
+}
+
+fn painted_desktop() -> bool {
+    return find_window_by_name("Lopix Panel") != 0 && region_nonblank(0, 0, 200, 200) && pixel_at(10, 10) >= 0
+}
+
+fn crc32(data: *const u8, len: i64) -> u32 {
+    var crc: u32 = 0xffffffff
+    for i in 0..len {
+        crc ^= data[i] as u32
+        for _ in 0..8 {
+            if (crc & 1) != 0 { crc = (crc >> 1) ^ 0xedb88320 } else { crc >>= 1 }
+        }
+    }
+    return crc ^ 0xffffffff
+}
+
+fn write_u32_be(buf: *u8, pos: *i64, v: u32) {
+    buf[*pos] = (v >> 24) as u8; buf[*pos + 1] = (v >> 16) as u8
+    buf[*pos + 2] = (v >> 8) as u8; buf[*pos + 3] = v as u8
+    *pos += 4
+}
+
+@allow(mem_alloc_overflow)
+fn write_png(path: *const u8, w: i32, h: i32, raw: *u8, raw_len: i64) -> bool {
+    if raw_len <= 0 || raw_len > 16777216 { return false }
+    var blocks: i64 = (checked_add_i64(raw_len, 65534)) / 65535
+    if blocks < 1 { blocks = 1 }
+    var total: i64 = checked_add_i64(checked_add_i64(raw_len, 4096), checked_mul_i64(blocks, 5))
+    if total <= 0 { return false }
+    let out = heap_alloc(total)
+    if out == null { return false }
+    defer heap_free(out)
+    var pos: i64 = 0
+    let sig: [8]u8 = [137, 80, 78, 71, 13, 10, 26, 10]
+    for b in sig { out[pos] = b; pos += 1 }
+    var ihdr: [13]u8
+    var p: i64 = 0
+    write_u32_be(&ihdr, &p, w as u32)
+    write_u32_be(&ihdr, &p, h as u32)
+    ihdr[8] = 8; ihdr[9] = 2; ihdr[10] = 0; ihdr[11] = 0; ihdr[12] = 0
+    out[pos] = 0; out[pos + 1] = 0; out[pos + 2] = 0; out[pos + 3] = 13; pos += 4
+    out[pos] = 73; out[pos + 1] = 72; out[pos + 2] = 68; out[pos + 3] = 82; pos += 4
+    for b in ihdr { out[pos] = b; pos += 1 }
+    var crc_buf: [17]u8
+    mem_copy_bytes(&crc_buf, "IHDR", 4)
+    mem_copy_bytes(&crc_buf + 4, &ihdr, 13)
+    var tmp: [4]u8
+    var cp: i64 = 0
+    write_u32_be(&tmp, &cp, crc32(&crc_buf, 17))
+    for b in tmp { out[pos] = b; pos += 1 }
+    var adler_a: u32 = 1
+    var adler_b: u32 = 0
+    for i in 0..raw_len { adler_a = (adler_a + raw[i] as u32) % 65521; adler_b = (adler_b + adler_a) % 65521 }
+    var adler: u32 = (adler_b << 16) | adler_a
+    var idat_len: i64 = 2 + raw_len + 4 + blocks * 5
+    var len_buf: [4]u8
+    var lp: i64 = 0
+    write_u32_be(&len_buf, &lp, idat_len as u32)
+    for b in len_buf { out[pos] = b; pos += 1 }
+    out[pos] = 73; out[pos + 1] = 68; out[pos + 2] = 65; out[pos + 3] = 84; pos += 4
+    out[pos] = 0x78; out[pos + 1] = 0x01; pos += 2
+    var off: i64 = 0
+    while off < raw_len || raw_len == 0 {
+        var chunk: i64 = raw_len - off
+        if chunk > 65535 { chunk = 65535 }
+        var final_byte: u8 = 0
+        if off + chunk >= raw_len { final_byte = 1 }
+        out[pos] = final_byte; out[pos + 1] = chunk as u8; out[pos + 2] = (chunk >> 8) as u8
+        out[pos + 3] = ((~chunk) & 0xff) as u8; out[pos + 4] = (((~chunk) >> 8) & 0xff) as u8; pos += 5
+        for i in 0..chunk { out[pos] = raw[off + i]; pos += 1 }
+        off += chunk
+        if chunk == 0 { break }
+    }
+    out[pos] = (adler >> 24) as u8; out[pos + 1] = (adler >> 16) as u8
+    out[pos + 2] = (adler >> 8) as u8; out[pos + 3] = adler as u8; pos += 4
+    var tmp2: [4]u8
+    var cp2: i64 = 0
+    write_u32_be(&tmp2, &cp2, crc32(out + pos - idat_len - 4, idat_len + 4))
+    for b in tmp2 { out[pos] = b; pos += 1 }
+    out[pos] = 0; out[pos + 1] = 0; out[pos + 2] = 0; out[pos + 3] = 0; pos += 4
+    out[pos] = 73; out[pos + 1] = 69; out[pos + 2] = 78; out[pos + 3] = 68; pos += 4
+    var tmp3: [4]u8
+    var cp3: i64 = 0
+    write_u32_be(&tmp3, &cp3, crc32("IEND", 4))
+    for b in tmp3 { out[pos] = b; pos += 1 }
+    let fd = os_open(path, OS_O_WRONLY_CREAT_TRUNC, 384)
+    if fd < 0 { return false }
+    defer os_close(fd)
+    return os_write(fd, out, pos) == pos
+}
+
+fn capture_png(path: *const u8) -> bool {
+    var sz: Rect
+    if !screen_size(&sz) || sz.w <= 0 || sz.h <= 0 { return false }
+    let image = XGetImage(display, root, 0, 0, sz.w, sz.h, 0xffffffff, 2)
+    if image == null { return false }
+    defer XDestroyImage(image)
+    let raw_len = checked_mul_i64(sz.h as i64, checked_add_i64(1, checked_mul_i64(sz.w as i64, 3)))
+    if raw_len <= 0 || raw_len > 16777216 { return false }
+    let raw = heap_alloc(raw_len)
+    if raw == null { return false }
+    defer heap_free(raw)
+    var pos: i64 = 0
+    for y in 0..(sz.h as i64) {
+        raw[pos] = 0; pos += 1
+        for x in 0..(sz.w as i64) {
+            let px = XGetPixel(image, x as i32, y as i32) & 0xffffff
+            raw[pos] = (px >> 16) as u8; raw[pos + 1] = (px >> 8) as u8; raw[pos + 2] = px as u8
+            pos += 3
+        }
+    }
+    return write_png(path, sz.w, sz.h, raw, raw_len)
+}
+
+fn exe_of(pid: i64, buf: *u8, cap: i64) -> i64 {
+    var path: [64]u8
+    mem_set_bytes(&path, 0, 64)
+    mem_copy_bytes(&path, "/proc/", 6)
+    var n: i64 = 6
+    var v = pid
+    var digits: [16]u8
+    var dn: i64 = 0
+    if v == 0 { digits[dn] = '0'; dn += 1 } else {
+        while v > 0 { digits[dn] = (48 + (v % 10) as u8); dn += 1; v /= 10 }
+    }
+    for i in 0..dn { path[n] = digits[dn - 1 - i]; n += 1 }
+    mem_copy_bytes(&path + n, "/exe", 5)
+    let r = readlink(&path, buf, cap - 1)
+    if r <= 0 { return -1 }
+    buf[r] = 0
+    return r
+}
+
+fn suffix_matches(exe: *const u8, slash: i64, base: i64, name: *const u8) -> bool {
+    return slash >= 0 && base - slash - 1 == str_len(name) && mem_cmp_bytes(exe + slash + 1, name, str_len(name)) == 0
+}
+
+fn find_process(name: *const u8) -> i64 {
+    let d = fs_dir_open("/proc")
+    if d == null { return 0 }
+    defer fs_dir_close(d)
+    var entry: FsDirEntry
+    while fs_dir_next(d, &entry) {
+        var pid: i64 = 0
+        var ok = true
+        for i in 0..entry.name_len {
+            let c = entry.name[i]
+            if c < '0' || c > '9' { ok = false; break }
+            pid = pid * 10 + (c - '0') as i64
+        }
+        if !ok || pid <= 0 { continue }
+        var exe: [4096]u8
+        if exe_of(pid, &exe, 4096) < 0 { continue }
+        let base = str_len(&exe)
+        var slash: i64 = -1
+        for i in 0..base { if exe[i] == '/' { slash = i } }
+        if suffix_matches(&exe, slash, base, name) { return pid }
+    }
+    return 0
+}
+
+fn kill_pid(pid: i64, sig: i32) -> bool { return pid > 0 && kill(pid as i32, sig) == 0 }
+
+fn read_file_bytes(path: *const u8, buf: *u8, cap: i64) -> i64 {
+    let fd = os_open(path, OS_O_RDONLY, 0)
+    if fd < 0 { return -1 }
+    defer os_close(fd)
+    var total: i64 = 0
+    while total < cap {
+        let n = os_read(fd, buf + total, cap - total)
+        if n <= 0 { break }
+        total += n
+    }
+    return total
+}
+
+fn parse_stat(pid: i64, cpu_out: *i64, rss_out: *i64) -> bool {
+    var path: [64]u8
+    mem_set_bytes(&path, 0, 64)
+    mem_copy_bytes(&path, "/proc/", 6)
+    var n: i64 = 6
+    var v = pid
+    var digits: [16]u8
+    var dn: i64 = 0
+    while v > 0 { digits[dn] = (48 + (v % 10) as u8); dn += 1; v /= 10 }
+    for i in 0..dn { path[n] = digits[dn - 1 - i]; n += 1 }
+    mem_copy_bytes(&path + n, "/stat", 6)
+    var buf: [4096]u8
+    let len = read_file_bytes(&path, &buf, 4096)
+    if len <= 0 { return false }
+    var close: i64 = -1
+    for i in 0..len { if buf[i] == ')' { close = i } }
+    if close < 0 { return false }
+    var idx: i64 = 0
+    var i = close + 1
+    var utime: i64 = -1
+    var stime: i64 = -1
+    while i < len {
+        while i < len && buf[i] == ' ' { i += 1 }
+        if i >= len { break }
+        var val: i64 = 0
+        while i < len && buf[i] != ' ' { if buf[i] >= '0' && buf[i] <= '9' { val = val * 10 + (buf[i] - '0') as i64 } else { val = -1 }; i += 1 }
+        if idx == 11 { utime = val }
+        if idx == 12 { stime = val }
+        idx += 1
+    }
+    if utime < 0 || stime < 0 { return false }
+    *cpu_out = utime + stime
+    // RSS from statm: second field = resident pages.
+    mem_copy_bytes(&path + n, "/statm", 7)
+    let len2 = read_file_bytes(&path, &buf, 4096)
+    if len2 <= 0 { return false }
+    var fields: i64 = 0
+    var rss_pages: i64 = 0
+    i = 0
+    while i < len2 {
+        while i < len2 && (buf[i] == ' ' || buf[i] == '\n') { i += 1 }
+        if i >= len2 { break }
+        var val: i64 = 0
+        while i < len2 && buf[i] != ' ' && buf[i] != '\n' { val = val * 10 + (buf[i] - '0') as i64; i += 1 }
+        if fields == 1 { rss_pages = val }
+        fields += 1
+    }
+    *rss_out = rss_pages * os_page_size()
+    return true
+}
+
+fn parse_status_line(pid: i64, needle: *const u8, out: *i64) -> bool {
+    var path: [64]u8
+    mem_set_bytes(&path, 0, 64)
+    mem_copy_bytes(&path, "/proc/", 6)
+    var n: i64 = 6
+    var v = pid
+    var digits: [16]u8
+    var dn: i64 = 0
+    while v > 0 { digits[dn] = (48 + (v % 10) as u8); dn += 1; v /= 10 }
+    for i in 0..dn { path[n] = digits[dn - 1 - i]; n += 1 }
+    mem_copy_bytes(&path + n, "/status", 8)
+    var buf: [8192]u8
+    let len = read_file_bytes(&path, &buf, 8192)
+    if len <= 0 { return false }
+    let nlen = str_len(needle)
+    for i in 0..(len - nlen) {
+        if (i == 0 || buf[i - 1] == '\n') && mem_cmp_bytes(&buf[i], needle, nlen) == 0 {
+            var j = i + nlen
+            while j < len && (buf[j] == ' ' || buf[j] == '\t') { j += 1 }
+            var val: i64 = 0
+            while j < len && buf[j] >= '0' && buf[j] <= '9' { val = val * 10 + (buf[j] - '0') as i64; j += 1 }
+            *out = val
+            return true
+        }
+    }
+    return false
+}
+
+fn sample_process(pid: i64, ms: i64, out: *ProcSample) -> bool {
+    var cpu1: i64
+    var rss1: i64
+    if !parse_stat(pid, &cpu1, &rss1) { return false }
+    var vol1: i64
+    var non1: i64
+    if !parse_status_line(pid, "voluntary_ctxt_switches:", &vol1) || !parse_status_line(pid, "nonvoluntary_ctxt_switches:", &non1) { return false }
+    os_sleep_ms(ms)
+    var cpu2: i64
+    var rss2: i64
+    if !parse_stat(pid, &cpu2, &rss2) { return false }
+    var vol2: i64
+    var non2: i64
+    if !parse_status_line(pid, "voluntary_ctxt_switches:", &vol2) || !parse_status_line(pid, "nonvoluntary_ctxt_switches:", &non2) { return false }
+    *out = ProcSample { cpu_ticks: cpu2 - cpu1, rss_bytes: rss2, voluntary: vol2 - vol1, nonvoluntary: non2 - non1 }
+    return true
+}
+
+fn logind_has_call(text: *const u8) -> bool {
+    var buf: [8192]u8
+    let n = read_file_bytes(LOGIND_CALLS, &buf, 8192)
+    if n <= 0 { return false }
+    for i in 0..(n - str_len(text)) {
+        if mem_cmp_bytes(&buf[i], text, str_len(text)) == 0 { return true }
+    }
+    return false
+}
+
+fn send_logind_call(member: *const u8, arg: bool) -> bool {
+    var bus: *void
+    if sd_bus_open_user(&bus) < 0 { return false }
+    defer sd_bus_close_unref(bus)
+    var m: *void
+    if sd_bus_message_new_method_call(bus, &m, "org.freedesktop.login1", PATH, MANAGER, member) < 0 { return false }
+    defer sd_bus_message_unref(m)
+    var v: i32 = 0
+    if arg { v = 1 }
+    if sd_bus_message_append_basic(m, 'b', &v) < 0 { return false }
+    var reply: *void
+    if sd_bus_call(bus, m, 2000000, null, &reply) < 0 || reply == null { return false }
+    sd_bus_message_unref(reply)
+    return true
+}
+
+fn verify_real_binary(name: *const u8) -> bool {
+    let pid = find_process(name)
+    if pid <= 0 { return false }
+    var exe: [4096]u8
+    if exe_of(pid, &exe, 4096) < 0 { return false }
+    var want: [64]u8
+    mem_set_bytes(&want, 0, 64)
+    mem_copy_bytes(&want, STAGE, str_len(STAGE))
+    mem_copy_bytes(&want + str_len(STAGE), "/", 1)
+    mem_copy_bytes(&want + str_len(STAGE) + 1, name, str_len(name))
+    return str_equal(&exe, &want)
+}
+
+fn preseed_config() -> bool {
+    var buf: [8]u8
+    var light: i64 = 0
+    if env_get("LIVE_LIGHT", buf[..]) == 1 && buf[0] == '1' { light = 1 }
+    if fs_mkdir_p("/tmp/home/.config/lopix", 448) != 0 { return false }
+    let fd = os_open("/tmp/home/.config/lopix/desktop.conf", OS_O_WRONLY_CREAT_TRUNC, 384)
+    if fd < 0 { return false }
+    defer os_close(fd)
+    var scale_buf: [16]u8
+    var scale: i64 = 100
+    if env_get("LIVE_SCALE", scale_buf[..]) > 0 {
+        var v: i64 = 0
+        for i in 0..str_len(&scale_buf) { if scale_buf[i] >= '0' && scale_buf[i] <= '9' { v = v * 10 + (scale_buf[i] - '0') as i64 } }
+        if v > 0 { scale = v }
+    }
+    var text: [128]u8
+    mem_set_bytes(&text, 0, 128)
+    mem_copy_bytes(&text, "version=1\nrevision=1\nlight=", 27)
+    text[27] = (48 + light as u8)
+    var rest: [128]u8
+    mem_set_bytes(&rest, 0, 64)
+    mem_copy_bytes(&rest, "\ncompact=0\naccent=0\nscale_percent=", 34)
+    var pos: i64 = 34
+    var digits: [16]u8
+    var dn: i64 = 0
+    var v2 = scale
+    if v2 == 0 { digits[dn] = '0'; dn += 1 } else {
+        while v2 > 0 { digits[dn] = (48 + (v2 % 10) as u8); dn += 1; v2 /= 10 }
+    }
+    for i in 0..dn { rest[pos] = digits[dn - 1 - i]; pos += 1 }
+    mem_copy_bytes(&rest + pos, "\nreduced_motion=0\nhigh_contrast=0\nlarge_text=0\n", 47)
+    pos += 47
+    return os_write(fd, &text, 28) == 28 && os_write(fd, &rest, pos) == pos
+}

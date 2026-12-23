@@ -1,3 +1,6 @@
+# The shipped editor has its own sizes and is checked against them by
+# settings-placement-parity.mk. This suite keeps the stock editor honest.
+SETTINGS_HOST = legacy
 include Makefile
 
 .PHONY: placement placement-desktops

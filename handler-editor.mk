@@ -1,3 +1,4 @@
+SETTINGS_HOST = legacy
 include Makefile
 
 .PHONY: handler-editor-test handler-editor-composite

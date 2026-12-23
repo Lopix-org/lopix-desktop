@@ -7,6 +7,9 @@ import std.os as os
 // UI thread. Every request comes from the current unique owner of
 // org.bluez; any other sender is refused. Prompt replies are sent exactly
 // once. PIN and passkey input is held in fixed buffers and wiped after use.
+// DisplayPinCode and DisplayPasskey are answered at once, as BlueZ requires;
+// their prompt stays up until pairing ends, and only the user (or the
+// timeout) calling it off sends Device1.CancelPairing.
 const SERVICE = "org.bluez"
 const AGENT_PATH = "/org/lopix/bluetooth/agent"
 const AGENT_IFACE = "org.bluez.Agent1"
@@ -86,8 +89,10 @@ extern "libsystemd.so.0" fn sd_bus_message_get_sender(m: *void) -> *const u8
 extern "libsystemd.so.0" fn sd_bus_message_get_path(m: *void) -> *const u8
 extern "libsystemd.so.0" fn sd_bus_message_is_method_call(m: *void, iface: *const u8, member: *const u8) -> i32
 extern "libsystemd.so.0" fn sd_bus_message_read_basic(m: *void, code: u8, out: *void) -> i32
+extern "libsystemd.so.0" fn sd_bus_message_rewind(m: *void, complete: i32) -> i32
 extern "libsystemd.so.0" fn sd_bus_message_get_signature(m: *void, peek: i32) -> *const u8
 extern "libsystemd.so.0" fn sd_bus_send(bus: *void, m: *void, cookie: *u64) -> i32
+extern "libsystemd.so.0" fn sd_bus_message_set_expect_reply(m: *void, b: i32) -> i32
 
 fn wipe(buf: *u8, n: i64) {
     if buf == null || n <= 0 { return }
@@ -201,16 +206,43 @@ fn reject_prompt(a: *Agent, error_name: *const u8, text: *const u8) {
     clear_prompt(a)
 }
 
+fn is_display(kind: i64) -> bool {
+    return kind == PromptKind.DisplayPinCode || kind == PromptKind.DisplayPasskey
+}
+
+// A display request is already answered, so refusing it means telling BlueZ
+// to stop pairing. Not used when BlueZ itself ends the prompt.
+fn stop_displayed_pairing(a: *Agent) {
+    if a == null || a.bus == null || !a.has_owner || !a.prompt.active || !is_display(a.prompt.kind) { return }
+    var m: *void
+    if sd_bus_message_new_method_call(a.bus, &m, &a.owner[0], &a.prompt.device_path[0],
+            "org.bluez.Device1", "CancelPairing") < 0 { return }
+    defer sd_bus_message_unref(m)
+    let _ = sd_bus_message_set_expect_reply(m, 0)
+    let _ = sd_bus_send(a.bus, m, null)
+    let _ = sd_bus_flush(a.bus)
+}
+
 fn agent_reject(a: *Agent, id: u64, error_name: *const u8, text: *const u8) -> bool {
     if a == null || !a.prompt.active || id == 0 || a.prompt.id != id { return false }
+    stop_displayed_pairing(a)
     reject_prompt(a, error_name, text)
     return true
+}
+
+// Pairing with this device is over: nothing is left to ask or show about it.
+// AuthorizeService is not part of pairing and stays.
+fn end_pairing(a: *Agent, device_path: *const u8) {
+    if a == null || !a.prompt.active || a.prompt.kind == PromptKind.AuthorizeService { return }
+    if !same_string(&a.prompt.device_path[0], device_path) { return }
+    reject_prompt(a, BT_ERR_CANCELED, "Pairing is over")
 }
 
 fn prompt_accept(a: *Agent, id: u64, input: *const u8) -> bool {
     if a == null || !a.prompt.active || id == 0 || a.prompt.id != id { return false }
     let p = &a.prompt
     let kind = p.kind
+    if is_display(kind) { return false }
     let m = p.msg
     if m == null { clear_prompt(a); return false }
     var ok = false
@@ -264,6 +296,14 @@ fn request_valid(a: *Agent, m: *void, sig: *const u8) -> bool {
 }
 
 fn begin_prompt(a: *Agent, m: *void, kind: i64) -> bool {
+    // BlueZ moving on to a question about the same device retires the display.
+    if a.prompt.active && is_display(a.prompt.kind) && !is_display(kind) {
+        var dev: *const u8
+        if sd_bus_message_read_basic(m, 'o', &dev) > 0 && same_string(dev, &a.prompt.device_path[0]) {
+            clear_prompt(a)
+        }
+        let _ = sd_bus_message_rewind(m, 1)
+    }
     if a.prompt.active {
         let _ = reply_error(a, m, BT_ERR_INPROGRESS, "Another pairing prompt is active")
         return false
@@ -277,6 +317,27 @@ fn begin_prompt(a: *Agent, m: *void, kind: i64) -> bool {
     p.id = a.next_id
     p.msg = sd_bus_message_ref(m)
     p.deadline_ns = os.os_clock_ns() as u64 + (a.prompt_timeout_ms as u64) * 1000000u64
+    return true
+}
+
+// Show a PIN or passkey and answer BlueZ straight away. BlueZ repeats
+// DisplayPasskey for each key typed, which updates the prompt in place.
+fn begin_display(a: *Agent, m: *void, kind: i64, dev: *const u8) -> bool {
+    var path: [256]u8
+    if !copy_device_path(&path[0], dev) {
+        let _ = reply_error(a, m, DBUS_ERR_INVALID, "bad device")
+        return false
+    }
+    let p = &a.prompt
+    let update = p.active && p.kind == kind && same_string(&p.device_path[0], &path[0])
+    if !update {
+        if !begin_prompt(a, m, kind) { return false }
+        p.msg = sd_bus_message_unref(p.msg)
+        mem_copy_bytes(&p.device_path[0], &path[0], 256)
+    } else {
+        p.deadline_ns = os.os_clock_ns() as u64 + (a.prompt_timeout_ms as u64) * 1000000u64
+    }
+    let _ = reply_empty(a, m)
     return true
 }
 
@@ -295,15 +356,13 @@ fn handle_agent_request(a: *Agent, m: *void) {
     }
     if sd_bus_message_is_method_call(m, AGENT_IFACE, "DisplayPinCode") > 0 {
         if !request_valid(a, m, "os") { return }
-        if !begin_prompt(a, m, PromptKind.DisplayPinCode) { return }
         var dev: *const u8
         var pin: *const u8
-        if sd_bus_message_read_basic(m, 'o', &dev) <= 0 || sd_bus_message_read_basic(m, 's', &pin) <= 0 {
-            let _ = agent_reject(a, a.prompt.id, DBUS_ERR_INVALID, "bad arguments"); return
+        if sd_bus_message_read_basic(m, 'o', &dev) <= 0 || sd_bus_message_read_basic(m, 's', &pin) <= 0 ||
+           pin == null || str_len(pin) >= MAX_PIN {
+            let _ = reply_error(a, m, DBUS_ERR_INVALID, "bad arguments"); return
         }
-        if !copy_device_path(&a.prompt.device_path[0], dev) || pin == null || str_len(pin) >= MAX_PIN {
-            let _ = agent_reject(a, a.prompt.id, DBUS_ERR_INVALID, "bad arguments"); return
-        }
+        if !begin_display(a, m, PromptKind.DisplayPinCode, dev) { return }
         copy_text(&a.prompt.pin[0], MAX_PIN, pin)
         a.prompt.pin_len = str_len(&a.prompt.pin[0])
         return
@@ -316,18 +375,15 @@ fn handle_agent_request(a: *Agent, m: *void) {
     }
     if sd_bus_message_is_method_call(m, AGENT_IFACE, "DisplayPasskey") > 0 {
         if !request_valid(a, m, "ouq") { return }
-        if !begin_prompt(a, m, PromptKind.DisplayPasskey) { return }
         var dev: *const u8
         var passkey: u32
         var entered: u16
         if sd_bus_message_read_basic(m, 'o', &dev) <= 0 ||
            sd_bus_message_read_basic(m, 'u', &passkey) <= 0 ||
            sd_bus_message_read_basic(m, 'q', &entered) <= 0 {
-            let _ = agent_reject(a, a.prompt.id, DBUS_ERR_INVALID, "bad arguments"); return
+            let _ = reply_error(a, m, DBUS_ERR_INVALID, "bad arguments"); return
         }
-        if !copy_device_path(&a.prompt.device_path[0], dev) {
-            let _ = agent_reject(a, a.prompt.id, DBUS_ERR_INVALID, "bad device"); return
-        }
+        if !begin_display(a, m, PromptKind.DisplayPasskey, dev) { return }
         a.prompt.passkey = passkey
         a.prompt.entered = entered
         return
@@ -508,7 +564,10 @@ fn open(a: *Agent, timeout_ms: i64) -> bool {
 fn close(a: *Agent) {
     if a == null { return }
     if a.bus != null {
-        if a.prompt.active { reject_prompt(a, BT_ERR_REJECTED, "Pairing agent closed") }
+        if a.prompt.active {
+            stop_displayed_pairing(a)
+            reject_prompt(a, BT_ERR_REJECTED, "Pairing agent closed")
+        }
         if a.owner_slot != null { a.owner_slot = sb.sd_bus_slot_unref(a.owner_slot) }
         let _ = sd_bus_close_unref(a.bus)
     }
@@ -521,7 +580,7 @@ fn tick(a: *Agent) -> bool {
     if a == null || a.bus == null { return false }
     if a.owner_dirty { let _ = refresh_owner(a) }
     if a.prompt.active && (os.os_clock_ns() as u64) >= a.prompt.deadline_ns {
-        reject_prompt(a, BT_ERR_REJECTED, "Pairing prompt timed out")
+        let _ = agent_reject(a, a.prompt.id, BT_ERR_REJECTED, "Pairing prompt timed out")
         return true
     }
     return false
@@ -556,8 +615,6 @@ fn pump(a: *Agent) -> i32 {
         if rc == 0 { break }
     }
     if a.owner_dirty { let _ = refresh_owner(a) }
-    if a.prompt.active && (os.os_clock_ns() as u64) >= a.prompt.deadline_ns {
-        reject_prompt(a, BT_ERR_REJECTED, "Pairing prompt timed out")
-    }
+    let _ = tick(a)
     return 0
 }

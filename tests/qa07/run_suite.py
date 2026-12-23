@@ -4,15 +4,16 @@
 Tests 8 application families against private headless lopix-server :91,
 lopix-wm, and lopix-composite -n:
   1. GTK3 (PyGObject edit/save/relaunch)
-  2. Qt6 (PyQt6 edit/save/relaunch)
+  2. Qt6 (PySide6 edit/save/relaunch)
   3. SDL2 (ctypes libSDL2 render + relaunch)
   4. Firefox (headless profile, first paint, local HTML, relaunch)
   5. Chromium (--no-sandbox for nested bwrap, first paint, local HTML, relaunch)
-  6. Code OSS (--no-sandbox, first paint, open workspace file, relaunch)
-  7. Office / ONLYOFFICE (first paint, open text file, relaunch)
-  8. Wine (fresh prefix, notepad.exe first paint & clean close)
+  6. Code OSS (--wait --no-sandbox, first paint, open text file, relaunch)
+  7. Office / ONLYOFFICE (--no-sandbox, first paint, open text file)
+  8. Wine (fresh /tmp/home/.wine prefix, notepad.exe first paint)
 """
 import ctypes
+import glob
 import os
 import subprocess
 import sys
@@ -160,7 +161,34 @@ def run_family(name, launch_fn, timeout_s=20, extra_check=None):
         time.sleep(0.3)
 
 
+def log_versions():
+    for pattern, label in [
+        ("/usr/lib/libgtk-3.so.0.*.*", "GTK3"),
+        ("/usr/lib/libQt6Widgets.so.6.*.*", "Qt6"),
+        ("/usr/lib/libSDL2-2.0.so.0.*.*", "SDL2"),
+    ]:
+        matches = sorted(glob.glob(pattern))
+        print(f"VERSION {label}: {os.path.basename(matches[-1]) if matches else 'ABSENT'}", flush=True)
+    for cmd, label in [
+        (["/usr/bin/firefox", "--version"], "Firefox"),
+        (["/usr/bin/chromium", "--version"], "Chromium"),
+        (["/usr/bin/code-oss", "--version"], "CodeOSS"),
+        (["/usr/bin/onlyoffice-desktopeditors", "--version"], "ONLYOFFICE"),
+        (["/usr/bin/wine", "--version"], "Wine"),
+    ]:
+        if os.path.exists(cmd[0]):
+            try:
+                out = subprocess.check_output(cmd, stderr=subprocess.STDOUT, text=True, timeout=10).splitlines()
+                print(f"VERSION {label}: {out[0] if out else 'unknown'}", flush=True)
+            except Exception as ex:
+                print(f"VERSION {label}: error ({ex})", flush=True)
+        else:
+            print(f"VERSION {label}: ABSENT", flush=True)
+    print(f"WINE_HOME: {os.environ.get('HOME', '')}/.wine (fresh tmpfs)", flush=True)
+
+
 def main():
+    log_versions()
     os.makedirs("/tmp/home/qa07", exist_ok=True)
     html = "/tmp/home/qa07/page.html"
     with open(html, "w") as f:

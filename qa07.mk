@@ -2,6 +2,9 @@ include Makefile
 
 .PHONY: qa07-test
 qa07-test: build/lopix-wm
+	@echo "VERSION lopix-desktop: $$(git rev-parse --short HEAD)"
+	@echo "VERSION lopix-composite: $$(git -C ../lopix-composite rev-parse --short HEAD 2>/dev/null || echo unknown)"
+	@echo "VERSION lopix-libs: $$(sed -n 's/^LOPIX_LIBS_REV[[:space:]]*:= *//p' dependencies.lock | cut -c1-7)"
 	bwrap --unshare-all --die-with-parent --new-session --clearenv \
 		--ro-bind /usr /usr --ro-bind /etc /etc --ro-bind-try /opt /opt \
 		--symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib64 /lib64 \

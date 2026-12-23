@@ -141,9 +141,40 @@ def main():
             if os.path.exists(f"/tmp/.X11-unix/X{DISP[1:]}") and os.path.exists(XAUTH) and os.path.getsize(XAUTH) > 0:
                 break
             time.sleep(0.1)
-        cm = subprocess.Popen([CM], env=run_env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        wait_line(cm, "CM_READY")
-        check(True, "CLIPBOARD_MANAGER started")
+        if os.environ.get("USE_LOPIX_SESSION") == "1":
+            import ctypes
+            cm = subprocess.Popen(["/build/lopix-session"], env=run_env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            end = time.monotonic() + 8.0
+            ready = False
+            libx = ctypes.CDLL("libX11.so.6")
+            libx.XOpenDisplay.restype = ctypes.c_void_p
+            libx.XOpenDisplay.argtypes = [ctypes.c_char_p]
+            libx.XInternAtom.restype = ctypes.c_ulong
+            libx.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+            libx.XGetSelectionOwner.restype = ctypes.c_ulong
+            libx.XGetSelectionOwner.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+            libx.XCloseDisplay.argtypes = [ctypes.c_void_p]
+            os.environ["XAUTHORITY"] = XAUTH
+            dpy = libx.XOpenDisplay(DISP.encode("ascii"))
+            try:
+                atom = libx.XInternAtom(dpy, b"CLIPBOARD_MANAGER", 0) if dpy else 0
+                while time.monotonic() < end:
+                    if cm.poll() is not None:
+                        break
+                    if dpy and atom and libx.XGetSelectionOwner(dpy, atom) != 0:
+                        ready = True
+                        break
+                    time.sleep(0.05)
+            finally:
+                if dpy:
+                    libx.XCloseDisplay(dpy)
+            if not ready:
+                raise RuntimeError(f"lopix-session did not acquire CLIPBOARD_MANAGER (rc={cm.poll()})")
+            check(True, "lopix-session owns CLIPBOARD_MANAGER")
+        else:
+            cm = subprocess.Popen([CM], env=run_env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            wait_line(cm, "CM_READY")
+            check(True, "CLIPBOARD_MANAGER started")
 
         # 1. Live GTK 3 -> Qt 6 (Unicode, small PNG, large PNG INCR, multi-URI)
         for kind, pname, expected in [

@@ -36,7 +36,7 @@ ux-shot: $(if $(filter $(SCENE),$(UX_SCENES)),$(UX_DESKTOP) $(UX_BIN)/$(SCENE)) 
 	@test -d "$(LOPIX_CONCEPT)" || { echo "ux-shot: no concept pictures at $(LOPIX_CONCEPT); set LOPIX_CONCEPT"; exit 1; }
 	rm -rf "$(UX_OUT)/.run-$(SCENE)$(UX_SUFFIX)" "$(UX_OUT)/$(SCENE)$(UX_SUFFIX)-real.png" "$(UX_OUT)/$(SCENE)$(UX_SUFFIX)-compare.png"
 	mkdir "$(UX_OUT)/.run-$(SCENE)$(UX_SUFFIX)"
-	out="$(CURDIR)/$(UX_OUT)/.run-$(SCENE)$(UX_SUFFIX)"; $(PRIVATE) timeout 90 dbus-run-session -- $(call UX_RUN,$(SCENE))
+	out="$(CURDIR)/$(UX_OUT)/.run-$(SCENE)$(UX_SUFFIX)"; $(PRIVATE) timeout 90 dbus-run-session -- $(call UX_RUN,$(SCENE)) || { echo "ux-shot: $(SCENE) failed; the screen at that moment, if there was one, is $$out/failed.png"; exit 1; }
 	mv "$(UX_OUT)/.run-$(SCENE)$(UX_SUFFIX)/$(SCENE)-real.png" "$(UX_OUT)/$(SCENE)$(UX_SUFFIX)-real.png"
 	@concept="$(LOPIX_CONCEPT)/$(SCENE).png"; \
 	if [ "$(THEME)" = silver ]; then \
@@ -54,9 +54,11 @@ ux-review-test: $(UX_DESKTOP) $(UX_BIN)/start | $(UX_OUT)
 		out="$$d/$$run"; $(PRIVATE) timeout 90 dbus-run-session -- $(call UX_RUN,start) > "$$d/$$run.log" 2>&1 || { tail -n 30 "$$d/$$run.log"; exit 1; }; \
 	done; \
 	cmp "$$d/1/start-real.png" "$$d/2/start-real.png" || { cp "$$d/1/start-real.png" $(UX_OUT)/differ-1.png; cp "$$d/2/start-real.png" $(UX_OUT)/differ-2.png; echo "ux-review-test: two runs differ, see $(UX_OUT)/differ-*.png"; exit 1; }; \
+	sha256sum < "$$d/1/start-real.png"; rm -rf "$$d"; \
 	echo "ux-review-test passed: two runs of start are identical"
 
 # make -f ux-review.mk stress SUITE=name [TARGET=name-test]
+# The tree copies are removed when everything passed and kept otherwise.
 TARGET ?= $(SUITE)-test
 $(UX_BIN)/ux-stress: tests/ux/stress.fsc ux-review.mk | $(UX_BIN)
 	$(FICSHC) -I $(FICSH_ROOT) $< -o $@
@@ -65,4 +67,4 @@ stress: $(UX_BIN)/ux-stress
 	@test -n "$(SUITE)" || { echo "stress: say which suite, SUITE=name"; exit 2; }
 	@logs=$$(mktemp -d "$${TMPDIR:-/tmp}/ux-stress.XXXXXX") && echo "stress: logs and copies in $$logs" && \
 	env -u MAKEFLAGS -u MFLAGS -u MAKELEVEL FICSH_ROOT="$(abspath $(FICSH_ROOT))" LOPIX_LIBS_REPO="$(abspath $(LOPIX_LIBS_REPO))" \
-		SERVER="$(abspath $(SERVER))" COMPOSITE="$(abspath $(COMPOSITE))" $(UX_BIN)/ux-stress "$(SUITE)" "$(TARGET)" "$(FLAGS)" "$$logs"
+		SERVER="$(abspath $(SERVER))" COMPOSITE="$(abspath $(COMPOSITE))" $(UX_BIN)/ux-stress "$(SUITE)" "$(TARGET)" "$(FLAGS)" "$$logs" && rm -rf "$$logs"/copy?

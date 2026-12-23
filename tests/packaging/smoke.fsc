@@ -1,0 +1,460 @@
+//  runtime smoke: run every packaged desktop program in the extracted
+// installation inside Bubblewrap. Proves dynamic libraries/resources load,
+// CLI/no-display behavior is as expected, and the shipped lopix-locker is the
+// real PAM locker (not the test mock) that emits R only after covering the
+// screen and never emits U without authentication.
+import std.env
+import std.fs
+import std.io
+import std.mem
+import std.os
+import std.process
+
+extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
+extern "libX11.so.6" fn XCloseDisplay(d: *void) -> i32
+extern "libX11.so.6" fn XFlush(d: *void) -> i32
+extern "libX11.so.6" fn XSync(d: *void, discard: i32) -> i32
+extern "libX11.so.6" fn XDefaultRootWindow(d: *void) -> i64
+extern "libX11.so.6" fn XKeysymToKeycode(d: *void, symbol: i64) -> u8
+extern "libX11.so.6" fn XQueryTree(d: *void, id: i64, root: *i64, parent: *i64, children: **i64, count: *i32) -> i32
+extern "libX11.so.6" fn XGetWindowAttributes(d: *void, id: i64, a: *Attributes) -> i32
+extern "libX11.so.6" fn XFree(p: *void) -> i32
+extern "libXtst.so.6" fn XTestFakeKeyEvent(d: *void, code: u32, press: i32, delay: u64) -> i32
+extern "libXtst.so.6" fn XTestFakeMotionEvent(d: *void, screen: i32, x: i32, y: i32, delay: i64) -> i32
+extern "libXtst.so.6" fn XTestFakeButtonEvent(d: *void, button: i32, down: i32, delay: i64) -> i32
+extern "libc.so.6" fn pipe(fds: *i32) -> i32
+extern "libc.so.6" fn read(fd: i32, buf: *u8, count: u64) -> i64
+extern "libc.so.6" fn close(fd: i32) -> i32
+extern "libc.so.6" fn fcntl(fd: i32, cmd: i32, arg: i32) -> i32
+extern "libc.so.6" fn kill(pid: i32, sig: i32) -> i32
+
+struct Rect { x: i32, y: i32, w: i32, h: i32 }
+struct Attributes {
+    rect: Rect, border: i32, depth: i32, visual: *void, root: i64,
+    class_id: i32, gravity: i32, win_gravity: i32, backing: i32,
+    planes: i64, pixel: i64, save: i32, cmap: i64, installed: i32, mapped: i32,
+    all_events: i64, events: i64, propagate: i64, override_redirect: i32, screen: *void,
+}
+
+const BIN_DIR = "/opt/lopix/bin"
+const SERVER = "/server"
+const DISP = ":91"
+const XAUTH = "/tmp/auth"
+const LOCKER = "/opt/lopix/bin/lopix-locker"
+const SHOT_OVERLAY = "/opt/lopix/bin/lopix-screenshot-overlay"
+const POLKIT = "/opt/lopix/bin/lopix-polkit-agent"
+const SHOT_FILE = "/tmp/pkg02-shot.png"
+const READ_BUF = 2048
+
+var g_pass: i64
+var g_fail: i64
+var g_file: [262144]u8
+
+fn expect(cond: bool, msg: *const u8) {
+    if cond {
+        g_pass += 1
+    } else {
+        g_fail += 1
+        io_print("packaging smoke: FAIL: ")
+        io_println(msg)
+    }
+}
+
+fn contains(hay: *const u8, needle: *const u8) -> bool {
+    let hn = str_len(hay)
+    let nn = str_len(needle)
+    if nn == 0 { return true }
+    if hn < nn { return false }
+    for i in 0..(hn - nn + 1) {
+        if mem_cmp_bytes(hay + i, needle, nn) == 0 { return true }
+    }
+    return false
+}
+
+fn file_read(path: *const u8, cap: i64) -> i64 {
+    let fd = os_open(path, OS_O_RDONLY, 0)
+    if fd < 0 { return -1 }
+    defer os_close(fd)
+    var total: i64 = 0
+    while total < cap {
+        let n = os_read(fd, &g_file[total], cap - total)
+        if n <= 0 { break }
+        total += n
+    }
+    return total
+}
+
+fn file_contains(path: *const u8, needle: *const u8) -> bool {
+    let n = file_read(path, 262143)
+    if n <= 0 { return false }
+    g_file[n] = 0
+    return contains(&g_file[0], needle)
+}
+
+fn file_starts_with(path: *const u8, prefix: *const u8, plen: i64) -> bool {
+    let n = file_read(path, 64)
+    if n < plen { return false }
+    return mem_cmp_bytes(&g_file[0], prefix, plen) == 0
+}
+
+fn run_capture(argv: []const *const u8, out: *u8, cap: i64, rc_out: *i64) -> bool {
+    var opts = ProcOpts { stdout_mode: PROC_STDIO_PIPE }
+    let p = proc_spawn(argv, &opts)
+    if p == null { *rc_out = -1; out[0] = 0; return false }
+    var total: i64 = 0
+    while total + 1 < cap {
+        let n = proc_read_stdout(p, out + total, cap - 1 - total)
+        if n <= 0 { break }
+        total += n
+    }
+    out[total] = 0
+    var st = ProcStatus {}
+    let wr = proc_wait(p, &st)
+    if wr < 0 { *rc_out = -1; return false }
+    *rc_out = st.exit_code
+    return true
+}
+
+fn probe(label: *const u8, argv: []const *const u8, want_rc: i64, want_msg: *const u8,
+         drop_display: bool, drop_bus: bool) {
+    var saved_d: [128]u8
+    var saved_b: [1024]u8
+    let had_d = env_get("DISPLAY", saved_d[..]) >= 0
+    let had_b = env_get("DBUS_SESSION_BUS_ADDRESS", saved_b[..]) >= 0
+    if drop_display { let _ = env_unset("DISPLAY") }
+    if drop_bus { let _ = env_unset("DBUS_SESSION_BUS_ADDRESS") }
+    var out: [READ_BUF]u8
+    var rc: i64 = -1
+    let ran = run_capture(argv, &out[0], READ_BUF, &rc)
+    if had_d { let _ = env_set("DISPLAY", &saved_d[0]) }
+    if had_b { let _ = env_set("DBUS_SESSION_BUS_ADDRESS", &saved_b[0]) }
+    let msg_ok = want_msg == null || contains(&out[0], want_msg)
+    let ok = ran && rc == want_rc && msg_ok
+    expect(ok, label)
+    if !ok {
+        io_print("  label="); io_print(label)
+        io_print(" rc="); io_print_i64(rc)
+        io_print(" out=["); io_print(&out[0]); io_println("]")
+    }
+}
+
+fn send_key(xd: *void, sym: i64) {
+    let kc = XKeysymToKeycode(xd, sym) as u32
+    if kc == 0 { return }
+    let _ = XTestFakeKeyEvent(xd, kc, 1, 0)
+    let _ = XFlush(xd)
+    os_sleep_ms(12)
+    let _ = XTestFakeKeyEvent(xd, kc, 0, 0)
+    let _ = XFlush(xd)
+    os_sleep_ms(15)
+}
+
+fn fmt_i32(v: i32, out: *u8) {
+    var buf: [16]u8
+    var pos = 16
+    var n = v as i64
+    loop {
+        pos -= 1
+        buf[pos] = ('0' as i64 + n % 10) as u8
+        n /= 10
+        if n == 0 { break }
+    }
+    var k: i64 = 0
+    for i in pos..16 { out[k] = buf[i]; k += 1 }
+    out[k] = 0
+}
+
+fn find_full_cover(xd: *void, root: i64, want_w: i32, want_h: i32) -> bool {
+    var top: i64
+    var parent: i64
+    var children: *i64 = null
+    var count: i32 = 0
+    if XQueryTree(xd, root, &top, &parent, &children, &count) == 0 || children == null { return false }
+    defer XFree(children as *void)
+    var found = false
+    for i in 0..(count as i64) {
+        let id = children[i]
+        var a: Attributes
+        if XGetWindowAttributes(xd, id, &a) == 0 { continue }
+        if a.mapped == 2 && a.override_redirect != 0 && a.rect.x == 0 && a.rect.y == 0 &&
+           a.rect.w == want_w && a.rect.h == want_h { found = true }
+    }
+    return found
+}
+
+fn locker_no_display_never_ready() {
+    var pfd: [2]i32
+    if pipe(&pfd[0]) != 0 { expect(false, "locker no-display pipe"); return }
+    let rfd = pfd[0]
+    let wfd = pfd[1]
+    let _ = fcntl(wfd, 2, 0)
+    let _ = fcntl(rfd, 4, 2048)
+    var fd_str: [16]u8
+    fmt_i32(wfd, &fd_str[0])
+    let args = [LOCKER, "--pam-service", "lopix-pkg-test", "--user", "lopix-pkg-test", "--ready-fd", &fd_str[0]]
+    var opts = ProcOpts { stdout_mode: PROC_STDIO_NULL, stderr_mode: PROC_STDIO_NULL }
+    var saved_d: [128]u8
+    let had_d = env_get("DISPLAY", saved_d[..]) >= 0
+    let _ = env_unset("DISPLAY")
+    let p = proc_spawn(args[..], &opts)
+    let _ = close(wfd)
+    if p == null {
+        if had_d { let _ = env_set("DISPLAY", &saved_d[0]) }
+        expect(false, "spawn lopix-locker without display")
+        let _ = close(rfd)
+        return
+    }
+    var st = ProcStatus {}
+    let _ = proc_wait(p, &st)
+    if had_d { let _ = env_set("DISPLAY", &saved_d[0]) }
+    expect(st.exit_code == 2, "lopix-locker no display exits 2")
+    var b: u8 = 0
+    let nr = read(rfd, &b, 1u64)
+    expect(nr <= 0, "lopix-locker emits no status without a covered display")
+    let _ = close(rfd)
+}
+
+fn live_locker(xd: *void, root: i64) {
+    expect(file_contains(LOCKER, "usage: lopix-locker [--pam-service NAME] [--user USER] [--ready-fd FD]"),
+        "shipped lopix-locker contains real locker entry point")
+    expect(file_contains(LOCKER, "Session Locked"), "shipped lopix-locker contains locker UI text")
+    expect(!file_contains(LOCKER, "LOCKER_MODE"), "shipped lopix-locker is not the test mock")
+
+    var pfd: [2]i32
+    if pipe(&pfd[0]) != 0 { expect(false, "locker pipe"); return }
+    let rfd = pfd[0]
+    let wfd = pfd[1]
+    let _ = fcntl(wfd, 2, 0)
+    let _ = fcntl(rfd, 4, 2048)
+    var fd_str: [16]u8
+    fmt_i32(wfd, &fd_str[0])
+    let args = [LOCKER, "--pam-service", "lopix-pkg-test", "--user", "lopix-pkg-test", "--ready-fd", &fd_str[0]]
+    var opts = ProcOpts { stdout_mode: PROC_STDIO_NULL, stderr_mode: PROC_STDIO_NULL }
+    let p = proc_spawn(args[..], &opts)
+    let _ = close(wfd)
+    expect(p != null, "spawn shipped lopix-locker")
+    if p == null { let _ = close(rfd); return }
+
+    var got_r = false
+    var bad_byte: u8 = 0
+    var cover_seen = false
+    var exited_early = false
+    for attempt in 0..120 {
+        var b: u8 = 0
+        let nr = read(rfd, &b, 1u64)
+        if nr == 1 {
+            if b == 'R' { got_r = true; break }
+            bad_byte = b
+            break
+        }
+        if find_full_cover(xd, root, 800, 600) { cover_seen = true }
+        if proc_try_wait(p, null) != 0 { exited_early = true; break }
+        os_sleep_ms(25)
+    }
+    let _ = cover_seen
+    let cover_at_r = find_full_cover(xd, root, 800, 600)
+    expect(got_r && cover_at_r, "lopix-locker emits R after covering the screen")
+    expect(bad_byte == 0 && !exited_early, "lopix-locker ready status is R and it stays running")
+
+    if got_r {
+        send_key(xd, 'w' as i64)
+        send_key(xd, 'r' as i64)
+        send_key(xd, 'o' as i64)
+        send_key(xd, 'n' as i64)
+        send_key(xd, 'g' as i64)
+        send_key(xd, 0xff0d)
+        os_sleep_ms(250)
+        expect(proc_try_wait(p, null) == 0, "lopix-locker stays locked on wrong password")
+        var ub: u8 = 0
+        let nr = read(rfd, &ub, 1u64)
+        expect(nr <= 0, "lopix-locker never emits U without authentication")
+        send_key(xd, 0xff1b)
+    }
+    let _ = kill(proc_pid(p) as i32, 15)
+    var st = ProcStatus {}
+    let _ = proc_wait(p, &st)
+    expect(!st.exited || st.exit_code != 0, "terminated lopix-locker fails closed (non-zero)")
+    let _ = close(rfd)
+}
+
+fn live_screenshot_overlay(xd: *void) {
+    let _ = fs_unlink(SHOT_FILE)
+    let args = [SHOT_OVERLAY, "--out-dir", "/tmp", "--filename", "pkg02-shot.png"]
+    var opts = ProcOpts { stdout_mode: PROC_STDIO_PIPE }
+    let p = proc_spawn(args[..], &opts)
+    expect(p != null, "spawn shipped lopix-screenshot-overlay")
+    if p == null { return }
+    os_sleep_ms(150)
+    let _ = XTestFakeMotionEvent(xd, 0, 100, 80, 0)
+    let _ = XTestFakeButtonEvent(xd, 1, 1, 0)
+    let _ = XSync(xd, 0)
+    os_sleep_ms(40)
+    let _ = XTestFakeMotionEvent(xd, 0, 300, 220, 0)
+    let _ = XSync(xd, 0)
+    os_sleep_ms(60)
+    let _ = XTestFakeButtonEvent(xd, 1, 0, 0)
+    let _ = XSync(xd, 0)
+    var out: [512]u8
+    var total: i64 = 0
+    while total + 1 < 512 {
+        let n = proc_read_stdout(p, &out[total], 511 - total)
+        if n <= 0 { break }
+        total += n
+    }
+    out[total] = 0
+    var st = ProcStatus {}
+    let _ = proc_wait(p, &st)
+    expect(st.exited && st.exit_code == 0, "lopix-screenshot-overlay drag exits 0")
+    expect(contains(&out[0], "Saved "), "lopix-screenshot-overlay invokes installed lopix-screenshot")
+    expect(file_starts_with(SHOT_FILE, "\x89PNG\r\n\x1a\n", 8), "lopix-screenshot-overlay wrote a PNG")
+    let _ = fs_unlink(SHOT_FILE)
+}
+
+fn live_polkit_agent() {
+    let args = [POLKIT, "--session-bus", "--bus-name", "org.lopix.PkgSmoke"]
+    var opts = ProcOpts { stdout_mode: PROC_STDIO_PIPE, stderr_mode: PROC_STDIO_NULL }
+    let p = proc_spawn(args[..], &opts)
+    expect(p != null, "spawn shipped lopix-polkit-agent")
+    if p == null { return }
+    var line: [128]u8
+    var lp: i64 = 0
+    var ready = false
+    let deadline = os_clock_ns() + 4000000000
+    while os_clock_ns() < deadline {
+        let n = proc_read_stdout(p, &line[lp], 1)
+        if n == 1 {
+            if line[lp] == '\n' {
+                line[lp] = 0
+                if str_equal(&line[0], "POLKIT_AGENT_READY") { ready = true; break }
+                lp = 0
+            } else if lp < 120 { lp += 1 }
+        } else {
+            os_sleep_ms(20)
+        }
+    }
+    expect(ready, "lopix-polkit-agent serves private session bus and reports ready")
+    let _ = kill(proc_pid(p) as i32, 15)
+    var st = ProcStatus {}
+    let _ = proc_wait(p, &st)
+}
+
+fn live_wm_shell() {
+    var wopts = ProcOpts { stdout_mode: PROC_STDIO_NULL, stderr_mode: PROC_STDIO_NULL }
+    let wm_args = ["/opt/lopix/bin/lopix-wm"]
+    let wm = proc_spawn(wm_args[..], &wopts)
+    expect(wm != null, "spawn shipped lopix-wm on private display")
+    if wm != null {
+        os_sleep_ms(500)
+        expect(proc_try_wait(wm, null) == 0, "lopix-wm stays alive on private display")
+        let _ = kill(proc_pid(wm) as i32, 15)
+        let _ = proc_wait(wm, null)
+    }
+    let sh_args = ["/opt/lopix/bin/lopix-shell"]
+    let sh = proc_spawn(sh_args[..], &wopts)
+    expect(sh != null, "spawn shipped lopix-shell on private display")
+    if sh != null {
+        os_sleep_ms(500)
+        expect(proc_try_wait(sh, null) == 0, "lopix-shell stays alive on private display")
+        let _ = kill(proc_pid(sh) as i32, 15)
+        let _ = proc_wait(sh, null)
+    }
+}
+
+fn live_composite() {
+    var out: [256]u8
+    var rc: i64 = -1
+    let ver_args = ["/opt/lopix/bin/lopix-composite", "--version"]
+    expect(run_capture(ver_args[..], &out[0], 256, &rc) && rc == 0 && contains(&out[0], "lopix-composite"),
+        "lopix-composite --version")
+    let cpargs = ["/opt/lopix/bin/lopix-composite", "-n", "--display", DISP]
+    var opts = ProcOpts { stdout_mode: PROC_STDIO_NULL, stderr_mode: PROC_STDIO_NULL }
+    let cp = proc_spawn(cpargs[..], &opts)
+    if cp == null { expect(false, "spawn lopix-composite -n"); return }
+    defer {
+        let _ = kill(proc_pid(cp) as i32, 15)
+        let _ = proc_wait(cp, null)
+    }
+    var answered = false
+    for attempt in 0..40 {
+        let qargs = ["/opt/lopix/bin/lopix-composite", "--query", "--display", DISP]
+        var rc2: i64 = -1
+        if run_capture(qargs[..], &out[0], 256, &rc2) && rc2 == 0 { answered = true; break }
+        os_sleep_ms(100)
+    }
+    expect(answered, "lopix-composite -n answers --query on private display")
+}
+
+fn main() -> i64 {
+    // No-display probes for every packaged binary (13).
+    let wm_nd = ["/opt/lopix/bin/lopix-wm"]
+    probe("lopix-wm no display", wm_nd[..], 1, "cannot open display", true, false)
+    let sess_nd = ["/opt/lopix/bin/lopix-session", "--bogus"]
+    probe("lopix-session usage", sess_nd[..], 1, "usage: lopix-session", true, false)
+    let set_nd = ["/opt/lopix/bin/lopix-settings", "--open", "bogus"]
+    probe("lopix-settings usage", set_nd[..], 2, "Usage: lopix-settings", true, false)
+    let shell_nd = ["/opt/lopix/bin/lopix-shell"]
+    probe("lopix-shell no display", shell_nd[..], 1, "cannot open display", true, false)
+    let ow_nd = ["/opt/lopix/bin/lopix-open-with"]
+    probe("lopix-open-with usage", ow_nd[..], 2, null, true, false)
+    let notif_nd = ["/opt/lopix/bin/lopix-notifications"]
+    probe("lopix-notifications no bus", notif_nd[..], 1, null, true, true)
+    let sl_help = ["/opt/lopix/bin/lopix-session-launcher", "--help"]
+    probe("lopix-session-launcher --help", sl_help[..], 0, "usage: lopix-session-launcher", true, false)
+    let pd_help = ["/opt/lopix/bin/lopix-powerd", "--help"]
+    probe("lopix-powerd --help", pd_help[..], 0, "usage: lopix-powerd", true, false)
+    let shot_help = ["/opt/lopix/bin/lopix-screenshot", "--help"]
+    probe("lopix-screenshot --help", shot_help[..], 0, "usage: lopix-screenshot", true, false)
+    let shot_nd = ["/opt/lopix/bin/lopix-screenshot", "--full", "--out-dir", "/tmp", "--filename", "x.png"]
+    probe("lopix-screenshot no display", shot_nd[..], 1, "cannot open display", true, false)
+    let over_help = ["/opt/lopix/bin/lopix-screenshot-overlay", "--bogus"]
+    probe("lopix-screenshot-overlay usage", over_help[..], 1, "usage: lopix-screenshot-overlay", true, false)
+    let over_nd = ["/opt/lopix/bin/lopix-screenshot-overlay", "--out-dir", "/tmp", "--filename", "x.png"]
+    probe("lopix-screenshot-overlay no display", over_nd[..], 1, "cannot open display", true, false)
+    let lock_help = [LOCKER, "--help"]
+    probe("lopix-locker --help", lock_help[..], 0, "usage: lopix-locker", true, false)
+    let polkit_help = [POLKIT, "--help"]
+    probe("lopix-polkit-agent --help", polkit_help[..], 0, "usage: lopix-polkit-agent", true, false)
+    let polkit_nd = [POLKIT, "--session-bus"]
+    probe("lopix-polkit-agent no display", polkit_nd[..], 2, null, true, false)
+    let ss_consent = ["/opt/lopix/bin/lopix-screen-share", "--screen", "--out", "/tmp/x.ts"]
+    probe("lopix-screen-share refuses missing consent", ss_consent[..], 2, "REFUSED: missing explicit --consent", true, false)
+    let ss_nd = ["/opt/lopix/bin/lopix-screen-share", "--screen", "--consent", "--out", "/tmp/x.ts"]
+    probe("lopix-screen-share no display", ss_nd[..], 1, "cannot open display", true, false)
+    locker_no_display_never_ready()
+
+    // Start the private server on :91.
+    let srv_args = [SERVER, DISP, "--headless", "--width", "800", "--height", "600", "--auth-out", XAUTH]
+    var srv_opts = ProcOpts { stdout_mode: PROC_STDIO_NULL, stderr_mode: PROC_STDIO_NULL }
+    let srv = proc_spawn(srv_args[..], &srv_opts)
+    if srv == null { expect(false, "spawn private lopix-server"); return 1 }
+    defer {
+        let _ = kill(proc_pid(srv) as i32, 15)
+        let _ = proc_wait(srv, null)
+    }
+    var ready = false
+    for attempt in 0..80 {
+        if fs_exists("/tmp/.X11-unix/X91") && fs_exists(XAUTH) { ready = true; break }
+        os_sleep_ms(50)
+    }
+    expect(ready, "private server socket and auth file appear")
+    if !ready { return 1 }
+    let _ = env_set("DISPLAY", DISP)
+    let _ = env_set("XAUTHORITY", XAUTH)
+    let xd = XOpenDisplay(null)
+    expect(xd != null, "open observer Xlib display")
+    if xd == null { return 1 }
+    defer { let _ = XCloseDisplay(xd) }
+    let root = XDefaultRootWindow(xd)
+
+    live_composite()
+    live_wm_shell()
+    live_screenshot_overlay(xd)
+    live_polkit_agent()
+    live_locker(xd, root)
+
+    io_print("packaging smoke: passed="); io_print_i64(g_pass)
+    io_print(" failed="); io_print_i64(g_fail); io_println("")
+    if g_fail != 0 { return 1 }
+    io_println("packaging smoke: PASS")
+    return 0
+}

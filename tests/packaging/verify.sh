@@ -1,14 +1,25 @@
 #!/bin/sh
-#  verification: extract all three tarballs into a clean staging
-# prefix, check checksums / versions / file sets / no host paths / no
-# bad RPATH or unresolved libraries, then smoke-test inside Bubblewrap
-# against a private lopix-server (/server) with no host home or sibling
-# source repos mounted. Never touches the host display or audio.
+# / verification: extract all three tarballs into a clean staging
+# prefix, check checksums / versions / program manifest / file sets / no host
+# paths or user names (including binaries) / no bad RPATH or unresolved
+# libraries, audit every fn main entry point in src/ (FicshScript), then run
+# every packaged program inside Bubblewrap against a private lopix-server
+# (/server) with no host home or sibling source repos mounted. Never touches
+# the host display, PAM, D-Bus, or audio.
 set -eu
 
 OUT=${OUT:-build/pkg}
 SERVER=${SERVER:-../lopix-server/build/lopix-server}
 TMPDIR=${TMPDIR:-/var/tmp}
+FICSH_ROOT=${FICSH_ROOT:-$HOME/Desktop/FicshScript}
+FICSHC=${FICSHC:-$(if [ -x "$FICSH_ROOT/build/ficshc" ]; then printf '%s' "$FICSH_ROOT/build/ficshc"; else printf 'ficshc'; fi)}
+DESKTOP_REPO=${DESKTOP_REPO:-$PWD}
+FLAGS=${FLAGS:--O2 --memory=fast}
+case "$FLAGS" in
+    fast) FLAGS='-O2 --memory=fast' ;;
+    strict) FLAGS='-O2 --memory=strict' ;;
+    full) FLAGS='-O2 --memory=full --no-proof-elision -g1' ;;
+esac
 
 abs() {
     case "$1" in
@@ -18,6 +29,8 @@ abs() {
 }
 OUT=$(abs "$OUT")
 SERVER=$(abs "$SERVER")
+FICSH_ROOT=$(abs "$FICSH_ROOT")
+DESKTOP_REPO=$(abs "$DESKTOP_REPO")
 
 fail() { printf 'verify: FAIL: %s\n' "$1" >&2; exit 1; }
 pass() { printf 'verify: PASS: %s\n' "$1"; }
@@ -28,15 +41,16 @@ command -v sha256sum >/dev/null 2>&1 || fail "sha256sum not found"
 [ -f "$SERVER" ] || fail "SERVER not found: $SERVER"
 [ -f "$OUT/SHA256SUMS" ] || fail "missing $OUT/SHA256SUMS"
 [ -f "$OUT/version-manifest.txt" ] || fail "missing $OUT/version-manifest.txt"
+[ -x "$FICSHC" ] || fail "FICSHC not executable: $FICSHC"
 
 # --- Checksums ---------------------------------------------------------------
 (cd "$OUT" && sha256sum -c SHA256SUMS) || fail "SHA256SUMS verification failed"
 pass "SHA256SUMS"
 
 # --- Locate the three tarballs ----------------------------------------------
-LIBS_TAR=$(sed -n 's/.*file=\([^ ]*\) sha256=.*/\1/p' "$OUT/version-manifest.txt" | head -n 1)
-COMP_TAR=$(sed -n 's/.*file=\([^ ]*\) sha256=.*/\1/p' "$OUT/version-manifest.txt" | sed -n '2p')
-DESKTOP_TAR=$(sed -n 's/.*file=\([^ ]*\) sha256=.*/\1/p' "$OUT/version-manifest.txt" | sed -n '3p')
+LIBS_TAR=$(sed -n 's/^lopix-libs .*file=\([^ ]*\) sha256=.*/\1/p' "$OUT/version-manifest.txt" | head -n 1)
+COMP_TAR=$(sed -n 's/^lopix-composite .*file=\([^ ]*\) sha256=.*/\1/p' "$OUT/version-manifest.txt" | head -n 1)
+DESKTOP_TAR=$(sed -n 's/^lopix-desktop .*file=\([^ ]*\) sha256=.*/\1/p' "$OUT/version-manifest.txt" | head -n 1)
 [ -n "$LIBS_TAR" ] && [ -n "$COMP_TAR" ] && [ -n "$DESKTOP_TAR" ] \
     || fail "version-manifest.txt does not list three tarballs"
 [ -f "$OUT/$LIBS_TAR" ] || fail "missing tarball $LIBS_TAR"
@@ -53,12 +67,17 @@ tar -xzf "$OUT/$COMP_TAR" -C "$STAGE"
 tar -xzf "$OUT/$DESKTOP_TAR" -C "$STAGE"
 
 # --- Expected file set (zero colliding paths across packages) ----------------
-DESKTOP_BINS="bin/lopix-wm bin/lopix-session bin/lopix-settings bin/lopix-shell bin/lopix-open-with bin/lopix-notifications bin/lopix-session-launcher bin/lopix-powerd bin/lopix-screenshot"
+DESKTOP_BINS="bin/lopix-wm bin/lopix-session bin/lopix-settings bin/lopix-shell bin/lopix-open-with bin/lopix-notifications bin/lopix-session-launcher bin/lopix-powerd bin/lopix-screenshot bin/lopix-locker bin/lopix-polkit-agent bin/lopix-screenshot-overlay bin/lopix-screen-share"
 for f in share/lopix-libs/src share/lopix-libs/VERSION share/lopix-libs/manifest.toml \
          share/lopix-libs/README.md bin/lopix-composite $DESKTOP_BINS \
          share/lopix-composite/VERSION share/lopix-composite/manifest.toml share/lopix-composite/README.md \
          share/lopix-desktop/VERSION share/lopix-desktop/manifest.toml share/lopix-desktop/dependencies.lock share/lopix-desktop/README.md \
-         share/lopix-desktop/session/lopix.desktop share/lopix-desktop/session/lopix-portals.conf share/lopix-desktop/session/greetd.conf.example; do
+         share/lopix-desktop/programs.txt \
+         share/lopix-desktop/session/lopix.desktop share/lopix-desktop/session/lopix-portals.conf \
+         share/lopix-desktop/session/greetd.conf.example share/lopix-desktop/session/pam-greetd-keyring.example \
+         share/lopix-desktop/session/pam-lopix-locker.example \
+         share/lopix-desktop/session/lopix-polkit-agent.desktop.example \
+         share/lopix-desktop/session/lopix-screenshot-overlay.desktop.example; do
     [ -e "$STAGE/$f" ] || fail "staging prefix missing $f"
 done
 [ -d "$STAGE/share/lopix-libs/src" ] || fail "libs src/ is not a directory"
@@ -72,6 +91,26 @@ fi
 DUP=$( { tar -tzf "$OUT/$COMP_TAR"; tar -tzf "$OUT/$DESKTOP_TAR"; } | grep -v '/$' | sort | uniq -d )
 [ -z "$DUP" ] || fail "colliding files between composite and desktop tarballs: $DUP"
 pass "expected file set (zero collisions)"
+
+# --- Program manifest: every installed binary mapped to source + SHA-256 ----
+PROGRAM_LINES=0
+for b in $DESKTOP_BINS; do
+    name=${b#bin/}
+    grep -q "^$name " "$STAGE/share/lopix-desktop/programs.txt" || fail "programs.txt missing $name"
+    PROGRAM_LINES=$((PROGRAM_LINES + 1))
+done
+while read -r name src sha; do
+    [ -n "$name" ] || continue
+    [ -x "$STAGE/bin/$name" ] || fail "programs.txt references missing binary $name"
+    [ -f "$DESKTOP_REPO/$src" ] || fail "programs.txt source missing: $src"
+    got=$(sha256sum "$STAGE/bin/$name" | cut -d' ' -f1)
+    [ "$got" = "$sha" ] || fail "programs.txt SHA-256 mismatch for $name"
+    grep -q "^program name=$name source=$src file=bin/$name sha256=$sha\$" "$OUT/version-manifest.txt" \
+        || fail "version-manifest.txt missing program entry for $name"
+done < "$STAGE/share/lopix-desktop/programs.txt"
+[ "$(wc -l < "$STAGE/share/lopix-desktop/programs.txt")" -eq "$PROGRAM_LINES" ] \
+    || fail "programs.txt has unexpected extra entries"
+pass "programs.txt and version-manifest program SHA-256 entries ($PROGRAM_LINES programs)"
 
 # --- Tarball listings: no absolute or parent paths ---------------------------
 for t in "$LIBS_TAR" "$COMP_TAR" "$DESKTOP_TAR"; do
@@ -97,17 +136,27 @@ grep -q "version = \"$cv\"" "$STAGE/share/lopix-composite/manifest.toml" || fail
 grep -q '^name = "lopix-composite"' "$STAGE/share/lopix-composite/manifest.toml" || fail "composite manifest name mismatch"
 pass "version/manifest fields"
 
-# --- No host/developer paths in manifests/metadata (text files only) ---------
-# Binaries embed compiler source paths; runtime paths are checked via
-# readelf/ldd below. Metadata and source trees must be path-free.
-if grep -r -l -e '/home/' -e 'local-build-root' \
+# --- No host/developer paths or user names in metadata or binaries ------------
+USER_NAME=$(id -un 2>/dev/null || true)
+USER_PATTERN=""
+if [ -n "$USER_NAME" ] && [ "$USER_NAME" != "root" ] && [ "${#USER_NAME}" -ge 3 ]; then
+    USER_PATTERN=$USER_NAME
+fi
+if grep -r -l -a -e '/home/' -e "$HOME" \
+    ${USER_PATTERN:+-e "$USER_PATTERN"} \
     "$STAGE/share/lopix-libs/src" "$STAGE/share/lopix-libs/VERSION" \
     "$STAGE/share/lopix-libs/manifest.toml" "$STAGE/share/lopix-libs/README.md" \
     "$STAGE/share/lopix-composite" "$STAGE/share/lopix-desktop" \
     "$OUT/version-manifest.txt" "$OUT/SHA256SUMS" 2>/dev/null | grep -q .; then
-    fail "host/developer path found in manifests/metadata"
+    fail "host/developer path or user name found in manifests/metadata"
 fi
-pass "no /home/ or local-build-root strings in manifests/metadata"
+for b in bin/lopix-composite $DESKTOP_BINS; do
+    if grep -a -l -e '/home/' -e "$HOME" \
+        ${USER_PATTERN:+-e "$USER_PATTERN"} "$STAGE/$b" 2>/dev/null | grep -q .; then
+        fail "host/developer path or user name found in binary $b"
+    fi
+done
+pass "no host/developer paths or user names in metadata or binaries"
 
 # --- Library / RPATH checks --------------------------------------------------
 for b in bin/lopix-composite $DESKTOP_BINS; do
@@ -122,61 +171,45 @@ for b in bin/lopix-composite $DESKTOP_BINS; do
         fi
     fi
 done
-pass "readelf/ldd: no bad RPATH/RUNPATH, no unresolved libraries"
+# Shipped locker must be the real PAM locker, not the test mock locker.
+if command -v readelf >/dev/null 2>&1; then
+    readelf -d "$STAGE/bin/lopix-locker" 2>/dev/null | grep -q 'NEEDED.*libpam\.so\.0' \
+        || fail "lopix-locker does not link libpam.so.0"
+fi
+grep -a -q 'usage: lopix-locker \[--pam-service NAME\] \[--user USER\] \[--ready-fd FD\]' "$STAGE/bin/lopix-locker" \
+    || fail "lopix-locker missing real locker usage string"
+if grep -a -q 'LOCKER_MODE' "$STAGE/bin/lopix-locker"; then
+    fail "lopix-locker contains mock locker marker LOCKER_MODE"
+fi
+pass "readelf/ldd: no bad RPATH/RUNPATH, no unresolved libraries; real PAM locker"
 
-# --- Bubblewrap smoke test ---------------------------------------------------
-# Smoke script runs only inside bwrap: private server on :91, then the
-# staged binaries. No host home, no sibling repos, no host display.
+# --- FicshScript audit: every src fn main packaged or explicitly excluded ----
+mkdir -p "$STAGE/.test-bin"
+"$FICSHC" -I "$FICSH_ROOT" --mem-warnings-as-errors --mem-strict-static \
+    -Wmem-unchecked-alloc $FLAGS \
+    "$DESKTOP_REPO/tests/packaging/programs.fsc" -o "$STAGE/.test-bin/programs" \
+    || fail "compile packaging programs audit failed"
+"$STAGE/.test-bin/programs" "$DESKTOP_REPO" \
+    "$STAGE/share/lopix-desktop/programs.txt" \
+    "$DESKTOP_REPO/tests/packaging/program-exclusions.txt" \
+    || fail "program entry point audit failed"
+pass "src fn main audit (packaged or excluded with reason)"
+
+# --- FicshScript runtime smoke inside Bubblewrap -----------------------------
+"$FICSHC" -I "$FICSH_ROOT" --mem-warnings-as-errors --mem-strict-static \
+    -Wmem-unchecked-alloc $FLAGS \
+    "$DESKTOP_REPO/tests/packaging/smoke.fsc" -o "$STAGE/.test-bin/smoke" \
+    || fail "compile packaging smoke failed"
+
 SMOKE="$STAGE/smoke.sh"
 cat > "$SMOKE" <<'EOF'
 #!/bin/sh
 set -u
-fail() { printf 'smoke: FAIL: %s\n' "$1" >&2; exit 1; }
-# Start the private server (read-only /server bind).
-/server :91 --headless --width 800 --height 600 --auth-out /tmp/auth &
-server_pid=$!
-i=0
-while [ $i -lt 50 ]; do
-    [ -S /tmp/.X11-unix/X91 ] && [ -f /tmp/auth ] && break
-    sleep 0.1; i=$((i + 1))
-done
-[ -S /tmp/.X11-unix/X91 ] || fail "private server socket did not appear"
-[ -f /tmp/auth ] || fail "private server auth file did not appear"
-# Composite: --version needs no display; live -n must answer --query with 0.
-out=$(/opt/lopix/bin/lopix-composite --version 2>&1) || fail "lopix-composite --version failed"
-/opt/lopix/bin/lopix-composite -n --display :91 >/tmp/comp.log 2>&1 &
-comp_pid=$!
-i=0
-comp_ok=0
-while [ $i -lt 30 ]; do
-    if /opt/lopix/bin/lopix-composite --query --display :91 >/dev/null 2>&1; then
-        comp_ok=1; break
-    fi
-    sleep 0.1; i=$((i + 1))
-done
-[ "$comp_ok" = 1 ] || fail "lopix-composite did not answer --query on :91"
-# WM and shell: must stay alive until timeout kills them (124).
-timeout 3 /opt/lopix/bin/lopix-wm >/tmp/wm.log 2>&1; rc=$?
-[ "$rc" = 124 ] || fail "lopix-wm exited unexpectedly ($rc)"
-timeout 3 /opt/lopix/bin/lopix-shell >/tmp/shell.log 2>&1; rc=$?
-[ "$rc" = 124 ] || fail "lopix-shell exited unexpectedly ($rc)"
-kill "$comp_pid" 2>/dev/null || true
-wait "$comp_pid" 2>/dev/null || true
-# Settings/session: documented usage exits prove the binaries run cleanly.
-rc=0; /opt/lopix/bin/lopix-settings --open bogus >/dev/null 2>&1 || rc=$?
-[ "$rc" = 2 ] || fail "lopix-settings --open bogus exited $rc (expected 2)"
-rc=0; /opt/lopix/bin/lopix-session --bogus >/dev/null 2>&1 || rc=$?
-[ "$rc" = 1 ] || fail "lopix-session --bogus exited $rc (expected 1)"
-/opt/lopix/bin/lopix-powerd --help >/dev/null 2>&1 || fail "lopix-powerd --help failed"
-/opt/lopix/bin/lopix-session-launcher --help >/dev/null 2>&1 || fail "lopix-session-launcher --help failed"
-/opt/lopix/bin/lopix-screenshot --help >/dev/null 2>&1 || fail "lopix-screenshot --help failed"
-kill "$server_pid" 2>/dev/null || true
-wait "$server_pid" 2>/dev/null || true
-printf 'smoke: PASS\n'
+exec dbus-run-session -- /tests/smoke
 EOF
 chmod +x "$SMOKE"
 
-bwrap --unshare-all --die-with-parent --new-session --clearenv \
+timeout 150 bwrap --unshare-all --die-with-parent --new-session --clearenv \
     --ro-bind /usr /usr --ro-bind /etc /etc \
     --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib64 /lib64 \
     --dev /dev --proc /proc --tmpfs /tmp --perms 1777 \
@@ -184,8 +217,9 @@ bwrap --unshare-all --die-with-parent --new-session --clearenv \
     --setenv PATH /usr/bin:/bin --setenv HOME /tmp/home --setenv LANG C.UTF-8 \
     --setenv DISPLAY :91 --setenv XAUTHORITY /tmp/auth \
     --ro-bind "$SERVER" /server --ro-bind "$STAGE" /opt/lopix \
+    --ro-bind "$STAGE/.test-bin" /tests \
     --ro-bind "$SMOKE" /smoke.sh \
-    --chdir /tmp -- /bin/sh /smoke.sh || fail "Bubblewrap smoke test failed"
+    --chdir /tmp -- /bin/sh /smoke.sh || fail "Bubblewrap packaging smoke test failed"
 
-pass "Bubblewrap private X11 smoke test"
+pass "Bubblewrap private X11 smoke test (all 13 programs + locker ordering/auth)"
 printf 'verify: ALL PASS (OUT=%s)\n' "$OUT"

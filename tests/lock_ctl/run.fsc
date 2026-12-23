@@ -1,0 +1,135 @@
+import lopix.x11.core as x
+import session.lock_coordinator as lc
+import session.lock_ctl as lct
+import std.env
+import std.fs
+import std.mem
+import std.os
+import std.process
+import std.testing
+
+const LOCKER = "/build/mock-locker"
+const AUTH = "/tmp/lc-srv.auth"
+
+fn spawn_server() -> *Process {
+    let argv = ["/server", ":91", "--headless", "--software", "--no-reset", "--width", "800", "--height", "600", "--auth-out", AUTH]
+    var opts = ProcOpts { stdout_mode: PROC_STDIO_NULL, stderr_mode: PROC_STDIO_NULL, stdin_mode: PROC_STDIO_NULL }
+    let p = proc_spawn(argv[..], &opts)
+    if p == null { return null }
+    for _ in 0..100 {
+        if fs_exists(AUTH) && fs_exists("/tmp/.X11-unix/X91") { return p }
+        os_sleep_ms(20)
+    }
+    proc_kill(p)
+    proc_wait(p, null)
+    return null
+}
+
+fn make_cfg(bin: *const u8) -> lct.Config {
+    var cfg = lct.Config { timeout_ms: 2000u64 }
+    let _ = lct_copy_local(&cfg.locker[0], 256, bin)
+    return cfg
+}
+
+fn lct_copy_local(dst: *u8, cap: i64, src: *const u8) -> bool {
+    return lct.lct_copy(dst, cap, src)
+}
+
+fn main() -> i64 {
+    let srv = spawn_server()
+    test_expect(srv != null, "private headless lopix-server started")
+    if srv == null { return test_finish() }
+    defer { proc_kill(srv); proc_wait(srv, null) }
+
+    env_set("DISPLAY", ":91")
+    env_set("XAUTHORITY", AUTH)
+    var d: x.Display
+    test_expect(x.connect(null, &d), "connect private display")
+    defer x.disconnect(&d)
+
+    // 1. Missing locker binary fails closed and blocks sleep.
+    var ctl: lct.Controller
+    let missing_cfg = make_cfg("/nonexistent/i3lock-missing")
+    test_expect(lct.init(&ctl, &missing_cfg), "init missing locker cfg")
+    test_expect(lct.sync_monitors_from_x11(&ctl, &d), "sync real monitors from X11")
+    test_expect(ctl.coord.monitor_count >= 1, "at least one monitor discovered")
+    test_expect(!lct.can_sleep(&ctl), "sleep blocked while unlocked")
+    var tok: u64 = 0
+    test_expect(!lct.request_lock(&ctl, 1000u64, &tok), "missing locker fails lock")
+    test_expect(ctl.coord.state == lc.LockState.Failed && !lct.can_sleep(&ctl), "failed closed after spawn error")
+    test_expect(lct.reset_after_failure(&ctl) && ctl.coord.state == lc.LockState.Unlocked, "explicit recovery resets to unlocked")
+    lct.close(&ctl)
+
+    // 2. Normal lock lifecycle with real monitor cover + hotplug invalidation.
+    let cfg = make_cfg(LOCKER)
+    test_expect(lct.init(&ctl, &cfg), "init mock locker cfg")
+    test_expect(lct.sync_monitors_from_x11(&ctl, &d), "sync real monitors")
+    let w0 = ctl.coord.monitors[0].width
+    let h0 = ctl.coord.monitors[0].height
+    test_expect(lct.request_lock(&ctl, 2000u64, &tok) && tok != 0, "request lock spawns mock locker")
+    test_expect(!lct.can_sleep(&ctl), "sleep blocked while Locking/uncovered")
+    test_expect(!lct.complete_lock(&ctl, tok), "cannot complete lock while monitor uncovered")
+    test_expect(lct.cover_monitor(&ctl, 1u32, 100u32, w0, h0), "cover primary monitor")
+    test_expect(lct.complete_lock(&ctl, tok), "complete lock succeeds once covered")
+    test_expect(lct.can_sleep(&ctl), "lock-before-sleep ready when Locked and all covered")
+
+    // Monitor hotplug adds uncovered second monitor -> sleep blocked until covered.
+    var two: [2]lc.Monitor
+    two[0] = lc.Monitor { id: 1u32, width: w0, height: h0 }
+    two[1] = lc.Monitor { id: 2u32, width: 1280u32, height: 720u32 }
+    test_expect(lct.set_monitors(&ctl, two[..], 2), "add second monitor while locked")
+    test_expect(!lct.can_sleep(&ctl), "sleep blocked with uncovered hotplugged monitor")
+    test_expect(lct.cover_monitor(&ctl, 2u32, 101u32, 1280u32, 720u32), "cover second monitor")
+    test_expect(lct.can_sleep(&ctl), "sleep ready again once both monitors covered")
+
+    // 3. Polkit zero-password requests: grant, deny, cancel, expire, and switch cancellation.
+    var c1: u64 = 0
+    var c2: u64 = 0
+    var c3: u64 = 0
+    var c4: u64 = 0
+    test_expect(lct.polkit_begin(&ctl, "org.lopix.power.reboot", 1000u32, 2100u64, 1500u64, &c1), "polkit begin c1")
+    test_expect(lct.polkit_respond(&ctl, c1, true, 2200u64) && lct.polkit_status(&ctl, c1) == lc.PolkitStatus.Granted, "polkit granted")
+    test_expect(lct.polkit_begin(&ctl, "org.lopix.disk.mount", 1000u32, 2100u64, 1500u64, &c2), "polkit begin c2")
+    test_expect(lct.polkit_respond(&ctl, c2, false, 2200u64) && lct.polkit_status(&ctl, c2) == lc.PolkitStatus.Denied, "polkit denied")
+    test_expect(lct.polkit_begin(&ctl, "org.lopix.net.edit", 1000u32, 2100u64, 1500u64, &c3), "polkit begin c3")
+    test_expect(lct.polkit_cancel(&ctl, c3) && lct.polkit_status(&ctl, c3) == lc.PolkitStatus.Cancelled, "polkit cancelled")
+    test_expect(lct.polkit_begin(&ctl, "org.lopix.switch.pending", 1000u32, 2100u64, 5000u64, &c4), "polkit begin c4")
+
+    // 4. Guest session switch cancels pending polkit & invalidates old token.
+    test_expect(lct.begin_switch(&ctl, tok), "begin guest session switch")
+    test_expect(lct.polkit_status(&ctl, c4) == lc.PolkitStatus.Cancelled, "pending polkit cancelled on switch")
+    test_expect(!lct.unlock(&ctl, tok), "old token rejected during switch")
+    var tok2: u64 = 0
+    test_expect(lct.finish_switch(&ctl, true, &tok2) && tok2 != 0 && tok2 != tok, "finish switch keeps locked with new token")
+    test_expect(!lct.unlock(&ctl, tok), "stale pre-switch token rejected")
+    test_expect(lct.unlock(&ctl, tok2), "new token unlocks cleanly")
+    test_expect(!lct.can_sleep(&ctl), "sleep blocked after unlock")
+
+    // 5. Unexpected locker exit while locked fails closed (no auto-unlock).
+    env_set("LOCKER_MODE", "crash")
+    var tok3: u64 = 0
+    test_expect(lct.request_lock(&ctl, 5000u64, &tok3), "request lock with crashing locker")
+    test_expect(lct.cover_monitor(&ctl, 1u32, 200u32, w0, h0) && lct.cover_monitor(&ctl, 2u32, 201u32, 1280u32, 720u32), "cover monitors for crash test")
+    test_expect(lct.complete_lock(&ctl, tok3), "locked before crash")
+    var saw_fail = false
+    for _ in 0..40 {
+        if lct.poll_locker(&ctl, 5200u64) { saw_fail = true; break }
+        os_sleep_ms(20)
+    }
+    test_expect(saw_fail && ctl.coord.state == lc.LockState.Failed && !lct.can_sleep(&ctl), "unexpected locker exit fails closed")
+    test_expect(lct.reset_after_failure(&ctl), "reset after crash")
+
+    // 6. Deadline expiry during Locking fails closed.
+    env_set("LOCKER_MODE", "hold")
+    var tok4: u64 = 0
+    test_expect(lct.request_lock(&ctl, 6000u64, &tok4), "request lock for timeout test")
+    test_expect(lct.poll_locker(&ctl, 9000u64) && ctl.coord.state == lc.LockState.Failed, "deadline expiry fails closed")
+    test_expect(!lct.can_sleep(&ctl), "sleep blocked after lock timeout")
+
+    // Null guards.
+    test_expect(!lct.init(null, &cfg), "reject null init")
+    test_expect(!lct.can_sleep(null), "null can_sleep returns false")
+
+    lct.close(&ctl)
+    return test_finish()
+}

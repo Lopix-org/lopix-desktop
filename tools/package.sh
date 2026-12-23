@@ -50,8 +50,11 @@ esac
 [ "${#PINNED}" -eq 40 ] || fail "LOPIX_LIBS_REV must be a full 40-char SHA"
 LIBS_REV7=$(printf '%s' "$PINNED" | cut -c1-7)
 
+case "$OUT" in
+    "" | "/" | "$HOME" | "." | "..") fail "refusing unsafe OUT directory: '$OUT'" ;;
+esac
 rm -rf "$OUT"
-mkdir -p "$STAGE"
+mkdir -p "$OUT" "$STAGE"
 
 # --- lopix-libs: pinned revision export, source only -------------------------
 mkdir -p "$STAGE/libs-src"

@@ -1,4 +1,5 @@
 import shared.bluetooth as bt
+import shared.reopen
 import shell.bluetooth_agent as ba
 import lopix.service.client as svc
 import lopix.service.bus as sd
@@ -129,6 +130,9 @@ struct Worker {
     agent: ba.Agent,
     dead: bool,
     no_bus: bool,
+    reopen: Reopen,
+    // The pairing agent has a connection of its own.
+    agent_reopen: Reopen,
     prev_generation: u64,
     have_raw: bool,
     raw: bt.Snapshot,
@@ -928,6 +932,41 @@ fn finish_action_if_done(w: *Worker) {
     // Notice text from earlier failure stays until the next action or refresh.
 }
 
+// Drop both connections and plan the next one. A prompt goes with them, for
+// nobody is left to ask or answer, and BlueZ ends a scan whose owner left.
+fn lost_bus(w: *Worker) {
+    bt.close(&w.adapter)
+    ba.close(&w.agent)
+    w.dead = true
+    w.have_raw = false
+    w.order_count = 0
+    clear_scans(w)
+    w.prev_generation = 0
+    w.generation += 1
+    w.agent_reopen.due_ms = 0
+    lost(&w.reopen)
+}
+
+fn reopen_bus(c: *Controller, w: *Worker) {
+    if !w.dead || !due_now(&w.reopen) { return }
+    w.no_bus = !bus_present(c.use_system_bus)
+    w.dead = w.no_bus || !bt.open(&w.adapter, c.use_system_bus)
+    if w.dead { lost_bus(w) }
+}
+
+// Opening the agent waits a moment for the bus, so first let the adapter list
+// show that the bus answers.
+fn keep_agent(w: *Worker, prompt_ms: i64) {
+    if w.agent.bus != null {
+        if ba.pump(&w.agent) < 0 { ba.close(&w.agent); lost(&w.agent_reopen) }
+        else if !w.agent.owner_dirty { answered(&w.agent_reopen) }
+        return
+    }
+    if w.dead || !heard(&w.adapter.client) { return }
+    if w.agent_reopen.due_ms == 0 { at_once(&w.agent_reopen) }
+    if due_now(&w.agent_reopen) && !ba.open(&w.agent, prompt_ms) { lost(&w.agent_reopen) }
+}
+
 fn fire_deadlines(w: *Worker) {
     if bt.pending(&w.adapter) { return }
     let now = os.os_clock_ns()
@@ -958,17 +997,8 @@ fn worker(ctx: *Controller) {
     var w: Worker
     w.scan_ms = env_int("LOPIX_BLUETOOTH_SCAN_MS", DEFAULT_SCAN_MS, 100, 600000)
     var prompt_ms = env_int("LOPIX_BLUETOOTH_PROMPT_TIMEOUT_MS", DEFAULT_PROMPT_MS, 50, 600000)
-    if !bus_present(c.use_system_bus) {
-        w.no_bus = true
-        publish(c, &w)
-        mutex_lock(&c.mutex); c.done = true; mutex_unlock(&c.mutex)
-        qbt_notify_host(c)
-        return
-    }
-    if !bt.open(&w.adapter, c.use_system_bus) {
-        w.dead = true
-    }
-    let _ = ba.open(&w.agent, prompt_ms)
+    w.dead = true
+    at_once(&w.reopen)
     loop {
         mutex_lock(&c.mutex)
         let stop = c.stopping
@@ -1001,19 +1031,17 @@ fn worker(ctx: *Controller) {
         mutex_unlock(&c.mutex)
         if stop { break }
         if closed { handle_panel_closed(&w) }
+        if have && kind == CMD_REFRESH && w.dead { at_once(&w.reopen) }
+        reopen_bus(c, &w)
         if !w.dead {
-            if bt.dispatch(&w.adapter) < 0 {
-                // Nobody is left to ask or answer: drop the prompt with the bus.
-                w.dead = true; w.have_raw = false; w.order_count = 0; clear_scans(&w)
-                bt.close(&w.adapter)
-                ba.close(&w.agent)
-            }
+            if bt.dispatch(&w.adapter) < 0 { lost_bus(&w) }
             else {
+                if heard(&w.adapter.client) { answered(&w.reopen) }
                 while bt.pending(&w.adapter) && w.adapter.client.state == svc.State.Complete {
                     if !bt.complete(&w.adapter) { break }
                 }
             }
-            if ba.pump(&w.agent) < 0 { ba.close(&w.agent) }
+            keep_agent(&w, prompt_ms)
             if have {
                 do_command(&w, kind, powered, &path[0], prompt_id, &input[0])
             }
@@ -1039,7 +1067,7 @@ fn worker(ctx: *Controller) {
                w.adapter.client.generation == w.prev_generation {
                 let _ = bt.refresh(&w.adapter)
             }
-        } else if have {
+        } else if have && kind != CMD_REFRESH {
             // Service connection failed; report an actionable notice.
             set_notice(&w, "Bluetooth service is not running. Start the Bluetooth service, then retry.", true)
         }
@@ -1048,17 +1076,12 @@ fn worker(ctx: *Controller) {
         var n: i64 = 1
         fds[0] = PollFd { fd: c.wake, events: 1 }
         var timeout: i32 = -1
-        let now_us = (os.os_clock_ns() / 1000) as u64
         if !w.dead {
             var ni: svc.Interest
             if bt.interest(&w.adapter, &ni) {
                 fds[n] = PollFd { fd: ni.fd, events: ni.events }
                 n += 1
-                if ni.deadline_us != 0xffffffffffffffffu64 {
-                    var ms: i32 = 0
-                    if ni.deadline_us > now_us { ms = (((ni.deadline_us - now_us) + 999) / 1000) as i32 }
-                    if timeout < 0 || ms < timeout { timeout = ms }
-                }
+                timeout = until_us(ni.deadline_us)
             } else { timeout = 0 }
             var afd: i32 = -1
             var aev: i16 = 0
@@ -1066,13 +1089,10 @@ fn worker(ctx: *Controller) {
             if ba.interest(&w.agent, &afd, &aev, &adl) && afd >= 0 {
                 fds[n] = PollFd { fd: afd, events: aev }
                 n += 1
-                if adl != 0xffffffffffffffffu64 {
-                    var ms: i32 = 0
-                    if adl > now_us { ms = (((adl - now_us) + 999) / 1000) as i32 }
-                    if timeout < 0 || ms < timeout { timeout = ms }
-                }
+                timeout = sooner(timeout, until_us(adl))
             }
         }
+        timeout = sooner(timeout, sooner(wait_ms(&w.reopen), wait_ms(&w.agent_reopen)))
         // A deadline that passes during a call is looked at when the call ends.
         let calling = !w.dead && bt.pending(&w.adapter)
         for i in 0..w.scan_count {

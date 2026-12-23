@@ -28,7 +28,8 @@ build/sp-stage/lopix-locker: tests/lock_ctl/mock_locker.fsc $(SP_INPUTS) | build
 build/sp-stage/start-power-test: tests/start_power/run.fsc $(SP_INPUTS) | build/sp-stage
 	$(COMPILE) -I tests $< -o $@
 
+# The suite hides and restores its locker, so each run works on its own copy
+# in the sandbox. A shared folder would let parallel runs move each other's.
 start-power-test: build/power-bus.conf
-start-power-test: PRIVATE_EXTRA = --bind "$(CURDIR)/build" /build
 start-power-test: start-power-check build/sp-inhibitors-fixture build/sp-stage/lopix-locker build/sp-stage/start-power-test
-	$(PRIVATE) timeout 60 dbus-run-session -- /build/sp-stage/start-power-test
+	$(PRIVATE) timeout 60 dbus-run-session -- sh -c "cp -r /build/sp-stage /tmp/sp-stage && exec /tmp/sp-stage/start-power-test"

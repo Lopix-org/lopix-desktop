@@ -4,6 +4,7 @@ import lopix.x11.properties as prop
 import lopix.x11.windows as win
 import shared.extended_shortcuts as ext
 import shared.shortcuts as sc
+import std.env as env
 import std.io
 import std.mem
 import std.os
@@ -12,8 +13,11 @@ import std.process
 // Interactive rubber-band region / window selector overlay over lopix-screenshot
 // with cancel (Escape / right-click), copy/save feedback, and global PrintScreen
 // shortcut binding from shared.extended_shortcuts ("system.screenshot").
-// Works identically in plain (opaque) and composited X11 sessions.
+// Uses an invisible InputOnly fullscreen grab window plus 4 thin override-redirect
+// border strips positioned outside the selected region so desktop content stays
+// 100% visible in both plain (opaque) and composited X11 sessions.
 
+extern "libc.so.6" fn signal(sig: i32, handler: extern fn(i32)) -> *void
 extern "libxcb.so.1" fn xcb_grab_pointer(conn: *void, owner_events: u8, grab_window: u32, event_mask: u16, pointer_mode: u8, keyboard_mode: u8, confine_to: u32, cursor: u32, time: u32) -> u32
 extern "libxcb.so.1" fn xcb_grab_pointer_reply(conn: *void, seq: u32, err: **void) -> *u8
 extern "libxcb.so.1" fn xcb_ungrab_pointer_checked(conn: *void, time: u32) -> u32
@@ -24,14 +28,9 @@ extern "libxcb.so.1" fn xcb_grab_key_checked(conn: *void, owner_events: u8, grab
 extern "libxcb.so.1" fn xcb_ungrab_key_checked(conn: *void, key: u8, grab_window: u32, modifiers: u16) -> u32
 extern "libxcb.so.1" fn xcb_flush(conn: *void) -> i32
 extern "libxcb.so.1" fn xcb_generate_id(conn: *void) -> u32
-extern "libxcb.so.1" fn xcb_create_gc_checked(conn: *void, cid: u32, drawable: u32, mask: u32, values: *const u32) -> u32
-extern "libxcb.so.1" fn xcb_free_gc_checked(conn: *void, cid: u32) -> u32
-extern "libxcb.so.1" fn xcb_poly_rectangle_checked(conn: *void, drawable: u32, gc: u32, count: u32, rects: *const XcbRect) -> u32
-extern "libxcb.so.1" fn xcb_clear_area_checked(conn: *void, exposures: u8, window: u32, x: i16, y: i16, w: u16, h: u16) -> u32
-extern "libxcb.so.1" fn xcb_set_input_focus_checked(conn: *void, revert_to: u8, focus: u32, time: u32) -> u32
-extern "libxcb.so.1" fn xcb_change_window_attributes_checked(conn: *void, win: u32, mask: u32, vals: *const u32) -> u32
 
-struct XcbRect { x: i16, y: i16, w: u16, h: u16 }
+var g_stop: i32
+fn handle_stop(sig: i32) { @atomic_store(&g_stop, 1, relaxed) }
 
 enum OverlayPhase { Idle = 0, Selecting = 1, ConfirmedRegion = 2, ConfirmedWindow = 3, Cancelled = 4 }
 enum SaveMode { Save = 0, Copy = 1, Both = 2 }
@@ -189,13 +188,16 @@ fn fmt_i64(v: i64, out: *u8, cap: i64) -> bool {
 
 fn fmt_u32(v: u32, out: *u8, cap: i64) -> bool { return fmt_i64(v as i64, out, cap) }
 
-fn pick_window_at(d: *const x.Display, overlay_id: u32, px: i64, py: i64) -> u32 {
+fn pick_window_at(d: *const x.Display, input_id: u32, strips: *const u32, px: i64, py: i64) -> u32 {
     let stacking = prop.atom(d, "_NET_CLIENT_LIST_STACKING"[..])
     var ids: [256]u32
     let n = prop.get32(d, d.screen.root, stacking, 33, ids[..])
     for i in 0..n rev {
         let w = ids[i]
-        if w == 0 || w == overlay_id { continue }
+        if w == 0 || w == input_id { continue }
+        var is_strip = false
+        for s_i in 0..4 { if w == strips[s_i] { is_strip = true; break } }
+        if is_strip { continue }
         var g: win.Geometry
         if win.geometry(d, w, &g) != 0 { continue }
         let gx = g.x as i64; let gy = g.y as i64
@@ -206,17 +208,111 @@ fn pick_window_at(d: *const x.Display, overlay_id: u32, px: i64, py: i64) -> u32
     return 0
 }
 
-fn draw_selection(d: *const x.Display, wid: u32, gc: u32, s: *const OverlayState) {
-    let _ = x.check(d, xcb_clear_area_checked(d.conn, 0, wid, 0, 0, s.desk_w as u16, s.desk_h as u16))
-    if s.phase == OverlayPhase.Selecting {
-        let r = s.region
-        let w = r.x1 - r.x0
-        let h = r.y1 - r.y0
-        if w > 0 && h > 0 {
-            let xr = XcbRect { x: r.x0 as i16, y: r.y0 as i16, w: w as u16, h: h as u16 }
-            let _ = x.check(d, xcb_poly_rectangle_checked(d.conn, wid, gc, 1, &xr))
-        }
+fn create_input_window(d: *const x.Display, root: u32, w: i64, h: i64) -> u32 {
+    if w <= 0 || h <= 0 { return 0 }
+    let id = xcb_generate_id(d.conn)
+    // CW_OVERRIDE_REDIRECT (0x200) | CW_EVENT_MASK (0x800).
+    // InputOnly (class=2) keeps the desktop 100% visible in plain & composited modes.
+    let vals: [2]u32 = [1u32, 0x214du32] // KeyPress|ButtonPress|ButtonRelease|PointerMotion|Button1Motion|ButtonMotion
+    if x.check(d, x.xcb_create_window_checked(d.conn, 0, id, root, 0, 0, w as u16, h as u16,
+            0, 2, 0, 0xa00u32, &vals[0])) != 0 {
+        return 0
     }
+    return id
+}
+
+fn create_strip_window(d: *const x.Display, root: u32) -> u32 {
+    let id = xcb_generate_id(d.conn)
+    // CW_BACK_PIXEL (0x2) | CW_BORDER_PIXEL (0x8) | CW_OVERRIDE_REDIRECT (0x200).
+    // 2px white strip with 1px dark border stays legible on both dark & light desktops.
+    let vals: [3]u32 = [0xffffffu32, 0x111111u32, 1u32]
+    if x.check(d, x.xcb_create_window_checked(d.conn, d.screen.depth, id, root,
+            0, 0, 1, 1, 1, 1, d.screen.visual, 0x20au32, &vals[0])) != 0 {
+        return 0
+    }
+    return id
+}
+
+fn configure_strip(d: *const x.Display, wid: u32, sx: i64, sy: i64, sw: i64, sh: i64) {
+    if wid == 0 || sw <= 0 || sh <= 0 { return }
+    let vals: [4]u32 = [(sx as i32) as u32, (sy as i32) as u32, sw as u32, sh as u32]
+    let _ = x.check(d, x.xcb_configure_window_checked(d.conn, wid, 15, &vals[0]))
+}
+
+fn draw_selection(d: *const x.Display, strips: *u32, mapped: *bool, s: *const OverlayState) {
+    let r = s.region
+    let w = r.x1 - r.x0
+    let h = r.y1 - r.y0
+    if s.phase != OverlayPhase.Selecting || w < 2 || h < 2 {
+        if *mapped {
+            for i in 0..4 {
+                if strips[i] != 0 { let _ = x.check(d, x.xcb_unmap_window_checked(d.conn, strips[i])) }
+            }
+            *mapped = false
+        }
+        return
+    }
+    let dw = s.desk_w
+    let dh = s.desk_h
+    // Position the 4 strips OUTSIDE [x0..x1, y0..y1] (accounting for 1px border_width)
+    // so neither the interior nor any edge pixel of the selected region is covered.
+    let tx = clamp_i64(r.x0 - 1, 0, dw - 1)
+    let ty = clamp_i64(r.y0 - 4, 0, dh - 1)
+    let by = clamp_i64(r.y1 + 1, 0, dh - 1)
+    let lx = clamp_i64(r.x0 - 4, 0, dw - 1)
+    let ly = clamp_i64(r.y0 - 1, 0, dh - 1)
+    let rx = clamp_i64(r.x1 + 1, 0, dw - 1)
+    var hw = w
+    if tx + hw > dw { hw = dw - tx }
+    if hw < 1 { hw = 1 }
+    var vh = h
+    if ly + vh > dh { vh = dh - ly }
+    if vh < 1 { vh = 1 }
+    configure_strip(d, strips[0], tx, ty, hw, 2)
+    configure_strip(d, strips[1], tx, by, hw, 2)
+    configure_strip(d, strips[2], lx, ly, 2, vh)
+    configure_strip(d, strips[3], rx, ly, 2, vh)
+    if !*mapped {
+        for i in 0..4 {
+            if strips[i] != 0 { let _ = x.map_window(d, strips[i]) }
+        }
+        *mapped = true
+    }
+    let _ = xcb_flush(d.conn)
+}
+
+fn load_user_shortcuts(path_override: *const u8, cfg: *ext.ExtendedShortcuts) {
+    *cfg = ext.defaults()
+    var path: [4096]u8
+    if path_override != null && path_override[0] != 0 {
+        var loaded: ext.ExtendedShortcuts
+        if ext.load_file(path_override, &loaded) == 0 { *cfg = loaded }
+        return
+    }
+    var base: [3900]u8
+    var n = env.env_get("XDG_CONFIG_HOME", base[..])
+    var need_cfg_suffix = false
+    if n <= 0 {
+        n = env.env_get("HOME", base[..])
+        need_cfg_suffix = true
+    }
+    if n <= 0 || n >= 3900 { return }
+    var pos: i64 = 0
+    mem_copy_bytes(&path[0], &base[0], n)
+    pos = n
+    if need_cfg_suffix {
+        let suf = "/.config"
+        let sn = str_len(suf)
+        if pos + sn + 32 >= 4096 { return }
+        mem_copy_bytes(&path[pos], suf, sn)
+        pos += sn
+    }
+    let tail = "/lopix/shortcuts-v2.bin"
+    let tn = str_len(tail)
+    if pos + tn + 1 >= 4096 { return }
+    mem_copy_bytes(&path[pos], tail, tn + 1)
+    var loaded: ext.ExtendedShortcuts
+    if ext.load_file(&path[0], &loaded) == 0 { *cfg = loaded }
 }
 
 fn run_screenshot(bin_path: *const u8, s: *const OverlayState, out_dir: *const u8,
@@ -260,8 +356,19 @@ fn run_screenshot(bin_path: *const u8, s: *const OverlayState, out_dir: *const u
     if mode == SaveMode.Copy { argv[argc] = "--copy"; argc += 1 }
     else if mode == SaveMode.Both { argv[argc] = "--both"; argc += 1 }
     if composited { argv[argc] = "--composited"; argc += 1 }
+    let child = proc_spawn(argv[..argc], null)
+    if child == null { return false }
+    let deadline = os_clock_ns() + 15000000000 // 15s bounded child wait
     var status: ProcStatus
-    return proc_run(argv[..argc], null, &status) == 0 && status.exited && status.exit_code == 0
+    while os_clock_ns() < deadline {
+        let w = proc_try_wait(child, &status)
+        if w < 0 { proc_close(child); return false }
+        if w > 0 { proc_close(child); return status.exited && status.exit_code == 0 }
+        os_sleep_ms(10)
+    }
+    let _ = proc_kill(child)
+    let _ = proc_wait(child, &status)
+    return false
 }
 
 fn find_keycode(d: *const x.Display, sym: u32) -> u8 {
@@ -283,20 +390,25 @@ fn run_interactive(d: *const x.Display, bin_path: *const u8, out_dir: *const u8,
     let root = d.screen.root
     let w = d.screen.width as i64
     let h = d.screen.height as i64
-    // Fullscreen override-redirect window showing only a crisp rubber-band outline.
-    // Destroyed BEFORE invoking lopix-screenshot so overlay pixels never enter the PNG.
-    let wid = x.window(d, root, 0, 0, w as u16, h as u16, 0,
-        ev.EXPOSURE | ev.POINTER | 0x200001u32, true) // KeyPress | Exposure | ButtonPress/Release/Motion
+    // Invisible InputOnly fullscreen grab window + 4 thin exterior border strips.
+    // All 5 windows are destroyed BEFORE invoking lopix-screenshot so overlay
+    // pixels never obscure the desktop during selection or enter the saved PNG.
+    let wid = create_input_window(d, root, w, h)
     if wid == 0 { io_println("Screenshot failed"); return 1 }
-    // Transparent-style backing pixel none (avoid covering pixels) + white outline GC.
-    let gc = xcb_generate_id(d.conn)
-    let fg: u32 = 0xffffffu32
-    let lw: u32 = 2u32
-    let gc_vals = [fg, lw]
-    let _ = x.check(d, xcb_create_gc_checked(d.conn, gc, wid, 0x14u32, &gc_vals[0])) // FG | LINE_WIDTH
+    var strips: [4]u32
+    var strips_ok = true
+    for i in 0..4 {
+        strips[i] = create_strip_window(d, root)
+        if strips[i] == 0 { strips_ok = false }
+    }
+    if !strips_ok {
+        for i in 0..4 { if strips[i] != 0 { let _ = x.destroy(d, strips[i]) } }
+        let _ = x.destroy(d, wid)
+        io_println("Screenshot failed")
+        return 1
+    }
     let _ = x.map_window(d, wid)
-    let _ = x.check(d, xcb_set_input_focus_checked(d.conn, 1, wid, 0))
-    let p_reply = xcb_grab_pointer_reply(d.conn, xcb_grab_pointer(d.conn, 0, wid, 76, 1, 1, root, 0, 0), null)
+    let p_reply = xcb_grab_pointer_reply(d.conn, xcb_grab_pointer(d.conn, 0, wid, 0x214cu16, 1, 1, root, 0, 0), null)
     var grabbed_ptr = false
     if p_reply != null { grabbed_ptr = p_reply[1] == 0; d.release(p_reply as *void) }
     let k_reply = xcb_grab_keyboard_reply(d.conn, xcb_grab_keyboard(d.conn, 0, wid, 0, 1, 1), null)
@@ -305,10 +417,10 @@ fn run_interactive(d: *const x.Display, bin_path: *const u8, out_dir: *const u8,
 
     var state: OverlayState
     overlay_init(&state, w, h)
+    var strips_mapped = false
     let esc_code = find_keycode(d, 0xff1b)
     var e: ev.Event
-    let deadline = os_clock_ns() + 30000000000 // 30s safety cap
-    while os_clock_ns() < deadline {
+    while @atomic_load(&g_stop, relaxed) == 0 {
         let rc = ev.next(d, false, &e)
         if rc < 0 { overlay_cancel(&state); break }
         if rc == 0 { os_sleep_ms(5); continue }
@@ -318,16 +430,16 @@ fn run_interactive(d: *const x.Display, bin_path: *const u8, out_dir: *const u8,
             if e.detail == 3 { overlay_cancel(&state); break }
             if e.detail == 1 {
                 overlay_begin(&state, e.root_x as i64, e.root_y as i64)
-                draw_selection(d, wid, gc, &state)
+                draw_selection(d, &strips[0], &strips_mapped, &state)
             }
         } else if e.kind == 6 { // MotionNotify
             if state.phase == OverlayPhase.Selecting {
                 overlay_move(&state, e.root_x as i64, e.root_y as i64)
-                draw_selection(d, wid, gc, &state)
+                draw_selection(d, &strips[0], &strips_mapped, &state)
             }
         } else if e.kind == 5 { // ButtonRelease
             if e.detail == 1 && state.phase == OverlayPhase.Selecting {
-                let pick = pick_window_at(d, wid, e.root_x as i64, e.root_y as i64)
+                let pick = pick_window_at(d, wid, &strips[0], e.root_x as i64, e.root_y as i64)
                 let _ = overlay_release(&state, e.root_x as i64, e.root_y as i64, pick)
                 break
             }
@@ -338,8 +450,13 @@ fn run_interactive(d: *const x.Display, bin_path: *const u8, out_dir: *const u8,
     }
     if grabbed_ptr { let _ = x.check(d, xcb_ungrab_pointer_checked(d.conn, 0)) }
     if grabbed_kbd { let _ = x.check(d, xcb_ungrab_keyboard_checked(d.conn, 0)) }
-    let _ = x.check(d, xcb_free_gc_checked(d.conn, gc))
-    x.destroy(d, wid)
+    for i in 0..4 {
+        if strips[i] != 0 {
+            let _ = x.check(d, x.xcb_unmap_window_checked(d.conn, strips[i]))
+            let _ = x.destroy(d, strips[i])
+        }
+    }
+    let _ = x.destroy(d, wid)
     let _ = xcb_flush(d.conn)
 
     var fb: [512]u8
@@ -356,8 +473,10 @@ fn run_interactive(d: *const x.Display, bin_path: *const u8, out_dir: *const u8,
 }
 
 fn run_listen(d: *const x.Display, bin_path: *const u8, out_dir: *const u8,
-              filename: *const u8, mode: i64, composited: bool, once: bool) -> i64 {
-    var cfg = ext.defaults()
+              filename: *const u8, mode: i64, composited: bool, once: bool,
+              shortcuts_file: *const u8) -> i64 {
+    var cfg: ext.ExtendedShortcuts
+    load_user_shortcuts(shortcuts_file, &cfg)
     let chord = screenshot_chord_for(&cfg)
     let code = find_keycode(d, chord.sym)
     if code == 0 { io_println("PrintScreen keycode unavailable"); return 1 }
@@ -367,9 +486,8 @@ fn run_listen(d: *const x.Display, bin_path: *const u8, out_dir: *const u8,
     }
     defer { let _ = x.check(d, xcb_ungrab_key_checked(d.conn, code, root, chord.mods as u16)) }
     io_println("LISTENING")
-    let deadline = os_clock_ns() + 30000000000
     var e: ev.Event
-    while os_clock_ns() < deadline {
+    while @atomic_load(&g_stop, relaxed) == 0 {
         let rc = ev.next(d, false, &e)
         if rc < 0 { return 1 }
         if rc == 0 { os_sleep_ms(10); continue }
@@ -382,9 +500,12 @@ fn run_listen(d: *const x.Display, bin_path: *const u8, out_dir: *const u8,
 }
 
 fn main(argc: i64, argv: **u8) -> i64 {
+    let _ = signal(15, handle_stop) // SIGTERM
+    let _ = signal(2, handle_stop)  // SIGINT
     var bin_path: *const u8 = "/usr/bin/lopix-screenshot"
     var out_dir: *const u8 = "."
     var filename: *const u8 = "screenshot.png"
+    var shortcuts_file: *const u8 = null
     var mode: i64 = SaveMode.Save
     var composited = false
     var listen = false
@@ -395,16 +516,17 @@ fn main(argc: i64, argv: **u8) -> i64 {
         if str_equal(a, "--screenshot-bin") && i + 1 < argc { bin_path = argv[i + 1]; i += 2 }
         else if str_equal(a, "--out-dir") && i + 1 < argc { out_dir = argv[i + 1]; i += 2 }
         else if str_equal(a, "--filename") && i + 1 < argc { filename = argv[i + 1]; i += 2 }
+        else if str_equal(a, "--shortcuts-file") && i + 1 < argc { shortcuts_file = argv[i + 1]; i += 2 }
         else if str_equal(a, "--copy") { mode = SaveMode.Copy; i += 1 }
         else if str_equal(a, "--both") { mode = SaveMode.Both; i += 1 }
         else if str_equal(a, "--composited") { composited = true; i += 1 }
         else if str_equal(a, "--listen") { listen = true; i += 1 }
         else if str_equal(a, "--once") { once = true; i += 1 }
-        else { io_println("usage: lopix-screenshot-overlay [--screenshot-bin PATH] [--out-dir DIR] [--filename NAME.png] [--copy|--both] [--composited] [--listen] [--once]"); return 1 }
+        else { io_println("usage: lopix-screenshot-overlay [--screenshot-bin PATH] [--out-dir DIR] [--filename NAME.png] [--shortcuts-file PATH] [--copy|--both] [--composited] [--listen] [--once]"); return 1 }
     }
     var d: x.Display
     if !x.connect(null, &d) { io_println("cannot open display"); return 1 }
     defer x.disconnect(&d)
-    if listen { return run_listen(&d, bin_path, out_dir, filename, mode, composited, once) }
+    if listen { return run_listen(&d, bin_path, out_dir, filename, mode, composited, once, shortcuts_file) }
     return run_interactive(&d, bin_path, out_dir, filename, mode, composited)
 }

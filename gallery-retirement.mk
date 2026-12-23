@@ -1,4 +1,5 @@
-include Makefile
+include popup-menu.mk
+include retirement-trace.mk
 
 retire_cases := $(foreach m,plain composite xcompmgr,$(addsuffix -$(m),retire-graphite-48-100 retire-silver-48-125))
 .PHONY: gallery-retirement $(retire_cases)
@@ -28,16 +29,34 @@ $(retire_cases): all build/lopix-shell build/gallery-retirement
 	$(PRIVATE) timeout -k 3 90 dbus-run-session -- /build/gallery-retirement $(subst -, ,$(patsubst retire-%,%,$@)) >>build/$@/trace 2>build/$@/stderr || scene=$$?; \
 	echo "scene exit $$scene" >>build/$@/trace; \
 	build/retirement-manager build/$@/manager.stderr >>build/$@/trace || manager=$$?; \
+	$(if $(TRACE),test ! -f build/$@/manager.trace || build/retirement-manager --explain build/$@/manager.stderr build/$@/manager.trace >>build/$@/trace;) \
 	tail -6 build/$@/trace; \
 	cat build/$@/stderr build/$@/manager.stderr >&2 && test "$$scene" = 0 && test "$$manager" = 0
 
-build/retirement-manager: tests/gallery_retirement/manager.fsc | build
-	$(COMPILE) $< -o $@
-
-$(retire_cases): build/retirement-manager
+$(retire_cases) retire-menu: build/retirement-manager
 .PHONY: retirement-manager-test retirement-manager-check
 retirement-manager-test: build/retirement-manager
 	$< --test
 
 retirement-manager-check: build/retirement-manager
 	$< "$(abspath $(MANAGER_LOG))"
+
+# TRACE=1 records xcompmgr's own events, requests and error resources in
+# manager.trace. It changes no verdict.
+ifneq ($(TRACE),)
+trace_env = --setenv MANAGER_TRACE /gallery/manager.trace
+$(filter %-xcompmgr,$(retire_cases)) retire-menu: build/manager-trace.so
+endif
+$(filter %-xcompmgr,$(retire_cases)): PRIVATE_EXTRA += $(trace_env)
+
+# The shared menu of the Shell and the WM below xcompmgr. Every test of
+# popup-menu.mk must pass. xcompmgr's messages are shown, not judged.
+.PHONY: retire-menu
+retire-menu: PRIVATE_EXTRA = --bind "$(CURDIR)/build/$@" /gallery \
+	--ro-bind "$(abspath $(XCOMPMGR))" /composite $(trace_env)
+retire-menu: build/popup-menu-test build/lopix-locker
+	test -f "$(XCOMPMGR)" -a -x "$(XCOMPMGR)"
+	mkdir build/$@
+	@scene=0; $(PRIVATE) timeout 180 dbus-run-session -- /build/popup-menu-test composite >build/$@/trace 2>build/$@/stderr || scene=$$?; \
+	cat build/$@/trace; cat build/$@/stderr >&2; grep '^error ' build/$@/stderr >build/$@/manager.stderr; \
+	$(if $(TRACE),build/retirement-manager --explain build/$@/manager.stderr build/$@/manager.trace;) exit $$scene

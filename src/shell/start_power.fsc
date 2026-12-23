@@ -1,0 +1,671 @@
+import lopix.draw.canvas as cv
+import lopix.draw.text as tx
+import lopix.theme.index as th
+import lopix.x11.core as x
+import lopix.x11.events as ev
+import lopix.x11.keyboard as kb
+import lopix.x11.windows as xwin
+import session.lifecycle_ctl as lfc
+import session.lock_ctl as lct
+import session.session_lifecycle as sl
+import shared.power_inhibitors as pi
+import shell.art as plat
+import std.fs
+import std.mem
+import std.os
+
+// Start menu session power controller .
+// Wires Lock, Log out, Restart, Power off and Suspend directly to
+// session.lock_ctl  and session.lifecycle_ctl  with:
+//   - safe-default confirmation dialogs (focus starts on Cancel)
+//   - unsaved-work deferral prompts (exact unsaved count + ForceDiscard)
+//   - fresh logind inhibitor feedback (block / weak-block / delay)
+//   - lock-before-sleep verification before Suspend execution
+//   - full keyboard navigation (strip + dialog Tab/Shift+Tab/Arrows/Enter/Space/Esc)
+//   - zero destructive host calls (typed execution sink from lifecycle_ctl)
+
+const ACTION_COUNT = 5
+const CONFIRM_TIMEOUT_MS = 30000u64
+
+const XK_TAB = 0xff09u32
+const XK_ISO_LEFT_TAB = 0xfe20u32
+const XK_RETURN = 0xff0du32
+const XK_ESCAPE = 0xff1bu32
+const XK_SPACE = 0x0020u32
+const XK_LEFT = 0xff51u32
+const XK_UP = 0xff52u32
+const XK_RIGHT = 0xff53u32
+const XK_DOWN = 0xff54u32
+
+enum PowerAction { None = 0, Lock = 1, Logout = 2, Restart = 3, PowerOff = 4, Suspend = 5 }
+enum DialogPhase { Closed = 0, Confirm = 1, UnsavedDefer = 2, BlockedInhibitor = 3, Failed = 4, Locked = 5, Executed = 6 }
+enum DialogBtn { Cancel = 0, Confirm = 1, ForceDiscard = 2 }
+
+struct PowerPanel {
+    lock_ctl: lct.Controller,
+    life_ctl: lfc.Controller,
+    lock_ready: bool,
+    life_ready: bool,
+    inhibitor_timeout_ms: i64,
+    strip_index: i64,
+    phase: i64,
+    pending_action: i64,
+    active_tok: u64,
+    focus_btn: i64,
+    unsaved_apps: i64,
+    inhibitor_blocked: bool,
+    inhibitor_weak: bool,
+    inhibitor_delay: bool,
+    inhibitor_count: i64,
+    last_executed: i64,
+    exec_count: i64,
+    title: [128]u8,
+    detail: [256]u8,
+    inhibitor_note: [256]u8,
+}
+
+fn sp_copy(dst: *u8, cap: i64, src: *const u8) {
+    if dst == null || cap <= 0 { return }
+    dst[0] = 0
+    if src == null { return }
+    let n = str_len(src)
+    var keep = n
+    if keep >= cap { keep = cap - 1 }
+    if keep > 0 { mem_copy_bytes(dst, src, keep) }
+    dst[keep] = 0
+}
+
+fn sp_append(dst: *u8, cap: i64, src: *const u8) {
+    if dst == null || src == null || cap <= 0 { return }
+    let cur = str_len(dst)
+    let n = str_len(src)
+    var avail = cap - 1 - cur
+    if avail <= 0 { return }
+    var keep = n
+    if keep > avail { keep = avail }
+    if keep > 0 { mem_copy_bytes(dst + cur, src, keep) }
+    dst[cur + keep] = 0
+}
+
+fn sp_append_i64(dst: *u8, cap: i64, v: i64) {
+    var tmp: [24]u8
+    var n: i64 = 0
+    var x = v
+    if x < 0 { sp_append(dst, cap, "-"); x = -x }
+    if x == 0 { tmp[0] = '0'; n = 1 }
+    else { while x > 0 { tmp[n] = ('0' + (x % 10) as u8); x /= 10; n += 1 } }
+    var out: [25]u8
+    for i in 0..n { out[i] = tmp[n - 1 - i] }
+    out[n] = 0
+    sp_append(dst, cap, &out[0])
+}
+
+fn action_at(idx: i64) -> i64 {
+    if idx == 0 { return PowerAction.Lock }
+    if idx == 1 { return PowerAction.Logout }
+    if idx == 2 { return PowerAction.Restart }
+    if idx == 3 { return PowerAction.PowerOff }
+    if idx == 4 { return PowerAction.Suspend }
+    return PowerAction.None
+}
+
+fn action_label(action: i64) -> *const u8 {
+    if action == PowerAction.Lock { return "Lock" }
+    if action == PowerAction.Logout { return "Log out" }
+    if action == PowerAction.Restart { return "Restart" }
+    if action == PowerAction.PowerOff { return "Power off" }
+    if action == PowerAction.Suspend { return "Suspend" }
+    return ""
+}
+
+fn action_id(action: i64) -> *const u8 {
+    if action == PowerAction.Lock { return "cmd:power-lock" }
+    if action == PowerAction.Logout { return "cmd:power-logout" }
+    if action == PowerAction.Restart { return "cmd:power-restart" }
+    if action == PowerAction.PowerOff { return "cmd:power-off" }
+    if action == PowerAction.Suspend { return "cmd:power-suspend" }
+    return "cmd:unknown"
+}
+
+fn button_label(btn: i64, action: i64) -> *const u8 {
+    if btn == DialogBtn.Cancel { return "Cancel" }
+    if btn == DialogBtn.ForceDiscard {
+        if action == PowerAction.Logout { return "Discard & Log out" }
+        if action == PowerAction.Restart { return "Discard & Restart" }
+        if action == PowerAction.PowerOff { return "Discard & Power off" }
+        return "Discard & Continue"
+    }
+    if btn == DialogBtn.Confirm { return action_label(action) }
+    return ""
+}
+
+fn to_lifecycle_action(action: i64) -> sl.Action {
+    if action == PowerAction.Logout { return sl.Action.Logout }
+    if action == PowerAction.Restart { return sl.Action.Reboot }
+    if action == PowerAction.PowerOff { return sl.Action.PowerOff }
+    if action == PowerAction.Suspend { return sl.Action.Suspend }
+    return sl.Action.None
+}
+
+fn init(p: *PowerPanel, lock_cfg: *const lct.Config, use_system_bus: bool) -> bool {
+    if p == null || lock_cfg == null { return false }
+    *p = PowerPanel { inhibitor_timeout_ms: 250 }
+    if lct.init(&p.lock_ctl, lock_cfg) { p.lock_ready = true }
+    if lfc.init(&p.life_ctl, lock_cfg, use_system_bus) { p.life_ready = true }
+    return p.lock_ready && p.life_ready
+}
+
+fn close(p: *PowerPanel) {
+    if p == null { return }
+    if p.life_ready { lfc.close(&p.life_ctl); p.life_ready = false }
+    if p.lock_ready { lct.close(&p.lock_ctl); p.lock_ready = false }
+    p.active_tok = 0
+    p.phase = DialogPhase.Closed
+    p.pending_action = PowerAction.None
+}
+
+fn is_open(p: *const PowerPanel) -> bool {
+    return p != null && p.phase != DialogPhase.Closed
+}
+
+fn register_client(p: *PowerPanel, id: u32) -> bool {
+    if p == null || !p.life_ready { return false }
+    return lfc.register_client(&p.life_ctl, id)
+}
+
+fn set_unsaved(p: *PowerPanel, id: u32, unsaved: bool) -> bool {
+    if p == null || !p.life_ready { return false }
+    return lfc.set_unsaved(&p.life_ctl, id, unsaved)
+}
+
+fn sync_monitors(p: *PowerPanel, d: *const x.Display) -> bool {
+    if p == null || d == null { return false }
+    var ok = false
+    if p.lock_ready { ok = lct.sync_monitors_from_x11(&p.lock_ctl, d) }
+    if p.life_ready { ok = lfc.sync_monitors(&p.life_ctl, d) && ok }
+    return ok
+}
+
+fn inspect_inhibitors(p: *PowerPanel, action: i64) {
+    p.inhibitor_blocked = false
+    p.inhibitor_weak = false
+    p.inhibitor_delay = false
+    p.inhibitor_count = 0
+    p.inhibitor_note[0] = 0
+    if !p.life_ready { return }
+    let ok = lfc.refresh_inhibitors(&p.life_ctl, p.inhibitor_timeout_ms)
+    if !ok {
+        sp_copy(&p.inhibitor_note[0], 256, "Inhibitor status unavailable")
+        return
+    }
+    let snap = &p.life_ctl.inhibitors.snapshot
+    p.inhibitor_count = snap.count
+    if action == PowerAction.Suspend {
+        if pi.sleep_block(snap) {
+            p.inhibitor_blocked = true
+            sp_copy(&p.inhibitor_note[0], 256, "Suspend blocked by ")
+            sp_append_i64(&p.inhibitor_note[0], 256, snap.count)
+            sp_append(&p.inhibitor_note[0], 256, " active inhibitor(s)")
+        } else if pi.sleep_block_weak(snap) {
+            p.inhibitor_weak = true
+            sp_copy(&p.inhibitor_note[0], 256, "Weak sleep inhibitor active")
+        } else if pi.sleep_delay(snap) {
+            p.inhibitor_delay = true
+            sp_copy(&p.inhibitor_note[0], 256, "Sleep delay inhibitor active; apps will be notified")
+        }
+    } else if action == PowerAction.Restart || action == PowerAction.PowerOff {
+        if pi.shutdown_block(snap) {
+            p.inhibitor_blocked = true
+            sp_copy(&p.inhibitor_note[0], 256, "Power action blocked by ")
+            sp_append_i64(&p.inhibitor_note[0], 256, snap.count)
+            sp_append(&p.inhibitor_note[0], 256, " active inhibitor(s)")
+        } else if pi.shutdown_block_weak(snap) {
+            p.inhibitor_weak = true
+            sp_copy(&p.inhibitor_note[0], 256, "Weak shutdown inhibitor active")
+        } else if pi.shutdown_delay(snap) {
+            p.inhibitor_delay = true
+            sp_copy(&p.inhibitor_note[0], 256, "Shutdown delay inhibitor active; apps will be notified")
+        }
+    }
+}
+
+fn fill_prompt_text(p: *PowerPanel, action: i64, unsaved: i64) {
+    if unsaved > 0 && action != PowerAction.Suspend {
+        sp_copy(&p.title[0], 128, "Unsaved work before ")
+        sp_append(&p.title[0], 128, action_label(action))
+        sp_copy(&p.detail[0], 256, "")
+        sp_append_i64(&p.detail[0], 256, unsaved)
+        sp_append(&p.detail[0], 256, " app(s) have unsaved work. Save first or discard to proceed.")
+        return
+    }
+    if action == PowerAction.Logout {
+        sp_copy(&p.title[0], 128, "Log out?")
+        sp_copy(&p.detail[0], 256, "End this session and close open applications.")
+    } else if action == PowerAction.Restart {
+        sp_copy(&p.title[0], 128, "Restart?")
+        sp_copy(&p.detail[0], 256, "Close all applications and restart this device.")
+    } else if action == PowerAction.PowerOff {
+        sp_copy(&p.title[0], 128, "Power off?")
+        sp_copy(&p.detail[0], 256, "Close all applications and turn off this device.")
+    } else if action == PowerAction.Suspend {
+        sp_copy(&p.title[0], 128, "Suspend?")
+        sp_copy(&p.detail[0], 256, "Lock the screen and put this device to sleep.")
+    }
+}
+
+fn activate_action(p: *PowerPanel, action: i64, now_ms: u64) -> bool {
+    if p == null || action == PowerAction.None { return false }
+    if p.active_tok != 0 && p.life_ready {
+        let _ = lfc.cancel(&p.life_ctl, p.active_tok)
+        p.active_tok = 0
+    }
+    p.pending_action = action
+    p.focus_btn = DialogBtn.Cancel // safe default focus!
+    p.inhibitor_note[0] = 0
+    p.inhibitor_blocked = false
+    p.inhibitor_weak = false
+    p.inhibitor_delay = false
+
+    if action == PowerAction.Lock {
+        if !p.lock_ready {
+            p.phase = DialogPhase.Failed
+            sp_copy(&p.title[0], 128, "Lock unavailable")
+            sp_copy(&p.detail[0], 256, "Screen locker controller is not initialized.")
+            return false
+        }
+        var tok: u64 = 0
+        if !lct.request_lock(&p.lock_ctl, now_ms, &tok) {
+            p.phase = DialogPhase.Failed
+            sp_copy(&p.title[0], 128, "Lock failed")
+            sp_copy(&p.detail[0], 256, "Failed to start screen locker (check monitors and locker binary).")
+            return false
+        }
+        p.active_tok = tok
+        p.phase = DialogPhase.Locked
+        sp_copy(&p.title[0], 128, "Locking screen")
+        sp_copy(&p.detail[0], 256, "Locker launched via lock_ctl.")
+        return true
+    }
+
+    if !p.life_ready {
+        p.phase = DialogPhase.Failed
+        sp_copy(&p.title[0], 128, "Action unavailable")
+        sp_copy(&p.detail[0], 256, "Session lifecycle controller is not initialized.")
+        return false
+    }
+    let la = to_lifecycle_action(action)
+    if la == sl.Action.None { return false }
+    var tok: u64 = 0
+    if !lfc.request(&p.life_ctl, la, now_ms, CONFIRM_TIMEOUT_MS, &tok) {
+        p.phase = DialogPhase.Failed
+        sp_copy(&p.title[0], 128, "Action rejected")
+        sp_copy(&p.detail[0], 256, "Another lifecycle action is already active or clock invalid.")
+        return false
+    }
+    p.active_tok = tok
+    p.unsaved_apps = sl.unsaved_count(&p.life_ctl.life)
+    fill_prompt_text(p, action, p.unsaved_apps)
+    // Pre-fetch inhibitor state so user sees warnings immediately in the dialog.
+    inspect_inhibitors(p, action)
+    if p.life_ctl.life.phase == sl.Phase.SavingWork {
+        p.phase = DialogPhase.UnsavedDefer
+    } else {
+        p.phase = DialogPhase.Confirm
+    }
+    return true
+}
+
+fn confirm_dialog(p: *PowerPanel, force_unsaved: bool, now_ms: u64) -> bool {
+    if p == null || !p.life_ready || p.active_tok == 0 { return false }
+    if p.phase != DialogPhase.Confirm && p.phase != DialogPhase.UnsavedDefer { return false }
+    let action = p.pending_action
+    let tok = p.active_tok
+
+    // Re-check inhibitors right before execution so newly acquired blocks fail closed.
+    inspect_inhibitors(p, action)
+    if p.inhibitor_blocked {
+        let _ = lfc.cancel(&p.life_ctl, tok)
+        p.active_tok = 0
+        p.phase = DialogPhase.BlockedInhibitor
+        sp_copy(&p.title[0], 128, "Action blocked")
+        sp_copy(&p.detail[0], 256, &p.inhibitor_note[0])
+        return false
+    }
+
+    if !lfc.confirm(&p.life_ctl, tok, force_unsaved, now_ms) {
+        // Stay on UnsavedDefer if caller didn't authorize discard; otherwise fail closed.
+        if p.life_ctl.life.phase == sl.Phase.SavingWork && !force_unsaved {
+            p.unsaved_apps = sl.unsaved_count(&p.life_ctl.life)
+            fill_prompt_text(p, action, p.unsaved_apps)
+            p.phase = DialogPhase.UnsavedDefer
+            return false
+        }
+        p.active_tok = 0
+        p.phase = DialogPhase.Failed
+        sp_copy(&p.title[0], 128, "Confirmation failed")
+        sp_copy(&p.detail[0], 256, "Request expired or could not be confirmed.")
+        return false
+    }
+
+    if action == PowerAction.Suspend {
+        var lock_tok: u64 = 0
+        if !lfc.lock_for_sleep(&p.life_ctl, now_ms, &lock_tok) {
+            let _ = lfc.cancel(&p.life_ctl, tok)
+            p.active_tok = 0
+            p.phase = DialogPhase.Failed
+            sp_copy(&p.title[0], 128, "Suspend aborted")
+            sp_copy(&p.detail[0], 256, "Screen lock failed before suspend.")
+            return false
+        }
+    }
+
+    if !lfc.execute_step(&p.life_ctl, now_ms) || p.life_ctl.life.phase != sl.Phase.Executed {
+        let life_phase = p.life_ctl.life.phase
+        p.active_tok = 0
+        if life_phase == sl.Phase.Blocked {
+            p.phase = DialogPhase.BlockedInhibitor
+            sp_copy(&p.title[0], 128, "Action blocked")
+            if p.inhibitor_note[0] != 0 { sp_copy(&p.detail[0], 256, &p.inhibitor_note[0]) }
+            else { sp_copy(&p.detail[0], 256, "Blocked by inhibitor or policy.") }
+        } else {
+            p.phase = DialogPhase.Failed
+            sp_copy(&p.title[0], 128, "Action failed")
+            sp_copy(&p.detail[0], 256, "Lifecycle execution refused.")
+        }
+        return false
+    }
+
+    p.active_tok = 0
+    p.phase = DialogPhase.Executed
+    p.last_executed = action
+    p.exec_count += 1
+    sp_copy(&p.title[0], 128, action_label(action))
+    sp_append(&p.title[0], 128, " ready")
+    if p.inhibitor_note[0] != 0 { sp_copy(&p.detail[0], 256, &p.inhibitor_note[0]) }
+    else { sp_copy(&p.detail[0], 256, "Lifecycle transition dispatched.") }
+    return true
+}
+
+fn cancel_dialog(p: *PowerPanel) {
+    if p == null { return }
+    if p.active_tok != 0 && p.life_ready &&
+       (p.phase == DialogPhase.Confirm || p.phase == DialogPhase.UnsavedDefer) {
+        let _ = lfc.cancel(&p.life_ctl, p.active_tok)
+    }
+    p.active_tok = 0
+    p.phase = DialogPhase.Closed
+    p.pending_action = PowerAction.None
+    p.focus_btn = DialogBtn.Cancel
+    p.inhibitor_blocked = false
+    p.inhibitor_weak = false
+    p.inhibitor_delay = false
+    p.inhibitor_note[0] = 0
+}
+
+fn strip_key(p: *PowerPanel, sym: u32, now_ms: u64) -> bool {
+    if p == null { return false }
+    if sym == XK_RIGHT || sym == XK_DOWN {
+        p.strip_index = (p.strip_index + 1) % ACTION_COUNT
+        return true
+    }
+    if sym == XK_LEFT || sym == XK_UP {
+        p.strip_index = (p.strip_index + ACTION_COUNT - 1) % ACTION_COUNT
+        return true
+    }
+    if sym == XK_RETURN || sym == XK_SPACE {
+        let _ = activate_action(p, action_at(p.strip_index), now_ms)
+        return true
+    }
+    if sym == XK_ESCAPE {
+        cancel_dialog(p)
+        return true
+    }
+    return false
+}
+
+fn dialog_key(p: *PowerPanel, sym: u32, shift: bool, now_ms: u64) -> bool {
+    if p == null || p.phase == DialogPhase.Closed { return false }
+    if sym == XK_ESCAPE {
+        cancel_dialog(p)
+        return true
+    }
+    if p.phase == DialogPhase.BlockedInhibitor || p.phase == DialogPhase.Failed ||
+       p.phase == DialogPhase.Executed || p.phase == DialogPhase.Locked {
+        if sym == XK_RETURN || sym == XK_SPACE {
+            p.phase = DialogPhase.Closed
+            p.pending_action = PowerAction.None
+            return true
+        }
+        return false
+    }
+    let alt_btn = DialogBtn.Confirm
+    var action_btn = alt_btn
+    if p.phase == DialogPhase.UnsavedDefer { action_btn = DialogBtn.ForceDiscard }
+    if sym == XK_TAB || sym == XK_ISO_LEFT_TAB || sym == XK_LEFT || sym == XK_RIGHT ||
+       sym == XK_UP || sym == XK_DOWN {
+        let _ = shift
+        if p.focus_btn == DialogBtn.Cancel { p.focus_btn = action_btn }
+        else { p.focus_btn = DialogBtn.Cancel }
+        return true
+    }
+    if sym == XK_RETURN || sym == XK_SPACE {
+        if p.focus_btn == DialogBtn.Cancel {
+            cancel_dialog(p)
+            return true
+        }
+        if p.focus_btn == DialogBtn.ForceDiscard {
+            let _ = confirm_dialog(p, true, now_ms)
+            return true
+        }
+        let _ = confirm_dialog(p, false, now_ms)
+        return true
+    }
+    return false
+}
+
+// Live X11 dialog host used by lopix-shell when a power command runs from Start.
+struct PowerDialog {
+    panel: PowerPanel,
+    inited: bool,
+    win: u32,
+    box: cv.Box,
+    cancel_rect: cv.Box,
+    action_rect: cv.Box,
+    scale: i64,
+}
+
+fn fill_locker_config(cfg: *lct.Config) {
+    *cfg = lct.default_config()
+    if fs_exists("/opt/lopix/bin/lopix-locker") {
+        let _ = lct.lct_copy(&cfg.locker[0], 256, "/opt/lopix/bin/lopix-locker")
+    } else if fs_exists("/usr/bin/lopix-locker") {
+        let _ = lct.lct_copy(&cfg.locker[0], 256, "/usr/bin/lopix-locker")
+    }
+}
+
+fn ensure_dialog_init(dlg: *PowerDialog, d: *const x.Display) -> bool {
+    if dlg.inited {
+        let _ = sync_monitors(&dlg.panel, d)
+        return true
+    }
+    var cfg: lct.Config
+    fill_locker_config(&cfg)
+    let _ = init(&dlg.panel, &cfg, true)
+    let _ = sync_monitors(&dlg.panel, d)
+    dlg.inited = true
+    return dlg.panel.lock_ready || dlg.panel.life_ready
+}
+
+fn hide_x11(dlg: *PowerDialog, d: *const x.Display) {
+    if dlg.win != 0 {
+        let _ = x.destroy(d, dlg.win)
+        dlg.win = 0
+    }
+}
+
+fn close_x11(dlg: *PowerDialog, d: *const x.Display) {
+    hide_x11(dlg, d)
+    if dlg.inited {
+        close(&dlg.panel)
+        dlg.inited = false
+    }
+}
+
+fn dlg_px(units: i64, scale: i64) -> i64 { return (units * scale + 50) / 100 }
+
+fn draw_text_line(c: *const cv.Canvas, x0: i64, y0: i64, w: i64, text: *const u8, size: f64, bold: bool, rgb: u32) {
+    if text == null || text[0] == 0 { return }
+    let layout = tx.pango_cairo_create_layout(c.cr)
+    if layout == null { return }
+    defer tx.g_object_unref(layout)
+    let desc = tx.pango_font_description_new()
+    if desc == null { return }
+    defer tx.pango_font_description_free(desc)
+    tx.pango_font_description_set_family(desc, "Sans")
+    tx.pango_font_description_set_absolute_size(desc, size * 1024.0)
+    if bold { tx.pango_font_description_set_weight(desc, 700) }
+    tx.pango_layout_set_font_description(layout, desc)
+    tx.pango_layout_set_text(layout, text, str_len(text) as i32)
+    tx.pango_layout_set_width(layout, (w * 1024) as i32)
+    tx.pango_layout_set_ellipsize(layout, 3)
+    tx.pango_layout_set_single_paragraph_mode(layout, 1)
+    cv.color(c, rgb)
+    cv.cairo_move_to(c.cr, x0 as f64, y0 as f64)
+    tx.pango_cairo_show_layout(c.cr, layout)
+}
+
+fn paint_x11(dlg: *PowerDialog, d: *const x.Display, t: *const th.Theme) {
+    if dlg.win == 0 || dlg.box.w <= 0 || dlg.box.h <= 0 { return }
+    var sc = dlg.scale
+    if sc <= 0 { sc = 100 }
+    var c: cv.Canvas
+    if !cv.image(dlg.box.w as i32, dlg.box.h as i32, sc as f64 / 100.0, &c) { return }
+    defer cv.finish(&c)
+    let lw = dlg.box.w * 100 / sc
+    let lh = dlg.box.h * 100 / sc
+    cv.clear(&c, t.panel)
+    cv.color(&c, t.frame)
+    cv.cairo_rectangle(c.cr, 0.0, 0.0, lw as f64, lh as f64)
+    cv.cairo_rectangle(c.cr, 1.0, 1.0, (lw - 2) as f64, (lh - 2) as f64)
+    cv.cairo_fill(c.cr)
+    cv.color(&c, t.panel)
+    cv.cairo_rectangle(c.cr, 1.0, 1.0, (lw - 2) as f64, (lh - 2) as f64)
+    cv.cairo_fill(c.cr)
+
+    draw_text_line(&c, 20, 18, lw - 40, &dlg.panel.title[0], 16.0, true, t.ink)
+    draw_text_line(&c, 20, 46, lw - 40, &dlg.panel.detail[0], 12.5, false, t.sub)
+    if dlg.panel.inhibitor_note[0] != 0 {
+        draw_text_line(&c, 20, 72, lw - 40, &dlg.panel.inhibitor_note[0], 12.0, false, t.focus)
+    }
+
+    let ph = dlg.panel.phase
+    let has_two = ph == DialogPhase.Confirm || ph == DialogPhase.UnsavedDefer
+    let btn_h = 34i64
+    let btn_y = lh - btn_h - 16
+    if has_two {
+        let bw = (lw - 52) / 2
+        let bx0 = 20i64
+        let bx1 = 20 + bw + 12
+        dlg.cancel_rect = cv.Box { x: dlg_px(bx0, sc), y: dlg_px(btn_y, sc), w: dlg_px(bw, sc), h: dlg_px(btn_h, sc) }
+        dlg.action_rect = cv.Box { x: dlg_px(bx1, sc), y: dlg_px(btn_y, sc), w: dlg_px(bw, sc), h: dlg_px(btn_h, sc) }
+        var act_btn = DialogBtn.Confirm
+        if ph == DialogPhase.UnsavedDefer { act_btn = DialogBtn.ForceDiscard }
+        var cbg = t.base
+        var cfg = t.ink
+        if dlg.panel.focus_btn == DialogBtn.Cancel { cbg = t.action; cfg = t.on_action }
+        cv.color(&c, cbg)
+        cv.cairo_rectangle(c.cr, bx0 as f64, btn_y as f64, bw as f64, btn_h as f64)
+        cv.cairo_fill(c.cr)
+        draw_text_line(&c, bx0 + 12, btn_y + 9, bw - 24, "Cancel", 13.0, true, cfg)
+
+        var abg = t.base
+        var afg = t.ink
+        if dlg.panel.focus_btn == act_btn { abg = t.action; afg = t.on_action }
+        cv.color(&c, abg)
+        cv.cairo_rectangle(c.cr, bx1 as f64, btn_y as f64, bw as f64, btn_h as f64)
+        cv.cairo_fill(c.cr)
+        draw_text_line(&c, bx1 + 12, btn_y + 9, bw - 24, button_label(act_btn, dlg.panel.pending_action), 13.0, true, afg)
+    } else {
+        let bw = 120i64
+        let bx = (lw - bw) / 2
+        dlg.cancel_rect = cv.Box { x: dlg_px(bx, sc), y: dlg_px(btn_y, sc), w: dlg_px(bw, sc), h: dlg_px(btn_h, sc) }
+        dlg.action_rect = cv.Box {}
+        cv.color(&c, t.action)
+        cv.cairo_rectangle(c.cr, bx as f64, btn_y as f64, bw as f64, btn_h as f64)
+        cv.cairo_fill(c.cr)
+        draw_text_line(&c, bx + 16, btn_y + 9, bw - 32, "Close", 13.0, true, t.on_action)
+    }
+    let _ = plat.blit(d, dlg.win, dlg.box.w, dlg.box.h, &c)
+}
+
+fn open_x11(dlg: *PowerDialog, d: *const x.Display, room: cv.Box, t: *const th.Theme,
+            scale: i64, action: i64) -> bool {
+    if !ensure_dialog_init(dlg, d) { return false }
+    let now_ms = (os_clock_ns() / 1000000) as u64
+    let _ = activate_action(&dlg.panel, action, now_ms)
+    // On direct Lock success, let the locker own the screen without overlaying a dialog.
+    if action == PowerAction.Lock && dlg.panel.phase == DialogPhase.Locked {
+        hide_x11(dlg, d)
+        return true
+    }
+    var sc = scale
+    if sc <= 0 { sc = 100 }
+    dlg.scale = sc
+    var w = dlg_px(420, sc)
+    var h = dlg_px(164, sc)
+    if room.w > 0 && w > room.w - 16 { w = room.w - 16 }
+    if room.h > 0 && h > room.h - 16 { h = room.h - 16 }
+    if w < 120 { w = 120 }
+    if h < 80 { h = 80 }
+    var x0 = room.x + (room.w - w) / 2
+    var y0 = room.y + (room.h - h) / 2
+    if x0 < room.x { x0 = room.x }
+    if y0 < room.y { y0 = room.y }
+    dlg.box = cv.Box { x: x0, y: y0, w: w, h: h }
+    hide_x11(dlg, d)
+    dlg.win = x.window(d, d.screen.root, x0 as i16, y0 as i16, w as u16, h as u16,
+        t.panel, ev.EXPOSURE | ev.POINTER | ev.KEYBOARD, true)
+    if dlg.win == 0 { return false }
+    let _ = x.map_window(d, dlg.win)
+    let _ = xwin.set_input_focus(d, dlg.win, 1, 0)
+    paint_x11(dlg, d, t)
+    return true
+}
+
+fn hit_rect(r: cv.Box, px: i64, py: i64) -> bool {
+    return r.w > 0 && r.h > 0 && px >= r.x && py >= r.y && px < r.x + r.w && py < r.y + r.h
+}
+
+fn event_x11(dlg: *PowerDialog, d: *const x.Display, keys: *kb.Keyboard, e: *const ev.Event,
+             t: *const th.Theme, scale: i64) -> bool {
+    if dlg.win == 0 || e.window != dlg.win { return false }
+    dlg.scale = scale
+    if e.kind == 12 { paint_x11(dlg, d, t); return true }
+    let now_ms = (os_clock_ns() / 1000000) as u64
+    if e.kind == 2 {
+        var key: kb.Key
+        if kb.resolve(keys, e, &key) {
+            let shift = (e.state & 1) != 0
+            if dialog_key(&dlg.panel, key.sym, shift, now_ms) {
+                if !is_open(&dlg.panel) { hide_x11(dlg, d) }
+                else { paint_x11(dlg, d, t) }
+            }
+        }
+        return true
+    }
+    if e.kind == 4 && e.detail == 1 {
+        let px = e.x as i64
+        let py = e.y as i64
+        if hit_rect(dlg.cancel_rect, px, py) {
+            cancel_dialog(&dlg.panel)
+            hide_x11(dlg, d)
+        } else if hit_rect(dlg.action_rect, px, py) {
+            let force = dlg.panel.phase == DialogPhase.UnsavedDefer
+            let _ = confirm_dialog(&dlg.panel, force, now_ms)
+            if !is_open(&dlg.panel) { hide_x11(dlg, d) }
+            else { paint_x11(dlg, d, t) }
+        }
+        return true
+    }
+    return false
+}

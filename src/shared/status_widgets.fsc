@@ -1,0 +1,538 @@
+import std.mem
+
+// Pure clean-room FicshScript 26.3.3.1 model, formatter, Gregorian
+// calendar generator, keyboard-accessible popup state machine,
+// failure-isolation tracker, and strict v1 codec for clock, calendar,
+// and status widgets. No host UI, X11, TZ database I/O, DBus,
+// rendering, or startup wiring.
+//
+// tz_offset_min is -720..840 (UTC-12:00..UTC+14:00). In the codec it
+// is encoded as tz_offset_min + 720 (0..1560) so every encoded
+// integer is non-negative; decode subtracts 720. The in-memory value
+// stays signed.
+
+const MAX_WIDGETS = 16
+const MAX_TZ_LEN = 31
+const MAX_LOCALE_LEN = 15
+const FORMAT_VERSION = 1
+const MIN_TZ_OFFSET_MIN = -720
+const MAX_TZ_OFFSET_MIN = 840
+const MIN_YEAR = 1900
+const MAX_YEAR = 2199
+const MIN_EPOCH_S = 0
+const MAX_EPOCH_S = 4102444800
+// Worst case: header "version=1\n" (11) + "count=16\n" (9) +
+// 16 widgets * 183 bytes (id 15 + kind 7 + surface 10 + panel_id 20
+// + tz_label 41 + tz_offset_min 19 + locale 23 + use_24h 14 +
+// show_seconds 17 + date_format 13 + week_start 12 + failed 12)
+// + "end\n" (4) = 2952 bytes. 4096 leaves generous headroom.
+const MAX_DOCUMENT = 4096
+
+enum WidgetKind { Clock = 0, Calendar = 1, Status = 2 }
+enum Surface { Panel = 0, Desktop = 1 }
+enum DateFormat { Iso = 0, Us = 1, Eu = 2 }
+enum WeekStart { Sunday = 0, Monday = 1 }
+enum PopupKey { Open = 0, Close = 1, Escape = 2, PrevMonth = 3, NextMonth = 4,
+    PrevDay = 5, NextDay = 6, PrevWeek = 7, NextWeek = 8, Today = 9 }
+
+struct WidgetConfig {
+    id: u32, kind: i64, surface: i64, panel_id: i64,
+    tz_label: [32]u8, tz_len: i64, tz_offset_min: i64,
+    locale: [16]u8, locale_len: i64,
+    use_24h: bool, show_seconds: bool, date_format: i64, week_start: i64,
+    failed: bool,
+}
+struct WidgetSet { widgets: [MAX_WIDGETS]WidgetConfig, count: i64 }
+struct Civil {
+    year: i64, month: i64, day: i64, hour: i64, minute: i64, second: i64,
+    weekday: i64,
+}
+struct CalendarCell { day: i64, is_today: bool, weekday: i64 }
+struct CalendarGrid { cells: [42]CalendarCell }
+struct CalendarPopup {
+    open: bool, widget_id: u32, prior_focus_id: u32,
+    view_year: i64, view_month: i64, sel_day: i64,
+    today_y: i64, today_m: i64, today_d: i64,
+}
+struct Document { data: [MAX_DOCUMENT+1]u8, len: i64 }
+
+fn floor_div(a: i64, b: i64) -> i64 {
+    if a >= 0 { return a / b }
+    return -((-a + b - 1) / b)
+}
+fn floor_mod(a: i64, b: i64) -> i64 {
+    return a - floor_div(a, b) * b
+}
+
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    var ya = y
+    if m <= 2 { ya -= 1 }
+    let era = floor_div(ya, 400)
+    let yoe = ya - era * 400
+    var mp = m
+    if m > 2 { mp -= 3 } else { mp += 9 }
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    return era * 146097 + doe - 719468
+}
+
+fn civil_from_days(days: i64, out: *Civil) -> bool {
+    if out == null { return false }
+    let z = days + 719468
+    let era = floor_div(z, 146097)
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    var y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    var m = mp
+    if mp < 10 { m = mp + 3 } else { m = mp - 9 }
+    if m <= 2 { y += 1 }
+    out.year = y
+    out.month = m
+    out.day = d
+    out.weekday = floor_mod(days + 4, 7)
+    return true
+}
+
+fn civil_from_epoch(epoch_s: i64, tz_offset_min: i64, out: *Civil) -> bool {
+    if out == null || epoch_s < MIN_EPOCH_S || epoch_s > MAX_EPOCH_S ||
+       tz_offset_min < MIN_TZ_OFFSET_MIN || tz_offset_min > MAX_TZ_OFFSET_MIN { return false }
+    let local = epoch_s + tz_offset_min * 60
+    let days = floor_div(local, 86400)
+    let rem = local - days * 86400
+    if !civil_from_days(days, out) { return false }
+    out.hour = rem / 3600
+    out.minute = (rem % 3600) / 60
+    out.second = rem % 60
+    return true
+}
+
+fn is_leap_year(year: i64) -> bool {
+    return (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+fn days_in_month(year: i64, month: i64) -> i64 {
+    if year < MIN_YEAR || year > MAX_YEAR || month < 1 || month > 12 { return 0 }
+    if month == 2 {
+        if is_leap_year(year) { return 29 }
+        return 28
+    }
+    if month == 4 || month == 6 || month == 9 || month == 11 { return 30 }
+    return 31
+}
+
+fn tz_label_valid(label: *const u8, len: i64) -> bool {
+    if label == null || len < 1 || len > MAX_TZ_LEN { return false }
+    for i in 0..len {
+        let b = label[i]
+        if !((b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) ||
+             b == 47 || b == 95 || b == 43 || b == 45) { return false }
+        if i > 0 && label[i-1] == 46 && b == 46 { return false }
+    }
+    return true
+}
+
+fn locale_valid(locale: *const u8, len: i64) -> bool {
+    if locale == null || len < 1 || len > MAX_LOCALE_LEN { return false }
+    for i in 0..len {
+        let b = locale[i]
+        if !((b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) ||
+             b == 95 || b == 45) { return false }
+    }
+    return true
+}
+
+fn valid_config(cfg: *const WidgetConfig) -> bool {
+    if cfg == null || cfg.id == 0 || cfg.kind < WidgetKind.Clock || cfg.kind > WidgetKind.Status ||
+       cfg.surface < Surface.Panel || cfg.surface > Surface.Desktop ||
+       cfg.tz_offset_min < MIN_TZ_OFFSET_MIN || cfg.tz_offset_min > MAX_TZ_OFFSET_MIN ||
+       cfg.date_format < DateFormat.Iso || cfg.date_format > DateFormat.Eu ||
+       cfg.week_start < WeekStart.Sunday || cfg.week_start > WeekStart.Monday ||
+       !tz_label_valid(&cfg.tz_label[0], cfg.tz_len) ||
+       !locale_valid(&cfg.locale[0], cfg.locale_len) { return false }
+    if cfg.surface == Surface.Panel {
+        if cfg.panel_id <= 0 || cfg.panel_id > 4294967295 { return false }
+    } else if cfg.panel_id != 0 { return false }
+    return true
+}
+
+fn valid_set(set: *const WidgetSet) -> bool {
+    if set == null || set.count < 0 || set.count > MAX_WIDGETS { return false }
+    for i in 0..set.count {
+        if !valid_config(&set.widgets[i]) { return false }
+        for j in 0..i { if set.widgets[j].id == set.widgets[i].id { return false } }
+    }
+    return true
+}
+
+fn find_widget(set: *const WidgetSet, id: u32) -> i64 {
+    if set == null || set.count < 0 || set.count > MAX_WIDGETS { return -1 }
+    for i in 0..set.count { if set.widgets[i].id == id { return i } }
+    return -1
+}
+
+fn add_widget(set: *WidgetSet, cfg: *const WidgetConfig) -> bool {
+    if set == null || cfg == null || !valid_config(cfg) ||
+       set.count < 0 || set.count >= MAX_WIDGETS || find_widget(set, cfg.id) >= 0 { return false }
+    set.widgets[set.count] = *cfg
+    set.count += 1
+    return true
+}
+
+fn remove_widget(set: *WidgetSet, id: u32) -> bool {
+    if set == null { return false }
+    let i = find_widget(set, id)
+    if i < 0 { return false }
+    for j in i..set.count-1 { set.widgets[j] = set.widgets[j+1] }
+    set.count -= 1
+    set.widgets[set.count] = WidgetConfig {}
+    return true
+}
+
+fn move_widget_surface(set: *WidgetSet, id: u32, new_surface: i64, new_panel_id: i64) -> bool {
+    if set == null || new_surface < Surface.Panel || new_surface > Surface.Desktop { return false }
+    if new_surface == Surface.Panel {
+        if new_panel_id <= 0 || new_panel_id > 4294967295 { return false }
+    } else if new_panel_id != 0 { return false }
+    let i = find_widget(set, id)
+    if i < 0 { return false }
+    set.widgets[i].surface = new_surface
+    set.widgets[i].panel_id = new_panel_id
+    return true
+}
+
+fn mark_failed(set: *WidgetSet, id: u32, failed: bool) -> bool {
+    if set == null { return false }
+    let i = find_widget(set, id)
+    if i < 0 { return false }
+    set.widgets[i].failed = failed
+    return true
+}
+
+fn healthy_count(set: *const WidgetSet) -> i64 {
+    if set == null || set.count < 0 || set.count > MAX_WIDGETS { return 0 }
+    var n: i64
+    for i in 0..set.count { if !set.widgets[i].failed { n += 1 } }
+    return n
+}
+
+fn write_byte(dst: []u8, pos: *i64, b: u8) -> bool {
+    if *pos >= dst.len { return false }
+    dst[*pos] = b
+    *pos += 1
+    return true
+}
+fn write_two(dst: []u8, pos: *i64, n: i64) -> bool {
+    if !write_byte(dst, pos, (48 + n / 10) as u8) { return false }
+    return write_byte(dst, pos, (48 + n % 10) as u8)
+}
+fn write_number(dst: []u8, pos: *i64, n: i64) -> bool {
+    if n >= 10 { return write_two(dst, pos, n) }
+    return write_byte(dst, pos, (48 + n) as u8)
+}
+
+fn format_time(cfg: *const WidgetConfig, epoch_s: i64, dst: []u8, len_out: *i64) -> bool {
+    if cfg == null || len_out == null || dst.len < 12 || !valid_config(cfg) { return false }
+    var c = Civil {}
+    if !civil_from_epoch(epoch_s, cfg.tz_offset_min, &c) { return false }
+    var pos: i64
+    if cfg.use_24h {
+        if !write_two(dst, &pos, c.hour) || !write_byte(dst, &pos, 58) ||
+           !write_two(dst, &pos, c.minute) { return false }
+        if cfg.show_seconds {
+            if !write_byte(dst, &pos, 58) || !write_two(dst, &pos, c.second) { return false }
+        }
+    } else {
+        var h12 = c.hour % 12
+        if h12 == 0 { h12 = 12 }
+        if !write_number(dst, &pos, h12) || !write_byte(dst, &pos, 58) ||
+           !write_two(dst, &pos, c.minute) { return false }
+        if cfg.show_seconds {
+            if !write_byte(dst, &pos, 58) || !write_two(dst, &pos, c.second) { return false }
+        }
+        if !write_byte(dst, &pos, 32) { return false }
+        if c.hour < 12 {
+            if !write_byte(dst, &pos, 65) || !write_byte(dst, &pos, 77) { return false }
+        } else {
+            if !write_byte(dst, &pos, 80) || !write_byte(dst, &pos, 77) { return false }
+        }
+    }
+    if pos >= dst.len { return false }
+    dst[pos] = 0
+    *len_out = pos
+    return true
+}
+
+fn format_date(cfg: *const WidgetConfig, epoch_s: i64, dst: []u8, len_out: *i64) -> bool {
+    if cfg == null || len_out == null || dst.len < 11 || !valid_config(cfg) { return false }
+    var c = Civil {}
+    if !civil_from_epoch(epoch_s, cfg.tz_offset_min, &c) { return false }
+    var pos: i64
+    if cfg.date_format == DateFormat.Iso {
+        if !write_two(dst, &pos, c.year / 100) || !write_two(dst, &pos, c.year % 100) ||
+           !write_byte(dst, &pos, 45) || !write_two(dst, &pos, c.month) ||
+           !write_byte(dst, &pos, 45) || !write_two(dst, &pos, c.day) { return false }
+    } else if cfg.date_format == DateFormat.Us {
+        if !write_two(dst, &pos, c.month) || !write_byte(dst, &pos, 47) ||
+           !write_two(dst, &pos, c.day) || !write_byte(dst, &pos, 47) ||
+           !write_two(dst, &pos, c.year / 100) || !write_two(dst, &pos, c.year % 100) { return false }
+    } else {
+        if !write_two(dst, &pos, c.day) || !write_byte(dst, &pos, 47) ||
+           !write_two(dst, &pos, c.month) || !write_byte(dst, &pos, 47) ||
+           !write_two(dst, &pos, c.year / 100) || !write_two(dst, &pos, c.year % 100) { return false }
+    }
+    if pos >= dst.len { return false }
+    dst[pos] = 0
+    *len_out = pos
+    return true
+}
+
+fn build_month_grid(year: i64, month: i64, week_start: i64, today_y: i64, today_m: i64,
+                    today_d: i64, grid: *CalendarGrid) -> bool {
+    if grid == null || week_start < WeekStart.Sunday || week_start > WeekStart.Monday ||
+       days_in_month(year, month) == 0 || days_in_month(today_y, today_m) == 0 ||
+       today_d < 1 || today_d > days_in_month(today_y, today_m) { return false }
+    let dim = days_in_month(year, month)
+    let first_weekday = floor_mod(days_from_civil(year, month, 1) + 4, 7)
+    let offset = floor_mod(first_weekday - week_start, 7)
+    var tmp = CalendarGrid {}
+    for idx in 0..42 {
+        let wd = (week_start + idx) % 7
+        let day_num = idx - offset + 1
+        if day_num < 1 || day_num > dim {
+            tmp.cells[idx] = CalendarCell { day: 0, weekday: wd }
+        } else {
+            tmp.cells[idx] = CalendarCell { day: day_num, weekday: wd,
+                is_today: year == today_y && month == today_m && day_num == today_d }
+        }
+    }
+    *grid = tmp
+    return true
+}
+
+fn popup_valid(p: *const CalendarPopup) -> bool {
+    if p == null || p.view_year < MIN_YEAR || p.view_year > MAX_YEAR ||
+       p.view_month < 1 || p.view_month > 12 ||
+       p.sel_day < 1 || p.sel_day > days_in_month(p.view_year, p.view_month) ||
+       p.today_y < MIN_YEAR || p.today_y > MAX_YEAR || p.today_m < 1 || p.today_m > 12 ||
+       p.today_d < 1 || p.today_d > days_in_month(p.today_y, p.today_m) { return false }
+    return true
+}
+
+fn step_popup(p: *CalendarPopup, key: i64, restore_focus_id: *u32) -> bool {
+    if p == null || restore_focus_id == null || key < PopupKey.Open || key > PopupKey.Today { return false }
+    if key == PopupKey.Open {
+        if !popup_valid(p) { return false }
+        if !p.open {
+            p.view_year = p.today_y
+            p.view_month = p.today_m
+            p.sel_day = p.today_d
+            p.open = true
+        }
+        return true
+    }
+    if !p.open || !popup_valid(p) { return false }
+    if key == PopupKey.Close || key == PopupKey.Escape {
+        p.open = false
+        *restore_focus_id = p.prior_focus_id
+        return true
+    }
+    if key == PopupKey.Today {
+        p.view_year = p.today_y
+        p.view_month = p.today_m
+        p.sel_day = p.today_d
+        return true
+    }
+    if key == PopupKey.PrevMonth || key == PopupKey.NextMonth {
+        var ny = p.view_year
+        var nm = p.view_month
+        if key == PopupKey.PrevMonth {
+            if p.view_month == 1 { ny = p.view_year - 1; nm = 12 } else { nm = p.view_month - 1 }
+            if ny < MIN_YEAR { ny = MIN_YEAR; nm = 1 }
+        } else {
+            if p.view_month == 12 { ny = p.view_year + 1; nm = 1 } else { nm = p.view_month + 1 }
+            if ny > MAX_YEAR { ny = MAX_YEAR; nm = 12 }
+        }
+        p.view_year = ny
+        p.view_month = nm
+        let dim = days_in_month(ny, nm)
+        if p.sel_day > dim { p.sel_day = dim }
+        return true
+    }
+    var delta: i64
+    if key == PopupKey.PrevDay { delta = -1 } else if key == PopupKey.NextDay { delta = 1 }
+    else if key == PopupKey.PrevWeek { delta = -7 } else { delta = 7 }
+    var c = Civil {}
+    if !civil_from_days(days_from_civil(p.view_year, p.view_month, p.sel_day) + delta, &c) { return false }
+    if c.year < MIN_YEAR { c.year = MIN_YEAR; c.month = 1; c.day = 1 }
+    if c.year > MAX_YEAR { c.year = MAX_YEAR; c.month = 12; c.day = 31 }
+    p.view_year = c.year
+    p.view_month = c.month
+    p.sel_day = c.day
+    return true
+}
+
+fn same_config(a: *const WidgetConfig, b: *const WidgetConfig) -> bool {
+    if a == null || b == null { return false }
+    if a.id != b.id || a.kind != b.kind || a.surface != b.surface || a.panel_id != b.panel_id ||
+       a.tz_len != b.tz_len || a.tz_offset_min != b.tz_offset_min ||
+       a.locale_len != b.locale_len || a.use_24h != b.use_24h || a.show_seconds != b.show_seconds ||
+       a.date_format != b.date_format || a.week_start != b.week_start || a.failed != b.failed { return false }
+    for i in 0..a.tz_len { if a.tz_label[i] != b.tz_label[i] { return false } }
+    for i in 0..a.locale_len { if a.locale[i] != b.locale[i] { return false } }
+    return true
+}
+
+fn same_set(a: *const WidgetSet, b: *const WidgetSet) -> bool {
+    if a == null || b == null { return false }
+    if a.count != b.count { return false }
+    for i in 0..a.count { if !same_config(&a.widgets[i], &b.widgets[i]) { return false } }
+    return true
+}
+
+fn doc_byte(d: *Document, b: u8) -> bool {
+    if d.len >= MAX_DOCUMENT { return false }
+    d.data[d.len] = b
+    d.len += 1
+    return true
+}
+fn doc_text(d: *Document, text: *const u8) -> bool {
+    for b in text[0..str_len(text)] { if !doc_byte(d, b) { return false } }
+    return true
+}
+fn doc_number(d: *Document, n: i64) -> bool {
+    if n >= 10 { if !doc_number(d, n / 10) { return false } }
+    return doc_byte(d, (48 + n % 10) as u8)
+}
+fn doc_field(d: *Document, key: *const u8, n: i64) -> bool {
+    if !doc_text(d, key) || !doc_number(d, n) || !doc_byte(d, 10) { return false }
+    return true
+}
+fn doc_bool(d: *Document, key: *const u8, v: bool) -> bool {
+    if !doc_text(d, key) { return false }
+    if v { if !doc_text(d, "true") { return false } } else { if !doc_text(d, "false") { return false } }
+    return doc_byte(d, 10)
+}
+fn doc_label(d: *Document, key: *const u8, label: *const u8, len: i64) -> bool {
+    if !doc_text(d, key) { return false }
+    for i in 0..len { if !doc_byte(d, label[i]) { return false } }
+    return doc_byte(d, 10)
+}
+
+fn encode(set: *const WidgetSet, out: *Document) -> bool {
+    if set == null || out == null || !valid_set(set) { return false }
+    var d = Document {}
+    if !doc_field(&d, "version=", FORMAT_VERSION) || !doc_field(&d, "count=", set.count) { return false }
+    for i in 0..set.count {
+        let w = &set.widgets[i]
+        if !doc_field(&d, "id=", w.id as i64) || !doc_field(&d, "kind=", w.kind) ||
+           !doc_field(&d, "surface=", w.surface) || !doc_field(&d, "panel_id=", w.panel_id) ||
+           !doc_label(&d, "tz_label=", &w.tz_label[0], w.tz_len) ||
+           !doc_field(&d, "tz_offset_min=", w.tz_offset_min + 720) ||
+           !doc_label(&d, "locale=", &w.locale[0], w.locale_len) ||
+           !doc_bool(&d, "use_24h=", w.use_24h) || !doc_bool(&d, "show_seconds=", w.show_seconds) ||
+           !doc_field(&d, "date_format=", w.date_format) || !doc_field(&d, "week_start=", w.week_start) ||
+           !doc_bool(&d, "failed=", w.failed) { return false }
+    }
+    if !doc_text(&d, "end\n") { return false }
+    d.data[d.len] = 0
+    *out = d
+    return true
+}
+
+fn bytes_equal(a: []const u8, b: []const u8) -> bool {
+    if a.len != b.len { return false }
+    if a.len == 0 { return true }
+    return mem_cmp_bytes(a.ptr, b.ptr, a.len) == 0
+}
+
+fn parse_line(data: []const u8, pos: *i64, key: []const u8, out: *[]const u8) -> bool {
+    var end = *pos
+    while end < data.len && data[end] != 10 { end += 1 }
+    if end == data.len { return false }
+    let line = data[*pos..end]
+    var split = -1
+    for i, c in line {
+        if c < 32 || c == 127 { return false }
+        if c == '=' {
+            if split >= 0 { return false }
+            split = i
+        }
+    }
+    if split <= 0 || split == line.len - 1 || !bytes_equal(line[..split], key) { return false }
+    *out = line[split+1..]
+    *pos = end + 1
+    return true
+}
+
+fn parse_decimal(data: []const u8, pos: *i64, key: []const u8, low: i64, high: i64, out: *i64) -> bool {
+    var v: []const u8
+    if !parse_line(data, pos, key, &v) || v.len == 0 || (v.len > 1 && v[0] == '0') { return false }
+    var n: i64
+    for c in v {
+        if c < '0' || c > '9' { return false }
+        let digit = c as i64 - 48
+        if digit > 9223372036854775807 || n > (9223372036854775807 - digit) / 10 { return false }
+        n = n * 10 + digit
+    }
+    if n < low || n > high { return false }
+    *out = n
+    return true
+}
+
+fn parse_bool(data: []const u8, pos: *i64, key: []const u8, out: *bool) -> bool {
+    var v: []const u8
+    if !parse_line(data, pos, key, &v) { return false }
+    if bytes_equal(v, "true"[..]) { *out = true; return true }
+    if bytes_equal(v, "false"[..]) { *out = false; return true }
+    return false
+}
+
+fn parse_label(data: []const u8, pos: *i64, key: []const u8, dst: []u8, max_len: i64, out_len: *i64) -> bool {
+    var v: []const u8
+    if !parse_line(data, pos, key, &v) || v.len < 1 || v.len > max_len || v.len > dst.len { return false }
+    if max_len == MAX_TZ_LEN {
+        if !tz_label_valid(&v[0], v.len) { return false }
+    } else if !locale_valid(&v[0], v.len) { return false }
+    for i in 0..v.len { dst[i] = v[i] }
+    *out_len = v.len
+    return true
+}
+
+fn decode(data: []const u8, out: *WidgetSet) -> bool {
+    if out == null || data.len > MAX_DOCUMENT { return false }
+    for c in data { if c == 0 || (c < 32 && c != 10) || c == 127 { return false } }
+    var tmp = WidgetSet {}
+    var pos: i64
+    var version: i64
+    if !parse_decimal(data, &pos, "version"[..], 0, 9223372036854775807, &version) ||
+       version != FORMAT_VERSION ||
+       !parse_decimal(data, &pos, "count"[..], 0, MAX_WIDGETS, &tmp.count) { return false }
+    for i in 0..tmp.count {
+        let w = &tmp.widgets[i]
+        var id: i64
+        var encoded_offset: i64
+        if !parse_decimal(data, &pos, "id"[..], 1, 4294967295, &id) ||
+           !parse_decimal(data, &pos, "kind"[..], 0, WidgetKind.Status, &w.kind) ||
+           !parse_decimal(data, &pos, "surface"[..], 0, Surface.Desktop, &w.surface) ||
+           !parse_decimal(data, &pos, "panel_id"[..], 0, 4294967295, &w.panel_id) ||
+           !parse_label(data, &pos, "tz_label"[..], w.tz_label[..], MAX_TZ_LEN, &w.tz_len) ||
+           !parse_decimal(data, &pos, "tz_offset_min"[..], 0, 1560, &encoded_offset) ||
+           !parse_label(data, &pos, "locale"[..], w.locale[..], MAX_LOCALE_LEN, &w.locale_len) ||
+           !parse_bool(data, &pos, "use_24h"[..], &w.use_24h) ||
+           !parse_bool(data, &pos, "show_seconds"[..], &w.show_seconds) ||
+           !parse_decimal(data, &pos, "date_format"[..], 0, DateFormat.Eu, &w.date_format) ||
+           !parse_decimal(data, &pos, "week_start"[..], 0, WeekStart.Monday, &w.week_start) ||
+           !parse_bool(data, &pos, "failed"[..], &w.failed) { return false }
+        w.id = id as u32
+        w.tz_offset_min = encoded_offset - 720
+        if !valid_config(w) { return false }
+        for j in 0..i { if tmp.widgets[j].id == w.id { return false } }
+    }
+    if !bytes_equal(data[pos..], "end\n"[..]) { return false }
+    if !valid_set(&tmp) { return false }
+    *out = tmp
+    return true
+}

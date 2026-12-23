@@ -1,3 +1,5 @@
+# The classic editor. The shipped one has its own suites.
+SETTINGS_HOST = legacy
 include Makefile
 include tests/settings_display_parity/access.mk
 

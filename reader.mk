@@ -1,3 +1,5 @@
+# The classic editor. The shipped one has its own suites.
+SETTINGS_HOST = legacy
 include Makefile
 
 .PHONY: reader reader-composite

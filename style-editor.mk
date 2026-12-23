@@ -1,3 +1,4 @@
+SETTINGS_HOST = legacy
 include Makefile
 
 .PHONY: style-editor-test style-editor-gallery

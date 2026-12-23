@@ -7,5 +7,5 @@ shell-theme-test: build/lopix-session build/lopix-wm build/lopix-shell build/she
 	$(PRIVATE) timeout 45 dbus-run-session -- /build/shell-theme-test
 	$(PRIVATE) timeout 45 dbus-run-session -- /build/shell-theme-test narrow
 
-build/shell-theme-test: tests/shell_theme/run.fsc $(SHARED_INPUTS) shell-theme.mk | build
-	$(COMPILE) $< -o $@
+build/shell-theme-test: tests/shell_theme/run.fsc tests/integration/layout_seed.fsc $(SHARED_INPUTS) shell-theme.mk | build
+	$(COMPILE) -I tests $< -o $@

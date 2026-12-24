@@ -1,0 +1,195 @@
+// What the login service allows right now, and which apps hold a restart or
+// sleep back. Asks without ever waiting: the answers of the last round stay
+// until new ones are there.
+import lopix.service.bus as sd
+import lopix.service.client as svc
+import shared.power_actions as pa
+import shared.power_inhibitors as pi
+import std.mem
+import std.os
+
+// In this order the questions of a round, and after them the list of holders.
+enum Ask { Sleep, Restart, ShutDown, Holders }
+const REFUSALS = 3
+const ASK_MS = 3000
+const AGAIN_MS = 2000 // While somebody looks at the actions.
+const RETRY_MS = 10000 // Without a bus.
+const HOLDERS = 32
+
+struct Holder { what: u32, mode: i32, who: [96]u8, why: [160]u8 }
+struct State {
+    client: svc.Client, open: bool, generation: u64,
+    refused: [REFUSALS]bool, holders: [HOLDERS]Holder, count: i64,
+    asked: i64, asking: bool, wanted: bool, watched: bool, next: i64,
+}
+var S: State
+
+fn now_ms() -> i64 { return os_clock_ns()/1000000 }
+
+// Only a plain no. After "challenge" the service asks for a password, an app
+// that holds it back can let go, and without an answer the action can say
+// itself what is wrong.
+fn refused(what: i64) -> bool { return S.refused[what] }
+
+// One line, cut between characters.
+fn copy_line(out: []u8, text: *const u8) {
+    var n: i64
+    while text[n] != 0 && n < out.len-1 {
+        out[n] = text[n]
+        if text[n] < 32 || text[n] == 127 { out[n] = ' ' }
+        n += 1
+    }
+    while n > 0 && text[n] != 0 && (text[n] & 0xc0) == 0x80 { n -= 1 }
+    out[n] = 0
+}
+
+fn read_answer(m: *void) -> bool {
+    var text: *const u8
+    return m != null && sd.sd_bus_message_read_basic(m,'s',&text) > 0 && (str_equal(text,"no") || str_equal(text,"na"))
+}
+fn read_holders(m: *void) {
+    S.count = 0
+    if m == null || sd.sd_bus_message_enter_container(m,'a',"(ssssuu)") <= 0 { return }
+    while S.count < HOLDERS && sd.sd_bus_message_enter_container(m,'r',"ssssuu") > 0 {
+        var words: [4]*const u8
+        for &word in words[..] { if sd.sd_bus_message_read_basic(m,'s',word) <= 0 { return } }
+        var id: u32
+        for i in 0..2 { if sd.sd_bus_message_read_basic(m,'u',&id) <= 0 { return } }
+        if sd.sd_bus_message_exit_container(m) < 0 { return }
+        let h = &S.holders[S.count]
+        *h = Holder { mode:pi.parse_mode(words[3]) }
+        if !pi.parse_what(words[0],&h.what) || words[1][0] == 0 { continue }
+        copy_line(h.who[..],words[1])
+        copy_line(h.why[..],words[2])
+        S.count += 1
+    }
+}
+
+// Those that hold it back, also the ones that only ask nicely. A delay only
+// gives an app the time to finish.
+fn holds(h: *const Holder, what: u32) -> bool { return (h.what & what) != 0 && (h.mode == 0 || h.mode == 1) }
+// The next one from i on, or null.
+fn holder(what: u32, i: *i64) -> *const Holder {
+    while *i < S.count {
+        *i += 1
+        if holds(&S.holders[*i-1],what) { return &S.holders[*i-1] }
+    }
+    return null
+}
+
+fn method(i: i64) -> svc.Method {
+    var m = svc.Method { path:pa.PATH,interface:pa.INTERFACE,member:"ListInhibitors",signature:"a(ssssuu)" }
+    match i {
+        Ask.Sleep => { m.member = "CanSuspend" }
+        Ask.Restart => { m.member = "CanReboot" }
+        Ask.ShutDown => { m.member = "CanPowerOff" }
+        _ => { return m }
+    }
+    m.signature = "s"
+    return m
+}
+
+fn forget() -> bool {
+    var changed = false
+    for &one in S.refused[..] { if *one { changed = true }; *one = false }
+    S.count = 0
+    return changed
+}
+
+// Somebody may choose an action soon.
+fn ask() { S.wanted = true }
+
+fn round() -> bool {
+    let c = &S.client
+    var changed = false
+    if S.generation != c.generation {
+        S.generation = c.generation
+        S.asking = false
+        S.asked = Ask.Holders+1
+        S.wanted = true
+        changed = forget()
+    }
+    if S.asking && c.state == svc.State.Complete {
+        S.asking = false
+        if S.asked == Ask.Holders { if c.error == svc.Error.None { read_holders(c.reply) } }
+        else {
+            let no = c.error == svc.Error.None && read_answer(c.reply)
+            if no != S.refused[S.asked] { S.refused[S.asked] = no; changed = true }
+        }
+        S.asked += 1
+        S.next = now_ms()+AGAIN_MS
+    }
+    if S.asking { return changed }
+    if !svc.available(c) {
+        if now_ms() >= S.next { S.next = now_ms()+AGAIN_MS }
+        return changed
+    }
+    if S.asked > Ask.Holders {
+        if !S.wanted && !(S.watched && now_ms() >= S.next) { return changed }
+        S.wanted = false
+        S.asked = 0
+    }
+    if svc.request(c,method(S.asked),ASK_MS) == svc.Error.None { S.asking = true }
+    else { S.asked = Ask.Holders+1; S.next = now_ms()+AGAIN_MS }
+    return changed
+}
+
+// Once per turn of the main loop. Watched while the actions are on the screen.
+// True when an action came or went.
+fn service(watched: bool) -> bool {
+    if watched && !S.watched { S.wanted = true }
+    S.watched = watched
+    if !S.open {
+        if S.next > now_ms() || svc.open(&S.client,pa.SERVICE,true) != svc.Error.None {
+            if S.next <= now_ms() { S.next = now_ms()+RETRY_MS }
+            return false
+        }
+        S.open = true
+        S.wanted = true
+        S.asked = Ask.Holders+1
+    }
+    var changed = false
+    for i in 0..32 {
+        let more = svc.dispatch(&S.client)
+        if more < 0 {
+            changed = forget() || changed
+            stop()
+            S.next = now_ms()+RETRY_MS
+            return changed
+        }
+        changed = round() || changed
+        if more == 0 { break }
+    }
+    return changed
+}
+
+// What to wait for: a descriptor of the bus, and the milliseconds until the
+// next step, -1 for none.
+struct Wait { fd: i32, events: i32, ms: i64 }
+fn wait() -> Wait {
+    var w = Wait { fd:-1,ms:-1 }
+    var due = S.next
+    if S.open {
+        var at: svc.Interest
+        // A failure is found by the next service.
+        if !svc.interest(&S.client,&at) { return Wait { fd:-1,ms:0 } }
+        w.fd = at.fd
+        w.events = at.events as i32
+        if !S.watched { due = 0 }
+        if S.asking { due = 0 }
+        if at.deadline_us != 0xffffffffffffffffu64 {
+            let ends = at.deadline_us as i64/1000+1
+            if due == 0 || ends < due { due = ends }
+        }
+    } else if !S.watched { return w }
+    if due != 0 {
+        w.ms = due-now_ms()
+        if w.ms < 0 { w.ms = 0 }
+    }
+    return w
+}
+
+fn stop() {
+    if S.open { svc.close(&S.client) }
+    S = State { watched:S.watched }
+}

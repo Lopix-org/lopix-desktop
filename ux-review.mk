@@ -40,10 +40,18 @@ $(UX_SERVICES): ux-review.mk $(LIB_INPUTS) $(LIVE_STAMP) | $(UX_BIN)
 
 # The recipe sets the shell variable out to the directory the pictures go to.
 ux-shot ux-review-test: private PRIVATE_EXTRA = --bind "$(CURDIR)/$(LIVE_STAGE)" /opt/lopix/bin --ro-bind "$(CURDIR)/$(UX_BIN)" /opt/ux --bind "$$out" /out --ro-bind "$(CURDIR)/$(UX_BIN)/fake-audio" /usr/bin/pw-dump --ro-bind "$(CURDIR)/$(UX_BIN)/fake-audio" /usr/bin/wpctl --setenv UX_THEME $(THEME) --setenv UX_SCALE $(SCALE)
-# Two printers that are not real, for the page about them.
-ifeq ($(SCENE),settings-printers)
-ux-shot: private PRIVATE_EXTRA += --overlay-src /usr/bin --tmp-overlay /usr/bin --ro-bind "$(CURDIR)/$(UX_BIN)/fake-printers" /usr/bin/lpstat --ro-bind "$(CURDIR)/$(UX_BIN)/fake-printers" /usr/bin/cancel
+# Two printers that are not real, for the page and the messages about them.
+ifneq ($(filter $(SCENE),settings-printers printing-message),)
+ux-shot: private PRIVATE_EXTRA += --overlay-src /usr/bin --tmp-overlay /usr/bin --ro-bind "$(CURDIR)/$(UX_BIN)/fake-printers" /usr/bin/lpstat --ro-bind "$(CURDIR)/$(UX_BIN)/fake-printers" /usr/bin/cancel --ro-bind "$(CURDIR)/$(UX_BIN)/fake-audio" /usr/bin/pw-dump --ro-bind "$(CURDIR)/$(UX_BIN)/fake-audio" /usr/bin/wpctl
 endif
+
+# Something that can lock the screen, or powerd offers neither that nor sleep.
+ifeq ($(SCENE),settings-power)
+ux-shot: $(UX_BIN)/fake-locker
+ux-shot: private PRIVATE_EXTRA += --overlay-src "$(CURDIR)/$(LIVE_STAGE)" --tmp-overlay /opt/lopix/bin --ro-bind "$(CURDIR)/$(UX_BIN)/fake-locker" /opt/lopix/bin/lopix-locker
+endif
+$(UX_BIN)/fake-locker: tests/power_daemon/locker.fsc ux-review.mk $(LIB_INPUTS) $(LIVE_STAMP) | $(UX_BIN)
+	$(COMPILE) $< -o $@
 
 $(UX_BIN) $(UX_OUT):
 	mkdir -p $@
@@ -58,12 +66,15 @@ $(UX_BIN)/clock.so $(UX_BIN)/moment.so $(UX_BIN)/no_clock.so: $(UX_BIN)/%.so: te
 $(UX_BIN)/sound-player: tests/mpris/player.fsc ux-review.mk $(LIB_INPUTS) $(LIVE_STAMP) | $(UX_BIN)
 	$(COMPILE) $< -o $@
 $(UX_BIN)/tray-sound $(UX_BIN)/tray-sound-output $(UX_BIN)/tray-power: tests/ux/sounds.fsc | $(UX_BIN)/sound-player
-$(UX_BIN)/desktop-icons $(UX_BIN)/desktop-icons-drive $(UX_BIN)/desktop-icons-menu $(UX_BIN)/desktop-icons-rename: tests/desktop_icons/home.fsc src/shared/icon_places.fsc
+$(UX_BIN)/settings-sound: tests/ux/sounds.fsc
+$(UX_BIN)/desktop-icons $(UX_BIN)/desktop-icons-drive $(UX_BIN)/desktop-icons-menu $(UX_BIN)/desktop-icons-rename $(UX_BIN)/start-drives: tests/desktop_icons/home.fsc src/shared/icon_places.fsc
 
 # The apps in the scene with their icons on the taskbar.
 $(UX_BIN)/tray-app: tests/tray_icons/app.fsc tests/tray_icons/glyph.fsc ux-review.mk $(LIB_INPUTS) $(LIVE_STAMP) | $(UX_BIN)
 	$(COMPILE) -I tests $< -o $@
-$(UX_BIN)/tray-overflow: tests/tray_icons/apps.fsc tests/ux/named.fsc tests/ux/no_clock.fsc tests/settings_frame_access/reader.fsc | $(UX_BIN)/tray-app
+$(UX_BIN)/drive-message: tests/desktop_icons/home.fsc src/shared/icon_places.fsc
+$(UX_BIN)/start-drives: tests/ux/named.fsc tests/settings_frame_access/reader.fsc
+$(UX_BIN)/tray-overflow: tests/tray_icons/apps.fsc tests/ux/named.fsc tests/settings_frame_access/reader.fsc | $(UX_BIN)/tray-app
 
 # The app that copies in the scenes and tests of the clipboard history.
 $(UX_BIN)/clipboard-owner: tests/clipboard_panel/owner.fsc ux-review.mk $(LIB_INPUTS) $(LIVE_STAMP) | $(UX_BIN)

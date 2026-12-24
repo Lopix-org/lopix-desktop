@@ -1,0 +1,366 @@
+// The networks for their page in Settings, over the same requests as the Network
+// panel of the taskbar, shared.network_ops. The connection is there while the
+// page is shown, and after that until a change that began has ended. One change
+// runs at a time.
+import settings.host as h
+import settings.host_rows as pages
+import settings.live as service
+import settings.rows as rows
+import settings.secret as secret
+import settings.vpn_import as vpn
+import lopix.ui.state
+import lopix.service.client as svc
+import shared.network_ops as ops
+import std.math
+import std.mem
+
+const RETRY_MS = 2000
+const SCAN_MS = 30000
+const NETWORK = "net."
+
+// What was asked for: the change of network_ops, and the row by its id. An id is
+// that of a network, or the path of a cable, a VPN or a saved profile.
+struct Task { change: u64, kind: ops.Kind, id: [ID]u8, want: bool }
+const ID = 160
+// The network whose password is asked for. The place is that of its row.
+struct Ask { on: bool, net: ops.Network, need: bool, error: *const u8 }
+// A row stays where it is while the pointer or the keyboard is on one of them,
+// also when its network goes out of range.
+struct Shown { gone: bool, net: ops.Network }
+
+// Large, and it must not move while it is open.
+var panel: ops.Panel
+var opened: bool
+var wanted: bool
+var status: ops.Status
+// The last list that was read whole. It stays while the service is read again.
+var view: ops.View
+var have: bool
+var serial: u64
+var shown: [ops.MAX_NETWORKS]Shown
+var shown_count: i64
+var task: Task
+var ask: Ask
+// The dialog for a hidden network waits, and what it says.
+var joining: bool
+var fault: *const u8
+// It has its network, so the page takes it away.
+var over: bool
+// The last refusal in words, until the user asks again.
+var trouble: *const u8
+var scan_at: i64
+var retry_at: i64
+var source: u32
+var source_fd: i32
+var source_events: i32
+var heard: bool
+// Goes up when anything on the page can look different.
+var revision: i64
+var look: u64
+
+// ---- Life -------------------------------------------------------------------
+
+fn start() {
+    if wanted { return }
+    wanted = true
+    status = ops.Status.Reading
+    have = false
+    shown_count = 0
+    scan_at = 0
+    retry_at = 0
+    trouble = null
+    revision += 1
+}
+fn stop() {
+    if !wanted { return }
+    wanted = false
+    vpn.stop()
+    forget_ask()
+    step()
+}
+fn close() {
+    stop()
+    shut()
+}
+fn shut() {
+    service.unwatch(&source)
+    if opened { ops.close(&panel) }
+    opened = false
+}
+// Milliseconds until something is due, or -1.
+fn delay() -> i64 {
+    if heard && opened { return 0 }
+    let soon = vpn.delay()
+    if !opened {
+        if !wanted { return soon }
+        return service.sooner(soon,max_i64(0,retry_at-service.now()))
+    }
+    var due = -1
+    var want: svc.Interest
+    if !ops.interest(&panel,&want) { return 0 }
+    if want.deadline_us != ops.NEVER { due = max_i64(0,(want.deadline_us/1000) as i64+1-service.now()) }
+    if wanted && scan_at > service.now() { due = service.sooner(due,scan_at-service.now()) }
+    return service.sooner(soon,due)
+}
+// Once per turn of the window. Never waits.
+fn step() {
+    if vpn.step() { revision += 1; trouble = vpn.fault }
+    if !wanted && (!opened || !ops.busy(&panel)) { shut(); return }
+    if !opened && service.now() >= retry_at {
+        opened = ops.open(&panel,true)
+        if opened { serial = 0; heard = true } else { lose() }
+    }
+    if !opened { return }
+    heard = false
+    for i in 0..64 {
+        let rc = ops.dispatch(&panel)
+        if rc < 0 { shut(); lose(); break }
+        if rc == 0 { break }
+        // The rest comes with the next turn.
+        if i == 63 { heard = true }
+    }
+    if opened { take(); listen() }
+    ended()
+}
+fn lose() {
+    retry_at = service.now()+RETRY_MS
+    have = false
+    if status != ops.Status.Failed { status = ops.Status.Failed; revision += 1 }
+}
+fn listen() {
+    var want: svc.Interest
+    if !ops.interest(&panel,&want) { return }
+    let events = want.events as i32 | 56
+    if source != 0 && source_fd == want.fd && source_events == events { return }
+    service.unwatch(&source)
+    source = service.watch(want.fd,events,&heard)
+    source_fd = want.fd
+    source_events = events
+}
+fn take() {
+    if panel.status != status { status = panel.status; revision += 1 }
+    if status == ops.Status.Absent { have = false }
+    if status == ops.Status.Ready && (!have || panel.view.serial != serial) {
+        serial = panel.view.serial
+        view = panel.view
+        have = true
+    }
+    arrange()
+    if wanted && status == ops.Status.Ready && view.wifi == ops.Wifi.On && service.now() >= scan_at && ops.scan(&panel) {
+        scan_at = service.now()+SCAN_MS
+    }
+}
+fn stamp() -> u64 { return service.mix(service.mix(look,revision),1) }
+
+// ---- The networks -----------------------------------------------------------
+
+// Hex, for a network name can be any bytes.
+fn id_of(n: *const ops.Network,out: []u8) {
+    let digits = "0123456789abcdef"
+    var at = str_len(NETWORK)
+    mem_copy_bytes(&out[0],NETWORK,at)
+    for b in n.ssid[..n.ssid_len] { out[at] = digits[b>>4]; out[at+1] = digits[b&15]; at += 2 }
+    out[at] = '.'
+    out[at+1] = '0'+n.security as u8
+    out[at+2] = 0
+}
+fn is_network(k: ControlKey) -> bool {
+    if pages.current == null || pages.current != pages.shown { return false }
+    let id = rows.id_of(pages.current,k)
+    return id != null && ops.starts(id,NETWORK)
+}
+fn held() -> bool { return ask.on || is_network(h.s.input.hover) || is_network(h.s.input.focus) || is_network(h.s.input.capture) }
+fn same(a: *const ops.Network,b: *const ops.Network) -> bool {
+    return a.security == b.security && ops.same_name(&a.ssid[0],a.ssid_len,&b.ssid[0],b.ssid_len)
+}
+fn shown_at(n: *const ops.Network) -> i64 {
+    for i in 0..shown_count { if same(&shown[i].net,n) { return i } }
+    return -1
+}
+fn arrange() {
+    if !have || view.wifi != ops.Wifi.On {
+        shown_count = 0
+        if ask.on { forget_ask(); revision += 1 }
+    }
+    let still = shown_count > 0 && held()
+    ops.hold_order(&panel,still)
+    if panel.view.serial != serial && status == ops.Status.Ready { serial = panel.view.serial; view = panel.view }
+    if still {
+        for &one in shown[..shown_count] {
+            let i = ops.network_at(&view,&one.net.ssid[0],one.net.ssid_len,one.net.security)
+            one.gone = i < 0
+            if i >= 0 { one.net = view.networks[i] }
+            else { one.net.link = ops.Link.Down; one.net.strength = 0; one.net.bars = 0 }
+        }
+    } else { shown_count = 0 }
+    for &n in view.networks[..view.network_count] {
+        if view.wifi != ops.Wifi.On || !have || shown_count >= ops.MAX_NETWORKS { break }
+        if still && shown_at(n) >= 0 { continue }
+        shown[shown_count] = Shown { net:*n }
+        shown_count += 1
+    }
+    look = picture()
+}
+// Everything of the view that the page shows. Strength alone changes all the time.
+fn picture() -> u64 {
+    var n = service.mix(service.SEED,view.wifi as i64*4+view.scanning as i64*2+have as i64)
+    for &one in shown[..shown_count] {
+        let e = &one.net
+        n = service.mix_text(n,&e.name)
+        n = service.mix(n,e.security as i64*1000+e.link as i64*100+e.bars*10+e.saved as i64*2+one.gone as i64)
+    }
+    if !have { return n }
+    for &e in view.cables[..view.cable_count] { n = service.mix(service.mix_text(service.mix_text(n,&e.device),&e.name),e.link as i64*2+e.plugged as i64) }
+    for &e in view.vpns[..view.vpn_count] { n = service.mix(service.mix_text(service.mix_text(n,&e.profile),&e.name),e.link as i64) }
+    for &e in view.saved[..view.saved_count] { n = service.mix(service.mix_text(service.mix_text(n,&e.profile),&e.name),e.auto as i64) }
+    return n
+}
+
+// ---- What can be said -------------------------------------------------------
+
+fn locked(n: *const ops.Network) -> bool { return n.security != ops.Security.Open && n.security != ops.Security.Enhanced }
+// What a password alone does not open, and nobody has set up.
+fn closed_to_us(n: *const ops.Network) -> bool { return locked(n) && !ops.takes_password(n.security) && !n.saved }
+fn missing() -> *const u8 {
+    if status == ops.Status.Absent { return "The network service is not running." }
+    if status == ops.Status.Failed && !have { return "The network service does not answer." }
+    if !have { return "Looking for networks…" }
+    return null
+}
+// The words of the Network panel of the taskbar.
+fn words(result: ops.Result,network: bool) -> *const u8 {
+    match result {
+        ops.Result.WrongPassword => { return "Wrong password. Check it and try again." }
+        ops.Result.PasswordNeeded => { return "Enter the password." }
+        ops.Result.BadPassword => { return "A Wi-Fi password has 8 to 63 characters." }
+        ops.Result.Denied => { return "You are not allowed to change this." }
+        ops.Result.NotFound => { if network { return "This network is not in range." } return "This connection is no longer there." }
+        ops.Result.Removed => { return "The network adapter was removed." }
+        ops.Result.Unsupported => { return "This network needs more than a password." }
+        ops.Result.TimedOut => { return "The network did not answer. Try it again." }
+        ops.Result.Restarted,ops.Result.Unavailable => { return "The network service stopped. Try it again." }
+        ops.Result.Busy => { return "Another change is still running." }
+        _ => { return "The change did not work. Try it again." }
+    }
+}
+fn about_password(result: ops.Result) -> bool {
+    return result == ops.Result.WrongPassword || result == ops.Result.PasswordNeeded || result == ops.Result.BadPassword
+}
+fn working(id: *const u8,kind: ops.Kind) -> bool { return task.change != 0 && task.kind == kind && str_equal(&task.id,id) }
+
+// ---- Changes ----------------------------------------------------------------
+
+fn forget_ask() {
+    ask = Ask {}
+    joining = false
+    fault = null
+    secret.clear()
+}
+// Result is what network_ops answered to a request for this row.
+fn began(id: *const u8,kind: ops.Kind,want: bool,result: ops.Result) {
+    revision += 1
+    trouble = null
+    if result != ops.Result.Working {
+        // Nothing was sent, so a change that runs goes on.
+        trouble = words(result,ops.starts(id,NETWORK))
+        return
+    }
+    task = Task { change:panel.operation.id,kind:kind,want:want }
+    mem_copy_bytes(&task.id,id,min_i64(str_len(id),ID-1))
+    heard = true
+}
+fn open_ask(n: *const ops.Network,need: bool,error: *const u8) {
+    ask = Ask { on:true,net:*n,need:need,error:error }
+    secret.ask()
+}
+fn cancel_ask() { if ask.on { forget_ask() }; revision += 1 }
+fn asks_for(n: *const ops.Network) -> bool { return ask.on && same(&ask.net,n) }
+
+fn connect(n: *const ops.Network) {
+    var id: [ID]u8
+    id_of(n,id[..])
+    if ops.busy(&panel) { began(&id,ops.Kind.Connect,true,ops.Result.Busy); return }
+    if asks_for(n) { submit(&id); return }
+    forget_ask()
+    trouble = null
+    revision += 1
+    if ops.takes_password(n.security) && !n.saved { open_ask(n,false,null); return }
+    began(&id,ops.Kind.Connect,true,ops.connect(&panel,n,null,0))
+}
+fn submit(id: *const u8) {
+    revision += 1
+    let typed = secret.words()
+    if typed.len == 0 { ask.error = words(ops.Result.PasswordNeeded,true); secret.arrive = true; return }
+    let result = ops.connect(&panel,&ask.net,typed.ptr,typed.len)
+    // Nothing was sent, so the password can be put right.
+    if about_password(result) { ask.error = words(result,true); secret.arrive = true; return }
+    if result == ops.Result.Working { forget_ask() }
+    began(id,ops.Kind.Connect,true,result)
+}
+// For the dialog. What is wrong is in fault.
+fn join(name: []const u8) {
+    revision += 1
+    fault = null
+    if name.len == 0 { fault = "Enter the name of the network."; return }
+    if name.len > ops.SSID_MAX { fault = "The name of a network is not that long."; return }
+    let typed = secret.words()
+    var security = ops.Security.Password
+    if typed.len == 0 { security = ops.Security.Open }
+    let result = ops.connect_hidden(&panel,name.ptr,name.len,security,typed.ptr,typed.len)
+    if result != ops.Result.Working { fault = words(result,true); return }
+    secret.clear()
+    began("hidden",ops.Kind.Connect,true,result)
+    joining = true
+}
+fn stop_joining() {
+    if joining { cancel() }
+    forget_ask()
+}
+fn cancel() {
+    ops.cancel(&panel)
+    revision += 1
+    heard = true
+}
+fn disconnect(id: *const u8,active: *const u8) { began(id,ops.Kind.Disconnect,false,ops.disconnect(&panel,active)) }
+fn connect_cable(c: *const ops.Cable) { began(&c.device,ops.Kind.Connect,true,ops.connect_cable(&panel,&c.device)) }
+fn connect_vpn(v: *const ops.Vpn) { began(&v.profile,ops.Kind.Connect,true,ops.connect_vpn(&panel,&v.profile)) }
+fn switch_wifi(on: bool) { forget_ask(); began("wifi",ops.Kind.Switch,on,ops.switch_wifi(&panel,on)) }
+fn set_auto(s: *const ops.Saved,on: bool) { began(&s.profile,ops.Kind.Auto,on,ops.set_auto(&panel,&s.profile,on)) }
+fn forget(s: *const ops.Saved) {
+    let n = ops.Network { ssid:s.ssid,ssid_len:s.ssid_len,security:s.security }
+    began(&s.profile,ops.Kind.Forget,false,ops.forget(&panel,&n))
+}
+
+// What became of the change that was asked for.
+fn ended() {
+    if task.change == 0 { return }
+    let o = &panel.operation
+    let known = opened && o.id == task.change
+    if known && o.result == ops.Result.Working { return }
+    var result = ops.Result.Unavailable
+    var kept = true
+    if known { result = o.result; kept = o.kept }
+    let was = task
+    task = Task {}
+    revision += 1
+    if !wanted || result == ops.Result.Cancelled { return }
+    if joining {
+        joining = false
+        if result != ops.Result.Done { fault = words(result,true); secret.arrive = true; return }
+        over = true
+        forget_ask()
+    }
+    if result == ops.Result.Done { if !kept { trouble = "Connected, but it could not be saved." }; return }
+    if about_password(result) {
+        for &one in shown[..shown_count] {
+            var id: [ID]u8
+            id_of(&one.net,id[..])
+            if !str_equal(&id,&was.id) || !ops.takes_password(one.net.security) { continue }
+            var error = words(result,true)
+            if result == ops.Result.PasswordNeeded { error = "The saved password is wrong. Enter the new one." }
+            open_ask(&one.net,true,error)
+            return
+        }
+    }
+    trouble = words(result,ops.starts(&was.id,NETWORK))
+}

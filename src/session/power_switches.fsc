@@ -1,0 +1,380 @@
+// The lid and the power button, for powerd. logind acts on both by itself. It
+// leaves the button to powerd for as long as powerd holds it, and the lid only
+// when the user chose something else than sleep. When powerd ends, logind has
+// both again. What works on this computer is said in a property of the root
+// window, see shared.power_preferences. Nothing here waits for an answer.
+import lopix.service.bus as sd
+import lopix.service.client as svc
+import lopix.x11.core as x
+import lopix.x11.events as ev
+import lopix.x11.properties
+import lopix.x11.windows as win
+import session.idle_settings as folder
+import session.idle_sleep as sleep
+import session.power_coordinator as pc
+import session.power_settings as saved
+import shared.battery as upower
+import shared.event_wait as wait
+import shared.idle_preferences as ip
+import shared.power_actions as pa
+import shared.power_preferences as pp
+import shared.shortcut_x11 as keys
+import std.mem
+import std.os
+
+extern "libc.so.6" fn fcntl(fd: i32,cmd: i32,arg: i32) -> i32
+extern "libxcb.so.1" fn xcb_get_keyboard_mapping(c: *void,first: u8,count: u8) -> u32
+extern "libxcb.so.1" fn xcb_get_keyboard_mapping_reply(c: *void,seq: u32,err: **void) -> *Mapping
+struct Mapping { response: u8, per_key: u8, sequence: u16, length: u32, unused: [24]u8 }
+
+const LOGIN = "org.freedesktop.login1"
+const LOGIN_PATH = "/org/freedesktop/login1"
+const MANAGER = "org.freedesktop.login1.Manager"
+const ANSWER_MS = 5000
+const ACTION_MS = 60000
+const RETRY_MS = 30000
+const ANY_MODIFIER = 0x8000u16
+const CODES = 4
+// One press can arrive twice, and a held key repeats.
+const ONCE_MS = 700
+const CARDINAL = 6u32
+
+// The questions to logind in their order, then the holds.
+enum Ask { Sleep, Off, Lid, Button, LidHold, None }
+// For the log of powerd and its notices.
+enum News { None, Closed, Pressed, Refused, Settings }
+
+// A client that starts again when its bus goes away.
+struct Link { client: svc.Client, generation: u64, retry_ns: i64 }
+// A descriptor of logind. Closing it lets go.
+struct Hold { fd: i32, held: bool, retry_ns: i64 }
+
+struct Switches {
+    d: *const x.Display, state_key: u32, ask_key: u32, pressed_key: u32,
+    path: [4096]u8, has_path: bool, folder: i32, watching: bool, now: pp.PowerPreferences,
+    login: Link, next: Ask, asking: Ask, able: u32, button: Hold, lid: Hold,
+    // Whether logind lets go of the lid is known only after asking it once.
+    lid_tried: bool,
+    power: Link, power_signal: *void, asking_closed: bool, asked: bool, stale: bool,
+    present: bool, closed: bool, closed_known: bool, get: upower.GetArgs,
+    codes: [CODES]u8, code_count: i64,
+    act: pa.Adapter, acting: bool,
+    pressed: bool, just_closed: bool, pressed_ms: i64, stamp: u32, count: u32, said: u32,
+}
+
+fn now_ns() -> i64 { return os_clock_ns() }
+fn later() -> i64 { return now_ns()+RETRY_MS*1000000 }
+
+// ---- The key ----
+
+fn let_keys(s: *Switches) {
+    for code in s.codes[..s.code_count] { x.check(s.d,keys.xcb_ungrab_key_checked(s.d.conn,code,s.d.screen.root,ANY_MODIFIER)) }
+    s.code_count = 0
+}
+fn take_keys(s: *Switches) {
+    let_keys(s)
+    let r = xcb_get_keyboard_mapping_reply(s.d.conn,xcb_get_keyboard_mapping(s.d.conn,8,248),null)
+    if r == null { return }
+    defer s.d.release(r as *void)
+    let syms = (r as *u8+32) as *u32
+    if r.per_key == 0 || r.length < 248*r.per_key as u32 { return }
+    for i in 0..248 {
+        var found = false
+        for j in 0..r.per_key as i64 { if syms[i*r.per_key as i64+j] == pp.KEY_SYM { found = true } }
+        if !found || s.code_count == CODES { continue }
+        if x.check(s.d,keys.xcb_grab_key_checked(s.d.conn,0,s.d.screen.root,ANY_MODIFIER,(i+8) as u8,1,1)) != 0 { continue }
+        s.codes[s.code_count] = (i+8) as u8
+        s.code_count += 1
+    }
+}
+fn press(s: *Switches,stamp: u32) {
+    let now = now_ns()/1000000
+    if now-s.pressed_ms < ONCE_MS { s.pressed_ms = now; return }
+    s.pressed_ms = now
+    s.pressed = true
+    s.stamp = stamp
+}
+fn event(s: *Switches,e: *const ev.Event) {
+    if s.d == null { return }
+    if e.kind == 34 { take_keys(s) }
+    if e.kind == 28 && e.window == s.d.screen.root && e.atom == s.pressed_key { press(s,e.time) }
+    if e.kind != 2 { return }
+    for code in s.codes[..s.code_count] { if e.detail == code { press(s,e.time) } }
+}
+
+// ---- Start and end ----
+
+// times is the path of the saved idle times, or null.
+fn open(s: *Switches,d: *const x.Display,times: *const u8) {
+    *s = Switches { d:d,state_key:atom(d,pp.STATE_KEY[..]),ask_key:atom(d,pp.ASK_KEY[..]),pressed_key:atom(d,pp.PRESSED_KEY[..]),
+        next:Ask.Sleep,asking:Ask.None }
+    s.pressed_ms = -ONCE_MS
+    var a: win.Attributes
+    if win.attributes(d,d.screen.root,&a) == 0 { x.select_events(d,d.screen.root,a.your_events | ev.PROPERTY) }
+    if times != null {
+        var n = str_len(times)
+        while n > 0 && times[n-1] != '/' { n -= 1 }
+        let size = str_len(pp.FILE)+1
+        if n+size <= 4096 {
+            mem_copy_bytes(&s.path[0],times,n)
+            mem_copy_bytes(&s.path[n],pp.FILE,size)
+            s.has_path = true
+            s.folder = folder.watch_folder(&s.path[0])
+            s.watching = s.folder >= 0
+            saved.read_own(&s.path[0],&s.now)
+        }
+    }
+    take_keys(s)
+    pa.open(&s.act,true)
+}
+fn let_go(h: *Hold) {
+    if h.held { os_close(h.fd as i64) }
+    *h = Hold {}
+}
+fn close(s: *Switches) {
+    if s.d == null { return }
+    let_go(&s.button)
+    let_go(&s.lid)
+    svc.close(&s.login.client)
+    sd.sd_bus_slot_unref(s.power_signal)
+    svc.close(&s.power.client)
+    pa.close(&s.act)
+    if s.watching { os_close(s.folder as i64) }
+    let_keys(s)
+    x.check(s.d,xcb_delete_property_checked(s.d.conn,s.d.screen.root,s.state_key))
+    *s = Switches {}
+}
+
+// ---- logind ----
+
+// Does what came in. False without a connection.
+fn alive(l: *Link,name: *const u8) -> bool {
+    if l.client.bus == null {
+        if now_ns() < l.retry_ns { return false }
+        if svc.open(&l.client,name,true) != svc.Error.None { l.retry_ns = later(); return false }
+    }
+    for _ in 0..64 {
+        let more = svc.dispatch(&l.client)
+        if more < 0 { svc.close(&l.client); l.generation = 0; l.retry_ns = later(); return false }
+        if more == 0 { break }
+    }
+    return true
+}
+fn able(s: *Switches,what: pp.Able,on: bool) {
+    if on { s.able = s.able | what as u32 } else { s.able = s.able & ~(what as u32) }
+}
+fn forget_login(s: *Switches) {
+    let_go(&s.button)
+    let_go(&s.lid)
+    s.lid_tried = false
+    s.next = Ask.Sleep
+    s.asking = Ask.None
+    s.able = s.able & pp.Able.Lid as u32
+}
+
+struct HoldArgs { what: *const u8, why: *const u8 }
+fn encode_hold(m: *void,data: *void) -> bool {
+    let a = data as *HoldArgs
+    for text in [a.what,"Lopix" as *const u8,a.why,"block" as *const u8] {
+        if sd.sd_bus_message_append_basic(m,'s',text) < 0 { return false }
+    }
+    return true
+}
+fn ask(s: *Switches,what: Ask) {
+    var m = svc.Method { path:LOGIN_PATH,interface:MANAGER,signature:"s" }
+    var args: HoldArgs
+    match what {
+        Ask.Sleep => { m.member = "CanSuspend" }
+        Ask.Off => { m.member = "CanPowerOff" }
+        Ask.Lid => {
+            s.get = upower.GetArgs { iface:MANAGER,name:"HandleLidSwitch" }
+            m = svc.Method { path:LOGIN_PATH,interface:upower.PROPS,member:"Get",signature:"v",encode:upower.encode_get,data:&s.get }
+        }
+        _ => {
+            args = HoldArgs { what:"handle-power-key",why:"The power button is set in Settings" }
+            if what == Ask.LidHold { args = HoldArgs { what:"handle-lid-switch",why:"The lid is set in Settings" } }
+            m.member = "Inhibit"; m.signature = "h"; m.encode = encode_hold; m.data = &args
+        }
+    }
+    if svc.request(&s.login.client,m,ANSWER_MS) == svc.Error.None { s.asking = what }
+}
+fn word(m: *void,variant: bool) -> *const u8 {
+    var text: *const u8
+    if variant && sd.sd_bus_message_enter_container(m,'v',"s") <= 0 { return null }
+    if sd.sd_bus_message_read_basic(m,'s',&text) <= 0 { return null }
+    return text
+}
+fn one_of(text: *const u8,words: []const *const u8) -> bool {
+    if text == null { return false }
+    for w in words { if str_equal(text,w) { return true } }
+    return false
+}
+fn take(h: *Hold,c: *svc.Client) -> bool {
+    var fd: i32
+    if c.error == svc.Error.None && sd.sd_bus_message_read_basic(c.reply,'h',&fd) > 0 {
+        // The one in the answer closes with the answer.
+        h.fd = fcntl(fd,1030,3)
+        h.held = h.fd >= 0
+    }
+    if !h.held { h.retry_ns = later() }
+    return h.held
+}
+fn answer(s: *Switches) {
+    let c = &s.login.client
+    let ok = c.error == svc.Error.None
+    match s.asking {
+        Ask.Sleep => { able(s,pp.Able.Sleep,ok && one_of(word(c.reply,false),["yes" as *const u8,"challenge"][..])); s.next = Ask.Off }
+        Ask.Off => { able(s,pp.Able.Off,ok && one_of(word(c.reply,false),["yes" as *const u8,"challenge"][..])); s.next = Ask.Lid }
+        Ask.Lid => {
+            let does = ok && one_of(word(c.reply,true),["suspend" as *const u8,"hibernate","hybrid-sleep","suspend-then-hibernate","sleep"][..])
+            able(s,pp.Able.LidSleeps,does)
+            s.next = Ask.None
+        }
+        Ask.Button => { able(s,pp.Able.Button,take(&s.button,c)) }
+        Ask.LidHold => { able(s,pp.Able.LidOurs,take(&s.lid,c)); s.lid_tried = true }
+        _ => {}
+    }
+    s.asking = Ask.None
+    svc.discard(c)
+    c.state = svc.State.Ready
+}
+fn turn_login(s: *Switches) {
+    let c = &s.login.client
+    let there = alive(&s.login,LOGIN)
+    if !there || c.generation != s.login.generation {
+        forget_login(s)
+        s.login.generation = c.generation
+    }
+    if !there { return }
+    if s.asking != Ask.None && c.state == svc.State.Complete { answer(s) }
+    let own_lid = s.present && s.now.lid != pp.Lid.System
+    if s.lid.held && !own_lid { let_go(&s.lid) }
+    if s.button.held && s.code_count == 0 { let_go(&s.button); able(s,pp.Able.Button,false) }
+    if s.asking != Ask.None || !svc.available(c) { return }
+    if s.next != Ask.None { ask(s,s.next); return }
+    if s.code_count > 0 && !s.button.held && now_ns() >= s.button.retry_ns { ask(s,Ask.Button); return }
+    if s.present && !s.lid.held && (own_lid || !s.lid_tried) && now_ns() >= s.lid.retry_ns { ask(s,Ask.LidHold) }
+}
+
+// ---- The lid ----
+
+fn lid_changed(m: *void,data: *void,err: *void) -> i32 {
+    let s = data as *Switches
+    let sender = sd.sd_bus_message_get_sender(m)
+    if sender != null && str_equal(sender,&s.power.client.owner) { s.stale = true }
+    return 0
+}
+fn turn_lid(s: *Switches) {
+    let c = &s.power.client
+    let fresh = c.bus == null
+    // The slot belongs to the connection that is about to go.
+    let there = alive(&s.power,upower.SERVICE)
+    if !there { sd.sd_bus_slot_unref(s.power_signal); s.power_signal = null }
+    else if fresh || s.power_signal == null {
+        sd.sd_bus_add_match_async(c.bus,&s.power_signal,"type='signal',sender='org.freedesktop.UPower',path='/org/freedesktop/UPower',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged'",lid_changed,upower.props_installed,s)
+    }
+    if !there || c.generation != s.power.generation {
+        s.power.generation = c.generation
+        s.present = false; s.closed = false; s.closed_known = false
+        s.asked = false
+        s.stale = true
+    }
+    if !there { able(s,pp.Able.Lid,false); return }
+    if s.asked && c.state == svc.State.Complete {
+        s.asked = false
+        var yes = false
+        let ok = c.error == svc.Error.None && upower.read_variant_bool(c.reply,&yes)
+        if !s.asking_closed {
+            s.present = ok && yes
+            if s.present { ask_lid(s,true) } else { s.closed = false; s.closed_known = false }
+        } else if ok {
+            if yes && !s.closed && s.closed_known { s.just_closed = true }
+            s.closed = yes
+            s.closed_known = true
+        }
+    }
+    able(s,pp.Able.Lid,s.present)
+    if s.stale && !s.asked && svc.available(c) { s.stale = false; ask_lid(s,false) }
+}
+fn ask_lid(s: *Switches,closed: bool) {
+    s.get = upower.GetArgs { iface:upower.SERVICE,name:"LidIsPresent" }
+    if closed { s.get.name = "LidIsClosed" }
+    let m = svc.Method { path:upower.ROOT_PATH,interface:upower.PROPS,member:"Get",signature:"v",encode:upower.encode_get,data:&s.get }
+    s.asking_closed = closed
+    s.asked = svc.request(&s.power.client,m,ANSWER_MS) == svc.Error.None
+}
+
+// ---- What they do ----
+
+fn push(s: *Switches,l: *sleep.IdleSleep) -> News {
+    let covered = sleep.is_covered(l)
+    var member: *const u8
+    match s.now.button {
+        pp.Button.Ask => {
+            // The menu would come up behind the lock screen, which has its own.
+            if covered { return News.Pressed }
+            s.count += 1
+            put32(s.d,s.d.screen.root,s.ask_key,CARDINAL,[s.stamp,s.count][..])
+        }
+        pp.Button.Sleep => { member = "Suspend" }
+        pp.Button.Off => { member = "PowerOff" }
+        _ => {}
+    }
+    if member == null || s.acting { return News.Pressed }
+    if !pa.request(&s.act,member,!covered,ACTION_MS) { return News.Refused }
+    s.acting = true
+    return News.Pressed
+}
+fn turn_act(s: *Switches) -> bool {
+    if s.act.client.bus == null { pa.open(&s.act,true) }
+    let there = pa.dispatch(&s.act)
+    if !s.acting {
+        if !there { pa.close(&s.act) }
+        return true
+    }
+    if there && s.act.client.state == svc.State.Pending { return true }
+    if there && !pa.complete(&s.act) { pa.cancel(&s.act) }
+    s.acting = false
+    return pa.succeeded(&s.act)
+}
+fn say(s: *Switches,l: *const sleep.IdleSleep) {
+    able(s,pp.Able.Lock,l.can_lock)
+    if s.said == s.able+1 { return }
+    // While logind still answers the page would see rows come and go.
+    if s.login.client.bus != null && (s.next != Ask.None || s.asking != Ask.None) && svc.available(&s.login.client) { return }
+    if put32(s.d,s.d.screen.root,s.state_key,CARDINAL,[pp.STATE_VERSION,s.able][..]) { s.said = s.able+1 }
+}
+
+fn turn(s: *Switches,l: *sleep.IdleSleep) -> News {
+    turn_lid(s)
+    turn_login(s)
+    say(s,l)
+    if s.watching && folder.folder_changed(s.folder) {
+        let old = s.now
+        saved.read_own(&s.path[0],&s.now)
+        if s.now.lid != old.lid || s.now.button != old.button || s.now.lock_ms != old.lock_ms { return News.Settings }
+    }
+    if s.just_closed {
+        s.just_closed = false
+        if s.now.lid == pp.Lid.Lock && l.can_lock && !sleep.is_covered(l) { sleep.lock(l) }
+        return News.Closed
+    }
+    if s.pressed { s.pressed = false; return push(s,l) }
+    if !turn_act(s) { return News.Refused }
+    return News.None
+}
+
+fn refusal(s: *const Switches) -> *const u8 { return sleep.words(&s.act) }
+
+fn add(w: *wait.Wait,l: *Link) {
+    var i: svc.Interest
+    if l.client.bus != null && svc.interest(&l.client,&i) { pc.add_service(w,&i) } else { wait.before(w,l.retry_ns | 1) }
+}
+fn watch(s: *Switches,w: *wait.Wait) {
+    if s.watching { wait.add(w,s.folder,wait.READ) }
+    add(w,&s.login)
+    add(w,&s.power)
+    for h in [&s.button,&s.lid] { if !h.held && h.retry_ns > now_ns() { wait.before(w,h.retry_ns) } }
+    var i: svc.Interest
+    if s.act.client.bus != null && pa.interest(&s.act,&i) { pc.add_service(w,&i) }
+}

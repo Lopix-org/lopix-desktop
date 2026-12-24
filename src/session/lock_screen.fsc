@@ -28,11 +28,13 @@ import lopix.x11.monitors as mon
 import lopix.x11.pixmap
 import lopix.x11.properties
 import lopix.x11.windows as win
+import session.asked_words
 import session.desktop_look
 import session.lock_covers
 import session.lock_mark
 import session.lock_view
 import session.secret_input
+import session.user_picture
 import shared.popup_menu
 import shared.power_actions as pa
 import std.env
@@ -42,7 +44,6 @@ import std.os
 import std.process
 
 extern "libc.so.6" fn poll(fds: *PollFd, n: u64, timeout: i32) -> i32
-extern "libc.so.6" fn fcntl(fd: i32, cmd: i32, arg: i32) -> i32
 extern "libc.so.6" fn write(fd: i32, buf: *const u8, count: u64) -> i64
 extern "libc.so.6" fn time(out: *i64) -> i64
 extern "libc.so.6" fn localtime_r(seconds: *const i64, tm: *i32) -> *i32
@@ -70,6 +71,11 @@ const LOCK_SLOTS = 32
 const WRONG = "Wrong password. Try again."
 const UNCHECKED = "The password could not be checked. Try again."
 const CHECKING = "Checking…"
+// What PAM says is one line of at most this many bytes.
+const WORDS_MAX = 240
+// So long the words of PAM stay after a right password, unless a key or a click
+// ends them earlier.
+const READ_MS = 6000
 
 struct LockRequest {
     service: *const u8, user: *const u8, name: *const u8, ready_fd: i32,
@@ -80,10 +86,14 @@ struct LockScreen {
     r: LockRequest, d: x.Display, watch: mon.Watch, covers: CoverSet, grabs: ActiveGrabs,
     mark: u32, lock: u32, focus: u32,
     percent: i64, compact: bool, t: theme.Theme, wall: Wallpaper,
-    keys: kb.Keyboard, down: [256]bool, input: InputState, nodes: [LOCK_CONTROLS]InputNode,
+    keys: kb.Keyboard, down: [256]bool, up_key: u8, up_time: u32, input: InputState, nodes: [LOCK_CONTROLS]InputNode,
     secret: Secret, model: LockModel, view: LockLayout, dirty: bool, raise: bool,
     clock: [32]u8, clock_said: [32]u8, date: [64]u8, layout: [64]u8, minute: i64, style: LocaleStyle,
     check: *Process, check_due: i64, verdict: u8, open: bool,
+    heard: [WORDS_MAX+1]u8, heard_len: i64, words: [WORDS_MAX+1]u8,
+    // The password was right, and the screen opens at this time.
+    leaving: i64,
+    picture: UserPicture,
     power: pa.Adapter, can: [POWER_ACTIONS]bool, asked: i64, asking: bool,
     menu: PopupMenu, ask: i64, asked_input: InputState, dialog: DialogView, dialog_at: Box,
     bridge: at.Bridge, slots: [LOCK_SLOTS]at.Node, reading: bool, say: bool,
@@ -206,6 +216,7 @@ fn paint_screen(s: *LockScreen) {
     if s.layout[0] != 0 { m.layout = &s.layout[0] }
     m.power = s.can[0] || s.can[1] || s.can[2]
     m.menu = popup_menu_shown(&s.menu)
+    m.picture = s.picture.image
     let nodes = lock_nodes(s)
     reconcile_input(&s.input,nodes)
     if !valid_key(s.input.focus) { focus_input(&s.input,nodes,lock_key(LockPart.Password)) }
@@ -287,6 +298,7 @@ fn tell_all(s: *LockScreen) -> bool {
 
 fn asked_by_reader(context: *void, key: ControlKey, request: at.Request) -> bool {
     let s = context as *LockScreen
+    if s.leaving != 0 { s.open = s.open || request == at.Request.Activate; return true }
     if popup_menu_shown(&s.menu) { return popup_menu_request(&s.menu,key,request) }
     s.dirty = true
     if s.ask > 0 {
@@ -319,6 +331,7 @@ fn start_check(s: *LockScreen) {
     let argv = ["/proc/self/exe" as *const u8,"--verify" as *const u8,"--pam-service" as *const u8,s.r.service,"--user" as *const u8,s.r.user]
     let how = ProcOpts { stdin_mode:PROC_STDIO_PIPE,stdout_mode:PROC_STDIO_PIPE,stderr_mode:PROC_STDIO_NULL }
     s.verdict = 0
+    s.heard_len = 0
     s.check = proc_spawn(argv[..],&how)
     // The end mark goes along: without it nothing is checked.
     let sent = s.check != null && proc_write_stdin(s.check,&s.secret.bytes[0],n+1) == n+1
@@ -331,14 +344,39 @@ fn start_check(s: *LockScreen) {
     tell_message(s,CHECKING,false)
 }
 
+// The verdict and then the words of PAM.
+fn hear_check(s: *LockScreen) {
+    while s.heard_len < WORDS_MAX+1 {
+        let n = proc_read_stdout(s.check,&s.heard[s.heard_len],WORDS_MAX+1-s.heard_len)
+        if n <= 0 { break }
+        s.heard_len += n
+        s.verdict = s.heard[0]
+    }
+}
+
+// Null when PAM has said nothing.
+fn told_by_pam(s: *LockScreen) -> *const u8 {
+    var text: [WORDS_MAX+1]u8
+    if s.heard_len > 1 { mem_copy_bytes(&text[0],&s.heard[1],s.heard_len-1) }
+    if !plain_words(&text[0],s.words[..]) { return null }
+    return &s.words[0]
+}
+
+// The password was right. What PAM says about the account, for example that it
+// ends soon, stays for a moment before the screen opens.
+fn leave(s: *LockScreen) {
+    secret_wipe(&s.secret)
+    let words = told_by_pam(s)
+    if words == null { s.open = true; return }
+    popup_menu_cancel(&s.menu)
+    s.ask = 0
+    s.leaving = lock_now()+READ_MS
+    tell_message(s,words,false)
+}
+
 fn end_check(s: *LockScreen) {
     if s.check == null { return }
-    var b: [8]u8
-    loop {
-        let n = proc_read_stdout(s.check,&b[0],8)
-        if n <= 0 { break }
-        s.verdict = b[n-1]
-    }
+    hear_check(s)
     var st = ProcStatus {}
     let ended = proc_try_wait(s.check,&st)
     if ended == 0 {
@@ -346,20 +384,19 @@ fn end_check(s: *LockScreen) {
         return
     }
     // It may have answered between the last read and its end.
-    loop {
-        let n = proc_read_stdout(s.check,&b[0],8)
-        if n <= 0 { break }
-        s.verdict = b[n-1]
-    }
+    hear_check(s)
     proc_close(s.check)
     s.check = null
     let clean = ended > 0 && st.exited
     if clean && st.exit_code == 0 && s.verdict == 'Y' {
-        secret_wipe(&s.secret)
-        s.open = true
+        leave(s)
         return
     }
-    if clean && s.verdict == 'N' { tell_message(s,WRONG,true) } else { tell_message(s,UNCHECKED,true) }
+    var text: *const u8 = UNCHECKED
+    if clean && s.verdict == 'N' { text = WRONG }
+    // The password was right, but the account may not be used.
+    if clean && s.verdict == 'E' && told_by_pam(s) != null { text = &s.words[0] }
+    tell_message(s,text,true)
     start_check(s)
 }
 
@@ -549,8 +586,10 @@ fn lock_event(s: *LockScreen, raw: *const ev.Event) {
     var e = *raw
     kb.observe(&s.keys,&e)
     if (s.keys.base != 0 && e.kind == s.keys.base) || e.kind == 34 || e.kind == 2 || e.kind == 3 { read_keys(s) }
-    let was_down = e.kind == 2 && s.down[e.detail]
-    if e.kind == 2 || e.kind == 3 { s.down[e.detail] = e.kind == 2 }
+    // A key that is held comes as a release and a press at the same time.
+    let was_down = e.kind == 2 && (s.down[e.detail] || (s.up_key == e.detail && s.up_time == e.time))
+    if e.kind == 2 || e.kind == 3 { s.down[e.detail] = e.kind == 2; s.up_key = 0 }
+    if e.kind == 3 { s.up_key = e.detail; s.up_time = e.time }
     if popup_menu_shown(&s.menu) {
         // The grab reports the root, and the menu belongs to the cover.
         if e.kind >= 2 && e.kind <= 6 { e.window = s.covers.items[s.covers.main].window }
@@ -559,6 +598,11 @@ fn lock_event(s: *LockScreen, raw: *const ev.Event) {
         if e.kind >= 2 && e.kind <= 6 { return }
     }
     screen_changed(s,&e)
+    if s.leaving != 0 {
+        // The Enter key of the password may still be held.
+        if (e.kind == 2 && !was_down) || e.kind == 4 { s.open = true }
+        return
+    }
     if e.kind < 2 || e.kind > 6 { return }
     let px = e.root_x as i64
     let py = e.root_y as i64
@@ -705,6 +749,7 @@ fn uncover(s: *LockScreen) -> bool {
     let d = &s.d
     popup_menu_cancel(&s.menu)
     stop_reading(s)
+    picture_end(&s.picture)
     pa.close(&s.power)
     xcb_grab_server(d.conn)
     var now: LockMark
@@ -726,7 +771,7 @@ fn sooner_ms(now_us: u64, due: u64, limit: i64) -> i64 {
 }
 
 fn wait_turn(s: *LockScreen) {
-    var fds: [4]PollFd
+    var fds: [5]PollFd
     var n = 1
     fds[0] = PollFd { fd:xcb_get_file_descriptor(s.d.conn),events:1 }
     var now: i64
@@ -756,6 +801,12 @@ fn wait_turn(s: *LockScreen) {
         if s.verdict != 0 { limit = min_i64(limit,2) }
         limit = min_i64(limit,max_i64(0,s.check_due-lock_now()))
     }
+    if s.picture.child != null {
+        fds[n] = PollFd { fd:s.picture.child.stdout_fd as i32,events:1 }
+        n += 1
+        limit = min_i64(limit,picture_wait(&s.picture))
+    }
+    if s.leaving != 0 { limit = min_i64(limit,max_i64(0,s.leaving-lock_now())) }
     let menu = popup_menu_timeout(&s.menu,lock_now())
     if menu >= 0 { limit = min_i64(limit,menu as i64) }
     poll(&fds[0],n as u64,limit as i32)
@@ -776,6 +827,8 @@ fn run_lock(r: LockRequest) -> i64 {
     if r.ready_fd >= 0 { write(r.ready_fd,"R",1) }
     open_reader(s)
     pa.open(&s.power,true)
+    // The screen is locked already, whatever happens with the picture.
+    picture_ask(&s.picture,r.user)
     s.dirty = true
     loop {
         var e: ev.Event
@@ -796,7 +849,9 @@ fn run_lock(r: LockRequest) -> i64 {
         }
         power_turn(s)
         end_check(s)
+        if s.leaving != 0 && lock_now() >= s.leaving { s.open = true }
         if s.open { break }
+        if picture_turn(&s.picture) { s.dirty = true }
         read_clock(s)
         if popup_menu_tick(&s.menu,lock_now()) { s.dirty = true }
         if s.dirty {

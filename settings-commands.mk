@@ -12,6 +12,6 @@ $(COMMANDS_TARGETS): build/commands-client build/commands-observer build/lopix-s
 	mkdir -p build/$@
 	$(PRIVATE) timeout 75 dbus-run-session -- /build/commands-observer $(subst -, ,$(patsubst commands-%,%,$@))
 
-build/commands-%: tests/settings_commands/%.fsc $(wildcard tests/settings_commands/*.fsc tests/arch_routes/* tests/settings_access/*.fsc tests/integration/*.fsc tests/response/*.fsc src/settings/*.fsc src/session/*.fsc) $(SHARED_INPUTS) settings-commands.mk | build
+build/commands-%: tests/settings_commands/%.fsc $(wildcard tests/settings_commands/*.fsc tests/arch_routes/* tests/integration/*.fsc tests/response/*.fsc src/settings/*.fsc src/session/*.fsc) $(SHARED_INPUTS) settings-commands.mk | build
 	$(COMPILE) -I tests --check $<
 	$(COMPILE) -I tests $< -o $@

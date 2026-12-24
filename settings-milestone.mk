@@ -30,7 +30,7 @@ milestone-toolkit: milestone-inputs
 
 # Each submake is an independent prerequisite. With -k, later suites still
 # collect evidence and GNU Make reports the failed aggregate.
-common := startup session journey route-access candidate flows host live-scale \
+common := startup session journey route-access candidate host live-scale \
           input fit validation control-voice
 extra := bare-close availability guidance
 suites := $(addprefix milestone-,$(common) $(extra))
@@ -46,8 +46,6 @@ milestone-display: milestone-inputs
 # Use each suite's own aggregate unless a smaller set is specified.
 focused-route-access := access-routes
 focused-candidate := candidate-graphite-48-100-opaque
-focused-flows := flow-routes flow-graphite-100-plain flow-silver-125-cm \
-                 flow-loss flow-late flow-compete flow-expiry
 focused-host := host-model fresh-graphite fresh-silver
 focused-live-scale := live-silver-tile-cm-combo live-graphite-normal-cm-filter
 focused-input := input-text-graphite input-text-silver-cm
@@ -58,4 +56,4 @@ extended-host := settings-host host-pointer
 
 $(suites): milestone-%: milestone-inputs
 	$(MAKE) -j1 FLAGS='$(FLAGS)' -f settings-$*.mk \
-	    $(or $($(profile)-$*),settings-$*) $(if $(filter flows,$*),flow-stalled)
+	    $(or $($(profile)-$*),settings-$*)

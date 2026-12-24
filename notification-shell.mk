@@ -1,7 +1,7 @@
 include notifications.mk
 
 LIVE_INPUTS = $(SESSION_NOTIFICATION_INPUTS) $(wildcard tests/integration/*.fsc) notification-shell.mk
-build/notification-shell-test: tests/notification_shell/run.fsc $(LIVE_INPUTS) | build
+build/notification-shell-test: tests/notification_shell/run.fsc tests/task_menu/xmenu.fsc tests/live/harness.fsc $(LIVE_INPUTS) | build
 	$(COMPILE) -I tests $< -o $@
 
 LIVE_TESTS = notification-shell-test notification-shell-composite

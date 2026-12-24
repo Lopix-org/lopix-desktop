@@ -1,6 +1,6 @@
 include notifications.mk
 
-LIVE_INPUTS = $(SESSION_NOTIFICATION_INPUTS) tests/integration/xlib.fsc tests/integration/process.fsc notification-shell.mk
+LIVE_INPUTS = $(SESSION_NOTIFICATION_INPUTS) $(wildcard tests/integration/*.fsc) notification-shell.mk
 build/notification-shell-test: tests/notification_shell/run.fsc $(LIVE_INPUTS) | build
 	$(COMPILE) -I tests $< -o $@
 

@@ -6,7 +6,7 @@ SCALE ?= 100
 LOPIX_CONCEPT ?= build/references
 UX_OUT := build/ux
 UX_BIN := build/ux-bin
-UX_SCENES := $(patsubst tests/ux/%.fsc,%,$(filter-out tests/ux/app.fsc tests/ux/clock.fsc tests/ux/hardware.fsc tests/ux/hardware_check.fsc tests/ux/moment.fsc tests/ux/named.fsc tests/ux/stage.fsc tests/ux/stress.fsc,$(wildcard tests/ux/*.fsc)))
+UX_SCENES := $(patsubst tests/ux/%.fsc,%,$(filter-out tests/ux/app.fsc tests/ux/clock.fsc tests/ux/hardware.fsc tests/ux/hardware_check.fsc tests/ux/moment.fsc tests/ux/named.fsc tests/ux/sounds.fsc tests/ux/stage.fsc tests/ux/stress.fsc,$(wildcard tests/ux/*.fsc)))
 # Stand-in hardware, see tests/ux/hardware.fsc.
 UX_SERVICES := $(addprefix $(UX_BIN)/,fake-network fake-bluetooth fake-audio fake-battery fake-power-profiles)
 UX_SUFFIX := $(if $(filter silver,$(THEME)),-silver)$(if $(filter 200,$(SCALE)),-200)
@@ -46,6 +46,11 @@ $(UX_BIN)/ux-app: tests/ux/app.fsc ux-review.mk $(LIB_INPUTS) $(LIVE_STAMP) | $(
 
 $(UX_BIN)/clock.so $(UX_BIN)/moment.so: $(UX_BIN)/%.so: tests/ux/%.fsc ux-review.mk $(LIVE_STAMP) | $(UX_BIN)
 	$(COMPILE) --shared $< -o $@
+
+# What plays in the scenes of the Sound panel, see tests/ux/sounds.fsc.
+$(UX_BIN)/sound-player: tests/mpris/player.fsc ux-review.mk $(LIB_INPUTS) $(LIVE_STAMP) | $(UX_BIN)
+	$(COMPILE) $< -o $@
+$(UX_BIN)/tray-sound $(UX_BIN)/tray-sound-output: tests/ux/sounds.fsc | $(UX_BIN)/sound-player
 
 $(UX_BIN)/%: tests/ux/%.fsc tests/window_menu/popups.fsc tests/ux/stage.fsc tests/ux/hardware.fsc tests/live/harness.fsc $(wildcard tests/integration/*.fsc) src/shared/workspaces.fsc ux-review.mk $(LIB_INPUTS) $(LIVE_STAMP) | $(UX_BIN)
 	$(COMPILE) -I tests $< -o $@

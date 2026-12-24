@@ -44,6 +44,14 @@ ifeq ($(SCENE),settings-printers)
 ux-shot: private PRIVATE_EXTRA += --overlay-src /usr/bin --tmp-overlay /usr/bin --ro-bind "$(CURDIR)/$(UX_BIN)/fake-printers" /usr/bin/lpstat --ro-bind "$(CURDIR)/$(UX_BIN)/fake-printers" /usr/bin/cancel
 endif
 
+# Something that can lock the screen, or powerd offers neither that nor sleep.
+ifeq ($(SCENE),settings-power)
+ux-shot: $(UX_BIN)/fake-locker
+ux-shot: private PRIVATE_EXTRA += --overlay-src "$(CURDIR)/$(LIVE_STAGE)" --tmp-overlay /opt/lopix/bin --ro-bind "$(CURDIR)/$(UX_BIN)/fake-locker" /opt/lopix/bin/lopix-locker
+endif
+$(UX_BIN)/fake-locker: tests/power_daemon/locker.fsc ux-review.mk $(LIB_INPUTS) $(LIVE_STAMP) | $(UX_BIN)
+	$(COMPILE) $< -o $@
+
 $(UX_BIN) $(UX_OUT):
 	mkdir -p $@
 

@@ -7,7 +7,6 @@ MEASURE := -f $(DOCUMENTS)/measure.mk
 settings-document-references: document-replay
 
 document-replay:
-	$(MAKE) -f settings-bindings-host.mk $(MEASURE) bindings-host-graphite-48-100-plain bindings-host-silver-36-125-cm
 	$(MAKE) -f settings-native-access.mk $(MEASURE) native-access-graphite native-access-silver-cm
 
 settings-document-references settings-document-references-check: private PRIVATE_EXTRA = \

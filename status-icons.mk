@@ -1,7 +1,7 @@
 include ux-review.mk
 
 # The status icons, the clock and the show desktop strip in the real desktop.
-STATUS_ICONS_CASES := status-icons-mouse status-icons-states status-icons-keys status-icons-edges status-icons-sound status-icons-network status-icons-bluetooth
+STATUS_ICONS_CASES := status-icons-mouse status-icons-states status-icons-keys status-icons-edges status-icons-sound status-icons-network status-icons-bluetooth status-icons-power
 .PHONY: status-icons-test $(STATUS_ICONS_CASES)
 status-icons-test: $(STATUS_ICONS_CASES)
 

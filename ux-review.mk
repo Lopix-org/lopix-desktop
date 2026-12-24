@@ -58,6 +58,11 @@ $(UX_BIN)/sound-player: tests/mpris/player.fsc ux-review.mk $(LIB_INPUTS) $(LIVE
 	$(COMPILE) $< -o $@
 $(UX_BIN)/tray-sound $(UX_BIN)/tray-sound-output: tests/ux/sounds.fsc | $(UX_BIN)/sound-player
 
+# The apps in the scene with their icons on the taskbar.
+$(UX_BIN)/tray-app: tests/tray_icons/app.fsc tests/tray_icons/glyph.fsc ux-review.mk $(LIB_INPUTS) $(LIVE_STAMP) | $(UX_BIN)
+	$(COMPILE) -I tests $< -o $@
+$(UX_BIN)/tray-overflow: tests/tray_icons/apps.fsc tests/ux/named.fsc tests/settings_frame_access/reader.fsc | $(UX_BIN)/tray-app
+
 $(UX_BIN)/%: tests/ux/%.fsc tests/window_menu/popups.fsc tests/ux/stage.fsc tests/ux/hardware.fsc tests/live/harness.fsc $(wildcard tests/integration/*.fsc) src/shared/workspaces.fsc ux-review.mk $(LIB_INPUTS) $(LIVE_STAMP) | $(UX_BIN)
 	$(COMPILE) -I tests $< -o $@
 

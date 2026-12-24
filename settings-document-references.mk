@@ -8,7 +8,6 @@ settings-document-references: document-replay
 
 document-replay:
 	$(MAKE) -f settings-workspace-host.mk $(MEASURE) workspace-host-graphite-48-100-plain workspace-host-silver-36-125-cm
-	$(MAKE) -f settings-handlers-host.mk $(MEASURE) handlers-host-graphite-48-100-plain handlers-host-silver-36-125-cm
 	$(MAKE) -f settings-bindings-host.mk $(MEASURE) bindings-host-graphite-48-100-plain bindings-host-silver-36-125-cm
 	$(MAKE) -f settings-taskbar-host.mk $(MEASURE) taskbarhost-graphite-48-100-plain taskbarhost-silver-36-125-cm
 	$(MAKE) -f settings-native-access.mk $(MEASURE) native-access-graphite native-access-silver-cm

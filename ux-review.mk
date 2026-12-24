@@ -47,7 +47,7 @@ $(UX_BIN)/ux-app: tests/ux/app.fsc ux-review.mk $(LIB_INPUTS) $(LIVE_STAMP) | $(
 $(UX_BIN)/clock.so $(UX_BIN)/moment.so: $(UX_BIN)/%.so: tests/ux/%.fsc ux-review.mk $(LIVE_STAMP) | $(UX_BIN)
 	$(COMPILE) --shared $< -o $@
 
-$(UX_BIN)/%: tests/ux/%.fsc tests/ux/stage.fsc tests/ux/hardware.fsc tests/live/harness.fsc $(wildcard tests/integration/*.fsc) src/shared/workspaces.fsc ux-review.mk $(LIB_INPUTS) $(LIVE_STAMP) | $(UX_BIN)
+$(UX_BIN)/%: tests/ux/%.fsc tests/window_menu/popups.fsc tests/ux/stage.fsc tests/ux/hardware.fsc tests/live/harness.fsc $(wildcard tests/integration/*.fsc) src/shared/workspaces.fsc ux-review.mk $(LIB_INPUTS) $(LIVE_STAMP) | $(UX_BIN)
 	$(COMPILE) -I tests $< -o $@
 
 # One picture: build/ux/SCENE-real.png beside the concept in SCENE-compare.png.

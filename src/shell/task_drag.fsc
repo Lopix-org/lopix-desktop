@@ -1,0 +1,374 @@
+// Dragging on the taskbar: an app button along its bar, an app from Start to
+// a bar, and a .desktop file from any program to a bar. The places are the
+// work of shell.task_buttons.
+import lopix.draw.canvas
+import lopix.theme.index
+import lopix.ui.control
+import lopix.x11.core
+import lopix.x11.events
+import lopix.x11.keyboard as kb
+import lopix.x11.windows as win
+import session.xdnd as dnd
+import shared.layout
+import shared.pins as contract
+import shell.art as art
+import shell.catalog as catalog
+import shell.docks as docks
+import shell.menus as menus
+import shell.platform
+import shell.task_buttons as tb
+import shell.task_pins as store
+import shell.widget_live as live
+import shell.widget_slots as slots
+import std.mem
+import std.os
+
+extern "libgio-2.0.so.0" fn g_desktop_app_info_get_filename(app: *void) -> *const u8
+extern "libglib-2.0.so.0" fn g_filename_from_uri(uri: *const u8, host: **u8, error: **void) -> *u8
+extern "libglib-2.0.so.0" fn g_free(p: *void)
+
+var display: *const Display
+var theme: *const Theme
+var zoom: *const i64 // Percent.
+var stale: bool // The bars need a new layout.
+
+fn start(d: *const Display, colors: *const Theme, percent: *const i64) {
+    display = d; theme = colors; zoom = percent
+    tb.order_start(d)
+    let _ = store.open()
+    store.follow(&live.saved.view)
+    sync_targets()
+}
+fn stop() {
+    end_start()
+    for &t in targets { dnd.close_target(t) }
+    store.close()
+    display = null
+}
+// Once per turn of the main loop. True asks for a new layout of the bars.
+fn turn() -> bool {
+    tick()
+    if store.take() { watch_refused(); stale = true }
+    let was = stale
+    stale = false
+    return was
+}
+
+// With each new set of taskbars, also a draft.
+fn follow() { store.follow(&live.saved.view) }
+
+// ---- Messages ----
+
+var words: [600]u8
+var pinned_item: i64
+var pinned: contract.Pins // What Undo takes back.
+var fresh: contract.Pins // What this drop has pinned.
+
+fn put(at: *i64, s: *const u8) {
+    var n = str_len(s)
+    if n > 255 { n = 255; while n > 0 && (s[n] & 0xc0) == 0x80 { n -= 1 } }
+    mem_copy_bytes(&words[*at],s,n)
+    *at += n
+    words[*at] = 0
+}
+fn room(item: i64) -> Box {
+    let at = live.saved.view.items[..live.saved.view.count]
+    for &w in at {
+        if w.id != item { continue }
+        let v = docks.lookup(w.place.panel)
+        if v != null { return v.room }
+    }
+    return docks.lookup(live.saved.view.source.panel.id).room
+}
+fn say(item: i64, text: *const u8, undo: bool) {
+    if undo { let _ = menus.say(text,"Undo",room(item),theme,undo_pin,null) }
+    else { let _ = menus.say(text,null,room(item),theme,null,null) }
+}
+fn undo_pin(data: *void, token: i64) {
+    for &id in pinned.ids[..pinned.size] { let _ = tb.unpin(pinned_item,&id.text) }
+    pinned.size = 0
+}
+fn tell_pinned(item: i64) {
+    if fresh.size == 0 { return }
+    pinned = fresh
+    pinned_item = item
+    var at = 0
+    if pinned.size == 1 {
+        var name: *const u8 = &pinned.ids[0].text
+        let app = store.app(name)
+        if app >= 0 { name = catalog.apps[app].name }
+        put(&at,name)
+        put(&at," is pinned to the taskbar")
+    } else { put(&at,"The apps are pinned to the taskbar") }
+    say(item,&words,true)
+}
+fn tell_refused(item: i64) { say(item,"The taskbar could not be saved",false) }
+
+// Session took back a change that was already on the bar.
+fn watch_refused() {
+    for &w in live.saved.view.items[..live.saved.view.count] {
+        if w.kind == WidgetId.Tasks && store.take_refused(w.id) { tell_refused(w.id); return }
+    }
+}
+
+// ---- A button along its bar ----
+
+var keys_held: bool
+
+// With a move of the pointer over the bar. True when the drag begins.
+fn begin_own(e: *const Event) -> bool {
+    if tb.drag.kind != tb.Move.Armed { return false }
+    if (e.state & 256) == 0 { tb.cancel_drag(); return false }
+    if !tb.move_starts(e.root_x as i64,e.root_y as i64) { return false }
+    // For Escape. Without the keys the drag works all the same.
+    let c = display.conn
+    keys_held = grab_ok(display,xcb_grab_keyboard_reply(c,xcb_grab_keyboard(c,0,e.window,e.time,1,1),null))
+    return true
+}
+
+fn end_own(commit: bool) {
+    let item = tb.drag.item
+    var result: i64 = tb.Drop.None
+    fresh.size = 0
+    if commit {
+        let id = tb.app_id(item,tb.drag.key)
+        if id != null { contract.append_id(&fresh,id[0..str_len(id)]) }
+        result = tb.drop_own()
+    }
+    tb.cancel_drag()
+    if keys_held { xcb_ungrab_keyboard(display.conn,0); xcb_flush(display.conn); keys_held = false }
+    stale = true
+    if result == tb.Drop.Pinned { tell_pinned(item) }
+    if result == tb.Drop.Refused { tell_refused(item) }
+}
+
+// ---- An app from Start ----
+
+var held_app: i64 = -1
+var held_x: i64
+var held_y: i64
+var ghost: u32
+const GHOST = 44
+
+fn hold_start(app: i64, x: i64, y: i64) { held_app = app; held_x = x; held_y = y }
+fn drop_hold() { if ghost == 0 { held_app = -1 } }
+
+// True when the drag begins.
+fn begin_start(e: *const Event) -> bool {
+    if held_app < 0 || ghost != 0 { return false }
+    if (e.state & 256) == 0 { held_app = -1; return false }
+    if !tb.begins(e.root_x as i64,e.root_y as i64,*zoom,held_x,held_y) { return false }
+    let size = GHOST*(*zoom)/100
+    ghost = window(display,display.screen.root,0,0,size as u16,size as u16,0,EXPOSURE,true)
+    if ghost == 0 { held_app = -1; return false }
+    move_start(e)
+    map_window(display,ghost)
+    draw_ghost()
+    return true
+}
+fn draw_ghost() {
+    var c: Canvas
+    let size = GHOST*(*zoom)/100
+    if !image(size as i32,size as i32,*zoom as f64/100.0,&c) { return }
+    defer finish(&c)
+    clear(&c,theme.frame)
+    fill(&c,Box { x:1,y:1,w:GHOST-2,h:GHOST-2 },0,theme.panel)
+    draw_app(&c,held_app,GHOST/2,GHOST/2,28)
+    let _ = art.blit(display,ghost,size,size,&c)
+}
+fn draw_app(c: *const Canvas, app: i64, x: i64, y: i64, size: i64) {
+    if app < 0 || catalog.app_icon(c,theme.ink,app,x,y,size) { return }
+    art.pictogram(c,theme,x,y,size,catalog.apps[app].glyph)
+}
+
+// The open-apps widget that takes a drop anywhere on this bar.
+fn taker(v: *const docks.Dock) -> i64 {
+    if v == null { return 0 }
+    for &s in v.surface.items[..v.surface.count] {
+        if live.saved.view.items[s.index].kind == WidgetId.Tasks && s.control.bounds.w > 0 &&
+           store.pins(s.control.id) != null { return s.control.id }
+    }
+    return 0
+}
+fn bar_at(x: i64, y: i64) -> *docks.Dock {
+    for &v in docks.live { if v.id != 0 && contains(v.bounds,x,y) { return v } }
+    return null
+}
+fn hover_guest(v: *const docks.Dock, app: i64, x: i64, y: i64) -> bool {
+    let item = taker(v)
+    if item != 0 { tb.guest(item,app,x,y); return true }
+    if tb.drag.kind == tb.Move.Guest { tb.cancel_drag() }
+    return false
+}
+
+fn move_start(e: *const Event) {
+    let x = e.root_x as i64; let y = e.root_y as i64
+    let size = GHOST*(*zoom)/100
+    // Beside the pointer, so that it does not hide the free place.
+    win.configure(display,ghost,3,win.Changes { x:(x+size/4) as i16,y:(y-size-size/4) as i16 })
+    win.stack(display,ghost,0,0)
+    hover_guest(bar_at(x,y),held_app,x,y)
+}
+
+fn end_start() {
+    if ghost != 0 { destroy(display,ghost); ghost = 0 }
+    held_app = -1
+    if tb.drag.kind == tb.Move.Guest { tb.cancel_drag() }
+}
+
+fn from_start() -> bool { return ghost != 0 }
+
+// ---- Input while one of the two is on ----
+
+fn holding() -> bool { return tb.drag.kind == tb.Move.Own || ghost != 0 }
+
+enum Input { Kept, Pinned }
+// All input belongs to the drag. Pinned asks to close Start.
+fn input(keys: *kb.Keyboard, e: *const Event) -> i64 {
+    if e.kind == 2 {
+        var key: kb.Key
+        if kb.resolve(keys,e,&key) && key.sym == 0xff1b { cancel_all() }
+        return Input.Kept
+    }
+    if e.kind == 4 { if e.detail != 1 { cancel_all() }; return Input.Kept }
+    if e.kind == 6 {
+        // Somebody else took the pointer, and the release with it.
+        if (e.state & 256) == 0 { cancel_all(); return Input.Kept }
+        if ghost != 0 { move_start(e) } else { tb.move(e.root_x as i64,e.root_y as i64) }
+        return Input.Kept
+    }
+    if e.kind != 5 || e.detail != 1 { return Input.Kept }
+    if ghost == 0 {
+        tb.move(e.root_x as i64,e.root_y as i64)
+        end_own(true)
+        return Input.Kept
+    }
+    move_start(e)
+    let item = tb.drag.item
+    let over = tb.drag.kind == tb.Move.Guest
+    var ok = false
+    if over && held_app < catalog.installed {
+        fresh.size = 0
+        ok = pin_guest(catalog.apps[held_app].id)
+    }
+    end_start()
+    stale = true
+    if ok { tell_pinned(item); return Input.Pinned }
+    if over { tell_refused(item) }
+    return Input.Kept
+}
+
+fn cancel_all() {
+    if ghost != 0 { end_start(); stale = true }
+    if tb.drag.kind == tb.Move.Own { end_own(false) }
+}
+// Another part of the Shell takes over the screen.
+fn interrupt(menu_open: bool, other: bool) {
+    if (ghost != 0 && (!menu_open || other)) || (tb.drag.kind == tb.Move.Own && (menu_open || other)) { cancel_all() }
+    if !menu_open { drop_hold() }
+}
+
+fn pin_guest(id: *const u8) -> bool {
+    let result = tb.drop_guest(id)
+    if result == tb.Drop.Pinned { contract.append_id(&fresh,id[0..str_len(id)]) }
+    return result == tb.Drop.Pinned || result == tb.Drop.Moved
+}
+
+// ---- Files from other programs ----
+
+var targets: [MAX_PANELS]dnd.Target
+
+fn sync_targets() {
+    if display == null { return }
+    for i,&v in docks.live {
+        let t = &targets[i]
+        if t.display != null && t.win == v.xid { continue }
+        dnd.close_target(t)
+        *t = dnd.Target {}
+        if v.xid == 0 { continue }
+        t.uri_only = true
+        dnd.target_init(t,display,v.xid)
+    }
+}
+
+// The catalog entry of a file, also for a copy of it on the desktop.
+fn installed_id(path: *const u8) -> *const u8 {
+    for i in 0..catalog.installed {
+        let file = g_desktop_app_info_get_filename(catalog.apps[i].info)
+        if file != null && str_equal(file,path) { return catalog.apps[i].id }
+    }
+    var base = 0
+    for i in 0..str_len(path) { if path[i] == '/' { base = i+1 } }
+    let app = store.app(path+base)
+    if app < 0 { return null }
+    return catalog.apps[app].id
+}
+
+// Several files keep their order.
+fn drop_files(list: []u8, item: i64) {
+    var known = false; var failed = false
+    fresh.size = 0
+    var line: [4097]u8
+    var start = 0
+    for i in 0..list.len+1 {
+        if i < list.len && list[i] != 10 { continue }
+        var stop = i
+        if stop > start && list[stop-1] == 13 { stop -= 1 }
+        if stop > start && stop-start < 4097 {
+            mem_copy_bytes(&line,&list[start],stop-start)
+            line[stop-start] = 0
+            let path = g_filename_from_uri(&line,null,null)
+            if path != null {
+                let id = installed_id(path)
+                g_free(path as *void)
+                if id != null {
+                    known = true
+                    if !pin_guest(id) { failed = true }
+                }
+            }
+        }
+        start = i+1
+    }
+    if !known { say(item,"Only installed apps can be pinned to the taskbar",false) }
+    else if failed { tell_refused(item) }
+    else { tell_pinned(item) }
+}
+
+// Busy means that a menu or the editor has the screen.
+fn event(e: *const Event, busy: bool) -> bool {
+    if e.kind != 28 && e.kind != 31 && e.kind != 33 { return false }
+    for i,&t in targets {
+        if t.display == null || (e.kind == 33 && e.window != t.win) { continue }
+        var over: bool
+        if e.kind == 33 {
+            var m: Message
+            if !message32(e,&m) { return false }
+            if m.atom == t.position && t.active {
+                let x = (m.data[2] >> 16) as i64; let y = (m.data[2] & 0xffff) as i64
+                over = !busy && !holding() && hover_guest(&docks.live[i],-1,x,y)
+                t.refused = !over
+            }
+        }
+        if !dnd.target_handle_event(t,e) { continue }
+        if over && !t.offered { tb.cancel_drag() }
+        if t.result_valid {
+            let item = tb.drag.item
+            if tb.drag.kind == tb.Move.Guest { drop_files(t.result_data[0..t.result_len],item) }
+            dnd.target_clear_result(t)
+        }
+        if !t.active && tb.drag.kind == tb.Move.Guest { tb.cancel_drag() }
+        stale = true
+        return true
+    }
+    return false
+}
+
+// A program that drags can vanish without a word.
+fn tick() {
+    for &t in targets {
+        if t.display != null && dnd.tick_target(t,os_clock_ns()/1000000) {
+            if tb.drag.kind == tb.Move.Guest && ghost == 0 { tb.cancel_drag() }
+            stale = true
+        }
+    }
+}

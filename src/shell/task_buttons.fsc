@@ -1,0 +1,556 @@
+// The buttons of the open-apps widgets: the pinned apps first, in the order
+// of the pins, then the other running apps. A pinned app and its windows are
+// one button.
+//
+// main calls sync() for each widget with every new layout. A button knows its
+// app and its row in the task view, so all clicks go through shell.task_live.
+// While a button is dragged the others already stand where they will be.
+import lopix.draw.canvas
+import lopix.ui.control
+import lopix.x11.core
+import lopix.x11.properties
+import shared.pins as contract
+import shared.task_groups as groups
+import shared.task_pins as rules
+import shared.widget_layout as codec
+import shared.widgets as widgets
+import shell.catalog as catalog
+import shell.panel as panel
+import shell.platform
+import shell.task_live as tl
+import shell.task_pins as store
+import shell.widget_slots as slots
+import std.math
+import std.mem
+import std.os
+
+// A key is a window, an app without a pin on a grouped bar, or a pin. It
+// stays the same while windows come and go. X never gives out such numbers.
+const APP = 0xC0000000u32
+const PIN = 0xE0000000u32
+const LIMIT = 4096+contract.PIN_LIMIT
+const ICON = 48
+const SMALLEST = 44
+
+// Row is the row in the task view, -1 while the app does not run. At and w
+// are the place along the bar.
+struct Button { key: u32, pin: i64, app: i64, row: i64, at: i64, w: i64 }
+struct Strip {
+    item: i64, seen: bool, count: i64, pins: i64,
+    frame: Box, scale: i64, side: bool, area: Box, label: i64,
+    items: [LIMIT]Button,
+}
+var strips: [tl.MAX_STRIPS]Strip
+
+// Own moves a button of the strip. Guest is an app from elsewhere, -1 while
+// nobody knows which.
+enum Move { None, Armed, Own, Guest }
+struct Drag {
+    kind: i64, item: i64, key: u32, app: i64,
+    x: i64, y: i64, // Root pixels of the press.
+    grab: i64, left: i64, place: i64,
+    gap: i64, // Where the free place for a guest begins.
+}
+var drag: Drag
+
+fn hash(kind: u32, name: []const u8) -> u32 {
+    var h = 2166136261u32
+    for c in name { h = (h ^ c as u32) * 16777619 }
+    return kind | (h & 0x1fffffff)
+}
+fn text(s: *const u8) -> []const u8 { return s[0..str_len(s)] }
+
+fn find(item: i64) -> *Strip {
+    if item == 0 { return null }
+    for &b in strips { if b.item == item { return b } }
+    return null
+}
+
+// ---- Order of the apps without a pin ----
+//
+// Nothing is kept until the user drags such a button. Then the root window
+// has the keys in order, so that a new Shell shows the same.
+
+const PROPERTY_NAME = "_LOPIX_TASK_ORDER"
+var ranked: [4096]u32
+var order_seen: [4096]bool
+var order_count: i64
+var order_changed: bool
+var order_key: u32
+
+fn order_start(d: *const Display) {
+    order_key = atom(d,PROPERTY_NAME[..])
+    var saved: [4096]u32
+    let n = get32(d,d.screen.root,order_key,6,saved[..])
+    order_count = 0
+    for i in 0..n { if saved[i] != 0 && rank(saved[i]) < 0 { append_order(saved[i]) } }
+    order_changed = false
+}
+
+fn rank(key: u32) -> i64 {
+    for i in 0..order_count { if ranked[i] == key { return i } }
+    return -1
+}
+
+fn append_order(key: u32) {
+    if order_count == 4096 { return }
+    ranked[order_count] = key
+    order_seen[order_count] = true
+    order_count += 1
+    order_changed = true
+}
+
+fn row_key(c: *const groups.Client, id: u32, grouped: bool) -> u32 {
+    if grouped {
+        let app = groups.identity(c)
+        if app.len > 0 { return hash(APP,app) }
+    }
+    return id
+}
+
+// All windows count, also those that this bar does not show.
+fn follow_order(item: i64) {
+    let i = tl.strip_index(item)
+    if i < 0 { return }
+    let m = &tl.strips[i].pm.model
+    for g in 0..m.count {
+        let member = &m.members[m.groups[g].first]
+        let c = tl.entry_client(member.source)
+        if c == null { continue }
+        let key = row_key(c,member.target.id,tl.strips[i].options.grouped)
+        let at = rank(key)
+        if at < 0 { append_order(key) } else { order_seen[at] = true }
+    }
+}
+
+// Before and after all the calls of sync() for one layout.
+fn begin() {
+    for &b in strips { b.seen = false }
+    for i in 0..order_count { order_seen[i] = false }
+}
+fn end(d: *const Display) {
+    for &b in strips { if !b.seen { b.item = 0; b.count = 0 } }
+    if drag.kind != Move.None && find(drag.item) == null { cancel_drag() }
+    if order_count > 0 && tl.src_ok {
+        var kept = 0
+        for i in 0..order_count {
+            if !order_seen[i] { continue }
+            ranked[kept] = ranked[i]; order_seen[kept] = true
+            kept += 1
+        }
+        if kept != order_count { order_changed = true }
+        order_count = kept
+    }
+    if order_changed && order_key != 0 {
+        order_changed = !put32(d,d.screen.root,order_key,6,ranked[..order_count])
+    }
+}
+
+// ---- Layout ----
+
+fn sync(s: *const slots.Surface, saved: *const codec.State, item: i64, size: i64) {
+    var slot = -1
+    for i in 0..s.count { if s.items[i].control.id == item { slot = i } }
+    if slot < 0 { return }
+    var b = find(item)
+    if b == null {
+        for &free in strips { if free.item == 0 { b = free; break } }
+        if b == null { return }
+        b.item = item; b.count = 0; b.pins = 0
+    }
+    b.seen = true
+    b.frame = s.frame; b.scale = s.scale; b.side = s.side
+    b.area = s.items[slot].control.bounds
+    if s.side { b.area = panel.transpose(b.area) }
+    let options = saved.view.items[s.items[slot].index].tasks
+    b.label = 0
+    if !s.side && !options.icons_only {
+        b.label = 160+max_i64(0,size-14)*8
+        if options.grouped { b.label += 36 }
+    }
+    if tl.strip_clickable(item) { collect(b,options.grouped) }
+    else { refresh_apps(b) }
+    leave_room(b)
+    if drag.kind != Move.None && drag.item == item {
+        if drag.kind != Move.Guest && place_of(b,drag.key) < 0 { cancel_drag() }
+        else if drag.kind != Move.Armed { choose_place(b) }
+    }
+    arrange(b)
+}
+
+var row_pin: [4096]i64
+var ranks: [4096]i64
+
+fn collect(b: *Strip, grouped: bool) {
+    let list = store.pins(b.item)
+    if order_count > 0 { follow_order(b.item) }
+    var rows: [contract.PIN_LIMIT]i64
+    for i in 0..contract.PIN_LIMIT { rows[i] = -1 }
+    let total = tl.strip_rows(b.item)
+    for r in 0..total {
+        row_pin[r] = -1
+        let c = tl.row_client(b.item,r)
+        if list == null || c == null { continue }
+        let p = rules.pin_of(list,c)
+        if p >= 0 && rows[p] < 0 { rows[p] = r; row_pin[r] = p }
+    }
+    b.count = 0
+    if list != null {
+        for p in 0..list.size {
+            let id = &list.ids[p].text
+            var app = store.app(id)
+            if rows[p] >= 0 && app < 0 { app = row_app(b.item,rows[p]) }
+            else if app < 0 { continue }
+            b.items[b.count] = Button { key:hash(PIN,text(id)),pin:p,app:app,row:rows[p] }
+            b.count += 1
+        }
+    }
+    b.pins = b.count
+    for r in 0..total {
+        if row_pin[r] >= 0 { continue }
+        let c = tl.row_client(b.item,r)
+        var target: groups.Target
+        if c == null || !tl.strip_row_member(b.item,r,0,&target,null) { continue }
+        let button = Button { key:row_key(c,target.id,grouped),pin:-1,app:row_app(b.item,r),row:r }
+        // Rows come in the order in which they were opened.
+        var at = b.count
+        var place = rank(button.key)
+        if place < 0 { place = order_count }
+        while at > b.pins && ranks[at-b.pins-1] > place {
+            b.items[at] = b.items[at-1]
+            ranks[at-b.pins] = ranks[at-b.pins-1]
+            at -= 1
+        }
+        b.items[at] = button
+        ranks[at-b.pins] = place
+        b.count += 1
+    }
+}
+
+fn row_app(item: i64, row: i64) -> i64 {
+    var target: groups.Target
+    if !tl.strip_row_target(item,row,&target) { return -1 }
+    return tl.app_for(target.id)
+}
+
+// The windows cannot be read at the moment, but the catalog may be new.
+fn refresh_apps(b: *Strip) {
+    let list = store.pins(b.item)
+    for &button in b.items[..b.count] {
+        if button.row >= 0 { button.app = row_app(b.item,button.row); continue }
+        button.app = -1
+        if list == null { continue }
+        for &id in list.ids[..list.size] {
+            if hash(PIN,text(&id.text)) == button.key { button.app = store.app(&id.text) }
+        }
+    }
+}
+
+// Windows matter more than apps that do not run.
+fn leave_room(b: *Strip) {
+    var extra = b.count-b.area.w/SMALLEST
+    var kept = b.pins
+    while kept > 0 && extra > 0 {
+        kept -= 1
+        if b.items[kept].row >= 0 || b.items[kept].key == drag.key { continue }
+        for i in kept..b.count-1 { b.items[i] = b.items[i+1] }
+        b.count -= 1; b.pins -= 1; extra -= 1
+    }
+}
+
+fn place_of(b: *const Strip, key: u32) -> i64 {
+    for i in 0..b.count { if b.items[i].key == key { return i } }
+    return -1
+}
+
+// Apps that do not run are an icon. The others share the rest of the bar. If
+// that leaves them no more than an icon, all buttons get the same width.
+struct Widths { mixed: bool, running: i64, count: i64, area: Box }
+fn widths(b: *const Strip) -> Widths {
+    var idle = 0
+    if drag.kind == Move.Guest && drag.item == b.item { idle = 1 }
+    var w = Widths { count:b.count+idle }
+    for &button in b.items[..b.count] { if button.row >= 0 { w.running += 1 } else { idle += 1 } }
+    let room = b.area.w-idle*ICON
+    w.mixed = b.label > 0 && w.running > 0 && room/w.running >= ICON
+    if w.mixed { w.area = Box { w:min_i64(room,w.running*b.label),h:1 }; return w }
+    var cell = ICON
+    if b.label > 0 && idle == 0 { cell = b.label }
+    w.count = min_i64(w.count,b.area.w/SMALLEST)
+    w.area = Box { w:min_i64(b.area.w,w.count*cell),h:1 }
+    return w
+}
+fn width(w: *const Widths, index: i64, running: i64, runs: bool) -> i64 {
+    if !w.mixed { return row_cell(w.area,w.count,index,0).w }
+    if !runs { return ICON }
+    return row_cell(w.area,w.running,running,0).w
+}
+
+fn arrange(b: *Strip) {
+    let w = widths(b)
+    var moved = -1
+    let guest = drag.kind == Move.Guest && drag.item == b.item
+    if drag.kind == Move.Own && drag.item == b.item { moved = place_of(b,drag.key) }
+    var x = 0; var running = 0; var next = 0; var index = 0
+    let total = b.count+guest as i64
+    while index < total {
+        if (guest || moved >= 0) && index == drag.place {
+            if guest { drag.gap = x; x += width(&w,index,running,false) }
+            else { put(b,moved,&w,index,&x,&running) }
+        } else {
+            if next == moved { next += 1 }
+            put(b,next,&w,index,&x,&running)
+            next += 1
+        }
+        index += 1
+    }
+}
+fn put(b: *Strip, i: i64, w: *const Widths, index: i64, x: *i64, running: *i64) {
+    let button = &b.items[i]
+    button.at = *x
+    button.w = width(w,index,*running,button.row >= 0)
+    *x += button.w
+    if button.row >= 0 { *running += 1 }
+}
+
+fn box(b: *const Strip, at: i64, w: i64) -> Box {
+    if w <= 0 { return Box {} }
+    let r = Box { x:b.area.x+at,y:b.area.y,w:w,h:b.area.h }
+    if b.side { return panel.transpose(r) }
+    return r
+}
+
+// ---- What main asks ----
+
+fn button_count(item: i64) -> i64 {
+    let b = find(item)
+    if b == null { return 0 }
+    return b.count
+}
+fn button_at(item: i64, i: i64) -> *const Button { return &find(item).items[i] }
+// The button, local to the bar. Empty when it has no room.
+fn cell(item: i64, i: i64) -> Box {
+    let b = find(item)
+    if b == null || i < 0 || i >= b.count { return Box {} }
+    return box(b,b.items[i].at,b.items[i].w)
+}
+
+fn hit(s: *const slots.Surface, item: i64, x: i64, y: i64) -> i64 {
+    let b = find(item)
+    if b == null || !contains(s.frame,x,y) { return -1 }
+    let u = (x-s.frame.x)*100/s.scale
+    let v = (y-s.frame.y)*100/s.scale
+    for i in 0..b.count { if contains(box(b,b.items[i].at,b.items[i].w),u,v) { return i } }
+    return -1
+}
+
+fn name(item: i64, i: i64) -> *const u8 {
+    let c = button_at(item,i)
+    var target: groups.Target
+    if c.row >= 0 && tl.strip_row_target(item,c.row,&target) { return tl.title_for(target.id) }
+    if c.app >= 0 { return catalog.apps[c.app].name }
+    return "App"
+}
+
+// ---- Pins ----
+
+// For any code that has a widget and an app, such as the menu of a button.
+fn is_pinned(item: i64, id: *const u8) -> bool {
+    let list = store.pins(item)
+    return list != null && contract.position(list,id) >= 0
+}
+fn pin(item: i64, id: *const u8) -> bool { return store.add(item,id,null) }
+fn unpin(item: i64, id: *const u8) -> bool { return store.remove(item,id) }
+
+// The app of a button that can be pinned, or null. A window without a known
+// app has none.
+fn app_id(item: i64, key: u32) -> *const u8 {
+    let b = find(item)
+    if b == null { return null }
+    let i = place_of(b,key)
+    if i < 0 { return null }
+    let c = &b.items[i]
+    let list = store.pins(item)
+    if c.pin >= 0 {
+        if list == null { return null }
+        // The list can be newer than the button.
+        for &id in list.ids[..list.size] { if hash(PIN,text(&id.text)) == key { return &id.text } }
+        return null
+    }
+    if c.row < 0 { return null }
+    let window = tl.row_client(item,c.row)
+    if window == null { return null }
+    let id = groups.identity(window)
+    for j in 0..catalog.installed { if groups.equal(text(catalog.apps[j].id),id) { return catalog.apps[j].id } }
+    return null
+}
+
+// The second press of a double click must not start the app again.
+var launched: u32
+var launched_at: i64
+fn launch(item: i64, key: u32) -> bool {
+    let now = os_clock_ns()/1000000
+    if launched == key && now-launched_at < 500 { return true }
+    let id = app_id(item,key)
+    if id == null { return false }
+    let app = store.app(id)
+    if app < 0 { return false }
+    launched = key; launched_at = now
+    return g_app_info_launch(catalog.apps[app].info,null,null,null) != 0
+}
+
+// ---- Drag ----
+
+fn dragging() -> bool { return drag.kind == Move.Own || drag.kind == Move.Guest }
+fn dragged(item: i64, key: u32) -> bool { return drag.kind == Move.Own && drag.item == item && drag.key == key }
+
+fn cancel_drag() {
+    let b = find(drag.item)
+    drag = Drag {}
+    if b != null { arrange(b) }
+}
+
+// Along the bar, in units from the start of the widget.
+fn along(b: *const Strip, x: i64, y: i64) -> i64 {
+    var at = (x-b.frame.x)*100/b.scale
+    if b.side { at = (y-b.frame.y)*100/b.scale }
+    return at-b.area.x
+}
+
+fn press(item: i64, key: u32, x: i64, y: i64) {
+    drag = Drag {}
+    let b = find(item)
+    if b == null || key == 0 { return }
+    let i = place_of(b,key)
+    if i < 0 { return }
+    drag = Drag { kind:Move.Armed,item:item,key:key,x:x,y:y,grab:along(b,x,y)-b.items[i].at }
+}
+
+// Eight units away a press is a drag.
+fn begins(x: i64, y: i64, scale: i64, from_x: i64, from_y: i64) -> bool {
+    let far = max_i64(1,8*scale/100)
+    return x-from_x >= far || from_x-x >= far || y-from_y >= far || from_y-y >= far
+}
+fn move_starts(x: i64, y: i64) -> bool {
+    if drag.kind != Move.Armed { return false }
+    let b = find(drag.item)
+    if b == null || !begins(x,y,b.scale,drag.x,drag.y) { return false }
+    drag.kind = Move.Own
+    move(x,y)
+    return true
+}
+
+fn move(x: i64, y: i64) {
+    let b = find(drag.item)
+    if b == null || !dragging() { return }
+    drag.left = along(b,x,y)-drag.grab
+    choose_place(b)
+    arrange(b)
+}
+
+fn guest(item: i64, app: i64, x: i64, y: i64) {
+    if drag.kind != Move.Guest || drag.item != item { cancel_drag() }
+    drag.kind = Move.Guest; drag.item = item; drag.app = app; drag.grab = ICON/2
+    move(x,y)
+}
+
+// A button changes places with a neighbor when its edge passes the middle of
+// it. Pins stay among the pins. Another app may go there too, which pins it.
+fn choose_place(b: *Strip) {
+    let w = widths(b)
+    var me = -1
+    var own = ICON
+    var low = 0
+    var high = b.pins
+    if drag.kind == Move.Own {
+        me = place_of(b,drag.key)
+        if me < 0 { return }
+        own = b.items[me].w
+        if b.items[me].pin >= 0 { high = b.pins-1 }
+        else {
+            high = b.count-1
+            if app_id(b.item,drag.key) == null { low = b.pins }
+        }
+    }
+    var x = 0; var running = 0; var place = 0; var passing = true
+    for i in 0..b.count {
+        if i == me { continue }
+        let wide = width(&w,place,running,b.items[i].row >= 0)
+        if b.items[i].row >= 0 { running += 1 }
+        if passing && drag.left > x+wide/2 { place += 1 } else { passing = false }
+        x += wide
+    }
+    drag.left = max_i64(0,min_i64(drag.left,min_i64(x,b.area.w-own)))
+    drag.place = max_i64(low,min_i64(high,place))
+}
+
+// Where to draw the dragged button, or the free place for a guest.
+fn floating(item: i64) -> Box {
+    let b = find(item)
+    if b == null || drag.item != item { return Box {} }
+    if drag.kind == Move.Guest { return box(b,drag.gap,ICON) }
+    let i = place_of(b,drag.key)
+    if drag.kind != Move.Own || i < 0 { return Box {} }
+    return box(b,drag.left,b.items[i].w)
+}
+
+enum Drop { None, Moved, Pinned, Refused }
+// The pin that will stand after the dragged one, or null.
+fn next_pin(b: *const Strip) -> *const u8 {
+    var at = 0
+    for i in 0..b.pins {
+        if drag.kind == Move.Own && b.items[i].key == drag.key { continue }
+        if at == drag.place { return app_id(b.item,b.items[i].key) }
+        at += 1
+    }
+    return null
+}
+
+// Pin an app at the place of the guest. An app that has a pin moves there.
+fn drop_guest(id: *const u8) -> i64 {
+    let b = find(drag.item)
+    if b == null || drag.kind != Move.Guest { return Drop.None }
+    let before = next_pin(b)
+    if is_pinned(b.item,id) {
+        if (before != null && str_equal(before,id)) || store.move(b.item,id,before) { return Drop.Moved }
+        return Drop.Refused
+    }
+    if store.add(b.item,id,before) { return Drop.Pinned }
+    return Drop.Refused
+}
+
+fn drop_own() -> i64 {
+    let b = find(drag.item)
+    if b == null || drag.kind != Move.Own { return Drop.None }
+    let me = place_of(b,drag.key)
+    if me < 0 || me == drag.place { return Drop.None }
+    if b.items[me].pin < 0 && drag.place >= b.pins { reorder(b,me); return Drop.Moved }
+    let id = app_id(b.item,drag.key)
+    if id == null { return Drop.None }
+    let before = next_pin(b)
+    if b.items[me].pin >= 0 {
+        if store.move(b.item,id,before) { return Drop.Moved }
+    } else if store.add(b.item,id,before) { return Drop.Pinned }
+    return Drop.Refused
+}
+
+// The buttons of this bar change places with each other in the common order.
+// Those that it does not show stay where they are.
+fn reorder(b: *const Strip, me: i64) {
+    follow_order(b.item)
+    var keys: [4096]u32
+    var places: [4096]i64
+    var n = 0
+    for i in b.pins..b.count {
+        if i == me { continue }
+        if n == drag.place-b.pins { keys[n] = b.items[me].key; n += 1 }
+        keys[n] = b.items[i].key; n += 1
+    }
+    if n < b.count-b.pins { keys[n] = b.items[me].key; n += 1 }
+    var found = 0
+    for i in 0..order_count {
+        for j in 0..n { if ranked[i] == keys[j] { places[found] = i; found += 1; break } }
+    }
+    for i in 0..found { ranked[places[i]] = keys[i] }
+    order_changed = true
+}

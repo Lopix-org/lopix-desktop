@@ -1,0 +1,657 @@
+// The Overview: Super+Tab shows the desktops and the windows of this one, with live
+// pictures. A click or the keys open a window, move it to another desktop or close
+// it. The places are in shared.overview_layout, the windows in overview_windows, the
+// picture in overview_paint.
+//
+// The window is one of the Shell that takes the pointer and the keyboard with grabs.
+// So the window from before keeps the focus, and has it again after Escape. After a
+// press that closes it, the grabs stay until the key or button is up again, or the
+// window below would get half of it.
+import lopix.draw.canvas
+import lopix.theme.index
+import lopix.ui.paint
+import lopix.ui.layout
+import lopix.ui.control
+import lopix.x11.core as x
+import lopix.x11.events as ev
+import lopix.x11.grabs
+import lopix.x11.keyboard as kb
+import lopix.x11.properties as prop
+import lopix.x11.windows as win
+import shared.keyboard_wanted as wanted
+import shared.on_screen as places
+import shared.overview_layout as lay
+import shared.popup_menu as pops
+import shared.shortcut_x11 as sx
+import shared.shortcuts as sc
+import shared.workspaces as ws
+import shell.access as ax
+import shell.actions as actions
+import shell.bar_edit as bar_edit
+import shell.clipboard_paste as pasting
+import shell.desktop_menu as desktop_menu
+import shell.dock_modes as modes
+import shell.docks as docks
+import shell.menus as menus
+import shell.notice_live as notices
+import shell.options_host as options
+import shell.overview_paint as view
+import shell.overview_windows as wins
+import shell.platform as libc
+import shell.question as question
+import shell.screen_update as screen
+import shell.shell_state as st
+import shell.shortcut_input as shortcuts
+import shell.space_buttons as numbers
+import shell.spaces as spaces
+import shell.status_panel as panel
+import shell.task_live as tl
+import shell.tasks as tasks
+import std.math
+import std.mem
+import std.os as os
+
+const TICK_MS = 150
+const FIRST_MS = 150 // For the pictures before the window shows.
+const DRAG = 6
+const WHEEL = 90
+const NAME = "Overview"
+
+struct State {
+    open: bool, window: u32, grabs: ActiveGrabs, watched: u32,
+    middle: Box, full: bool, // Where the active window is, and whether it covers the taskbar.
+    // What has changed since the last turn.
+    stale: bool, titles: bool, fit: bool, ground: bool, raise: bool, changed: bool,
+    turn: i64, timer: u32, due: bool,
+    // The key or the button that closed it and is still down.
+    key: u8, button: u8, held: [256]bool,
+    pointer: bool, px: i64, py: i64, from_x: i64, from_y: i64, message: bool,
+    again: ev.Event, has_again: bool,
+    // Presses until its own button counts again, see to_dock.
+    shut: i64,
+    epoch: i64, revision: u32, desk: u32,
+}
+var S: State
+
+fn is_open() -> bool { return S.open }
+fn L() -> *view.Look { return &view.L }
+
+// ---- Open and close ---------------------------------------------------------
+
+fn tick(data: *void) -> i32 { S.timer = 0; S.due = true; return 0 }
+
+// The window with the focus says which monitor, or else the pointer.
+fn find_place(d: *const x.Display) {
+    S.full = false
+    S.middle = Box { x:st.room.x+st.room.w/2,y:st.room.y+st.room.h/2 }
+    let p = modes.xcb_query_pointer_reply(d.conn,modes.xcb_query_pointer(d.conn,d.screen.root),null)
+    if p != null {
+        S.middle = Box { x:p.x as i64,y:p.y as i64 }
+        d.release(p as *void)
+    }
+    if tasks.active == 0 { return }
+    var b: Box
+    if !places.outer_box(d,places.frame_of(d,tasks.active),&b) { return }
+    S.middle = Box { x:b.x+b.w/2,y:b.y+b.h/2 }
+    var states: [64]u32
+    let n = prop.get32(d,tasks.active,tasks.atoms.net_state,4,states[..])
+    for i in 0..n { if states[i] == tasks.atoms.fullscreen { S.full = true } }
+}
+// True when the part of the screen for it is another one than before.
+fn find_area() -> bool {
+    let place = desktop_menu.place_at(&st.watch.current,Box { w:st.width,h:st.height },S.middle.x,S.middle.y)
+    let l = L()
+    let was = l.area
+    l.monitor = place.monitor
+    l.area = place.work
+    if S.full { l.area = place.monitor }
+    let p = theme_percent(&l.theme)
+    let changed = p != l.percent || was.x != l.area.x || was.y != l.area.y || was.w != l.area.w || was.h != l.area.h
+    l.percent = p
+    l.w = l.area.w*100/p
+    l.h = l.area.h*100/p
+    return changed
+}
+
+fn arrange() {
+    let l = L()
+    l.desk_count = 0
+    if spaces.multiple() { l.desk_count = spaces.live.spaces.count }
+    l.desks = lay.Desks {}
+    if l.desk_count > 0 { l.desks = lay.desks(l.w,l.h,l.desk_count,view.line_high()) }
+    lay.arrange(wins.shapes[..wins.tile_count],l.w,l.h,l.desks.high,&l.tiles)
+    l.offset = lay.reveal(&l.tiles,wins.tile_of(l.chosen),l.offset)
+    for i in 0..wins.tile_count { check_size(i) }
+}
+fn room_of(i: i64) -> Box { return snapped(lay.thumb_box(L().tiles.boxes[i]),L().percent) }
+fn check_size(i: i64) {
+    let t = &wins.tiles[i]
+    if t.picture == null { return }
+    let room = room_of(i)
+    if t.w > room.w || t.h > room.h || (t.w < room.w && t.h < room.h) { t.wanted = true }
+}
+
+// Another list of windows. The next tile is chosen when the chosen one has gone.
+fn reload(d: *const x.Display) -> bool {
+    let l = L()
+    var next = wins.tile_of(l.chosen)
+    var id = l.chosen
+    S.revision = spaces.live.revision
+    if !wins.read(d) { return false }
+    // Another desktop starts with its top window.
+    if S.desk != spaces.live.spaces.current { S.desk = spaces.live.spaces.current; id = 0; next = 0; l.offset = 0 }
+    if wins.tile_of(id) < 0 {
+        id = 0
+        if wins.tile_count > 0 { id = wins.tiles[layout_clamp(next,0,wins.tile_count-1)].id }
+    }
+    l.chosen = id
+    if l.lifted != 0 && wins.tile_of(l.lifted) < 0 { put_down() }
+    arrange()
+    S.ground = true
+    return true
+}
+
+fn open() {
+    let d = &st.d
+    if S.open || S.grabs.connection != null || spaces.replacing || pasting.locked(d) || shortcuts.leased || st.open_menu ||
+       actions.view.visible || bar_edit.editor.active || options.options_active >= 0 || shortcuts.trigger != 0 || tl.modal() { return }
+    if panel.shown() { panel.close() }
+    let l = L()
+    *l = view.Look { theme:st.surfaces.desktop }
+    find_place(d)
+    find_area()
+    if l.area.w <= 0 || l.area.h <= 0 || !pops.popup_viewable(d,st.desktop) || !pops.popup_watch(d,&S.watched,true) { return }
+    // Grab before the window shows, so that a refused one never flashes.
+    if !acquire_grabs(d,&S.grabs,st.desktop,0) { pops.popup_watch(d,&S.watched,false); return }
+    S.open = true
+    S.epoch += 1
+    S.stale = false; S.titles = false; S.fit = false; S.ground = false; S.raise = false
+    S.pointer = false; S.message = false; S.shut = 0; S.has_again = false
+    S.key = 0; S.button = 0; S.turn = 0; S.due = false
+    for i in 0..256 { S.held[i] = false }
+    S.window = x.window(d,d.screen.root,l.area.x as i16,l.area.y as i16,l.area.w as u16,l.area.h as u16,view.veil(),ev.EXPOSURE,true)
+    if S.window == 0 { shut(); return }
+    prop.put8(d,S.window,39,31,"Lopix Overview"[..])
+    if st.notifications { notices.pause(d) }
+    if !reload(d) { shut(); return }
+    if wins.tile_count > 0 { l.chosen = wins.tiles[0].id }
+    let end = os.os_clock_ns()+FIRST_MS*1000000
+    while os.os_clock_ns() < end { if !take_one(d,false) { break } }
+    if !draw_all(true) || !x.map_window(d,S.window) || !view.show(d,S.window,view.all()) { shut(); return }
+    S.changed = true
+}
+
+// It is gone from the screen, but the grabs stay until let_go.
+fn hide() {
+    if !S.open { return }
+    let d = &st.d
+    S.open = false
+    if S.window != 0 { x.destroy(d,S.window); S.window = 0 }
+    if S.timer != 0 { libc.g_source_remove(S.timer); S.timer = 0 }
+    view.finish_all()
+    wins.forget(d)
+    L().lifted = 0
+    L().target = 0
+    S.changed = true
+}
+fn let_go() {
+    S.key = 0
+    S.button = 0
+    if S.grabs.connection == null { return }
+    release_grabs(&st.d,&S.grabs)
+    pops.popup_watch(&st.d,&S.watched,false)
+}
+fn shut() { hide(); let_go() }
+fn close() { shut() }
+fn stop() { shut() }
+
+// ---- Drawing ----------------------------------------------------------------
+
+fn draw_all(new_size: bool) -> bool {
+    S.ground = false
+    if new_size { view.shrink() }
+    if !view.lay_ground(new_size) { return false }
+    view.paint(view.all())
+    return true
+}
+fn redraw(part: Box) {
+    if S.ground || S.fit || S.window == 0 { return } // Soon all of it.
+    view.paint(part)
+    view.show(&st.d,S.window,part)
+}
+fn redraw_tile(id: u32) { let i = wins.tile_of(id); if i >= 0 { redraw(view.tile_part(i)) } }
+fn redraw_spot(s: view.Spot) {
+    if s.part == view.Part.Desk {
+        let i = view.place_of(s.id)
+        if i >= 0 && i < L().desk_count { redraw(view.desk_part(i)) }
+    } else if s.part != view.Part.None { redraw_tile(s.id) }
+}
+fn choose(i: i64) {
+    let l = L()
+    if i < 0 || i >= wins.tile_count || wins.tiles[i].id == l.chosen { return }
+    let before = l.chosen
+    l.chosen = wins.tiles[i].id
+    S.changed = true
+    let to = lay.reveal(&l.tiles,i,l.offset)
+    if to != l.offset { l.offset = to; S.ground = true; return }
+    redraw_tile(before)
+    redraw_tile(l.chosen)
+}
+fn set_over(s: view.Spot) {
+    let l = L()
+    if view.same(s,l.over) { return }
+    let before = l.over
+    l.over = s
+    redraw_spot(before)
+    if s.id != before.id || s.part == view.Part.Desk { redraw_spot(s) }
+}
+fn scroll(by: i64) {
+    let l = L()
+    let to = layout_clamp(l.offset+by,0,lay.furthest(&l.tiles))
+    if to == l.offset { return }
+    l.offset = to
+    S.ground = true
+    S.changed = true
+}
+
+// Take a picture that is missing, or else the next one that may have changed.
+fn take_one(d: *const x.Display, any: bool) -> bool {
+    let n = wins.tile_count
+    for k in 0..2 {
+        if k == 1 && !any { return false }
+        for step in 1..n+1 {
+            let i = (S.turn+step)%n
+            if (k == 0 && !wins.tiles[i].wanted) || !view.in_view(view.tile_box(i)) || wins.window_of(i).iconic { continue }
+            S.turn = i
+            if wins.take(d,i,room_of(i)) && view.sheet.cr != null { redraw(view.tile_part(i)) }
+            return true
+        }
+    }
+    return false
+}
+
+// ---- What it does -----------------------------------------------------------
+
+fn enter(id: u32, time: u32) {
+    if wins.tile_of(id) < 0 { return }
+    tasks.select_task(&st.d,id,time,false)
+}
+fn go(id: u32, time: u32) {
+    if id == 0 || id == spaces.live.spaces.current { return }
+    numbers.go(&st.d,id,time)
+}
+fn close_window(id: u32, time: u32) {
+    var r: actions.CloseRoute
+    if wins.tile_of(id) < 0 || !actions.discover(&st.d,id,&r) { return }
+    wins.leaving = id
+    actions.close_window(&st.d,id,r,time)
+}
+
+// One move at a time can be undone, for as long as its message is there.
+struct Moved { id: u32, back: u32, all: bool, token: i64 }
+var moved: Moved
+fn undo(data: *void, token: i64) {
+    if token != moved.token { return }
+    spaces.send(&st.d,moved.id,moved.back,0,moved.all)
+    moved = Moved {}
+}
+fn move(id: u32, target: u32, time: u32) {
+    let i = wins.tile_of(id)
+    let to = view.place_of(target)
+    if i < 0 || to < 0 || !spaces.multiple() || !spaces.live.ready || !spaces.fresh(&st.d) { return }
+    let w = wins.window_of(i)
+    if w.home == to { return }
+    var next = Moved { id:id,all:w.home == ws.ALL_DESKTOPS as i64 }
+    if !next.all {
+        if w.home < 0 || w.home >= spaces.live.spaces.count { return }
+        next.back = spaces.live.spaces.order[w.home].id
+    }
+    var text: [1024]u8
+    let words = [wins.app_name(w,&wins.tiles[i].title)," moved to ",numbers.name(to)]
+    var n = 0
+    for word in words {
+        let size = min_i64(str_len(word),1023-n)
+        mem_copy_bytes(&text[n],word,size)
+        n += size
+    }
+    text[n] = 0
+    spaces.send(&st.d,id,target,time,false)
+    next.token = menus.say(&text,"Undo",L().area,&st.surfaces.desktop,undo,null)
+    moved = next
+}
+
+fn lift(id: u32) {
+    let l = L()
+    l.lifted = id
+    set_over(view.Spot {})
+    redraw_tile(id)
+}
+fn put_down() {
+    let l = L()
+    let id = l.lifted
+    if id == 0 { return }
+    let ghost = view.ghost_part()
+    let target = l.target
+    l.lifted = 0
+    l.target = 0
+    l.held = view.Spot {}
+    redraw_tile(id)
+    redraw_spot(view.Spot { part:view.Part.Desk,id:target })
+    redraw(ghost)
+}
+
+// ---- Keys -------------------------------------------------------------------
+
+// The digit of this key on any keyboard, with or without Shift. 0 for none.
+fn digit(e: *const ev.Event, sym: u32) -> i64 {
+    if sym >= 0xffb1 && sym <= 0xffb9 { return sym as i64-0xffb0 }
+    var row: [255]u32
+    var width: u8
+    if win.keyboard_mapping(&st.d,e.detail,1,row[..],&width) != 0 { return 0 }
+    for i in 0..min_i64(2,width as i64) { if row[i] >= '1' && row[i] <= '9' { return row[i] as i64-48 } }
+    return 0
+}
+fn end_with(e: *const ev.Event) { hide(); S.key = e.detail }
+
+fn typed(e: *const ev.Event) {
+    let again = S.held[e.detail]
+    S.held[e.detail] = e.kind == 2
+    if e.kind != 2 { return }
+    if sx.dispatch(&shortcuts.grabs,e) == sc.Action.Overview { if !again { end_with(e) } return }
+    var key: kb.Key
+    if !kb.resolve(&st.keys,e,&key) { return }
+    let l = L()
+    let sym = panel.plain_key(key.sym)
+    let shift = (key.mods & 1) != 0
+    if (key.mods & 4) != 0 {
+        if (panel.letter_of(e,&key) | 32) == 'z' && !again && moved.token != 0 { let token = moved.token; menus.hush(); undo(null,token) }
+        return
+    }
+    if (key.mods & 8) != 0 { return }
+    let at = wins.tile_of(l.chosen)
+    match sym {
+        0xff1b => {
+            if again { return }
+            if l.lifted != 0 { put_down(); return }
+            end_with(e)
+        }
+        0xff0d,0xff8d => {
+            if again || at < 0 { return }
+            enter(l.chosen,e.time)
+            end_with(e)
+        }
+        0xffff => { if !again { close_window(l.chosen,e.time) } }
+        0xff51 => { choose(lay.step(&l.tiles,at,lay.Step.Left)) }
+        0xff53 => { choose(lay.step(&l.tiles,at,lay.Step.Right)) }
+        0xff52 => { choose(lay.step(&l.tiles,at,lay.Step.Up)) }
+        0xff54 => { choose(lay.step(&l.tiles,at,lay.Step.Down)) }
+        0xff50 => { choose(lay.step(&l.tiles,at,lay.Step.Home)) }
+        0xff57 => { choose(lay.step(&l.tiles,at,lay.Step.End)) }
+        0xff09 => {
+            var way: i64 = lay.Step.Right
+            if shift { way = lay.Step.Left }
+            choose(lay.step(&l.tiles,at,way))
+        }
+        _ => {
+            let n = digit(e,sym)
+            if again || n == 0 || n > l.desk_count { return }
+            if shift { move(l.chosen,view.space_id(n-1),e.time) } else { go(view.space_id(n-1),e.time) }
+        }
+    }
+}
+
+// ---- The pointer ------------------------------------------------------------
+
+// The message about a move lies on top and has a button.
+fn to_message(e: *const ev.Event) -> bool {
+    let h = &menus.message.host
+    let inside = h.window != 0 && contains(h.bounds,e.root_x as i64,e.root_y as i64)
+    if !inside && !S.message { return false }
+    if L().lifted != 0 || h.window == 0 { S.message = false; return false }
+    var g: win.Geometry
+    if win.geometry(&st.d,h.window,&g) != 0 { S.message = false; return false }
+    var to = *e
+    to.window = h.window
+    to.x = e.root_x-g.x
+    to.y = e.root_y-g.y
+    if e.kind == 6 && !inside { to.kind = 8 }
+    if e.kind == 6 && inside && !S.message { to.kind = 7 }
+    S.message = inside
+    menus.event(&st.keys,&to)
+    return true
+}
+// A press on a taskbar closes the Overview and counts there.
+fn to_dock(e: *const ev.Event) -> bool {
+    for &v in docks.live {
+        if v.id == 0 || v.xid == 0 || !contains(v.bounds,e.root_x as i64,e.root_y as i64) { continue }
+        S.again = *e
+        S.again.window = v.xid
+        S.again.x = (e.root_x as i64-v.bounds.x) as i16
+        S.again.y = (e.root_y as i64-v.bounds.y) as i16
+        S.has_again = true
+        S.shut = 2
+        shut()
+        return true
+    }
+    return false
+}
+fn take_again(out: *ev.Event) -> bool {
+    if !S.has_again { return false }
+    S.has_again = false
+    *out = S.again
+    return true
+}
+// Its own button on the taskbar: the press has just closed it.
+fn toggle() {
+    if S.shut > 0 { S.shut = 0; return }
+    if S.open { shut() } else { open() }
+}
+
+fn pointed(e: *const ev.Event) {
+    let l = L()
+    if to_message(e) { set_over(view.Spot {}); return }
+    let px = e.root_x as i64
+    let py = e.root_y as i64
+    let inside = contains(l.area,px,py)
+    l.x = (px-l.area.x)*100/l.percent
+    l.y = (py-l.area.y)*100/l.percent
+    var spot: view.Spot
+    if inside { spot = view.hit(l.x,l.y) }
+    match e.kind {
+        6 => {
+            let moves = S.pointer && (px != S.px || py != S.py)
+            S.pointer = true; S.px = px; S.py = py
+            if l.lifted != 0 { drag(spot); return }
+            if l.held.part == view.Part.Tile && max_i64(abs_i64(px-S.from_x),abs_i64(py-S.from_y))*100/l.percent >= DRAG && l.desk_count > 0 {
+                lift(l.held.id)
+                drag(spot)
+                return
+            }
+            // A window that opens below the pointer changes nothing.
+            if moves { set_over(spot); if spot.part == view.Part.Tile || spot.part == view.Part.Close { choose(wins.tile_of(spot.id)) } }
+        }
+        4 => {
+            if e.detail == 4 || e.detail == 5 {
+                if l.lifted == 0 { if e.detail == 4 { scroll(-WHEEL) } else { scroll(WHEEL) } }
+                return
+            }
+            if e.detail == 1 && !inside && l.lifted == 0 && to_dock(e) { return }
+            if e.detail != 1 || l.lifted != 0 { return }
+            S.from_x = px; S.from_y = py
+            l.held = spot
+            S.button = 1
+            set_over(spot)
+            if spot.part == view.Part.Close { redraw_tile(spot.id) }
+        }
+        5 => {
+            if e.detail != 1 || S.button == 0 { return }
+            S.button = 0
+            if l.lifted != 0 {
+                let id = l.lifted
+                let target = l.target
+                put_down()
+                if target != 0 { move(id,target,e.time) }
+                return
+            }
+            let held = l.held
+            l.held = view.Spot {}
+            if held.part == view.Part.Close { redraw_tile(held.id) }
+            if !view.same(held,spot) { return }
+            match spot.part {
+                view.Part.Desk => { go(spot.id,e.time) }
+                view.Part.Close => { close_window(spot.id,e.time) }
+                view.Part.Tile => { enter(spot.id,e.time); shut() }
+                _ => { shut() }
+            }
+        }
+    }
+}
+var last_ghost: Box
+fn drag(spot: view.Spot) {
+    let l = L()
+    var target: u32
+    if spot.part == view.Part.Desk { target = spot.id }
+    if target != l.target {
+        let before = l.target
+        l.target = target
+        redraw_spot(view.Spot { part:view.Part.Desk,id:before })
+        redraw_spot(view.Spot { part:view.Part.Desk,id:target })
+    }
+    let now = view.ghost_part()
+    if S.window != 0 && !S.ground {
+        view.show(&st.d,S.window,last_ghost)
+        view.show(&st.d,S.window,now)
+    }
+    last_ghost = now
+}
+
+// ---- A screen reader --------------------------------------------------------
+
+fn current_place() -> i64 { return view.place_of(spaces.live.spaces.current) }
+fn focus(id: u32) -> bool {
+    let i = wins.tile_of(id)
+    choose(i)
+    return i >= 0
+}
+fn use(s: view.Spot) -> bool {
+    match s.part {
+        view.Part.Desk => { if view.place_of(s.id) < 0 { return false }; go(s.id,0); return true }
+        view.Part.Close => { close_window(s.id,0); return true }
+        view.Part.Tile => {
+            if wins.tile_of(s.id) < 0 { return false }
+            enter(s.id,0)
+            shut()
+            return true
+        }
+        _ => {}
+    }
+    return false
+}
+
+// ---- Events -----------------------------------------------------------------
+
+var wanted_key: u32
+// Before anything else sees it. True when the event was for the Overview. Then ask
+// take_again for a press on a taskbar.
+fn event(e: *const ev.Event) -> bool {
+    if S.grabs.connection == null {
+        if e.kind == 4 && S.shut > 0 { S.shut -= 1 }
+        return false
+    }
+    let d = &st.d
+    let root = d.screen.root
+    if e.kind == 28 {
+        if wanted_key == 0 { wanted_key = prop.atom(d,wanted.WANTED[..]) }
+        if e.window == root {
+            if e.atom == wanted_key { shut(); return true }
+            if e.atom == tasks.atoms.list || e.atom == tasks.atoms.stacking || e.atom == spaces.applied { S.stale = true }
+        } else if e.atom == tasks.atoms.name || e.atom == 39 { S.titles = true }
+        else if e.atom == spaces.client_key || e.atom == tasks.atoms.state || e.atom == tasks.atoms.net_state ||
+                e.atom == tasks.atoms.transient || e.atom == 67 { S.stale = true }
+        return false
+    }
+    if e.kind >= 16 && e.kind <= 27 {
+        if S.window != 0 && e.window == S.window {
+            if e.kind == 17 { S.window = 0; shut() }
+            return true
+        }
+        let other = e.window != menus.message.host.window
+        let cover = e.kind == 19 && other && e.parent == root && e.override_redirect && pops.popup_covered(d,L().monitor,e.window)
+        let gone = (e.kind == 17 || e.kind == 18) && e.window == st.desktop
+        if cover || gone { shut() }
+        // The window manager puts a window that opens above everything.
+        if S.open && e.parent == root && other && (e.kind == 19 || e.kind == 22) && !e.override_redirect { S.raise = true; S.stale = true }
+        if e.kind == 17 || e.kind == 18 { S.stale = true }
+        return e.parent == root && e.window != root && (S.watched & ev.SUBSTRUCTURE) != 0
+    }
+    if e.kind == 12 && S.window != 0 && e.window == S.window { view.show(d,S.window,view.all()); return true }
+    if e.window != st.desktop || e.kind < 2 || e.kind > 8 { return false }
+    if !S.open {
+        if (e.kind == 3 && e.detail == S.key) || (e.kind == 5 && S.button != 0) { let_go() }
+        return true
+    }
+    if e.kind == 2 || e.kind == 3 { if !e.synthetic { typed(e) } } else if e.kind != 7 && e.kind != 8 { pointed(e) }
+    return true
+}
+
+// The key can be up without an event, for example after another program had it.
+fn still_down() -> bool {
+    let d = &st.d
+    if S.key == 0 { return false }
+    let r = question.xcb_query_keymap_reply(d.conn,question.xcb_query_keymap(d.conn),null)
+    if r == null { return false }
+    defer d.release(r as *void)
+    return (r[8+S.key as i64/8] >> (S.key%8) & 1) != 0
+}
+
+fn restyle() {
+    if !S.open { return }
+    L().theme = st.surfaces.desktop
+    S.fit = true
+}
+fn refit(d: *const x.Display) -> bool {
+    let l = L()
+    S.fit = false
+    let b = l.area
+    if win.configure(d,S.window,win.POSITION|win.SIZE,win.Changes { x:b.x as i16,y:b.y as i16,width:b.w as u16,height:b.h as u16 }) != 0 { return false }
+    arrange()
+    return draw_all(true) && view.show(d,S.window,view.all())
+}
+
+// Once per turn of the Shell's loop, after the windows of the taskbar. True when
+// there is more to do at once.
+fn service() -> bool {
+    let d = &st.d
+    if !S.open {
+        if S.grabs.connection != null && !still_down() { let_go() }
+    } else {
+        if spaces.replacing || pasting.locked(d) { shut() }
+    }
+    var more = false
+    if S.open {
+        if find_area() { S.fit = true }
+        if screen.repaint_wall { S.fit = true }
+        if spaces.live.revision != S.revision { S.stale = true }
+        if S.stale {
+            S.stale = false
+            S.titles = false
+            if !reload(d) { shut(); return true }
+            S.changed = true
+            // An app that asks before it closes gets its question seen.
+            if wins.kept_by != 0 { let id = wins.leaving; enter(id,0); shut(); return true }
+        }
+        if S.titles { S.titles = false; wins.rename(d); S.ground = true; S.changed = true }
+        if S.fit { if !refit(d) { shut(); return true } }
+        else if S.ground && (!draw_all(false) || !view.show(d,S.window,view.all())) { shut(); return true }
+        if S.raise {
+            S.raise = false
+            win.stack(d,S.window,0,0)
+            if menus.message.host.window != 0 { win.stack(d,menus.message.host.window,0,0) }
+        }
+        more = take_one(d,S.due)
+        if S.due { S.due = false; more = false }
+        if S.timer == 0 { S.timer = libc.g_timeout_add(TICK_MS,tick,null) }
+    }
+    if S.changed { S.changed = false; if ax.online { st.dirty = true } }
+    return more
+}

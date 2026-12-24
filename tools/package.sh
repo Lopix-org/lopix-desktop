@@ -213,7 +213,7 @@ fi
 
 PROGRAM_SOURCES='lopix-wm src/main.fsc
 lopix-session src/session/main.fsc
-lopix-settings src/settings/candidate.fsc
+lopix-settings src/settings/main.fsc
 lopix-shell src/shell/main.fsc
 lopix-open-with src/shell/open_with/main.fsc
 lopix-notifications src/notifications/main.fsc

@@ -1,0 +1,660 @@
+// Edit mode on the real taskbars: the draft of shell.live_edit is on them while
+// the rest of the screen is dimmed. This file owns the window, the pointer and
+// the keyboard for that time and leads every way in and out. The picture is in
+// edit_mode_paint.
+import lopix.access.bridge as at
+import lopix.access.dialogs
+import lopix.draw.canvas
+import lopix.theme.index
+import lopix.ui.cue
+import lopix.ui.dialog
+import lopix.ui.commands
+import lopix.ui.control
+import lopix.ui.layout
+import lopix.ui.paint
+import lopix.ui.state
+import lopix.x11.core as x
+import lopix.x11.events as ev
+import lopix.x11.grabs
+import lopix.x11.keyboard as kb
+import lopix.x11.properties as prop
+import lopix.x11.windows as win
+import shared.layout as l
+import shared.lock_mark
+import shared.popup_menu as pm
+import shared.shortcut_x11 as sx
+import shared.shortcuts as sc
+import shared.taskbar_state as ts
+import shared.widgets as w
+import shell.actions as actions
+import shell.bar_edit as editor_host
+import shell.calendar_panel as calendar
+import shell.docks as docks
+import shell.edit_mode_paint as picture
+import shell.edit_session as es
+import shell.live_edit as live_edit
+import shell.menus as menus
+import shell.notice_live as notices
+import shell.options_host as options
+import shell.quick_shell as qs
+import shell.overview as overview
+import shell.question as question
+import shell.shell_state as st
+import shell.shortcut_input as shortcuts
+import shell.spaces as spaces
+import shell.start_app_menu as app_menu
+import shell.start_menu as start_menu
+import shell.task_live as tl
+import shell.tray_status as tray_status
+import shell.widget_live as live
+import shell.widget_slots as slots
+import std.math
+import std.os
+
+extern "libxcb.so.1" fn xcb_delete_property_checked(c: *void, id: u32, name: u32) -> u32
+
+const SURFACE = 18
+enum Page { Nothing, Strip, Question }
+enum Ask { Nothing, Leave, Failed, Conflict }
+enum Answer { Nothing, Dialog, Stay, Middle, Main }
+
+// The window manager keeps the taskbars above a full-screen window meanwhile.
+const MODE_KEY = "_LOPIX_EDIT_MODE"
+const RETRY_NS = 500000000
+const GIVE_UP_NS = 3000000000
+
+struct Mode {
+    // Wanted until it could start. On from then to the end, also while the
+    // window is away for a lock screen, a password or another question.
+    wanted: bool, on: bool, seen: bool, until: i64, next: i64,
+    panel: i64, item: i64, desktop: bool,
+    grabs: ActiveGrabs, watched: u32, held: [256]bool,
+    scene: picture.Scene, stamp: [2+picture.HOLES*5]i64, raise: bool, raises: i64, since: i64,
+    input: InputState, bar: i64, hover: i64,
+    ask: i64, view: DialogView, answers: InputState, epoch: i64,
+    told: i64, told_ask: i64,
+    // The draft from before the old editor.
+    before: ts.State, lent: bool,
+    undo_to: ts.State, undo_from: ts.State,
+}
+var M: Mode
+var mode_key: u32
+var wait_key: u32
+var cover_key: u32
+
+fn on() -> bool { return M.on || M.wanted }
+fn shown() -> bool { return picture.shown() }
+// Nothing of the Shell may act on its own. The old editor is the exception.
+fn blocks() -> bool { return on() && !M.lent }
+fn now() -> i64 { return os_clock_ns() }
+fn theme() -> *const Theme { return &st.surfaces.desktop }
+
+fn start() {
+    let d = &st.d
+    mode_key = prop.atom(d,MODE_KEY[..])
+    wait_key = prop.atom(d,"_LOPIX_PROMPT_WAITS"[..])
+    cover_key = prop.atom(d,COVER_MARK[..])
+    // A Shell that died has left its word.
+    x.check(d,xcb_delete_property_checked(d.conn,d.screen.root,mode_key))
+}
+fn stop() { hide(); M.on = false; M.wanted = false }
+
+// ---- In ---------------------------------------------------------------------
+
+// It starts on the next turn, when the menu of the click has let go.
+fn want(panel: i64, item: i64, desktop: bool) {
+    if M.on { if panel != 0 { select(panel,item) }; return }
+    M.wanted = true
+    M.panel = panel; M.item = item; M.desktop = desktop
+    // A click on free space means the taskbar.
+    let i = w.find(&live.saved.view,item)
+    if i >= 0 && live.saved.view.items[i].kind == l.WidgetId.Space { M.item = 0 }
+    M.until = now()+GIVE_UP_NS
+    M.next = 0
+    st.dirty = true
+}
+
+fn enter() {
+    M.wanted = false
+    if !live_edit.begin(&live.saved) { return }
+    M.on = true
+    M.seen = false
+    M.lent = false
+    M.input = InputState { scope:1 }
+    M.ask = Ask.Nothing
+    es.select(&live_edit.session,M.panel,M.item)
+    M.bar = 0; M.hover = 0
+}
+
+// Others have the pointer and the keyboard, or are about to take them.
+fn busy() -> bool {
+    return shortcuts.leased || st.open_menu || actions.view.visible || editor_host.editor.active || options.options_active >= 0 ||
+        pm.menu_current != null || question.window_id() != 0 || tl.modal() || overview.is_open()
+}
+
+fn show() -> bool {
+    let d = &st.d
+    if busy() || covers_there(d,cover_key) { return false }
+    // The desktop is always there, so nothing shows before the grabs are ours.
+    if !acquire_grabs(d,&M.grabs,st.desktop,0) { return false }
+    menus.hush()
+    if st.notifications { notices.pause(d) }
+    if qs.is_active() { qs.dismiss() }
+    calendar.close()
+    tray_status.tray_status_dismiss()
+    pm.popup_watch(d,&M.watched,true)
+    for i in 0..256 { M.held[i] = false }
+    M.scene.asking = false
+    if !arrange() || !picture.open(d,&M.scene,theme()) { hide(); return false }
+    let id = [picture.window]
+    prop.put32(d,d.screen.root,mode_key,33,id[..])
+    M.seen = true
+    M.raise = true
+    st.dirty = true
+    if M.ask != Ask.Nothing { ask(M.ask) }
+    return true
+}
+
+// The desktop is as always again. The draft stays.
+fn hide() {
+    let d = &st.d
+    if picture.shown() {
+        picture.close(d)
+        x.check(d,xcb_delete_property_checked(d.conn,d.screen.root,mode_key))
+    }
+    pm.popup_watch(d,&M.watched,false)
+    release_grabs(d,&M.grabs)
+    M.bar = 0; M.hover = 0
+    cancel_input(&M.input)
+    M.scene.asking = false
+    M.next = now()+RETRY_NS
+    st.dirty = true
+}
+
+fn leave() {
+    hide()
+    M.on = false
+    M.ask = Ask.Nothing
+    let v = docks.lookup(es.selected_panel(&live_edit.session))
+    if v != null { st.origin = v.id }
+}
+
+// ---- Where ------------------------------------------------------------------
+
+fn bar() -> *docks.Dock {
+    let v = docks.lookup(es.selected_panel(&live_edit.session))
+    if v != null { return v }
+    return docks.lookup(st.saved.panel.id)
+}
+fn is_picked(item: i64) -> bool { return M.on && item != 0 && es.selected_item(&live_edit.session) == item }
+fn is_hovered(item: i64) -> bool { return M.on && item != 0 && M.hover == item }
+
+fn arrange() -> bool {
+    let v = bar()
+    if v == null { return false }
+    let t = theme()
+    let s = &M.scene
+    s.root = Box { w:st.width,h:st.height }
+    s.count = 0
+    for &one in docks.live {
+        if one.id == 0 || s.count == picture.HOLES { continue }
+        s.holes[s.count] = picture.Hole { box:one.bounds,round:one.look.on,picked:one == v && es.selected_panel(&live_edit.session) != 0 }
+        s.count += 1
+    }
+    let found = es.selected_item(&live_edit.session)
+    for &slot in live.desktop.items[..live.desktop.count] {
+        if s.count == picture.HOLES || slot.control.id != found { continue }
+        s.holes[s.count] = picture.Hole { box:st.root_box(&live.desktop.frame,slot.control.bounds,st.style.scale),picked:true }
+        s.count += 1
+    }
+    let i = l.panel_index(&st.saved,v.id)
+    let below = i >= 0 && l.panel_at(&st.saved,i).edge == l.PanelEdge.Top
+    var room = v.usable
+    if room.w <= 0 || room.h <= 0 { room = v.screen }
+    if !picture.arrange(t,room,below,&s.strip) { return false }
+    M.stamp = stamp()
+    return true
+}
+
+// Everything that the places depend on.
+fn stamp() -> [2+picture.HOLES*5]i64 {
+    var out: [2+picture.HOLES*5]i64
+    let t = theme()
+    out[0] = st.width*65536+st.height
+    out[1] = theme_percent(t)*16777216+t.base as i64
+    var n = 2
+    for &v in docks.live {
+        if n+5 > out[..].len { break }
+        let b = v.bounds; let u = v.usable
+        out[n] = v.id
+        out[n+1] = b.x*65536+b.y
+        out[n+2] = b.w*65536+b.h
+        out[n+3] = (u.x*65536+u.y)*2+v.look.on as i64
+        out[n+4] = u.w*65536+u.h
+        n += 5
+    }
+    return out
+}
+fn moved() -> bool {
+    let fresh = stamp()
+    for i in 0..fresh[..].len { if fresh[i] != M.stamp[i] { return true } }
+    return false
+}
+
+// New places, and everything drawn again.
+fn refresh() {
+    st.dirty = true
+    if !shown() { return }
+    let d = &st.d
+    let was = M.scene.root
+    if !arrange() || (M.ask != Ask.Nothing && !place_question()) { hide(); return }
+    if was.w != M.scene.root.w || was.h != M.scene.root.h || picture.outdated(d) {
+        if !picture.open(d,&M.scene,theme()) { hide(); return }
+        let id = [picture.window]
+        prop.put32(d,d.screen.root,mode_key,33,id[..])
+        return
+    }
+    picture.shape(d,&M.scene,theme())
+    repaint(M.scene.root)
+}
+fn repaint(part: Box) {
+    if !shown() { return }
+    let list = nodes()
+    for i, key in M.scene.strip.keys {
+        picture.states[i] = describe_input(&M.input,list[..],key_of(key))
+        if M.ask != Ask.Nothing { picture.states[i].ring = false }
+    }
+    M.scene.question = &M.view
+    picture.question_input = &M.answers
+    if !picture.show(&st.d,&M.scene,theme(),part) { hide() }
+    st.dirty = true
+}
+fn paint_strip() { repaint(picture.strip_area(&M.scene,theme())) }
+
+// ---- Once per turn of the main loop -----------------------------------------
+
+fn turn() {
+    if !on() { return }
+    let time = now()
+    if M.wanted && !busy() { enter() }
+    if !M.on {
+        if time > M.until { M.wanted = false }
+        return
+    }
+    if !live_edit.editing() { leave(); return } // It ended elsewhere.
+    if !shown() {
+        if time < M.next { return }
+        M.next = time+RETRY_NS
+        if show() || M.seen || time < M.until { return }
+        // It never came up, so nothing was changed either.
+        live_edit.discard()
+        leave()
+        say("The taskbar cannot be edited now. Another program holds the keyboard.",null)
+        return
+    }
+    if busy() { hide(); return }
+    if live_edit.session.conflict && M.ask != Ask.Nothing && M.ask != Ask.Conflict { ask(Ask.Conflict) }
+    if moved() || picture.outdated(&st.d) { refresh() }
+    if M.raise && shown() {
+        // Two that always want to be on top must not keep each other busy.
+        if time-M.since > 1000000000 { M.since = time; M.raises = 0 }
+        if M.raises < 20 { M.raise = false; M.raises += 1; win.stack(&st.d,picture.window,0,0) }
+    }
+}
+
+// ---- Events -----------------------------------------------------------------
+
+// A lock screen, of this desktop or another one. The frame of a full-screen
+// window is just as large, but belongs to the window manager.
+fn is_cover(e: *const ev.Event) -> bool {
+    if e.kind != 19 || !e.override_redirect || e.parent != st.d.screen.root || e.window == picture.window { return false }
+    if cover_mark(&st.d,e.window,cover_key) { return true }
+    let setup = pm.xcb_get_setup(st.d.conn)
+    if (e.window & ~setup[4]) == (spaces.live.support & ~setup[4]) || pm.pm_own(&st.d,e.window) { return false }
+    for &m in st.watch.current.items[..st.watch.current.count] {
+        if pm.popup_covered(&st.d,Box { x:m.x as i64,y:m.y as i64,w:m.width as i64,h:m.height as i64 },e.window) { return true }
+    }
+    return false
+}
+
+// True when the event was only for edit mode.
+fn event(e: *const ev.Event) -> bool {
+    if !M.on { return false }
+    let root = st.d.screen.root
+    if e.kind == 28 && e.window == root && e.atom == wait_key && wait_key != 0 {
+        // A password is asked for and needs the keyboard.
+        if e.state == 0 && shown() { hide() }
+        return true
+    }
+    if !shown() {
+        // Nobody uses a taskbar that shows a draft.
+        if editor_host.editor.active || options.options_active >= 0 || e.kind < 2 || e.kind > 6 { return false }
+        return docks.by_window(e.window) != null || e.window == st.desktop
+    }
+    if e.kind == 12 && e.window == picture.window {
+        if e.raw.shorts[8] == 0 { repaint(M.scene.root) }
+        return true
+    }
+    if e.kind >= 16 && e.kind <= 23 {
+        if e.window == picture.window { return true }
+        if is_cover(e) { hide(); return true }
+        if e.parent == root && e.window != root && (e.kind == 19 || e.kind == 22) { M.raise = true }
+        // Only events nobody asked for before stay here.
+        return e.parent == root && e.window != root && (M.watched & ev.SUBSTRUCTURE) != 0
+    }
+    if e.kind < 2 || e.kind > 6 { return false }
+    if e.kind <= 3 { typed(e) } else { pointed(e) }
+    return true
+}
+
+fn typed(e: *const ev.Event) {
+    let down = e.kind == 2
+    let repeat = down && M.held[e.detail]
+    M.held[e.detail] = down
+    let global = sx.dispatch(&shortcuts.grabs,e)
+    if global == sc.Action.Lock || global == sc.Action.LockKey {
+        if down && !repeat { shortcuts.perform(sc.Action.Lock,e.time) }
+        return
+    }
+    var key: kb.Key
+    if !kb.resolve(&st.keys,e,&key) { return }
+    var sym = key.sym
+    if down { cue_key(sym) }
+    if M.ask == Ask.Nothing && (e.state & 12) == 4 {
+        if sym >= 65 && sym <= 90 { sym += 32 }
+        let back = (e.state & 1) != 0
+        if !down || (sym != 'z' && sym != 'y' && sym != 'i' && sym != 'e') { return }
+        if sym == 'z' && !back { act(picture.Part.Undo) }
+        else if sym == 'z' || sym == 'y' { act(picture.Part.Redo) }
+        else if !repeat { lend(sym == 'e',true) }
+        return
+    }
+    var step = InputEvent { kind:InputKind.KeyUp,sym:sym,repeat:repeat,backwards:(e.state & 1) != 0 }
+    if down { step.kind = InputKind.KeyDown }
+    dispatch(step,e.state as u32 & 77)
+}
+
+fn pointed(e: *const ev.Event) {
+    let rx = e.root_x as i64
+    let ry = e.root_y as i64
+    if (e.kind == 4 || e.kind == 5) && e.detail != 1 { return }
+    var step = InputEvent { kind:InputKind.Move }
+    if e.kind == 4 { step.kind = InputKind.Down; cue_pointer() }
+    if e.kind == 5 { step.kind = InputKind.Up }
+    if M.ask != Ask.Nothing {
+        step.target = command_hit(&M.view.strip,rx-M.scene.question_at.x,ry-M.scene.question_at.y)
+        dispatch(step,0)
+        return
+    }
+    let part = picture.strip_hit(&M.scene.strip,rx,ry)
+    if part != picture.Part.Nothing { step.target = key_of(part) }
+    let kept = M.input.focus
+    dispatch(step,0)
+    // A click beside the buttons does not take the focus from them.
+    if !valid_key(M.input.focus) { M.input.focus = kept }
+    if contains(M.scene.strip.at,rx,ry) || valid_key(M.input.capture) { point(0,0); return }
+    // The widget list, the strip beside the taskbar and dragging look here first.
+    var panel: i64
+    var item: i64
+    find(rx,ry,&panel,&item)
+    point(panel,item)
+    if e.kind == 4 {
+        if panel != 0 || item != 0 { select(panel,item) }
+        else { select(es.selected_panel(&live_edit.session),0) }
+    }
+}
+
+// The taskbar and the item at a place on the screen, on any monitor. An item
+// with panel 0 is on the desktop.
+fn find(rx: i64, ry: i64, panel: *i64, item: *i64) {
+    *panel = 0; *item = 0
+    for &v in docks.live {
+        if v.id == 0 || !contains(v.bounds,rx,ry) { continue }
+        *panel = v.id
+        let i = slots.hit(&v.surface,rx,ry)
+        if i >= 0 { *item = v.surface.items[i].control.id }
+        return
+    }
+    let i = slots.hit(&live.desktop,rx,ry)
+    if i >= 0 { *item = live.desktop.items[i].control.id }
+}
+fn point(panel: i64, item: i64) {
+    if M.bar == panel && M.hover == item { return }
+    M.bar = panel; M.hover = item
+    st.dirty = true
+}
+fn select(panel: i64, item: i64) {
+    let s = &live_edit.session
+    if es.selected_panel(s) == panel && es.selected_item(s) == item { return }
+    es.select(s,panel,item)
+    M.desktop = es.selected_panel(s) == 0
+    refresh()
+}
+
+// ---- Controls ---------------------------------------------------------------
+
+fn key_of(part: i64) -> ControlKey { return ControlKey { surface:SURFACE,page:Page.Strip,object:part+1,generation:1,name:1 } }
+fn group_key() -> ControlKey { return ControlKey { surface:SURFACE,page:Page.Strip,object:100,generation:1,name:1 } }
+fn answer_key(part: i64, epoch: i64) -> ControlKey { return ControlKey { surface:SURFACE,page:Page.Question,object:part,generation:epoch,name:1 } }
+
+fn able(part: i64) -> bool {
+    if part == picture.Part.Undo { return es.can_undo(&live_edit.session) }
+    if part == picture.Part.Redo { return es.can_redo(&live_edit.session) }
+    return true
+}
+fn nodes() -> [picture.PARTS]InputNode {
+    var out: [picture.PARTS]InputNode
+    for i, part in M.scene.strip.keys { out[i] = InputNode { key:key_of(part),scope:1,disabled:!able(part),space:true,enter:true } }
+    return out
+}
+fn dispatch(step: InputEvent, mods: u32) {
+    if M.ask != Ask.Nothing {
+        let intent = dispatch_surface_command(&M.view.strip,&M.answers,M.view.strip.nodes[..M.view.strip.count],step,mods)
+        if intent.kind == IntentKind.Cancel { answer(Answer.Stay) }
+        else if intent.kind == IntentKind.Invoke { answer(intent.target.object) }
+        else { repaint(M.scene.question_at) }
+        return
+    }
+    let list = nodes()
+    let was = M.input
+    let intent = dispatch_input(&M.input,list[..],step)
+    if intent.kind == IntentKind.Cancel { escape(); return }
+    if intent.kind == IntentKind.Invoke { act(intent.target.object-1); return }
+    if step.kind != InputKind.Move || !same_key(was.hover,M.input.hover) { paint_strip() }
+}
+
+fn act(part: i64) {
+    let s = &live_edit.session
+    match part {
+        picture.Part.More => { lend(false,false); return }
+        picture.Part.Undo => { es.undo(s) }
+        picture.Part.Redo => { es.redo(s) }
+        picture.Part.Discard => { discard(); return }
+        picture.Part.Done => { done(); return }
+        _ => { return }
+    }
+    // The other bar or item may be selected now.
+    refresh()
+}
+
+// An open part goes first, then edit mode.
+fn escape() {
+    if es.changed(&live_edit.session) { ask(Ask.Leave) } else { discard() }
+}
+fn discard() {
+    live_edit.discard()
+    leave()
+}
+fn done() {
+    let s = &live_edit.session
+    let changed = es.changed(s)
+    let entry = s.entry
+    if live_edit.done() != es.Problem.None {
+        if s.conflict { ask(Ask.Conflict) } else { ask(Ask.Failed) }
+        return
+    }
+    leave()
+    if !changed { return }
+    M.undo_to = entry
+    M.undo_from = live_edit.ending
+    say("Taskbar saved",take_back)
+}
+fn say(text: *const u8, undo: fn(*void,i64)) {
+    var label: *const u8
+    if undo != null { label = "Undo" }
+    menus.say(text,label,app_menu.message_room(),theme(),undo,null)
+}
+// Undo in the message puts the old taskbars back, unless somebody changed them again.
+fn take_back(data: *void, token: i64) {
+    if on() || live_edit.editing() || !live_edit.begin(&live.saved) { return }
+    let s = &live_edit.session
+    if !ts.unmoved(&s.base,&M.undo_from) {
+        live_edit.discard()
+        say("The taskbar was changed again meanwhile.",null)
+        return
+    }
+    var problem: i64 = es.Problem.Refused
+    if es.go_back(s,&M.undo_to) { problem = live_edit.done() }
+    if problem != es.Problem.None {
+        live_edit.discard()
+        say(es.reason(problem),null)
+    }
+    st.dirty = true
+}
+
+// ---- Questions --------------------------------------------------------------
+
+fn ask(kind: i64) {
+    M.ask = kind
+    M.epoch += 1
+    M.answers = InputState { scope:1,focus:answer_key(Answer.Stay,M.epoch) }
+    M.bar = 0; M.hover = 0
+    cancel_input(&M.input)
+    M.input.hover = ControlKey {}
+    refresh()
+}
+fn place_question() -> bool {
+    var c: Canvas
+    let t = theme()
+    if !image(1,1,t.scale,&c) { return false }
+    defer finish(&c)
+    var title = "Keep your changes?"
+    var body = "You have changed the taskbar and not saved it yet."
+    var middle = "Discard"
+    var main = "Keep changes"
+    if M.ask != Ask.Leave {
+        title = "The taskbar was not saved"
+        body = es.reason(live_edit.session.problem)
+        main = "Try again"
+        if body[0] == 0 { body = "Try again, or discard your changes." }
+        if M.ask == Ask.Conflict { middle = "Use the other"; main = "Keep mine" }
+    }
+    let v = bar()
+    if v == null { return false }
+    let room = v.screen
+    let p = theme_percent(t)
+    let limit = Viewport { clip:Box { w:min_i64(DIALOG_WIDTH,room.w*100/p),h:room.h*100/p },percent:p }
+    let spec = DialogSpec { key:answer_key(Answer.Dialog,M.epoch),token:1,kind:DialogKind.Decision,title:title,body:body }
+    let buttons = [DialogButton { key:answer_key(Answer.Stay,M.epoch),name:"Keep editing",action:DialogAction.Cancel },
+        DialogButton { key:answer_key(Answer.Middle,M.epoch),name:middle,action:DialogAction.Choose },
+        DialogButton { key:answer_key(Answer.Main,M.epoch),name:main,action:DialogAction.Choose,primary:true }]
+    if !preferred_dialog(&c,t,limit,false,spec,buttons[..],&M.view) { return false }
+    let b = M.view.bounds
+    M.scene.question_at = Box { x:room.x+(room.w-b.w)/2,y:room.y+(room.h-b.h)/2,w:b.w,h:b.h }
+    M.scene.asking = true
+    return true
+}
+fn answer(part: i64) {
+    let kind = M.ask
+    M.ask = Ask.Nothing
+    M.scene.asking = false
+    let s = &live_edit.session
+    if part == Answer.Stay { refresh(); return }
+    if kind == Ask.Conflict {
+        if part == Answer.Middle { es.take_theirs(s); refresh(); return }
+        if !es.keep_mine(s) { refresh(); return }
+    } else if part == Answer.Middle { discard(); return }
+    done()
+    if M.on && M.ask == Ask.Nothing { refresh() }
+}
+
+// ---- The old editor ---------------------------------------------------------
+
+// Until the widget list, the strip and the options are here ( to ),
+// the small dialog does what only it can. It works on the same draft. Alone, as
+// from Start, it ends edit mode and saves by itself; that needs an unchanged draft.
+fn lend(placing: bool, alone: bool) {
+    let s = &live_edit.session
+    M.before = *es.draft(s)
+    let item = es.selected_item(s)
+    let from = bar()
+    let leaving = alone && !es.changed(s)
+    hide()
+    if from != null { st.origin = from.id }
+    M.lent = !leaving
+    if leaving { M.on = false }
+    editor_host.open_editor(placing,M.desktop,item)
+}
+// The dialog is closed. Cancel takes back what was done in it.
+fn returned(keep: bool) {
+    M.lent = false
+    M.next = 0
+    let s = &live_edit.session
+    if keep { return }
+    while !ts.same(&M.before,es.draft(s)) && es.undo(s) {}
+    while !ts.same(&M.before,es.draft(s)) && es.redo(s) {}
+    if !ts.same(&M.before,es.draft(s)) { es.change(s,&M.before,es.selected_panel(s),es.selected_item(s),0) }
+}
+
+// ---- Screen reader ----------------------------------------------------------
+
+// Meanwhile nothing else of the Shell acts for a screen reader.
+fn refuses(context: *void, key: ControlKey, request: at.Request) -> bool {
+    return blocks() && key.surface != SURFACE && key.surface != question.SURFACE
+}
+fn access_key(context: *void, key: ControlKey, request: at.Request) -> bool {
+    if !shown() || key.surface != SURFACE { return false }
+    let focus = request == at.Request.Focus
+    if !focus && request != at.Request.Activate { return false }
+    if key.page == Page.Question {
+        if M.ask == Ask.Nothing || input_target(&M.answers,M.view.strip.nodes[..M.view.strip.count],key) < 0 { return false }
+        if focus { focus_input(&M.answers,M.view.strip.nodes[..M.view.strip.count],key); repaint(M.scene.question_at) }
+        else { answer(key.object) }
+        return true
+    }
+    let list = nodes()
+    if M.ask != Ask.Nothing || input_target(&M.input,list[..],key) < 0 { return false }
+    if focus { focus_input(&M.input,list[..],key); paint_strip() }
+    else { act(key.object-1) }
+    return true
+}
+
+fn access_sync(b: *at.Bridge) -> bool {
+    if b == null || b.bus == null || b.failed { M.told = 0; M.told_ask = 0; return true }
+    if M.told_ask != 0 && (!shown() || M.ask == Ask.Nothing || M.told_ask != M.epoch) {
+        // The dialog takes its buttons along.
+        at.remove_key(b,answer_key(Answer.Dialog,M.told_ask))
+        M.told_ask = 0
+    }
+    if !shown() {
+        if M.told != 0 { at.remove_key(b,group_key()); M.told = 0 }
+        return true
+    }
+    let s = &M.scene.strip
+    if !at.publish_key(b,at.Publication { key:group_key(),role:at.NativeRole.Group,name:picture.TITLE,device:s.at,
+        state:InputSemantics { visible:true,enabled:true } }) { return false }
+    M.told = 1
+    let list = nodes()
+    for i, part in s.keys {
+        let state = describe_input(&M.input,list[..],key_of(part))
+        let r = s.boxes[i].device
+        var how: *const u8
+        if part == picture.Part.Undo { how = "Ctrl+Z" }
+        if part == picture.Part.Redo { how = "Ctrl+Y" }
+        if !at.publish_key(b,at.Publication { key:key_of(part),parent:group_key(),role:at.NativeRole.Command,name:s.looks[i].name,
+            device:Box { x:s.at.x+r.x,y:s.at.y+r.y,w:r.w,h:r.h },state:state,shortcut:how,primary:part == picture.Part.Done }) { return false }
+    }
+    if M.ask == Ask.Nothing { return true }
+    M.told_ask = M.epoch
+    return publish_dialog(b,&M.view,&M.answers,M.scene.question_at.x,M.scene.question_at.y)
+}

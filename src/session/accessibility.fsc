@@ -7,10 +7,12 @@ import session.night_light as night
 import session.notice as tell
 import session.pointer_size as pointer
 import session.restart as restart
+import session.screen_keyboard
 import shared.accessibility
 import shared.bus
-import shared.custom_commands as programs
+import shared.access_programs
 import shared.event_wait as wait
+import shared.notice_privacy
 import lopix.config.file
 import lopix.x11.core
 import lopix.x11.events
@@ -19,12 +21,11 @@ import std.fs
 import std.os
 import std.process
 
-const READER = "orca"
-
 struct Access {
     display: *Display, bus: *void, path: [4096]u8,
     report: Report,
     reader: ch.Child, reader_key: u32,
+    keyboard: Keyboard,
     controls: keys.Controls, light: night.Light,
     pointer: u32,
 }
@@ -60,15 +61,20 @@ fn open_access(a: *Access, d: *Display, bus: *void, desktop: *const u8) {
     keys.open_controls(&a.controls,d)
     night.open_light(&a.light,d)
     set_reader(a,reader)
+    open_keyboard(&a.keyboard,d)
+    set_keyboard(a,on(s,Word.Keyboard))
     apply(a)
+    write_privacy(d,s)
     survey(a)
     tick_reader(a)
+    tick_keyboard(a)
 }
 
 // ended: the login is over, so the reader is not to come back.
 fn close_access(a: *Access, ended: bool) {
     let d = a.display
     ch.shutdown(&a.reader)
+    end_keyboard(&a.keyboard,d)
     if ended { check(d,xcb_delete_property_checked(d.conn,d.screen.root,a.reader_key)) }
     let off = defaults()
     keys.apply_controls(&a.controls,d,&off)
@@ -88,10 +94,32 @@ fn survey(a: *Access) {
     let states = &a.report.states
     for i in 0..3 { states[Need.Sticky as i64+i] = a.controls.states[i] }
     states[Need.Night] = a.light.state
-    if states[Need.Reader] == State.Failed as u32 { return }
     var path: [4096]u8
-    states[Need.Reader] = State.Missing as u32
-    if programs.find_program(READER,path[..]) { states[Need.Reader] = State.Ready as u32 }
+    installed(&states[Need.Reader],find_reader(path[..]))
+    installed(&states[Need.Keyboard],find_keyboard(path[..]))
+}
+
+fn installed(state: *u32, found: bool) {
+    if !found { *state = State.Missing as u32 }
+    else if *state == State.Missing as u32 { *state = State.Ready as u32 }
+}
+
+// What became of a program that is to run. Left: it ended without an error,
+// so it was meant. Broken: it has been tried too often.
+enum Turn { Runs, Left, Broken }
+fn turn(c: *ch.Child) -> i64 {
+    if c.process != null {
+        var status: ProcStatus
+        if proc_try_wait(c.process,&status) == 0 { return Turn.Runs }
+        proc_close(c.process)
+        c.process = null
+        if status.exited && status.exit_code == 0 { return Turn.Left }
+        let now = os_clock_ns()
+        c.attempts = restart.attempts_after_exit(c.attempts,c.started_ns,now,restart.STABLE_NS)
+        c.due = restart.due_after_exit(now,c.attempts,c.started_ns,restart.STABLE_NS)
+    }
+    if ch.launch(c) { return Turn.Runs }
+    return Turn.Broken
 }
 
 // --- the screen reader
@@ -105,7 +133,7 @@ fn set_reader(a: *Access, wanted: bool) {
         a.report.states[Need.Reader] = State.Ready as u32
         // It ends one that was left behind by a Session before this one.
         c.supervisor = "--replace"
-        running = programs.find_program(READER,c.path[..])
+        running = find_reader(c.path[..])
     }
     if !wanted { ch.shutdown(c) }
     a.report.settings.words[Word.Reader] = running as u32
@@ -115,6 +143,8 @@ fn set_reader(a: *Access, wanted: bool) {
 
 fn announce(a: *Access) {
     survey(a)
+    // Settings listens to the screen, not to this signal.
+    write_privacy(a.display,&a.report.settings)
     let m = dbus_message_new_signal(OBJECT,SERVICE,CHANGED)
     if m == null { return }
     defer dbus_message_unref(m)
@@ -123,22 +153,40 @@ fn announce(a: *Access) {
 
 fn tick_reader(a: *Access) {
     if !on(&a.report.settings,Word.Reader) { return }
-    let c = &a.reader
-    if c.process != null {
-        var status: ProcStatus
-        if proc_try_wait(c.process,&status) == 0 { return }
-        proc_close(c.process)
-        c.process = null
-        // Ended by its own command, so it was meant.
-        if status.exited && status.exit_code == 0 { set_reader(a,false); announce(a); return }
-        let now = os_clock_ns()
-        c.attempts = restart.attempts_after_exit(c.attempts,c.started_ns,now,restart.STABLE_NS)
-        c.due = restart.due_after_exit(now,c.attempts,c.started_ns,restart.STABLE_NS)
-    }
-    if ch.launch(c) { return }
+    let now = turn(&a.reader)
+    if now == Turn.Runs { return }
     set_reader(a,false)
-    a.report.states[Need.Reader] = State.Failed as u32
-    tell.send(a.bus,"Screen reader","It stopped several times and is now off.",2u8)
+    if now == Turn.Broken {
+        a.report.states[Need.Reader] = State.Failed as u32
+        tell.send(a.bus,"Screen reader","It stopped several times and is now off.",2u8)
+    }
+    announce(a)
+}
+
+// --- the on-screen keyboard
+
+fn set_keyboard(a: *Access, wanted: bool) {
+    if !wanted { end_keyboard(&a.keyboard,a.display); return }
+    a.report.states[Need.Keyboard] = State.Ready as u32
+    // One that is not installed stays chosen, for when it is.
+    begin_keyboard(&a.keyboard)
+}
+
+fn tick_keyboard(a: *Access) {
+    let k = &a.keyboard
+    if !on(&a.report.settings,Word.Keyboard) || k.child.path[0] == 0 { return }
+    let now = turn(&k.child)
+    mark_keyboard(k,a.display)
+    if now == Turn.Runs { return }
+    // Closed by its user, or broken: also off at the next login.
+    let s = &a.report.settings
+    s.words[Word.Keyboard] = 0
+    advance(s,s.words[Word.Revision])
+    if a.path[0] != 0 { write_file(&a.path[0],s) }
+    if now == Turn.Broken {
+        a.report.states[Need.Keyboard] = State.Failed as u32
+        tell.send(a.bus,"On-screen keyboard","It stopped several times and is now off.",2u8)
+    }
     announce(a)
 }
 
@@ -150,12 +198,15 @@ fn event(a: *Access, e: *const Event, randr: u8) {
 
 fn tick(a: *Access) {
     tick_reader(a)
+    tick_keyboard(a)
     let before = a.light.state
     if night.tick_light(&a.light,a.display,&a.report.settings) && a.light.state != before { announce(a) }
 }
 
 fn watch(a: *const Access, w: *wait.Wait) {
     if on(&a.report.settings,Word.Reader) && a.reader.process == null { wait.before(w,a.reader.due | 1) }
+    let k = &a.keyboard.child
+    if on(&a.report.settings,Word.Keyboard) && k.path[0] != 0 && k.process == null { wait.before(w,k.due | 1) }
     if a.light.timer >= 0 { wait.add(w,a.light.timer,wait.READ) }
 }
 
@@ -190,6 +241,8 @@ fn answer(a: *Access, m: *void, write: bool) -> *void {
         next.words[Word.Reader] = now.words[Word.Reader]
         a.report.settings = next
         if reader != on(&now,Word.Reader) { set_reader(a,reader); tick_reader(a) }
+        let keyboard = on(&next,Word.Keyboard)
+        if keyboard != on(&now,Word.Keyboard) { set_keyboard(a,keyboard); tick_keyboard(a) }
         apply(a)
         announce(a)
     } else if dbus_message_has_signature(m,"") == 0 { return null }

@@ -14,7 +14,7 @@ message-key-check: $(LIB_INPUTS)
 $(MESSAGE_STAGE)/main.fsc: src/shell/main.fsc message-key.mk
 	mkdir -p $(MESSAGE_STAGE)
 	sed -e 's/^import shell.menus as menus$$/&\nimport message_key.host as message_host/' \
-		-e 's/^    menus.start(&d)$$/&\n    message_host.start(\&surfaces.panel,\&room)/' $< > $@
+		-e 's/^    menus.start(&d)$$/&\n    message_host.start(\&surfaces.panel,\&st.room)/' $< > $@
 	test "$$(diff $< $@ | grep -c '^>')" = 2 && test "$$(diff $< $@ | grep -c '^<')" = 0
 
 $(MESSAGE_STAGE)/shell: $(MESSAGE_STAGE)/main.fsc tests/message_key/host.fsc $(SHELL_INPUTS) $(LIVE_STAMP)

@@ -1,9 +1,9 @@
 import lopix.x11.core as x
-import lopix.x11.events as ev
 import lopix.x11.monitors as mon
-import lopix.x11.properties as prop
-import lopix.x11.windows as win
 import shared.screenshot as ss
+import shell.capture.offer as clip
+import shared.on_screen as screen
+import lopix.draw.canvas as draw
 import std.fs
 import std.io
 import std.mem
@@ -14,11 +14,14 @@ import std.os
 //   - Queries RandR monitors via lopix.x11.monitors (up to 8, root fallback).
 //   - Validates targets (FullVirtualDesktop, Display, Region, Window),
 //     clamping, filenames (ss.validate_filename), and monotonic tokens.
-//   - Captures pixels via xcb_get_image (ZPixmap).
+//   - Captures pixels via xcb_get_image (ZPixmap), from the screen or from a
+//     still picture of it that another program holds (--pixmap).
+//   - Takes a window with the frame that the window manager put around it.
 //   - Writes valid PNG atomically via libcairo (temp file + rename) ONLY
 //     when ss.can_deliver(&st, tok) is true (never after cancel/fail).
-//   - Optionally serves image/png on CLIPBOARD (and sends SAVE_TARGETS when
-//     a CLIPBOARD_MANAGER owner exists).
+//   - Optionally serves image/png on CLIPBOARD, see shell.capture.offer. With
+//     --keep it reports first and then stays until the picture is replaced or a
+//     clipboard manager has it.
 
 extern "libxcb.so.1" fn xcb_get_image(c: *void, format: u8, drawable: u32, x: i16, y: i16, w: u16, h: u16, plane_mask: u32) -> u32
 extern "libxcb.so.1" fn xcb_get_image_reply(c: *void, seq: u32, err: **u8) -> *u8
@@ -26,12 +29,13 @@ extern "libxcb.so.1" fn xcb_get_image_data(reply: *const u8) -> *u8
 extern "libxcb.so.1" fn xcb_get_image_data_length(reply: *const u8) -> i32
 
 extern "libcairo.so.2" fn cairo_image_surface_create_for_data(data: *u8, fmt: i32, w: i32, h: i32, stride: i32) -> *void
-extern "libcairo.so.2" fn cairo_surface_write_to_png(surf: *void, path: *const u8) -> i32
+extern "libcairo.so.2" fn cairo_surface_write_to_png_stream(surf: *void, write: extern fn(*void, *const u8, u32) -> i32, ctx: *void) -> i32
 extern "libcairo.so.2" fn cairo_surface_destroy(surf: *void)
 
 const CAIRO_FORMAT_RGB24 = 1i32
 const CAIRO_STATUS_SUCCESS = 0i32
-const MAX_PNG_BYTES = 16777216
+const CAIRO_STATUS_WRITE_ERROR = 11i32
+const MAX_PNG_BYTES = 134217728
 
 fn st_copy(dst: *u8, cap: i64, src: *const u8) -> bool {
     if dst == null || src == null || cap <= 0 { return false }
@@ -131,99 +135,75 @@ fn load_monitors(d: *const x.Display, out: []ss.MonitorRect) -> i64 {
     return count
 }
 
-fn write_png_atomic(pixels: *u8, w: i64, h: i64, final_path: *const u8) -> bool {
+// The PNG as it goes to the file and to the clipboard. One per process.
+var png: *u8
+var png_size: i64
+var png_room: i64
+fn collect(ctx: *void, data: *const u8, n: u32) -> i32 {
+    let need = png_size + n as i64
+    if need > MAX_PNG_BYTES { return CAIRO_STATUS_WRITE_ERROR }
+    if need > png_room {
+        var room = png_room * 2
+        if room < need { room = need + 65536 }
+        if room <= 0 || room > MAX_PNG_BYTES { room = MAX_PNG_BYTES }
+        let more = heap_alloc(room)
+        if more == null { return CAIRO_STATUS_WRITE_ERROR }
+        if png != null { mem_copy_bytes(more, png, png_size); heap_free(png) }
+        png = more
+        png_room = room
+    }
+    mem_copy_bytes(png + png_size, data, n as i64)
+    png_size = need
+    return 0
+}
+
+fn encode_png(pixels: *u8, w: i64, h: i64) -> bool {
+    let surf = cairo_image_surface_create_for_data(pixels, CAIRO_FORMAT_RGB24, w as i32, h as i32, (w * 4) as i32)
+    if surf == null { return false }
+    let rc = cairo_surface_write_to_png_stream(surf, collect, null)
+    cairo_surface_destroy(surf)
+    return rc == CAIRO_STATUS_SUCCESS && png_size > 0
+}
+
+fn write_all(fd: i64) -> bool {
+    var off: i64 = 0
+    while off < png_size {
+        let n = os_write(fd, png + off, png_size - off)
+        if n <= 0 { return false }
+        off += n
+    }
+    return true
+}
+
+// Either the whole picture under its name, or nothing.
+fn write_png_atomic(final_path: *const u8) -> bool {
     var tmp_path: [4120]u8
     let fn_len = str_len(final_path)
     if fn_len + 12 >= 4120 { return false }
     mem_copy_bytes(&tmp_path[0], final_path, fn_len)
     mem_copy_bytes(&tmp_path[fn_len], ".tmp.png", 9)
-    let surf = cairo_image_surface_create_for_data(pixels, CAIRO_FORMAT_RGB24, w as i32, h as i32, (w * 4) as i32)
-    if surf == null { return false }
-    let rc = cairo_surface_write_to_png(surf, &tmp_path[0])
-    cairo_surface_destroy(surf)
-    if rc != CAIRO_STATUS_SUCCESS {
-        let _ = fs_unlink(&tmp_path[0])
-        return false
-    }
-    if fs_rename(&tmp_path[0], final_path) != 0 {
+    // Readable by others, as the umask allows (0644).
+    let fd = os_open(&tmp_path[0], OS_O_WRONLY | OS_O_CREAT | OS_O_TRUNC, 420)
+    if fd < 0 { return false }
+    let ok = write_all(fd)
+    let closed = os_close(fd) == 0
+    if !ok || !closed || fs_rename(&tmp_path[0], final_path) != 0 {
         let _ = fs_unlink(&tmp_path[0])
         return false
     }
     return true
 }
 
-fn copy_png_to_clipboard(d: *const x.Display, png_path: *const u8, hold_ms: i64) -> bool {
-    var st: FsStat
-    if fs_lstat(png_path, &st) != 0 || st.kind != FS_KIND_FILE || st.size <= 0 || st.size > MAX_PNG_BYTES {
-        return false
-    }
-    let sz = st.size
-    if sz <= 0 || sz > MAX_PNG_BYTES { return false }
-    let buf = heap_alloc(sz)
-    if buf == null { return false }
-    defer heap_free(buf)
-    let fd = os_open(png_path, OS_O_RDONLY, 0)
-    if fd < 0 { return false }
-    var off: i64 = 0
-    while off < sz {
-        let nr = os_read(fd, buf + off, sz - off)
-        if nr <= 0 { let _ = os_close(fd); return false }
-        off += nr
-    }
-    let _ = os_close(fd)
-
-    let cb = prop.atom(d, "CLIPBOARD"[..])
-    let mgr = prop.atom(d, "CLIPBOARD_MANAGER"[..])
-    let save_t = prop.atom(d, "SAVE_TARGETS"[..])
-    let targets = prop.atom(d, "TARGETS"[..])
-    let png = prop.atom(d, "image/png"[..])
-    let wid = x.window(d, d.screen.root, 0, 0, 1, 1, 0, ev.PROPERTY, true)
-    if wid == 0 { return false }
-    defer x.destroy(d, wid)
-    if x.check(d, prop.xcb_set_selection_owner_checked(d.conn, wid, cb, 1)) != 0 { return false }
-    var cur: u32
-    if !prop.owner(d, cb, &cur) || cur != wid { return false }
-
-    // If a CLIPBOARD_MANAGER owner exists, ask it to save our offer before exit.
-    var mgr_owner: u32 = 0
-    let has_mgr = prop.owner(d, mgr, &mgr_owner) && mgr_owner != 0
-    if has_mgr {
-        let _ = x.check(d, ev.xcb_convert_selection_checked(d.conn, wid, mgr, save_t, save_t, 1))
-    }
-    let end = os_clock_ns() + hold_ms * 1000000
-    var e: ev.Event
-    while os_clock_ns() < end {
-        let r = ev.next(d, false, &e)
-        if r < 0 { return false }
-        if r == 0 { os_sleep_ms(5); continue }
-        if e.kind == 29 && e.window == wid && e.atom == cb { return true }
-        if e.kind == 31 && has_mgr {
-            var q: ev.Selection
-            if ev.selection(&e, &q) && q.selection == mgr && q.target == save_t {
-                return q.property != 0
-            }
-        }
-        if e.kind == 30 {
-            var q: ev.Selection
-            if !ev.selection(&e, &q) || q.selection != cb { continue }
-            var key = q.property
-            if key == 0 { key = q.target }
-            var ok = false
-            if q.target == targets {
-                let list: [2]u32 = [targets, png]
-                ok = prop.put32(d, q.requestor, key, 4, list[..])
-            } else if q.target == png {
-                ok = prop.put8(d, q.requestor, key, png, buf[..sz])
-            }
-            if ok { let _ = ev.notify_selection(d, &q, key) }
-            else { let _ = ev.notify_selection(d, &q, 0) }
-        }
-    }
-    return true
+fn report(w: i64, h: i64) {
+    io_print("CAPTURED ")
+    io_print_i64(w)
+    io_print("x")
+    io_print_i64(h)
+    io_println("")
 }
 
 fn usage() {
-    io_println("usage: lopix-screenshot [--full|--display ID|--region x0,y0,x1,y1|--window ID] [--out-dir DIR] [--filename NAME.png] [--copy|--both] [--composited] [--cancel]")
+    io_println("usage: lopix-screenshot [--full|--display ID|--region x0,y0,x1,y1|--window ID] [--out-dir DIR] [--filename NAME.png] [--copy|--both] [--composited] [--cancel] [--pixmap ID] [--keep] [--hold-ms N]")
 }
 
 fn main(argc: i64, argv: **u8) -> i64 {
@@ -240,6 +220,8 @@ fn main(argc: i64, argv: **u8) -> i64 {
     var composited = false
     var do_cancel = false
     var hold_ms: i64 = 1200
+    var keep = false
+    var pixmap: u32 = 0
     let _ = st_copy(&out_dir[0], 4096, ".")
 
     var i: i64 = 1
@@ -268,6 +250,12 @@ fn main(argc: i64, argv: **u8) -> i64 {
         else if str_equal(a, "--both") { do_copy = true; do_save = true; i += 1 }
         else if str_equal(a, "--composited") { composited = true; i += 1 }
         else if str_equal(a, "--cancel") { do_cancel = true; i += 1 }
+        else if str_equal(a, "--keep") { keep = true; i += 1 }
+        else if str_equal(a, "--pixmap") && i + 1 < argc {
+            var v: i64
+            if !parse_i64(argv[i + 1], &v) || v <= 0 || v > 0x1fffffff { return 1 }
+            pixmap = v as u32; i += 2
+        }
         else if str_equal(a, "--hold-ms") && i + 1 < argc {
             if !parse_i64(argv[i + 1], &hold_ms) || hold_ms <= 0 || hold_ms > 10000 { return 1 }
             i += 2
@@ -295,12 +283,12 @@ fn main(argc: i64, argv: **u8) -> i64 {
     if kind == ss.TargetKind.Region {
         target.x0 = rx0; target.y0 = ry0; target.x1 = rx1; target.y1 = ry1
     } else if kind == ss.TargetKind.Window {
-        var g: win.Geometry
-        if win.geometry(&d, window_id, &g) != 0 {
+        var g: draw.Box
+        if !screen.outer_box(&d, screen.frame_of(&d, window_id), &g) {
             io_println("lopix-screenshot: cannot query window geometry")
             return 1
         }
-        target.x = g.x as i64; target.y = g.y as i64; target.w = g.width as i64; target.h = g.height as i64
+        target.x = g.x; target.y = g.y; target.w = g.w; target.h = g.h
     }
 
     var cmode = ss.CompositorMode.Plain
@@ -329,7 +317,9 @@ fn main(argc: i64, argv: **u8) -> i64 {
     }
 
     let rect = state.resolved
-    let seq = xcb_get_image(d.conn, 2, d.screen.root, rect.x as i16, rect.y as i16, rect.w as u16, rect.h as u16, 0xffffffffu32)
+    var source = d.screen.root
+    if pixmap != 0 { source = pixmap }
+    let seq = xcb_get_image(d.conn, 2, source, rect.x as i16, rect.y as i16, rect.w as u16, rect.h as u16, 0xffffffffu32)
     let reply = xcb_get_image_reply(d.conn, seq, null)
     if reply == null {
         io_println("lopix-screenshot: xcb_get_image failed")
@@ -353,30 +343,37 @@ fn main(argc: i64, argv: **u8) -> i64 {
         return 3
     }
 
-    var final_path: [4100]u8
-    if do_save {
-        if !st_join(&final_path[0], 4100, &out_dir[0], fn_arg) { return 2 }
-    } else {
-        let _ = st_copy(&final_path[0], 4100, "/tmp/.lopix-shot-clip.png")
-    }
-    if !write_png_atomic(data, rect.w, rect.h, &final_path[0]) {
-        io_println("lopix-screenshot: PNG write failed")
+    if !encode_png(data, rect.w, rect.h) {
+        io_println("lopix-screenshot: PNG encoding failed")
         return 1
     }
-
-    var copied = false
-    if do_copy {
-        copied = copy_png_to_clipboard(&d, &final_path[0], hold_ms)
-        if !do_save { let _ = fs_unlink(&final_path[0]) }
+    defer heap_free(png)
+    if do_save {
+        var final_path: [4100]u8
+        if !st_join(&final_path[0], 4100, &out_dir[0], fn_arg) { return 2 }
+        if !write_png_atomic(&final_path[0]) {
+            io_println("lopix-screenshot: PNG write failed")
+            return 1
+        }
     }
-    if !ss.finish_delivery(&state, tok, copied, do_save) {
+    var offer: clip.Offer
+    if do_copy && !clip.open_offer(&d, png[0..png_size], &offer) {
+        io_println("lopix-screenshot: clipboard not available")
+        return 1
+    }
+    if !ss.finish_delivery(&state, tok, do_copy, do_save) {
         io_println("lopix-screenshot: delivery failed")
         return 1
     }
-    io_print("CAPTURED ")
-    io_print_i64(rect.w)
-    io_print("x")
-    io_print_i64(rect.h)
-    io_println("")
+    if !do_copy { report(rect.w, rect.h); return 0 }
+    defer clip.close_offer(&d, &offer)
+    if keep {
+        report(rect.w, rect.h)
+        // The caller has its answer. The picture stays available.
+        clip.serve(&d, &offer, -1)
+        return 0
+    }
+    if !clip.serve(&d, &offer, hold_ms) { return 1 }
+    report(rect.w, rect.h)
     return 0
 }

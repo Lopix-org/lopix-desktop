@@ -1,10 +1,11 @@
 include Makefile
 
 .PHONY: screenshot-tool-check screenshot-tool-plain screenshot-tool-composite screenshot-tool-test
+CAPTURE_INPUTS := $(wildcard src/shell/capture/*.fsc)
 screenshot-tool-check: $(LIB_INPUTS)
 	$(COMPILE) --check src/shell/screenshot_tool.fsc
 
-build/lopix-screenshot: src/shell/screenshot_tool.fsc src/shared/screenshot.fsc $(SHARED_INPUTS) | build
+build/lopix-screenshot: src/shell/screenshot_tool.fsc src/shared/screenshot.fsc $(CAPTURE_INPUTS) $(SHARED_INPUTS) | build
 	$(COMPILE) $< -o $@
 
 screenshot-tool-plain: PRIVATE_EXTRA = --ro-bind "$(CURDIR)/tests/screenshot_tool" /shot-tests

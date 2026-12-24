@@ -1,6 +1,6 @@
 include Makefile
 # The pages of Settings that show a service, each on its stand-in.
-LIVE_PAGES := sound power network
+LIVE_PAGES := sound power network effects
 .PHONY: settings-live $(LIVE_PAGES:%=settings-live-%)
 settings-live: $(LIVE_PAGES:%=settings-live-%)
 build/settings-live-%: tests/settings_live/%.fsc tests/settings_live/stage.fsc $(wildcard tests/displays/page.fsc tests/integration/*.fsc tests/response/*.fsc tests/settings_flows/native.fsc tests/settings_frame_access/reader.fsc tests/settings_collection_parity/ui.fsc tests/shortcuts/product.fsc) $(SHARED_INPUTS) settings-live.mk | build
@@ -35,3 +35,9 @@ $(LIVE_NETWORK): settings-live.mk $(LIB_INPUTS) | build
 	$(COMPILE) -I tests $(firstword $(filter tests/%,$^)) -o $@
 settings-live-network: $(LIVE_NETWORK)
 settings-live-network: private PRIVATE_EXTRA += --ro-bind "$(CURDIR)/build/live-page-network/nmcli" /usr/bin/nmcli
+# A copy of the programs, where the test can put a compositor and take it away.
+build/live-page-effects/composite: tests/session_effects/fake.fsc settings-live.mk $(LIB_INPUTS) | build
+	mkdir -p $(@D)
+	$(COMPILE) -I tests $< -o $@
+settings-live-effects: build/live-page-effects/composite
+settings-live-effects: private PRIVATE_EXTRA += --overlay-src "$(CURDIR)/build" --tmp-overlay /build

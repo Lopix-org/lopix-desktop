@@ -74,7 +74,7 @@ check: $(LIB_INPUTS)
 build/lopix-wm build/policy: $(SHARED_INPUTS)
 build/lopix-session: src/session/main.fsc $(wildcard src/session/*.fsc) $(SHARED_INPUTS) | build
 	$(COMPILE) $< -o $@
-SETTINGS_ENTRY := src/settings/candidate.fsc
+SETTINGS_ENTRY := src/settings/main.fsc
 SESSION_DRIVER := build/settings-session-test
 SESSION_TIMEOUT := 100
 session-integration session-recovery: private PRIVATE_EXTRA = --bind "$(CURDIR)/build/$@" /gallery

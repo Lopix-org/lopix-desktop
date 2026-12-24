@@ -9,7 +9,7 @@ LIVE_STAGE := build/live-stage
 LIVE_CAPTURES := build/live-captures
 LIVE_STAMP := build/live-stage/.flags
 
-.PHONY: live-session-check live-session-test live-session-scale-test live-session-stale-test live-idle-test live-logout-test live-show-desktop-test live-power-test live-lock-test FORCE
+.PHONY: live-session-check live-session-test live-session-scale-test live-session-stale-test live-idle-test live-logout-test live-show-desktop-test live-power-test live-lock-test live-effects-test FORCE
 
 # Mirror notifications.mk and power-daemon.mk (not included here, to
 # avoid duplicate Makefile includes). Keep $(LIB_INPUTS) explicit on
@@ -103,7 +103,7 @@ build/lock-check: tests/lock_screen/check.fsc $(LIVE_STAMP) | build
 	$(COMPILE) $< -o $@
 build/live-lock: tests/live/lock.fsc $(wildcard tests/live/*.fsc tests/integration/*.fsc tests/lock_screen/*.fsc) live-session.mk $(SHARED_INPUTS) $(LIVE_STAMP) $(LIB_INPUTS) | build
 	$(COMPILE) -I tests $< -o $@
-LIVE_LOCK_PARTS = orders-a orders-b owners missing
+LIVE_LOCK_PARTS = orders-a orders-b owners missing effects above above-plain
 .PHONY: $(addprefix live-lock-,$(LIVE_LOCK_PARTS))
 live-lock-test: $(addprefix live-lock-,$(LIVE_LOCK_PARTS))
 # The programs are copied, because one part takes the locker away.
@@ -113,6 +113,14 @@ $(addprefix live-lock-,$(LIVE_LOCK_PARTS)): PRIVATE_EXTRA = --uid 1000 --gid 100
 $(addprefix live-lock-,$(LIVE_LOCK_PARTS)): live-lock-%: $(LIVE_STAGE)/lopix-wm $(LIVE_STAGE)/lopix-session $(LIVE_STAGE)/lopix-shell $(LIVE_STAGE)/lopix-notifications $(LIVE_STAGE)/lopix-powerd $(LIVE_STAGE)/lopix-composite $(LIVE_STAGE)-lock/lopix-locker build/lock-check build/live-logind build/live-lock
 	mkdir -p $(LIVE_CAPTURES)
 	$(PRIVATE) timeout 150 dbus-run-session -- sh -c 'cp /build/live-stage/lopix-* /build/live-stage-lock/lopix-locker /opt/lopix/bin && DBUS_SYSTEM_BUS_ADDRESS=$$DBUS_SESSION_BUS_ADDRESS exec /build/live-lock $*'
+
+# The saved effects with the real compositor. Pictures go to build/live-captures.
+build/live-effects: tests/live/effects.fsc $(wildcard tests/live/*.fsc tests/integration/*.fsc) live-session.mk $(SHARED_INPUTS) $(LIVE_STAMP) $(LIB_INPUTS) | build
+	$(COMPILE) -I tests $< -o $@
+live-effects-test: PRIVATE_EXTRA = --bind "$(CURDIR)/build/live-stage" /opt/lopix/bin --bind "$(CURDIR)/build/live-captures" /captures
+live-effects-test: live-session-check $(LIVE_STAGE)/lopix-wm $(LIVE_STAGE)/lopix-session $(LIVE_STAGE)/lopix-shell $(LIVE_STAGE)/lopix-notifications $(LIVE_STAGE)/lopix-powerd $(LIVE_STAGE)/lopix-composite build/live-effects
+	mkdir -p $(LIVE_CAPTURES)
+	$(PRIVATE) timeout 150 dbus-run-session -- /build/live-effects
 
 # A new window manager and a new session during Show desktop.
 live-show-desktop-test: PRIVATE_EXTRA = --bind "$(CURDIR)/build/live-stage" /opt/lopix/bin

@@ -1,9 +1,11 @@
+import session.accessibility as access
 import session.display as displays
 import std.env as env
 import session.clipboard as cb
 import session.notice as tell
 import session.notifications as notices
 import session.lock_guard
+import session.compositor as comp
 import session.optional_daemons as od
 import session.xdnd as xdnd
 import shared.notification_bus
@@ -11,6 +13,7 @@ import session.workspaces
 import session.theme
 import session.app_appearance
 import session.customization as custom
+import session.setup_service as setups
 import session.shortcuts as shortcuts
 import std.io
 import std.mem
@@ -131,6 +134,10 @@ fn supervise_session(only: bool, timeout_ns: i64, notifications: bool) -> i64 {
     if fd < 0 { return 1 }
     defer os_close(fd)
     if flock(fd as i32,6) != 0 { return 2 }
+    // First of all: an interrupted import goes back before anything reads.
+    var gate: setups.Gate
+    setups.open_gate(&gate,&path)
+    if gate.blocked { io_eprintln("lopix-session: an interrupted import cannot be taken back yet") }
     var notice: taskbar.LayoutNotice
     taskbar.announce_layout(&notice,taskbar.prepare_layout(&path))
     shortcuts.initialize(&d,&path,only)
@@ -161,7 +168,7 @@ fn supervise_session(only: bool, timeout_ns: i64, notifications: bool) -> i64 {
         let status = start(&d,selection,&wm,&shell,notifications)
         if @atomic_load(&stopping,relaxed) != 0 { return 0 }
         if status != 0 { tell.send(bus, "Session startup failed", "Window manager or shell failed to start.", 2u8); return status }
-        od.tick_optional(&daemons, bus)
+        od.tick_optional(&daemons,&d,bus)
     }
     var s = Service { display: &d, bus: bus, path: &path, applied: defaults(),
         timeout_ns:timeout_ns, key: atom(&d,APPEARANCE_KEY[..]) }
@@ -176,9 +183,13 @@ fn supervise_session(only: bool, timeout_ns: i64, notifications: bool) -> i64 {
     start_workspaces(&s.workspaces,&path,&d,only)
     s.preview.auto.enabled = auto_display
     defer displays.rollback_display(&s.preview,&d)
+    var ease: access.Access
+    access.open_access(&ease,&d,bus,&path)
+    defer access.close_access(&ease,@atomic_load(&stopping,relaxed) != 0)
     var app_pub: AppAppearance
-    start_app_appearance(&app_pub,&path,bus,&s.applied,&s.theme.saved,s.base_commit_seq,s.theme.commit_seq,s.reload_seq)
+    start_app_appearance(&app_pub,&path,bus,&s.applied,&s.theme.saved,s.base_commit_seq,s.theme.commit_seq,s.reload_seq,access.large(&ease))
     defer stop_app_appearance(&app_pub)
+    access.show_pointer(&ease,app_pub.extras.cursor_size)
     var cs: custom.CustomState
     let _ = custom.init(&cs,&d,bus,&path[0])
     defer custom.close(&cs)
@@ -217,7 +228,8 @@ fn supervise_session(only: bool, timeout_ns: i64, notifications: bool) -> i64 {
             }
             if up && (shell.process == null || shell.started_ns != shown) { displays.shell_ended(&s.preview,&d) }
             notices.tick(&optional,&shell,bus)
-            od.tick_optional(&daemons,bus)
+            comp.follow(&daemons.compositor,&s.current)
+            od.tick_optional(&daemons,&d,bus)
         }
         taskbar.tick_layout_notice(&notice,bus)
         if dbus_connection_read_write(bus,0) == 0 { return 1 }
@@ -231,6 +243,7 @@ fn supervise_session(only: bool, timeout_ns: i64, notifications: bool) -> i64 {
             }
             idle = false
             displays.event(&s.preview,&event)
+            access.event(&ease,&event,s.preview.event_base)
             shortcuts.event(&event)
             if guard.on { guard_event(&guard,&event) }
             if clip_active { let _ = cb.handle_event(&clip,&event) }
@@ -238,6 +251,7 @@ fn supervise_session(only: bool, timeout_ns: i64, notifications: bool) -> i64 {
         }
         shortcuts.tick()
         guard_tick(&guard)
+        comp.speak(&daemons.compositor,bus,guard.locked)
         if clip_active {
             let _ = cb.tick(&clip,cb.now_ms())
             if clip.lost {
@@ -247,6 +261,7 @@ fn supervise_session(only: bool, timeout_ns: i64, notifications: bool) -> i64 {
             }
         }
         if dnd_active { let _ = xdnd.tick_target(&dnd_tgt,xdnd.now_ms()) }
+        access.tick(&ease)
         tick_app_appearance(&app_pub)
         custom.tick_custom(&cs,os_clock_ns())
         for i in 0..64 {
@@ -265,10 +280,17 @@ fn supervise_session(only: bool, timeout_ns: i64, notifications: bool) -> i64 {
             if notices.handle_control(&optional,bus,m) { continue }
             if od.handle_health(&daemons,bus,m) { continue }
             if dispatch_app_portal(&app_pub,m) { continue }
-            if custom.dispatch_custom(&cs,m,&s.reload_seq) {
-                sync_app_appearance(&app_pub,&s.applied,&s.theme.saved,s.base_commit_seq,s.theme.commit_seq,s.reload_seq)
+            let taken = setups.take_setup(&gate,&s,&cs,m)
+            if taken == setups.Taken.Failed { return 1 }
+            if taken == setups.Taken.Yes {
+                follow_appearance(&app_pub,&s,&ease)
                 continue
             }
+            if custom.dispatch_custom(&cs,m,&s.reload_seq) {
+                follow_appearance(&app_pub,&s,&ease)
+                continue
+            }
+            if access.handle(&ease,m) { follow_appearance(&app_pub,&s,&ease); continue }
             if is_logout(m) {
                 if !logout_reply(bus,m) {
                     io_println("lopix-session: LogOut reply failed; stopping cleanly anyway")
@@ -277,7 +299,7 @@ fn supervise_session(only: bool, timeout_ns: i64, notifications: bool) -> i64 {
                 continue
             }
             if !dispatch(&s,m) { return 1 }
-            sync_app_appearance(&app_pub,&s.applied,&s.theme.saved,s.base_commit_seq,s.theme.commit_seq,s.reload_seq)
+            follow_appearance(&app_pub,&s,&ease)
         }
         if !idle { continue }
         // Requests made in this round may have brought events with their
@@ -306,6 +328,7 @@ fn supervise_session(only: bool, timeout_ns: i64, notifications: bool) -> i64 {
         if clip_active { cb.watch(&clip,&w) }
         if dnd_active { xdnd.watch_target(&dnd_tgt,&w) }
         displays.watch(&s.preview,&w)
+        access.watch(&ease,&w)
         if s.theme.editor[0] != 0 { wait.before(&w,s.theme.deadline) }
         if s.editor[0] != 0 { wait.before(&w,s.deadline) }
         if !wait.block(&w) { return 1 }
@@ -314,11 +337,19 @@ fn supervise_session(only: bool, timeout_ns: i64, notifications: bool) -> i64 {
     return 0
 }
 
+// Programs hear about the appearance, and the pointer has the size they use.
+fn follow_appearance(app: *AppAppearance, s: *const Service, ease: *access.Access) {
+    sync_app_appearance(app,&s.applied,&s.theme.saved,s.base_commit_seq,s.theme.commit_seq,s.reload_seq,access.large(ease))
+    access.show_pointer(ease,app.extras.cursor_size)
+}
+
 // Only a newly launched supervised Shell inherits the opt-in marker. It may be
 // launched in the same call that notices the end of the one before.
 fn panel_child(shell: *Child, notifications: bool) -> bool {
     env.env_unset("LOPIX_NOTIFICATION_PANEL")
-    if notifications { env.env_set("LOPIX_NOTIFICATION_PANEL","1") }
+    if notifications && env.env_set("LOPIX_NOTIFICATION_PANEL","1") != 0 {
+        io_eprintln("lopix-session: this Shell starts without notifications, cannot set its environment")
+    }
     defer env.env_unset("LOPIX_NOTIFICATION_PANEL")
     return shortcuts.supervise(shell,false)
 }

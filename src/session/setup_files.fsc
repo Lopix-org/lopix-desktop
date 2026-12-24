@@ -1,0 +1,328 @@
+import shared.desktop_setup as ds
+import shared.shortcut_bus as keydoc
+import shared.shortcuts as keys
+import shared.task_pins as tasklists
+import shared.task_preferences as tp
+import shared.text_sink
+import shared.widget_layout as codec
+import session.task_pins as pin_files
+import session.taskbar_journal as journal
+import lopix.config.file as config
+import std.fs
+import std.mem
+
+// One change of many settings files, all or nothing.
+//
+// The journal holds the old bytes of every file, so it is written first. Then
+// every new file is written beside its target. Only then do the new files
+// take their places, which needs no more room on the disk. The change counts
+// when the journal gets the name of the Undo file. Until then every way out,
+// also a killed Session, ends with the old files, see settle().
+//
+// The writes are single steps, so the tests can stop after each one.
+
+enum File { Look, Styles, Wallpaper, Titles, Apps, Hiding, Tasks, Pins, Own, Keys, Gtk3, Gtk4, Backup, Layout, Count }
+const FILES = File.Count
+enum Kind { Import, Undo }
+
+const JOURNAL = "desktop-setup.journal"
+const UNDO = "desktop-setup.undo"
+const BROKEN = "desktop-setup.broken"
+const STAGED = ".setup"
+const MAX_CHANGES = 64
+const FILE_LIMIT = 1048576
+const JOURNAL_LIMIT = 8388608
+const NONE = -1
+
+// Lengths are NONE for a missing file.
+struct Change {
+    file: i64, number: i64, mode: i64,
+    old_at: i64, old_len: i64,
+    new_at: i64, new_len: i64, sum: u64,
+}
+struct Batch {
+    desktop: *const u8, kind: i64,
+    count: i64, changes: [MAX_CHANGES]Change,
+    old: Sink, new: Sink, step: i64,
+}
+
+fn close_batch(b: *Batch) { close_sink(&b.old); close_sink(&b.new) }
+
+// Only these names. A setup or a journal never says where a file goes.
+fn file_path(desktop: *const u8, file: i64, number: i64, out: *u8) -> bool {
+    if file == File.Own { return number > 0 && number <= tasklists.LAST_LIST && pin_files.file_path(desktop,number,out) }
+    if number != 0 { return false }
+    if file == File.Gtk3 || file == File.Gtk4 {
+        // Only for the real folder: Lopix's own one is <config>/lopix.
+        let dir = str_len(desktop)-str_len("/lopix/desktop.conf")
+        var name: *const u8 = "/gtk-3.0/settings.ini"
+        if file == File.Gtk4 { name = "/gtk-4.0/settings.ini" }
+        if dir < 1 || !str_equal(desktop+dir,"/lopix/desktop.conf") || dir+str_len(name) >= 4096 { return false }
+        mem_copy_bytes(out,desktop,dir)
+        mem_copy_bytes(out+dir,name,str_len(name)+1)
+        return true
+    }
+    let names = ["desktop.conf","theme.conf","wallpapers.conf","decorations.bin","app-appearance.conf",
+        "panel-behavior.conf","task-preferences.conf","task-pins.conf","","shortcuts.conf","","",
+        "layout.conf.bak","layout.conf"]
+    return file >= 0 && file < FILES && journal.sibling(desktop,names[file],out)
+}
+
+enum Got { Bytes, Missing, Unreadable, Damaged }
+
+// The bytes of a file, appended to out.
+fn read_bytes(path: *const u8, out: *Sink, limit: i64) -> i64 {
+    var st: FsStat
+    let status = fs_lstat(path,&st)
+    if status == -2 { return Got.Missing }
+    if status != 0 || st.kind != FS_KIND_FILE || st.size < 0 || st.size > limit || !room(out,st.size) { return Got.Unreadable }
+    var n: i64
+    let r = config.read_file_checked(path,out.data[out.len..out.len+st.size],&n)
+    if r == config.FileError.NotFound { return Got.Missing }
+    if r != config.FileError.None { return Got.Unreadable }
+    out.len += n
+    out.data[out.len] = 0
+    return Got.Bytes
+}
+
+fn mode_of(path: *const u8) -> i64 {
+    var st: FsStat
+    if fs_lstat(path,&st) != 0 { return NONE }
+    return (st.mode & 4095u32) as i64
+}
+
+// len NONE removes the file. False when the file as it is now is unusable.
+fn add(b: *Batch, file: i64, number: i64, data: *const u8, len: i64) -> bool {
+    var path: [4096]u8
+    if b.count == MAX_CHANGES || !file_path(b.desktop,file,number,&path) { return false }
+    let c = &b.changes[b.count]
+    *c = Change { file:file,number:number,mode:NONE,old_at:b.old.len,old_len:NONE,new_at:b.new.len,new_len:len }
+    let got = read_bytes(&path,&b.old,FILE_LIMIT)
+    if got == Got.Unreadable { return false }
+    if got == Got.Bytes { c.old_len = b.old.len-c.old_at; c.mode = mode_of(&path) }
+    if len >= 0 { put(&b.new,data[0..len]); c.sum = hash_fnv1a(data,len) }
+    if c.old_len == len && (len <= 0 || mem_cmp_bytes(b.old.data+c.old_at,data,len) == 0) {
+        b.old.len = c.old_at
+        b.new.len = c.new_at
+        *c = Change {}
+        return !b.new.failed
+    }
+    b.count += 1
+    return !b.old.failed && !b.new.failed
+}
+
+fn find(b: *const Batch, file: i64, number: i64) -> i64 {
+    for i in 0..b.count { if b.changes[i].file == file && b.changes[i].number == number { return i } }
+    return -1
+}
+fn touches(b: *const Batch, file: i64) -> bool {
+    for &c in b.changes[..b.count] { if c.file == file { return true } }
+    return false
+}
+
+// ---- The journal ----
+
+fn field(t: *Sink, key: *const u8, value: i64) { say(t,key); say_number(t,value); say(t,"\n") }
+
+fn write_journal(b: *const Batch) -> bool {
+    var path: [4096]u8
+    var t: Sink
+    defer close_sink(&t)
+    field(&t,"version=",1)
+    field(&t,"kind=",b.kind)
+    field(&t,"files=",b.count)
+    for &c in b.changes[..b.count] {
+        field(&t,"file=",c.file)
+        field(&t,"number=",c.number)
+        field(&t,"mode=",c.mode+1)
+        field(&t,"old=",c.old_len+1)
+        field(&t,"new=",c.new_len+1)
+        say(&t,"sum="); say_hex(&t,c.sum); say(&t,"\n")
+    }
+    for &c in b.changes[..b.count] { if c.old_len > 0 { put(&t,b.old.data[c.old_at..c.old_at+c.old_len]) } }
+    let sum = hash_fnv1a(t.data,t.len)
+    say(&t,"check="); say_hex(&t,sum); say(&t,"\nend\n")
+    return !t.failed && t.len <= JOURNAL_LIMIT && journal.sibling(b.desktop,JOURNAL,&path) &&
+        config.atomic_write(&path,t.data[..t.len])
+}
+
+fn read_sum(data: []const u8, pos: *i64, out: *u64) -> bool {
+    if !ds.starts(data,pos,"sum=") || *pos+17 > data.len { return false }
+    var n: u64
+    for c in data[*pos..*pos+16] {
+        var d = 0
+        if c >= '0' && c <= '9' { d = c as i64-48 } else if c >= 'a' && c <= 'f' { d = c as i64-87 } else { return false }
+        n = n*16u64+d as u64
+    }
+    *pos += 16
+    *out = n
+    return ds.starts(data,pos,"\n")
+}
+
+// b must be empty. new stays empty: a journal only leads back.
+fn parse_journal(data: []const u8, b: *Batch) -> bool {
+    if data.len < ds.TAIL { return false }
+    let stop = data.len-ds.TAIL
+    var tail: Sink
+    defer close_sink(&tail)
+    say(&tail,"check="); say_hex(&tail,hash_fnv1a(data.ptr,stop)); say(&tail,"\nend\n")
+    if tail.failed || mem_cmp_bytes(tail.data,data.ptr+stop,ds.TAIL) != 0 { return false }
+    var pos: i64
+    if !ds.starts(data,&pos,"version=1\n") || !ds.number_line(data,&pos,"kind=",Kind.Undo,&b.kind) ||
+       !ds.number_line(data,&pos,"files=",MAX_CHANGES,&b.count) { return false }
+    for i in 0..b.count {
+        let c = &b.changes[i]
+        var path: [4096]u8
+        if !ds.number_line(data,&pos,"file=",FILES-1,&c.file) ||
+           !ds.number_line(data,&pos,"number=",tasklists.LAST_LIST,&c.number) ||
+           !ds.number_line(data,&pos,"mode=",4096,&c.mode) ||
+           !ds.number_line(data,&pos,"old=",FILE_LIMIT+1,&c.old_len) ||
+           !ds.number_line(data,&pos,"new=",FILE_LIMIT+1,&c.new_len) ||
+           !read_sum(data,&pos,&c.sum) || !file_path(b.desktop,c.file,c.number,&path) { return false }
+        c.mode -= 1; c.old_len -= 1; c.new_len -= 1
+    }
+    for i in 0..b.count {
+        let c = &b.changes[i]
+        c.old_at = b.old.len
+        if c.old_len <= 0 { continue }
+        if pos+c.old_len > stop { return false }
+        put(&b.old,data[pos..pos+c.old_len])
+        pos += c.old_len
+    }
+    return pos == stop && !b.old.failed
+}
+
+fn load_journal(desktop: *const u8, name: *const u8, b: *Batch) -> i64 {
+    var path: [4096]u8
+    var data: Sink
+    defer close_sink(&data)
+    *b = Batch { desktop:desktop }
+    if !journal.sibling(desktop,name,&path) { return Got.Unreadable }
+    let got = read_bytes(&path,&data,JOURNAL_LIMIT)
+    if got != Got.Bytes { return got }
+    if parse_journal(data.data[0..data.len],b) { return Got.Bytes }
+    close_batch(b)
+    *b = Batch { desktop:desktop }
+    // It is there and whole, but not a journal.
+    return Got.Damaged
+}
+
+// ---- One file ----
+
+extern "libc.so.6" fn chmod(path: *const u8, mode: u32) -> i32
+
+fn staged_path(path: *const u8, out: *u8) -> bool {
+    let n = str_len(path)
+    if n+7 > 4095 { return false }
+    mem_copy_bytes(out,path,n)
+    mem_copy_bytes(out+n,STAGED,7)
+    return true
+}
+
+fn gone(path: *const u8) -> bool {
+    let status = fs_unlink(path)
+    return status == 0 || status == -2
+}
+
+fn parent(path: *const u8, out: *u8) -> bool {
+    var end = str_len(path)-1
+    while end > 0 && path[end] != '/' { end -= 1 }
+    if end < 1 { return false }
+    mem_copy_bytes(out,path,end)
+    out[end] = 0
+    return true
+}
+
+fn is_now(path: *const u8, data: *const u8, len: i64, mode: i64) -> bool {
+    var t: Sink
+    defer close_sink(&t)
+    let got = read_bytes(path,&t,FILE_LIMIT)
+    if got == Got.Missing { return len < 0 }
+    return got == Got.Bytes && t.len == len && (mode < 0 || mode_of(path) == mode) &&
+        (len == 0 || mem_cmp_bytes(t.data,data,len) == 0)
+}
+
+fn stage(b: *const Batch, c: *const Change) -> bool {
+    var path: [4096]u8
+    var side: [4096]u8
+    var dir: [4096]u8
+    if !file_path(b.desktop,c.file,c.number,&path) || !staged_path(&path,&side) { return false }
+    if c.new_len < 0 { return true }
+    var data: [1]u8
+    var bytes: []const u8 = data[..0]
+    if c.new_len > 0 { bytes = b.new.data[c.new_at..c.new_at+c.new_len] }
+    return parent(&path,&dir) && fs_mkdir_p(&dir,448) == 0 && config.atomic_write(&side,bytes) &&
+        (c.mode < 0 || chmod(&side,c.mode as u32) == 0)
+}
+
+fn place(b: *const Batch, c: *const Change) -> bool {
+    var path: [4096]u8
+    var side: [4096]u8
+    if !file_path(b.desktop,c.file,c.number,&path) || !staged_path(&path,&side) { return false }
+    if c.new_len < 0 { return gone(&path) && config.fsync_parent_dir(&path) == config.FileError.None }
+    return fs_rename(&side,&path) == 0 && config.fsync_parent_dir(&path) == config.FileError.None
+}
+
+fn restore(b: *const Batch, c: *const Change) -> bool {
+    var path: [4096]u8
+    var side: [4096]u8
+    if !file_path(b.desktop,c.file,c.number,&path) || !staged_path(&path,&side) { return false }
+    gone(&side)
+    var old: *const u8 = ""
+    if c.old_len > 0 { old = b.old.data+c.old_at }
+    if is_now(&path,old,c.old_len,c.mode) { return true }
+    if c.old_len < 0 { return gone(&path) && config.fsync_parent_dir(&path) == config.FileError.None }
+    return config.atomic_write(&path,old[0..c.old_len]) && (c.mode < 0 || chmod(&path,c.mode as u32) == 0)
+}
+
+// ---- The change ----
+
+fn steps(b: *const Batch) -> i64 { return 2+b.count*2 }
+
+// One write to the disk. False means that it failed.
+fn advance(b: *Batch) -> bool {
+    let at = b.step
+    b.step += 1
+    if at == 0 { return write_journal(b) }
+    if at <= b.count { return stage(b,&b.changes[at-1]) }
+    if at <= b.count*2 { return place(b,&b.changes[at-1-b.count]) }
+    var from: [4096]u8
+    var to: [4096]u8
+    if !journal.sibling(b.desktop,JOURNAL,&from) || !journal.sibling(b.desktop,UNDO,&to) || fs_rename(&from,&to) != 0 { return false }
+    // The change counts now. Should the power fail before the folder is
+    // written, the journal is back and with it the old files.
+    config.fsync_parent_dir(&to)
+    return true
+}
+
+enum Outcome { Done, Undone, Open }
+
+// Open: the old files could not all come back. Nothing may write a settings
+// file before settle() works.
+fn run(b: *Batch) -> i64 {
+    while b.step < steps(b) {
+        if advance(b) { continue }
+        if settle(b.desktop) { return Outcome.Undone }
+        return Outcome.Open
+    }
+    return Outcome.Done
+}
+
+// Take back an interrupted change. Runs before Session reads or writes any
+// settings file.
+fn settle(desktop: *const u8) -> bool {
+    var path: [4096]u8
+    var b: Batch
+    let got = load_journal(desktop,JOURNAL,&b)
+    defer close_batch(&b)
+    if got == Got.Missing { return true }
+    if got == Got.Unreadable || !journal.sibling(desktop,JOURNAL,&path) { return false }
+    if got == Got.Damaged {
+        // Lopix writes the journal in one step, so a damaged one is not ours.
+        var aside: [4096]u8
+        return journal.sibling(desktop,BROKEN,&aside) && fs_rename(&path,&aside) == 0
+    }
+    var good = true
+    for &c in b.changes[..b.count] { good = restore(&b,c) && good }
+    return good && gone(&path) && config.fsync_parent_dir(&path) == config.FileError.None
+}

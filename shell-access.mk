@@ -7,6 +7,6 @@ $(ACCESS_TARGETS): build/access-run build/access-observer build/lopix-shell buil
 	$(PRIVATE) timeout 35 dbus-run-session -- /build/access-run
 	$(PRIVATE) timeout 35 dbus-run-session -- /build/access-run v5
 
-build/access-%: tests/access/%.fsc shell-access.mk $(wildcard tests/integration/*.fsc) tests/response/close.fsc tests/workflows/driver.fsc $(SHARED_INPUTS) | build
+build/access-%: tests/access/%.fsc tests/access/reader.fsc shell-access.mk $(wildcard tests/integration/*.fsc) tests/response/close.fsc tests/workflows/driver.fsc $(SHARED_INPUTS) | build
 	$(COMPILE) -I tests --check $<
 	$(COMPILE) -I tests $< -o $@

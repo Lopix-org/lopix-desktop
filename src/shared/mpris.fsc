@@ -2,558 +2,17 @@ import lopix.service.client as svc
 import lopix.service.bus as sd
 import std.mem
 import std.os as os
-import std.sync
 
-// Typed MPRIS adapter for one caller-selected player on the user/session bus.
-// Published endpoint: org.mpris.MediaPlayer2.<instance> at
-// /org/mpris/MediaPlayer2, interface org.mpris.MediaPlayer2.Player.
-// One stable svc.Client on one event thread accepts one in-flight call.
-// Reads use org.freedesktop.DBus.Properties.GetAll; transport actions use
-// PlayPause, Previous and Next. There is no bus activation: svc.open only
-// watches NameOwnerChanged and queries GetNameOwner, and every method call
-// is directed by svc to the observed unique owner, never to the floating
-// well-known name. A PropertiesChanged match is installed on the same
-// connection and only sets dirty flags; it never trusts a signal payload
-// and never issues a request from the callback. Every published observation
-// carries a non-reused authority; actions accept only a current observation
-// whose authority, generation, bus name, owner and capabilities still match.
-// A successful action is confirmed by a fresh GetAll reread. Actions are
-// never replayed after denial, error, timeout, owner loss or a player switch.
-const PREFIX = "org.mpris.MediaPlayer2."
-const PATH = "/org/mpris/MediaPlayer2"
-const INTERFACE = "org.mpris.MediaPlayer2.Player"
-const PROPS_IFACE = "org.freedesktop.DBus.Properties"
-const CHANGED_RULE = "type='signal',path='/org/mpris/MediaPlayer2',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged'"
-const REQUEST_TIMEOUT_MS = 1000
-const NO_DEADLINE = 0xffffffffffffffffu64
-
-extern "libsystemd.so.0" fn sd_bus_message_skip(msg: *void, types: *const u8) -> i32
-extern "libsystemd.so.0" fn sd_bus_message_get_path(m: *void) -> *const u8
-
-enum Err { None, Absent, Unsupported, Denied, Timeout, Malformed, Cancelled, Remote, Transport, Busy, Unavailable, Stale, Recovery }
-enum Phase { Idle, Refreshing, Acting, Confirming }
-enum PlaybackStatus { Unknown, Playing, Paused, Stopped }
-enum Action { None, PlayPause, Previous, Next }
-
-struct Capabilities {
-    can_control: bool, can_play: bool, can_pause: bool,
-    can_go_next: bool, can_go_previous: bool,
-}
-
-struct Observation {
-    generation: u64, authority: u64, owner: [256]u8, bus_name: [256]u8,
-    status: PlaybackStatus, capabilities: Capabilities,
-    has_title: bool, title: [256]u8, has_artist: bool, artist: [256]u8,
-    has_identity: bool, identity: [256]u8,
-}
-
-struct Adapter {
-    client: svc.Client, match_slot: *void, match_failed: bool,
-    bus_name: [256]u8,
-    observed_generation: u64, has_snapshot: bool, snapshot: Observation,
-    phase: Phase, pending_generation: u64, pending_action: Action,
-    error: Err, need_refresh: bool, dirty: bool, dirty_during: bool,
-    current_authority: u64,
-}
-
-var mp_authority_counter: AtomicU64 = AtomicU64 { val: 0 }
-
-fn next_authority() -> u64 {
-    if au64_load(&mp_authority_counter) == 0 {
-        var seed = ((os.os_clock_ns() as u64) ^ (@rdtsc())) * 1099511628211u64
-        seed = seed ^ 0x9E3779B97F4A7C15u64
-        if seed == 0 { seed = 1 }
-        var expected: u64 = 0
-        au64_cas(&mp_authority_counter, &expected, seed)
-    }
-    var value = au64_fetch_add(&mp_authority_counter, 1u64) + 1
-    if value == 0 { value = au64_fetch_add(&mp_authority_counter, 1u64) + 1 }
-    return value
-}
-
-fn map_err(e: svc.Error) -> Err {
-    if e == svc.Error.None { return Err.None }
-    if e == svc.Error.Unavailable { return Err.Absent }
-    if e == svc.Error.Denied { return Err.Denied }
-    if e == svc.Error.Timeout { return Err.Timeout }
-    if e == svc.Error.Cancelled { return Err.Cancelled }
-    if e == svc.Error.Remote { return Err.Remote }
-    if e == svc.Error.Protocol { return Err.Malformed }
-    if e == svc.Error.Transport { return Err.Transport }
-    if e == svc.Error.Busy { return Err.Busy }
-    if e == svc.Error.Invalid { return Err.Malformed }
-    return Err.Unavailable
-}
-
-fn valid_player_name(src: *const u8) -> bool {
-    if src == null || src[0] == 0 { return false }
-    let n = str_len(src)
-    let plen = str_len(PREFIX)
-    if n <= plen || n > 255 { return false }
-    for i in 0..plen {
-        if src[i] != PREFIX[i] { return false }
-    }
-    var prev_dot = false
-    for i in plen..n {
-        let c = src[i]
-        if c == '.' {
-            if i == plen || i == n - 1 || prev_dot { return false }
-            prev_dot = true
-        } else if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-            (c >= '0' && c <= '9') || c == '-' || c == '_' {
-            prev_dot = false
-        } else {
-            return false
-        }
-    }
-    return true
-}
-
-fn copy_name(dst: *u8, src: *const u8) -> bool {
-    if src == null || src[0] == 0 { return false }
-    let n = str_len(src)
-    if n > 255 { return false }
-    mem_set_bytes(dst, 0, 256)
-    mem_copy_bytes(dst, src, n + 1)
-    return true
-}
-
-fn valid_utf8(src: *const u8) -> bool {
-    let n = str_len(src)
-    var i: i64 = 0
-    while i < n {
-        let c = src[i]
-        if c < 0x80 { i += 1; continue }
-        if c >= 0xc2 && c <= 0xdf {
-            if i + 1 >= n || src[i + 1] < 0x80 || src[i + 1] > 0xbf { return false }
-            i += 2; continue
-        }
-        if c >= 0xe0 && c <= 0xef {
-            if i + 2 >= n { return false }
-            let c1 = src[i + 1]
-            if c == 0xe0 && (c1 < 0xa0 || c1 > 0xbf) { return false }
-            if c == 0xed && (c1 < 0x80 || c1 > 0x9f) { return false }
-            if c1 < 0x80 || c1 > 0xbf || src[i + 2] < 0x80 || src[i + 2] > 0xbf { return false }
-            i += 3; continue
-        }
-        if c >= 0xf0 && c <= 0xf4 {
-            if i + 3 >= n { return false }
-            let c1 = src[i + 1]
-            if c == 0xf0 && (c1 < 0x90 || c1 > 0xbf) { return false }
-            if c == 0xf4 && (c1 < 0x80 || c1 > 0x8f) { return false }
-            if c1 < 0x80 || c1 > 0xbf || src[i + 2] < 0x80 || src[i + 2] > 0xbf ||
-                src[i + 3] < 0x80 || src[i + 3] > 0xbf { return false }
-            i += 4; continue
-        }
-        return false
-    }
-    return true
-}
-
-fn copy_bounded(dst: *u8, src: *const u8) -> bool {
-    if src == null || !valid_utf8(src) { return false }
-    if str_len(src) > 255 { return false }
-    mem_set_bytes(dst, 0, 256)
-    mem_copy_bytes(dst, src, str_len(src) + 1)
-    return true
-}
-
-fn same_observation(a: *const Observation, b: *const Observation) -> bool {
-    return a.generation == b.generation && a.authority == b.authority &&
-        mem_cmp_bytes(&a.owner, &b.owner, 256) == 0 &&
-        mem_cmp_bytes(&a.bus_name, &b.bus_name, 256) == 0 &&
-        a.status == b.status &&
-        a.capabilities.can_control == b.capabilities.can_control &&
-        a.capabilities.can_play == b.capabilities.can_play &&
-        a.capabilities.can_pause == b.capabilities.can_pause &&
-        a.capabilities.can_go_next == b.capabilities.can_go_next &&
-        a.capabilities.can_go_previous == b.capabilities.can_go_previous &&
-        a.has_title == b.has_title && mem_cmp_bytes(&a.title, &b.title, 256) == 0 &&
-        a.has_artist == b.has_artist && mem_cmp_bytes(&a.artist, &b.artist, 256) == 0 &&
-        a.has_identity == b.has_identity && mem_cmp_bytes(&a.identity, &b.identity, 256) == 0
-}
-
-fn invalidate(a: *Adapter) {
-    a.current_authority = 0
-}
-
-fn retire(a: *Adapter, err: Err) {
-    a.current_authority = 0
-    a.phase = Phase.Idle
-    a.pending_generation = 0
-    a.pending_action = Action.None
-    a.dirty = false
-    a.dirty_during = false
-    a.error = err
-    a.need_refresh = false
-}
-
-fn retire_transport(a: *Adapter) {
-    if a.phase == Phase.Acting || a.phase == Phase.Confirming {
-        retire(a, Err.Recovery)
-    } else {
-        retire(a, Err.Transport)
-    }
-}
-
-// Only flag state is touched here. The message is never retained and no
-// request is issued, so a malformed or invalidated signal cannot corrupt
-// an operation or grant capabilities.
-fn props_changed(m: *void, data: *void, err: *void) -> i32 {
-    if m == null || data == null { return 0 }
-    let a = data as *Adapter
-    if a.client.bus == null || a.client.state == svc.State.Failed { return 0 }
-    let sender = sd.sd_bus_message_get_sender(m)
-    if sender == null || !str_equal(sender, &a.client.owner) { return 0 }
-    let path = sd_bus_message_get_path(m)
-    if path == null || !str_equal(path, PATH) { return 0 }
-    var iface: *const u8
-    if sd.sd_bus_message_read_basic(m, 's', &iface) <= 0 || iface == null ||
-        !str_equal(iface, INTERFACE) { return 0 }
-    a.dirty = true
-    if a.phase != Phase.Idle { a.dirty_during = true }
-    return 0
-}
-
-fn props_installed(m: *void, data: *void, err: *void) -> i32 {
-    if data != null && sd.sd_bus_message_get_error(m) != null {
-        (data as *Adapter).match_failed = true
-    }
-    return 1
-}
-
-fn open(a: *Adapter, name: *const u8) -> bool {
-    if a.client.bus != null { return false }
-    if !valid_player_name(name) { return false }
-    if !copy_name(&a.bus_name[0], name) { return false }
-    if svc.open(&a.client, &a.bus_name[0], false) != svc.Error.None {
-        a.bus_name[0] = 0
-        return false
-    }
-    if sd.sd_bus_add_match_async(a.client.bus, &a.match_slot, CHANGED_RULE,
-        props_changed, props_installed, a) < 0 { close(a); return false }
-    a.match_failed = false
-    a.observed_generation = 0
-    a.has_snapshot = false
-    a.snapshot = Observation {}
-    a.phase = Phase.Idle
-    a.pending_generation = 0
-    a.pending_action = Action.None
-    a.error = Err.None
-    a.need_refresh = false
-    a.dirty = false
-    a.dirty_during = false
-    a.current_authority = 0
-    return true
-}
-
-fn close(a: *Adapter) {
-    if a.match_slot != null { a.match_slot = sd.sd_bus_slot_unref(a.match_slot) }
-    svc.close(&a.client)
-    a.bus_name[0] = 0
-    a.observed_generation = 0
-    a.has_snapshot = false
-    a.snapshot = Observation {}
-    a.phase = Phase.Idle
-    a.pending_generation = 0
-    a.pending_action = Action.None
-    a.error = Err.None
-    a.need_refresh = false
-    a.dirty = false
-    a.dirty_during = false
-    a.current_authority = 0
-}
-
-fn select(a: *Adapter, name: *const u8) -> bool {
-    if !valid_player_name(name) { a.error = Err.Unsupported; return false }
-    if a.client.bus != null && str_equal(&a.bus_name[0], name) { return true }
-    close(a)
-    return open(a, name)
-}
-
-fn dispatch(a: *Adapter) -> i32 {
-    let rc = svc.dispatch(&a.client)
-    if rc < 0 { retire_transport(a); return -1 }
-    if a.match_failed {
-        svc.fail(&a.client, svc.Error.Transport)
-        retire(a, Err.Transport)
-        return -1
-    }
-    if a.client.generation != a.observed_generation {
-        let was = a.phase
-        a.observed_generation = a.client.generation
-        a.has_snapshot = false
-        a.snapshot = Observation {}
-        a.phase = Phase.Idle
-        a.pending_generation = 0
-        a.pending_action = Action.None
-        a.dirty = false
-        a.dirty_during = false
-        a.current_authority = 0
-        if was != Phase.Idle { a.error = Err.Recovery }
-        else if !svc.available(&a.client) { a.error = Err.Absent }
-        else { a.error = Err.None }
-        a.need_refresh = svc.available(&a.client)
-    } else if a.dirty && a.phase == Phase.Idle {
-        a.dirty = false
-        a.need_refresh = true
-        a.current_authority = 0
-    }
-    return rc
-}
-
-fn interest(a: *Adapter, out: *svc.Interest) -> bool {
-    if a.match_failed { retire(a, Err.Transport); return false }
-    if !svc.interest(&a.client, out) { retire_transport(a); return false }
-    return true
-}
-
-fn deadline_us(a: *Adapter) -> u64 {
-    var w: svc.Interest
-    if a.client.bus != null && svc.interest(&a.client, &w) { return w.deadline_us }
-    return NO_DEADLINE
-}
-
-fn available(a: *const Adapter) -> bool { return svc.available(&a.client) }
-
-fn pending(a: *const Adapter) -> bool { return a.phase != Phase.Idle }
-
-fn current(a: *const Adapter, obs: *const Observation) -> bool {
-    if !svc.available(&a.client) { return false }
-    if a.phase != Phase.Idle || a.need_refresh || a.dirty || a.dirty_during { return false }
-    if !a.has_snapshot || obs == null || a.current_authority == 0 { return false }
-    if obs.authority != a.current_authority || obs.authority == 0 { return false }
-    if obs.generation != a.client.generation || obs.generation != a.observed_generation { return false }
-    if mem_cmp_bytes(&obs.owner, &a.client.owner, 256) != 0 ||
-        mem_cmp_bytes(&obs.bus_name, &a.bus_name, 256) != 0 { return false }
-    return same_observation(&a.snapshot, obs)
-}
-
-fn encode_getall(m: *void, data: *void) -> bool {
-    return sd.sd_bus_message_append_basic(m, 's', INTERFACE) >= 0
-}
-
-fn start_getall(a: *Adapter, phase: Phase) -> bool {
-    if !svc.available(&a.client) { a.error = Err.Absent; return false }
-    let method = svc.Method { path: PATH, interface: PROPS_IFACE, member: "GetAll",
-        signature: "a{sv}", encode: encode_getall, data: null }
-    let rc = svc.request(&a.client, method, REQUEST_TIMEOUT_MS)
-    if rc != svc.Error.None {
-        a.error = map_err(rc)
-        return false
-    }
-    a.phase = phase
-    a.pending_generation = a.client.generation
-    a.pending_action = Action.None
-    a.dirty_during = false
-    a.error = Err.None
-    return true
-}
-
-fn refresh(a: *Adapter) -> bool {
-    if a.phase != Phase.Idle { return false }
-    return start_getall(a, Phase.Refreshing)
-}
-
-fn read_variant_bool(m: *void, out: *bool) -> bool {
-    var v: i32
-    if sd.sd_bus_message_enter_container(m, 'v', "b") <= 0 ||
-        sd.sd_bus_message_read_basic(m, 'b', &v) <= 0 ||
-        sd.sd_bus_message_exit_container(m) < 0 { return false }
-    *out = v != 0
-    return true
-}
-
-fn read_variant_string(m: *void, out: *u8) -> bool {
-    var value: *const u8
-    if sd.sd_bus_message_enter_container(m, 'v', "s") <= 0 ||
-        sd.sd_bus_message_read_basic(m, 's', &value) <= 0 ||
-        !copy_bounded(out, value) ||
-        sd.sd_bus_message_exit_container(m) < 0 { return false }
-    return true
-}
-
-fn decode_getall(m: *void, out: *Observation) -> bool {
-    if m == null || sd.sd_bus_message_enter_container(m, 'a', "{sv}") <= 0 { return false }
-    *out = Observation {}
-    var seen_status = false
-    var seen_control = false
-    var seen_play = false
-    var seen_pause = false
-    var seen_next = false
-    var seen_previous = false
-    var seen_title = false
-    var seen_artist = false
-    var seen_identity = false
-    var ended = false
-    for _ in 0..65 {
-        if sd.sd_bus_message_enter_container(m, 'e', "sv") <= 0 { ended = true; break }
-        var key: *const u8
-        if sd.sd_bus_message_read_basic(m, 's', &key) <= 0 || key == null { return false }
-        if str_equal(key, "PlaybackStatus") {
-            if seen_status { return false }
-            var value: *const u8
-            if sd.sd_bus_message_enter_container(m, 'v', "s") <= 0 ||
-                sd.sd_bus_message_read_basic(m, 's', &value) <= 0 ||
-                sd.sd_bus_message_exit_container(m) < 0 || value == null { return false }
-            if str_equal(value, "Playing") { out.status = PlaybackStatus.Playing }
-            else if str_equal(value, "Paused") { out.status = PlaybackStatus.Paused }
-            else if str_equal(value, "Stopped") { out.status = PlaybackStatus.Stopped }
-            else { return false }
-            seen_status = true
-        } else if str_equal(key, "CanControl") {
-            if seen_control || !read_variant_bool(m, &out.capabilities.can_control) { return false }
-            seen_control = true
-        } else if str_equal(key, "CanPlay") {
-            if seen_play || !read_variant_bool(m, &out.capabilities.can_play) { return false }
-            seen_play = true
-        } else if str_equal(key, "CanPause") {
-            if seen_pause || !read_variant_bool(m, &out.capabilities.can_pause) { return false }
-            seen_pause = true
-        } else if str_equal(key, "CanGoNext") {
-            if seen_next || !read_variant_bool(m, &out.capabilities.can_go_next) { return false }
-            seen_next = true
-        } else if str_equal(key, "CanGoPrevious") {
-            if seen_previous || !read_variant_bool(m, &out.capabilities.can_go_previous) { return false }
-            seen_previous = true
-        } else if str_equal(key, "Title") {
-            if seen_title || !read_variant_string(m, &out.title[0]) { return false }
-            out.has_title = true
-            seen_title = true
-        } else if str_equal(key, "Artist") {
-            if seen_artist || !read_variant_string(m, &out.artist[0]) { return false }
-            out.has_artist = true
-            seen_artist = true
-        } else if str_equal(key, "Identity") {
-            if seen_identity || !read_variant_string(m, &out.identity[0]) { return false }
-            out.has_identity = true
-            seen_identity = true
-        } else if sd_bus_message_skip(m, "v") < 0 { return false }
-        if sd.sd_bus_message_exit_container(m) < 0 { return false }
-    }
-    if !ended || sd.sd_bus_message_exit_container(m) < 0 { return false }
-    return seen_status && seen_control && seen_play && seen_pause && seen_next && seen_previous
-}
-
-fn publish(a: *Adapter, next: Observation) {
-    next.generation = a.client.generation
-    mem_copy_bytes(&next.owner, &a.client.owner, 256)
-    mem_copy_bytes(&next.bus_name, &a.bus_name, 256)
-    next.authority = next_authority()
-    a.snapshot = next
-    a.has_snapshot = true
-    a.current_authority = next.authority
-    a.error = Err.None
-    a.need_refresh = false
-}
-
-fn complete(a: *Adapter) -> bool {
-    if a.phase == Phase.Idle || a.client.state != svc.State.Complete { return false }
-    let phase = a.phase
-    let gen = a.pending_generation
-    a.phase = Phase.Idle
-    a.pending_generation = 0
-    a.pending_action = Action.None
-    if gen != a.client.generation || a.client.generation != a.observed_generation {
-        if phase == Phase.Acting || phase == Phase.Confirming { a.error = Err.Recovery }
-        else { a.error = Err.Stale }
-        a.need_refresh = svc.available(&a.client)
-        invalidate(a)
-        return true
-    }
-    if a.client.error != svc.Error.None {
-        if phase == Phase.Confirming { a.error = Err.Recovery }
-        else { a.error = map_err(a.client.error) }
-        if a.client.error == svc.Error.Timeout || phase == Phase.Confirming { invalidate(a) }
-        a.need_refresh = true
-        return true
-    }
-    if phase == Phase.Acting {
-        if !start_getall(a, Phase.Confirming) { a.error = Err.Recovery; invalidate(a); return true }
-        return true
-    }
-    var next: Observation
-    if !decode_getall(a.client.reply, &next) {
-        if phase == Phase.Confirming { a.error = Err.Recovery }
-        else { a.error = Err.Malformed }
-        a.need_refresh = true
-        invalidate(a)
-        return true
-    }
-    if a.dirty || a.dirty_during {
-        a.dirty = false
-        a.dirty_during = false
-        if !start_getall(a, phase) {
-            if phase == Phase.Confirming { a.error = Err.Recovery }
-            else { a.error = Err.Malformed }
-            invalidate(a)
-            return true
-        }
-        return true
-    }
-    publish(a, next)
-    return true
-}
-
-fn do_action(a: *Adapter, obs: *const Observation, action: Action) -> bool {
-    if a.phase != Phase.Idle { a.error = Err.Busy; return false }
-    if !current(a, obs) { a.error = Err.Stale; return false }
-    var member: *const u8 = ""
-    if action == Action.PlayPause {
-        if !obs.capabilities.can_control || !(obs.capabilities.can_play || obs.capabilities.can_pause) {
-            a.error = Err.Unsupported; return false
-        }
-        member = "PlayPause"
-    } else if action == Action.Previous {
-        if !obs.capabilities.can_control || !obs.capabilities.can_go_previous {
-            a.error = Err.Unsupported; return false
-        }
-        member = "Previous"
-    } else if action == Action.Next {
-        if !obs.capabilities.can_control || !obs.capabilities.can_go_next {
-            a.error = Err.Unsupported; return false
-        }
-        member = "Next"
-    } else { a.error = Err.Unsupported; return false }
-    if !svc.available(&a.client) { a.error = Err.Absent; return false }
-    let method = svc.Method { path: PATH, interface: INTERFACE, member: member,
-        signature: "", encode: null, data: null }
-    let rc = svc.request(&a.client, method, REQUEST_TIMEOUT_MS)
-    if rc != svc.Error.None {
-        a.error = map_err(rc)
-        return false
-    }
-    a.phase = Phase.Acting
-    a.pending_generation = a.client.generation
-    a.pending_action = action
-    a.dirty_during = false
-    a.error = Err.None
-    return true
-}
-
-fn play_pause(a: *Adapter, obs: *const Observation) -> bool { return do_action(a, obs, Action.PlayPause) }
-fn previous(a: *Adapter, obs: *const Observation) -> bool { return do_action(a, obs, Action.Previous) }
-fn next(a: *Adapter, obs: *const Observation) -> bool { return do_action(a, obs, Action.Next) }
-
-fn cancel(a: *Adapter) -> bool {
-    if a.phase == Phase.Idle { return false }
-    svc.cancel(&a.client)
-    a.phase = Phase.Idle
-    a.pending_generation = 0
-    a.pending_action = Action.None
-    a.dirty_during = false
-    a.error = Err.Cancelled
-    a.need_refresh = true
-    invalidate(a)
-    return true
-}
-
-// ---- All players ----
 // The players on the user bus, what each one plays and can do, and the one to
 // show. Everything arrives by signals: no polling and no timer. After
 // players_stop there is no connection, so nothing can wake the caller. While
 // it listens, only players wake it: the bus sends the other names to nobody.
 // The Players value must stay where it is between start and stop.
+const PREFIX = "org.mpris.MediaPlayer2."
+const PATH = "/org/mpris/MediaPlayer2"
+const INTERFACE = "org.mpris.MediaPlayer2.Player"
+const PROPS_IFACE = "org.freedesktop.DBus.Properties"
+const CHANGED_RULE = "type='signal',path='/org/mpris/MediaPlayer2',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged'"
 const PLAYERS_MOST = 32
 const PLAYERS_NEVER = 0xffffffffffffffffu64
 const ROOT_INTERFACE = "org.mpris.MediaPlayer2"
@@ -564,7 +23,16 @@ const SEEKED_RULE = "type='signal',path='/org/mpris/MediaPlayer2',interface='org
 // A player that owes an answer this long is asked again when it next speaks.
 const ANSWER_NS = 2000000000
 
+extern "libsystemd.so.0" fn sd_bus_message_skip(msg: *void, types: *const u8) -> i32
 extern "libsystemd.so.0" fn sd_bus_message_peek_type(m: *void, kind: *u8, contents: **u8) -> i32
+
+enum PlaybackStatus { Unknown, Playing, Paused, Stopped }
+enum Action { None, PlayPause, Previous, Next }
+
+struct Capabilities {
+    can_control: bool, can_play: bool, can_pause: bool,
+    can_go_next: bool, can_go_previous: bool,
+}
 
 struct Track {
     status: PlaybackStatus, can: Capabilities, can_seek: bool,
@@ -585,15 +53,23 @@ struct Player {
     track: Track, position_at: i64,
     order: i64, arrived: bool,
     asking: *void, asked_at: i64, again: bool, naming: *void, about: *void,
+    // Commands without an answer yet, and whether the last answer was an error.
+    owed: i64, refused: bool,
+}
+
+// What is kept while nobody listens, so that the same player is shown
+// afterwards. Another Players value may take it over before it starts.
+struct Remembered {
+    known: bool, last: [256]u8, chosen: [256]u8,
+    // Who played at the end. Another one that plays later has begun since.
+    playing: [PLAYERS_MOST][256]u8, playing_count: i64,
 }
 
 struct Players {
     bus: *void, owners: *void, changes: *void, seeks: *void, names: *void,
     failed: bool, list: [PLAYERS_MOST]Player,
     // Grows with every change worth drawing. The passing of time is none.
-    revision: u64, order: i64,
-    // Kept while stopped, so that the same player is shown afterwards.
-    last: [256]u8, chosen: [256]u8,
+    revision: u64, order: i64, kept: Remembered,
 }
 
 fn players_start(p: *Players) -> bool {
@@ -612,8 +88,25 @@ fn players_start(p: *Players) -> bool {
 }
 
 fn players_stop(p: *Players) {
-    let shown = players_shown(p)
-    if shown != null { p.last = shown.name }
+    if p.bus != null && p.names == null {
+        let k = &p.kept
+        let shown = players_shown(p)
+        if shown != null { k.last = shown.name }
+        var playing: [PLAYERS_MOST][256]u8
+        var count: i64
+        for i in 0..PLAYERS_MOST {
+            let x = &p.list[i]
+            // One that has not told yet keeps what we knew of it.
+            var plays = x.used && x.ready && x.track.status == PlaybackStatus.Playing
+            if x.used && !x.ready { plays = played(p,&x.name) }
+            if !plays { continue }
+            playing[count] = x.name
+            count += 1
+        }
+        k.playing = playing
+        k.playing_count = count
+        k.known = true
+    }
     for i in 0..PLAYERS_MOST { players_drop(&p.list[i]) }
     p.names = sd.sd_bus_slot_unref(p.names)
     p.owners = sd.sd_bus_slot_unref(p.owners)
@@ -650,7 +143,7 @@ fn players_shown(p: *Players) -> *Player {
         let x = &p.list[i]
         if !x.used || !x.ready { continue }
         var rank: i64 = 1
-        if str_equal(&x.name,&p.chosen) { rank = 4 }
+        if str_equal(&x.name,&p.kept.chosen) { rank = 4 }
         else if x.track.status == PlaybackStatus.Playing { rank = 3 }
         else if x.track.status == PlaybackStatus.Paused { rank = 2 }
         if best == null || rank > best_rank || (rank == best_rank && x.order > best.order) {
@@ -659,6 +152,15 @@ fn players_shown(p: *Players) -> *Player {
         }
     }
     return best
+}
+// Every player that is there has told about itself.
+fn players_settled(p: *const Players) -> bool {
+    if p.bus == null || p.names != null { return false }
+    for i in 0..PLAYERS_MOST {
+        let x = &p.list[i]
+        if x.used && !x.ready && (x.naming != null || x.asking != null) { return false }
+    }
+    return true
 }
 fn players_count(p: *const Players) -> i64 {
     var count: i64
@@ -685,8 +187,8 @@ fn players_find(p: *Players, name: *const u8) -> *Player {
 fn players_choose(p: *Players, name: *const u8) -> bool {
     let x = players_find(p,name)
     if x == null || !x.ready { return false }
-    if str_equal(&p.chosen,name) { return true }
-    p.chosen = x.name
+    if str_equal(&p.kept.chosen,name) { return true }
+    p.kept.chosen = x.name
     p.revision += 1
     return true
 }
@@ -725,6 +227,7 @@ fn player_do(x: *Player, action: Action) -> bool {
     if action == Action.Next { member = "Next" }
     if action == Action.Previous { member = "Previous" }
     if !players_ask(x.home,null,&x.owner,PATH,INTERFACE,member,null,player_did,x) { return false }
+    x.owed += 1
     players_choose(x.home,&x.name)
     return true
 }
@@ -736,12 +239,14 @@ fn player_set_volume(x: *Player, volume: f64) -> bool {
     var m: *void
     if sd.sd_bus_message_new_method_call(x.home.bus,&m,&x.owner,PATH,PROPS_IFACE,"Set") < 0 { return false }
     defer sd.sd_bus_message_unref(m)
-    return sd.sd_bus_message_append_basic(m,'s',INTERFACE) >= 0 &&
+    let sent = sd.sd_bus_message_append_basic(m,'s',INTERFACE) >= 0 &&
         sd.sd_bus_message_append_basic(m,'s',"Volume") >= 0 &&
         sd.sd_bus_message_open_container(m,'v',"d") >= 0 &&
         sd.sd_bus_message_append_basic(m,'d',&value) >= 0 &&
         sd.sd_bus_message_close_container(m) >= 0 &&
         sd.sd_bus_call_async(x.home.bus,null,m,player_did,x,PLAYERS_NEVER) >= 0
+    if sent { x.owed += 1 }
+    return sent
 }
 
 fn players_ask(p: *Players, slot: **void, to: *const u8, path: *const u8, iface: *const u8,
@@ -773,7 +278,7 @@ fn players_named(m: *void, data: *void, err: *void) -> i32 {
         if !players_ask(p,&x.naming,BUS,BUS_PATH,BUS,"GetNameOwner",name,player_named,x) { players_drop(x) }
     }
     // It went away while nobody listened.
-    if p.chosen[0] != 0 && players_find(p,&p.chosen) == null { p.chosen[0] = 0 }
+    if p.kept.chosen[0] != 0 && players_find(p,&p.kept.chosen) == null { p.kept.chosen[0] = 0 }
     return 1
 }
 fn player_named(m: *void, data: *void, err: *void) -> i32 {
@@ -821,7 +326,7 @@ fn players_owner(m: *void, data: *void, err: *void) -> i32 {
         if shown { p.revision += 1 }
     }
     if owner[0] == 0 {
-        if str_equal(&p.chosen,name) { p.chosen[0] = 0 }
+        if str_equal(&p.kept.chosen,name) { p.kept.chosen[0] = 0 }
         return 0
     }
     x = players_add(p,name)
@@ -851,7 +356,11 @@ fn player_read(x: *Player) {
 fn player_did(m: *void, data: *void, err: *void) -> i32 {
     let x = data as *Player
     let from = sd.sd_bus_message_get_sender(m)
-    if x.used && x.owner[0] != 0 && from != null && str_equal(from,&x.owner) { player_read(x) }
+    if x.used && x.owner[0] != 0 && from != null && str_equal(from,&x.owner) {
+        if x.owed > 0 { x.owed -= 1 }
+        x.refused = sd.sd_bus_message_get_error(m) != null
+        player_read(x)
+    }
     return 1
 }
 
@@ -906,14 +415,15 @@ fn player_told(m: *void, data: *void, err: *void) -> i32 {
         let old = x.track.status
         let same = x.ready && same_track(&x.track,&next)
         if next.status == PlaybackStatus.Playing && (!x.ready || old != PlaybackStatus.Playing) {
-            // Players that were there before us count as older than all news.
-            if x.ready || x.arrived {
+            // One that played before we listened is older than all news, unless
+            // we know that it did not play when we listened last.
+            if x.ready || x.arrived || (p.kept.known && !played(p,&x.name)) {
                 p.order += 1
                 x.order = p.order+1
-                if !str_equal(&p.chosen,&x.name) { p.chosen[0] = 0 }
+                if !str_equal(&p.kept.chosen,&x.name) { p.kept.chosen[0] = 0 }
             }
         }
-        if !x.ready && !x.arrived && str_equal(&x.name,&p.last) { x.order = 1 }
+        if !x.ready && !x.arrived && x.order == 0 && str_equal(&x.name,&p.kept.last) { x.order = 1 }
         x.track = next
         x.position_at = os.os_clock_ns()
         x.ready = true
@@ -921,6 +431,10 @@ fn player_told(m: *void, data: *void, err: *void) -> i32 {
     }
     if x.again { player_read(x) }
     return 1
+}
+fn played(p: *const Players, name: *const u8) -> bool {
+    for i in 0..p.kept.playing_count { if str_equal(&p.kept.playing[i],name) { return true } }
+    return false
 }
 // The position moves by itself and is not compared.
 fn same_track(a: *const Track, b: *const Track) -> bool {
@@ -1085,4 +599,78 @@ fn copy_text(out: *u8, size: i64, text: *const u8) {
         if text[i] < 32 || text[i] == 127 { out[i] = ' ' }
     }
     out[n] = 0
+}
+
+fn valid_player_name(src: *const u8) -> bool {
+    if src == null || src[0] == 0 { return false }
+    let n = str_len(src)
+    let plen = str_len(PREFIX)
+    if n <= plen || n > 255 { return false }
+    for i in 0..plen {
+        if src[i] != PREFIX[i] { return false }
+    }
+    var prev_dot = false
+    for i in plen..n {
+        let c = src[i]
+        if c == '.' {
+            if i == plen || i == n - 1 || prev_dot { return false }
+            prev_dot = true
+        } else if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '-' || c == '_' {
+            prev_dot = false
+        } else {
+            return false
+        }
+    }
+    return true
+}
+
+fn copy_name(dst: *u8, src: *const u8) -> bool {
+    if src == null || src[0] == 0 { return false }
+    let n = str_len(src)
+    if n > 255 { return false }
+    mem_set_bytes(dst, 0, 256)
+    mem_copy_bytes(dst, src, n + 1)
+    return true
+}
+
+fn valid_utf8(src: *const u8) -> bool {
+    let n = str_len(src)
+    var i: i64 = 0
+    while i < n {
+        let c = src[i]
+        if c < 0x80 { i += 1; continue }
+        if c >= 0xc2 && c <= 0xdf {
+            if i + 1 >= n || src[i + 1] < 0x80 || src[i + 1] > 0xbf { return false }
+            i += 2; continue
+        }
+        if c >= 0xe0 && c <= 0xef {
+            if i + 2 >= n { return false }
+            let c1 = src[i + 1]
+            if c == 0xe0 && (c1 < 0xa0 || c1 > 0xbf) { return false }
+            if c == 0xed && (c1 < 0x80 || c1 > 0x9f) { return false }
+            if c1 < 0x80 || c1 > 0xbf || src[i + 2] < 0x80 || src[i + 2] > 0xbf { return false }
+            i += 3; continue
+        }
+        if c >= 0xf0 && c <= 0xf4 {
+            if i + 3 >= n { return false }
+            let c1 = src[i + 1]
+            if c == 0xf0 && (c1 < 0x90 || c1 > 0xbf) { return false }
+            if c == 0xf4 && (c1 < 0x80 || c1 > 0x8f) { return false }
+            if c1 < 0x80 || c1 > 0xbf || src[i + 2] < 0x80 || src[i + 2] > 0xbf ||
+                src[i + 3] < 0x80 || src[i + 3] > 0xbf { return false }
+            i += 4; continue
+        }
+        return false
+    }
+    return true
+}
+
+fn read_variant_bool(m: *void, out: *bool) -> bool {
+    var v: i32
+    if sd.sd_bus_message_enter_container(m, 'v', "b") <= 0 ||
+        sd.sd_bus_message_read_basic(m, 'b', &v) <= 0 ||
+        sd.sd_bus_message_exit_container(m) < 0 { return false }
+    *out = v != 0
+    return true
 }

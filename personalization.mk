@@ -8,14 +8,14 @@ personalization: $(CASES)
 $(CASES): PRIVATE_EXTRA = --bind "$(CURDIR)/build/personalization/$@" /gallery
 $(CASES): all build/lopix-shell build/personalization-test
 	mkdir -p build/personalization/$@
-	$(PRIVATE) timeout 60 dbus-run-session -- /build/personalization-test $(subst -, ,$(patsubst qa-%,%,$@)) >build/personalization/$@/actions.log
-	cat build/personalization/$@/actions.log
+	$(PRIVATE) timeout 60 dbus-run-session -- /build/personalization-test $(subst -, ,$(patsubst qa-%,%,$@)) >build/personalization/$@/actions.log; \
+		status=$$?; cat build/personalization/$@/actions.log; exit $$status
 
 build/personalization-test: tests/personalization/run.fsc $(wildcard tests/integration/*.fsc) personalization.mk $(SHARED_INPUTS) | build
 	$(COMPILE) -I tests --check $<
 	$(COMPILE) -I tests $< -o $@
 
-GESTURES := gesture-restore gesture-switch gesture-edit gesture-replace gesture-held gesture-rapid
+GESTURES := gesture-restore gesture-switch gesture-edit gesture-replace gesture-painted gesture-held gesture-ahead gesture-rapid gesture-other gesture-unread
 .PHONY: gestures $(GESTURES)
 gestures: $(GESTURES)
 $(GESTURES): PRIVATE_EXTRA = --bind "$(CURDIR)/build/$@" /gallery

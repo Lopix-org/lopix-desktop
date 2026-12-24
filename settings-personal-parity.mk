@@ -14,8 +14,8 @@ $(PERSONAL_ALL): PRIVATE_EXTRA = \
     --bind "$(CURDIR)/build/$@" /gallery
 $(PERSONAL_ALL): all build/lopix-shell $(PERSONAL_EDITOR) build/personal-native
 	mkdir -p build/$@
-	$(PRIVATE) timeout 60 dbus-run-session -- /build/personal-native $(PERSONAL_ARGS) native >build/$@/actions.log
-	cat build/$@/actions.log
+	$(PRIVATE) timeout 60 dbus-run-session -- /build/personal-native $(PERSONAL_ARGS) native >build/$@/actions.log; \
+	    status=$$?; cat build/$@/actions.log; exit $$status
 
 build/personal-native: tests/personalization/run.fsc $(wildcard tests/settings_personal_parity/*.fsc tests/integration/*.fsc) settings-personal-parity.mk $(SHARED_INPUTS) | build
 	$(COMPILE) -I tests --check $<

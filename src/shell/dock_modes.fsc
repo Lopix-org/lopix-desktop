@@ -1,0 +1,382 @@
+// The saved behaviour of each taskbar on its real window: always shown, hidden
+// until it is needed, or behind the windows, and with a gap around it.
+//
+// A hidden bar is an unmapped window, never one moved past the edge, where it
+// would show on the next monitor. A covered bar stays mapped in the layer below
+// the windows. An invisible strip at the edge brings both back. It is a panel
+// for the window manager, so it stays above the windows and below a full-screen
+// one. Nothing here moves step by step, so reduced motion has nothing to stop.
+import shared.panel_behavior as pb
+import shell.panel_behavior_ctl as store
+import shared.taskbar_files as edits
+import shell.docks as docks
+import shell.panel as placement
+import shell.platform as platform
+import shell.tasks as tasks
+import shell.tray_dock as tray_dock
+import shared.layout as lay
+import lopix.draw.canvas
+import lopix.x11.core
+import lopix.x11.events
+import lopix.x11.monitors as screens
+import lopix.x11.properties
+import lopix.x11.windows
+import std.math
+import std.mem
+import std.os as os
+
+extern "libglib-2.0.so.0" fn g_get_user_config_dir() -> *const u8
+extern "libc.so.6" fn inotify_init1(flags: i32) -> i32
+extern "libc.so.6" fn inotify_add_watch(fd: i32, path: *const u8, mask: u32) -> i32
+extern "libc.so.6" fn close(fd: i32) -> i32
+extern "libxcb.so.1" fn xcb_query_pointer(c: *void, id: u32) -> u32
+extern "libxcb.so.1" fn xcb_query_pointer_reply(c: *void, seq: u32, error: **void) -> *PointerReply
+struct PointerReply {
+    response: u8, same: u8, sequence: u16, length: u32,
+    root: u32, child: u32, x: i16, y: i16, wx: i16, wy: i16, mask: u16,
+}
+
+const DOCUMENT = "panel-behavior.conf"
+const WRITTEN = 0x3c8            // closed after writing, moved, created, deleted
+const GONE = 0xac00              // the directory itself went away
+const OVERFLOW = 0x4000
+// Shorter saved delays would hide the bar on a slip of the hand.
+const HIDE_MS = 400
+// The pointer crosses an edge between two monitors all the time. Only one that
+// rests there asks for the bar.
+const INNER_MS = 150
+
+// How a bar is used. A menu elsewhere may keep a bar, but not call it.
+enum Use { None, Keep, Call }
+
+struct Mode {
+    run: pb.RuntimeState, started: bool,
+    strip: u32, strip_box: Box, strip_up: bool, inner: bool,
+    away: bool, lowered: bool,          // unmapped, or behind the windows
+    over: bool, pressed: bool, stale: bool, use: i64,
+    held: bool,                         // another program has or can take the pointer
+}
+
+var doc: pb.Document
+var path: [4096]u8
+var files: i32 = -1
+var parent: bool
+var source: u32
+var reread: bool
+// Edit mode shows its draft in place of the saved document.
+var draft: pb.Document
+var drafting: bool
+// Something happened to a file that taskbar editing saves.
+var touched: bool
+var timer: u32
+var below: u32
+
+fn now() -> i64 { return os.os_clock_ns()/1000000 }
+
+fn behavior(id: i64) -> pb.Behavior {
+    var from = &doc
+    if drafting { from = &draft }
+    for b in from.entries[..from.count] { if b.panel_id == id { return b } }
+    return pb.default_behavior(id)
+}
+fn preview(d: *const pb.Document) { draft = *d; drafting = true }
+// Editing ended with this document in the file.
+fn settle(d: *const pb.Document) { doc = *d; drafting = false }
+fn hides(id: i64) -> bool { return behavior(id).visibility != pb.VisibilityMode.AlwaysVisible }
+fn margin(id: i64,scale: i64) -> i64 { return (behavior(id).float_margin*scale+50)/100 }
+
+// The bar inside the room it takes at the edge.
+fn inside(edge: i64,slot: Box,gap: i64) -> Box {
+    let side = edge == lay.PanelEdge.Left || edge == lay.PanelEdge.Right
+    var b = slot
+    if side { b = placement.transpose(b) }
+    let m = min_i64(gap,b.h-1)
+    let ends = min_i64(gap,(b.w-1)/2)
+    b.x += ends; b.w -= 2*ends; b.h -= m
+    if edge == lay.PanelEdge.Top || edge == lay.PanelEdge.Left { b.y += m }
+    if side { b = placement.transpose(b) }
+    return b
+}
+
+
+// ---- the saved document
+
+fn edited(name: *const u8) -> bool {
+    let names = [DOCUMENT,"layout.conf","task-preferences.conf",edits.JOURNAL,edits.SETUP_JOURNAL]
+    for n in names { if str_equal(name,n) { return true } }
+    return false
+}
+
+fn noticed(fd: i32,events: i32,data: *void) -> i32 {
+    var buf: [4096]u8
+    loop {
+        let n = os.os_read(fd as i64,&buf,4096)
+        if n <= 0 { break }
+        var at: i64
+        while at+16 <= n {
+            var head: [4]u32
+            mem_copy_bytes(&head as *u8,&buf[at],16)
+            let lost = (head[1] as i64 & (GONE | OVERFLOW)) != 0
+            if parent || lost || (head[3] != 0 && str_equal(&buf[at+16],DOCUMENT)) { reread = true }
+            if parent || lost || (head[3] != 0 && edited(&buf[at+16])) { touched = true }
+            if lost { parent = true }      // look for the directory again
+            at += 16+head[3] as i64
+        }
+    }
+    return 1
+}
+
+// Watch the directory of the document, or the one above until it exists.
+fn look() {
+    if files >= 0 && !parent { return }
+    unlook()
+    let n = str_len(&path)-str_len(DOCUMENT)-1
+    if n <= 0 { return }
+    files = inotify_init1(0x80800)
+    if files < 0 { return }
+    path[n] = 0
+    parent = false
+    var seen = inotify_add_watch(files,&path,(WRITTEN | GONE) as u32) >= 0
+    if !seen {
+        parent = true
+        let up = n-6                       // "/lopix"
+        path[up] = 0
+        seen = inotify_add_watch(files,&path,(WRITTEN | GONE) as u32) >= 0
+        path[up] = '/'
+    }
+    path[n] = '/'
+    if seen { source = platform.g_unix_fd_add(files,1,noticed,null) } else { unlook() }
+}
+
+fn unlook() {
+    if source != 0 { platform.g_source_remove(source); source = 0 }
+    if files >= 0 { close(files); files = -1 }
+}
+
+fn start(d: *const Display) {
+    below = atom(d,"_NET_WM_STATE_BELOW"[..])
+    doc = pb.defaults()
+    let base = g_get_user_config_dir()
+    if base == null { return }
+    let n = str_len(base)
+    let tail = "/lopix/panel-behavior.conf"
+    if n+str_len(tail) >= 4096 { return }
+    mem_copy_bytes(&path,base,n)
+    mem_copy_bytes(&path[n],tail,str_len(tail)+1)
+    look()
+    store.load_doc(&path,&doc)
+}
+
+fn stop() {
+    unlook()
+    if timer != 0 { platform.g_source_remove(timer); timer = 0 }
+}
+
+// True when the saved behaviour is another one. A damaged file changes nothing.
+fn changed() -> bool {
+    if !reread { return false }
+    reread = false
+    look()
+    var next: pb.Document
+    if store.load_doc(&path,&next) < 0 || pb.same_document(&next,&doc) { return false }
+    doc = next
+    return true
+}
+
+// ---- windows
+
+fn create_strip(d: *const Display) -> u32 {
+    let id = xcb_generate_id(d.conn)
+    let events = 0x30u32                   // the pointer comes and goes
+    if check(d,xcb_create_window_checked(d.conn,0,id,d.screen.root,0,0,1,1,0,2,0,0x800,&events)) != 0 { return 0 }
+    let kind = [tasks.atoms.dock]
+    if !put8(d,id,39,31,"Lopix Panel Edge"[..]) || !put32(d,id,tasks.atoms.kind,4,kind[..]) { destroy(d,id); return 0 }
+    return id
+}
+
+fn place_strip(d: *const Display,m: *const Mode) {
+    let b = m.strip_box
+    configure(d,m.strip,15,Changes { x:b.x as i16,y:b.y as i16,width:b.w as u16,height:b.h as u16 })
+}
+
+fn show_strip(d: *const Display,m: *Mode,up: bool) {
+    if m.strip == 0 || m.strip_up == up { return }
+    if up { map_window(d,m.strip) } else { unmap(d,m.strip) }
+    m.strip_up = up
+}
+
+fn retire(d: *const Display,v: *docks.Dock) {
+    if v.mode.strip != 0 { destroy(d,v.mode.strip) }
+    v.mode = Mode {}
+}
+
+fn touches(edge: i64,screen: Box,layout: *const screens.Layout) -> bool {
+    for m in layout.items[..layout.count] {
+        let x = m.x as i64; let y = m.y as i64; let w = m.width as i64; let h = m.height as i64
+        let across = x < screen.x+screen.w && screen.x < x+w
+        let along = y < screen.y+screen.h && screen.y < y+h
+        if edge == lay.PanelEdge.Left && along && x+w == screen.x { return true }
+        if edge == lay.PanelEdge.Right && along && x == screen.x+screen.w { return true }
+        if edge == lay.PanelEdge.Top && across && y+h == screen.y { return true }
+        if edge == lay.PanelEdge.Bottom && across && y == screen.y+screen.h { return true }
+    }
+    return false
+}
+
+// A bar got its place: put its strip on the edge of the screen beside it.
+fn placed(d: *const Display,v: *docks.Dock,edge: i64,slot: Box,screen: Box,layout: *const screens.Layout) {
+    let m = &v.mode
+    if !m.started { m.run = pb.initial_state(now()); m.started = true }
+    m.stale = true
+    m.inner = touches(edge,screen,layout)
+    if !hides(v.id) { return }
+    let deep = behavior(v.id).reveal_edge_px
+    var b = slot
+    match edge {
+        lay.PanelEdge.Left => { b.w = min_i64(deep,slot.w) }
+        lay.PanelEdge.Right => { b.w = min_i64(deep,slot.w); b.x = slot.x+slot.w-b.w }
+        lay.PanelEdge.Top => { b.h = min_i64(deep,slot.h) }
+        lay.PanelEdge.Bottom => { b.h = min_i64(deep,slot.h); b.y = slot.y+slot.h-b.h }
+    }
+    if m.strip == 0 { m.strip = create_strip(d) }
+    m.strip_box = b
+    place_strip(d,m)
+}
+
+// Both ways to be out of sight end here, whatever the mode is now.
+fn bring(d: *const Display,v: *docks.Dock) {
+    if v.mode.away { v.mode.away = false; docks.place(d,v); map_window(d,v.xid) }
+    if v.mode.lowered { v.mode.lowered = false; layer(d,v) }
+}
+
+fn put_away(d: *const Display,v: *docks.Dock) {
+    if behavior(v.id).visibility == pb.VisibilityMode.AutoHide { v.mode.away = unmap(d,v.xid) == 0 }
+    else { v.mode.lowered = true; layer(d,v) }
+}
+
+fn layer(d: *const Display,v: *const docks.Dock) {
+    platform.request(d,v.xid,tasks.atoms.net_state,v.mode.lowered as u32,below,0)
+}
+
+// A manager can die with a request unread, also with those for the strip.
+// Asking again for what is already so does nothing.
+fn handoff(d: *const Display) {
+    for &v in docks.live {
+        if v.id == 0 { continue }
+        if v.mode.strip != 0 { place_strip(d,&v.mode) }
+        if v.mode.strip_up { map_window(d,v.mode.strip) }
+        if below != 0 && hides(v.id) && !v.mode.away { layer(d,v) }
+    }
+}
+
+// ---- the pointer
+
+fn event(e: *const Event) {
+    if e.kind != 4 && e.kind != 5 && e.kind != 7 && e.kind != 8 { return }
+    for &v in docks.live {
+        if v.id == 0 { continue }
+        if e.kind == 5 {
+            // The release goes to the window that has the pointer by then.
+            if v.mode.pressed { v.mode.pressed = false; v.mode.stale = true }
+        } else if e.window == v.xid || e.window == v.mode.strip {
+            if e.kind == 4 { v.mode.pressed = e.window == v.xid; continue }
+            // While another program holds the pointer, no event says that it left.
+            // It does so for the menu of its icon in the tray.
+            v.mode.held = e.raw.bytes[30] == 1
+            v.mode.stale = true
+        }
+    }
+}
+
+fn spot_in(b: Box,x: i64,y: i64) -> bool {
+    return x >= b.x && y >= b.y && x < b.x+b.w && y < b.y+b.h
+}
+
+// In sight: the pointer is on the bar or in its gap at the edge. Out of sight:
+// it is on the strip, and nothing lies over that.
+fn find_pointer(d: *const Display,v: *docks.Dock) {
+    let m = &v.mode
+    m.stale = false
+    m.over = false
+    // Below the bar are the icons of the tray, below the root the strip.
+    let seat = [d.screen.root,v.xid][m.run.visible as i64]
+    let p = xcb_query_pointer_reply(d.conn,xcb_query_pointer(d.conn,seat),null)
+    if p == null { return }
+    defer d.release(p as *void)
+    if p.same == 0 { return }
+    let x = p.x as i64; let y = p.y as i64
+    if m.run.visible {
+        m.over = spot_in(v.bounds,x,y) || spot_in(m.strip_box,x,y)
+        if p.child != 0 { m.held = true }
+    }
+    else { m.over = m.strip_up && p.child == m.strip }
+}
+
+// A program behind an icon in the tray opens its own menu. All that can be seen
+// of it is that somebody holds the pointer.
+fn tray_menu(d: *const Display,id: i64) -> bool {
+    if tray_dock.tray_dock_count() == 0 || tray_dock.tray_dock_host_panel() != id { return false }
+    let r = platform.xcb_grab_pointer_reply(d.conn,platform.xcb_grab_pointer(d.conn,0,d.screen.root,0,1,1,0,0,0),null)
+    if platform.grab_ok(d,r) { platform.xcb_ungrab_pointer(d.conn,0); xcb_flush(d.conn); return false }
+    return true
+}
+
+fn due(data: *void) -> i32 { timer = 0; return 0 }
+
+// Bring every bar to where it belongs now. The one timer runs only while a bar
+// waits for its moment, so a hidden bar costs nothing.
+fn service(d: *const Display,uses: []const i64) -> bool {
+    var acted = false
+    var wait = -1
+    let t = now()
+    for i,&v in docks.live {
+        let m = &v.mode
+        if v.id == 0 || !m.started { continue }
+        if !hides(v.id) {
+            if m.away || m.lowered { bring(d,v); acted = true }
+            if !m.run.visible || m.run.pending_hide { m.run = pb.initial_state(t) }
+            show_strip(d,m,false)
+            continue
+        }
+        // The file can turn one way of being out of sight into the other.
+        let wants_away = behavior(v.id).visibility == pb.VisibilityMode.AutoHide
+        if !m.run.visible && ((m.away && !wants_away) || (m.lowered && wants_away)) {
+            bring(d,v); m.run = pb.initial_state(t); acted = true
+        }
+        if m.use != uses[i] { m.use = uses[i]; m.stale = true }
+        if m.stale || (m.held && m.over) { find_pointer(d,v) }
+        var rule = behavior(v.id)
+        rule.visibility = pb.VisibilityMode.AutoHide
+        rule.hide_delay_ms = max_i64(rule.hide_delay_ms,HIDE_MS)
+        if m.use == Use.Call { rule.reveal_delay_ms = 0 }
+        else if m.inner { rule.reveal_delay_ms = max_i64(rule.reveal_delay_ms,INNER_MS) }
+        let input = pb.Inputs { pointer_on_panel:m.over || m.pressed || m.use != Use.None,
+            pointer_on_edge:m.over || m.use == Use.Call }
+        var next: pb.RuntimeState
+        if !pb.step_visibility(&rule,&m.run,&input,t,&next) { continue }
+        if m.run.visible && !next.visible {
+            // Look once more. The last sign may be older than the pointer.
+            find_pointer(d,v)
+            if m.over || tray_menu(d,v.id) { next = pb.initial_state(t); next.pending_hide = !m.over }
+        }
+        let turned = next.visible != m.run.visible
+        m.run = next
+        if turned {
+            if next.visible { bring(d,v) } else { put_away(d,v) }
+            m.stale = true
+            acted = true
+        }
+        // On a bar at the very edge the strip would take the clicks there.
+        show_strip(d,m,!next.visible || behavior(v.id).float_margin > 0)
+        if m.stale && !next.visible { find_pointer(d,v) }
+        var left = -1
+        if next.pending_hide { left = next.state_since_ms+rule.hide_delay_ms-t }
+        if next.pending_reveal { left = next.state_since_ms+rule.reveal_delay_ms-t }
+        if m.over && !next.visible && !next.pending_reveal { left = 0 }
+        if m.held && m.over && next.visible && m.use == Use.None { left = HIDE_MS }
+        if left >= 0 && (wait < 0 || left < wait) { wait = left }
+    }
+    if timer != 0 { platform.g_source_remove(timer); timer = 0 }
+    if wait >= 0 { timer = platform.g_timeout_add(max_i64(1,wait) as u32,due,null) }
+    return acted
+}

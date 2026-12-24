@@ -1,121 +1,115 @@
-// Plain calls with short limits, on a thread of its own. The one that plays
-// gets the key, then the one used last, then one that is paused.
+// One press at a time, on a thread of its own. It listens to the players only
+// for that long, and takes the same one as Quick Settings: shared.mpris picks.
 import keys.words
-import lopix.service.bus as sd
+import lopix.service.client as svc
 import shared.mpris as mp
-import std.mem
 import std.os
 
-extern "libsystemd.so.0" fn sd_bus_call(bus: *void, m: *void, us: u64, err: *void, reply: **void) -> i32
-extern "libsystemd.so.0" fn sd_bus_flush_close_unref(bus: *void) -> *void
-extern "libsystemd.so.0" fn sd_bus_message_set_auto_start(m: *void, on: i32) -> i32
+extern "libc.so.6" fn poll(fds: *Ready, n: u64, ms: i32) -> i32
+struct Ready { fd: i32, events: i16, came: i16 }
 
-const ANSWER_US = 500000u64
-const TOTAL_NS = 2500000000
-const PLAYERS = 32
+// For one answer, and for the change after it.
+const ANSWER_NS = 500000000
+const CHANGE_NS = 400000000
+// When no player answers at all.
+const NOBODY_NS = 1000000000
 
-struct Memory { last: [256]u8, limit: i64 }
+struct Memory { players: mp.Players }
 
-fn ask(p: *const Memory, bus: *void, m: *void) -> *void {
-    var reply: *void
-    if os_clock_ns() >= p.limit || sd_bus_call(bus,m,ANSWER_US,null,&reply) < 0 { return null }
-    return reply
-}
-
-// Everything about one player with one question.
-fn look(p: *const Memory, bus: *void, name: *const u8, out: *mp.Observation) -> bool {
-    var m: *void
-    if sd.sd_bus_message_new_method_call(bus,&m,name,mp.PATH,mp.PROPS_IFACE,"GetAll") < 0 { return false }
-    defer sd.sd_bus_message_unref(m)
-    sd_bus_message_set_auto_start(m,0)
-    if sd.sd_bus_message_append_basic(m,'s',mp.INTERFACE) < 0 { return false }
-    let reply = ask(p,bus,m)
-    if reply == null { return false }
-    defer sd.sd_bus_message_unref(reply)
-    return mp.decode_getall(reply,out)
-}
-
-fn choose(p: *const Memory, bus: *void, out: *u8) -> bool {
-    var m: *void
-    if sd.sd_bus_message_new_method_call(bus,&m,"org.freedesktop.DBus","/org/freedesktop/DBus","org.freedesktop.DBus","ListNames") < 0 { return false }
-    defer sd.sd_bus_message_unref(m)
-    let reply = ask(p,bus,m)
-    if reply == null { return false }
-    defer sd.sd_bus_message_unref(reply)
-    if sd.sd_bus_message_enter_container(reply,'a',"s") <= 0 { return false }
-    var best = -1
-    var seen: i64
+// Takes what came, or waits for more. False at the end of the time or of the bus.
+fn turn(p: *mp.Players, end: i64) -> bool {
+    var some = false
     loop {
-        var name: *const u8
-        if sd.sd_bus_message_read_basic(reply,'s',&name as *void) <= 0 { break }
-        if !mp.valid_player_name(name) || str_len(name) >= 256 { continue }
-        seen += 1
-        if seen > PLAYERS { break }
-        var rank: i64
-        var now: mp.Observation
-        if look(p,bus,name,&now) {
-            if now.status == mp.PlaybackStatus.Playing { rank = 4 }
-            else if str_equal(name,&p.last) { rank = 3 }
-            else if now.status == mp.PlaybackStatus.Paused { rank = 2 }
-            else { rank = 1 }
-        }
-        if rank <= best { continue }
-        best = rank
-        mem_copy_bytes(out,name,str_len(name)+1)
-        if rank == 4 { break }
+        let rc = mp.players_step(p)
+        if rc < 0 { return false }
+        if rc == 0 { break }
+        some = true
     }
-    return best >= 0
-}
-
-fn call(p: *const Memory, bus: *void, name: *const u8, member: *const u8) -> bool {
-    var m: *void
-    if sd.sd_bus_message_new_method_call(bus,&m,name,mp.PATH,mp.INTERFACE,member) < 0 { return false }
-    defer sd.sd_bus_message_unref(m)
-    sd_bus_message_set_auto_start(m,0)
-    let reply = ask(p,bus,m)
-    if reply == null { return false }
-    sd.sd_bus_message_unref(reply)
+    if some { return true }
+    let now = os_clock_ns()
+    var w: svc.Interest
+    if now >= end || !mp.players_interest(p,&w) { return false }
+    var until = end
+    if w.deadline_us != mp.PLAYERS_NEVER && w.deadline_us as i64*1000 < until { until = w.deadline_us as i64*1000 }
+    var ms: i64
+    if until > now { ms = (until-now+999999)/1000000 }
+    var fds = [Ready { fd: w.fd, events: w.events }]
+    poll(&fds,1,ms as i32)
     return true
 }
 
-fn run(p: *Memory, toggle: bool, tracks: i64, out: []u8) {
+// The command reached the player, it said yes, and we have seen it since.
+fn answered(p: *mp.Players, name: *const u8) -> bool {
+    let end = os_clock_ns()+ANSWER_NS
+    loop {
+        let x = mp.players_find(p,name)
+        if x == null || !x.ready { return false }
+        if x.owed == 0 && x.asking == null { return !x.refused }
+        if !turn(p,end) { return false }
+    }
+}
+
+fn run(m: *Memory, toggle: bool, tracks: i64, out: []u8) {
     if !toggle && tracks == 0 { return }
-    p.limit = os_clock_ns()+TOTAL_NS
-    let missing = "No music or video player is open"
+    let p = &m.players
+    if !mp.players_start(p) { say(out,"No music or video player is open"); return }
+    press(p,toggle,tracks,out)
+    mp.players_stop(p)
+}
+
+fn press(p: *mp.Players, toggle: bool, tracks: i64, out: []u8) {
     let deaf = "The player does not answer"
-    var bus: *void
-    if sd.sd_bus_open_user(&bus) < 0 || bus == null { say(out,missing); return }
-    defer sd_bus_flush_close_unref(bus)
-    var name: [256]u8
-    if !choose(p,bus,&name) { say(out,missing); return }
-    p.last = name
-    var now: mp.Observation
-    if !look(p,bus,&name,&now) { say(out,deaf); return }
-    let may = now.capabilities
-    if tracks > 0 {
-        if !may.can_control || !may.can_go_next { say(out,"There is no next track") }
-        else if !again(p,bus,&name,"Next",tracks) { say(out,deaf); return }
-        else { say(out,"Next track") }
-    } else if tracks < 0 {
-        if !may.can_control || !may.can_go_previous { say(out,"There is no previous track") }
-        else if !again(p,bus,&name,"Previous",-tracks) { say(out,deaf); return }
-        else { say(out,"Previous track") }
+    let began = os_clock_ns()
+    // One that hangs does not hold up the others for long.
+    while !mp.players_settled(p) {
+        var end = began+NOBODY_NS
+        if mp.players_shown(p) != null { end = began+ANSWER_NS }
+        if !turn(p,end) { break }
+    }
+    var x = mp.players_shown(p)
+    if x == null {
+        var any = false
+        for i in 0..mp.PLAYERS_MOST { if p.list[i].used { any = true } }
+        if any { say(out,deaf) } else { say(out,"No music or video player is open") }
+        return
+    }
+    let name = x.name
+    if tracks != 0 {
+        var action = mp.Action.Next
+        var count = tracks
+        var done = "Next track"
+        var none = "There is no next track"
+        if tracks < 0 {
+            action = mp.Action.Previous
+            count = -tracks
+            done = "Previous track"
+            none = "There is no previous track"
+        }
+        if !mp.player_can(x,action) { say(out,none) }
+        else {
+            // One after the other: the player may be at its last track.
+            for i in 0..count {
+                x = mp.players_find(p,&name)
+                if x == null || !mp.player_can(x,action) { break }
+                if !mp.player_do(x,action) || !answered(p,&name) { say(out,deaf); return }
+            }
+            say(out,done)
+        }
     }
     if !toggle { return }
-    if !may.can_control || !(may.can_play || may.can_pause) { say(out,"There is nothing to play"); return }
-    let before = now.status
-    if !call(p,bus,&name,"PlayPause") { say(out,deaf); return }
+    x = mp.players_find(p,&name)
+    if x == null { say(out,deaf); return }
+    if !mp.player_can(x,mp.Action.PlayPause) { say(out,"There is nothing to play"); return }
+    let before = x.track.status
+    if !mp.player_do(x,mp.Action.PlayPause) || !answered(p,&name) { say(out,deaf); return }
     // Players answer first and change a moment later.
-    for i in 0..20 {
-        if !look(p,bus,&name,&now) { say(out,deaf); return }
-        if now.status != before { break }
-        os_sleep_ms(20)
+    let end = os_clock_ns()+CHANGE_NS
+    loop {
+        x = mp.players_find(p,&name)
+        if x == null { say(out,deaf); return }
+        if x.track.status != before || !turn(p,end) { break }
     }
-    if now.status == mp.PlaybackStatus.Playing { say(out,"Playing") }
-    else if now.status == mp.PlaybackStatus.Paused { say(out,"Paused") }
+    if x.track.status == mp.PlaybackStatus.Playing { say(out,"Playing") }
+    else if x.track.status == mp.PlaybackStatus.Paused { say(out,"Paused") }
     else { say(out,"There is nothing to play") }
-}
-fn again(p: *const Memory, bus: *void, name: *const u8, member: *const u8, times: i64) -> bool {
-    for i in 0..times { if !call(p,bus,name,member) { return false } }
-    return true
 }

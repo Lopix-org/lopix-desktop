@@ -1,6 +1,6 @@
 include Makefile
 
-DP_INPUTS = src/settings/modules/daily_pages.fsc src/shared/audio.fsc src/shared/idle_preferences.fsc src/shared/bus.fsc tests/daily_pages/run.fsc daily-pages.mk $(SHARED_INPUTS)
+DP_INPUTS = src/settings/modules/daily_pages.fsc src/shared/audio.fsc src/shared/effects.fsc src/shared/idle_preferences.fsc src/shared/bus.fsc tests/daily_pages/run.fsc daily-pages.mk $(SHARED_INPUTS)
 
 .PHONY: daily-pages-check daily-pages-test
 daily-pages-check: $(LIB_INPUTS)

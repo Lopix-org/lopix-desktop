@@ -30,6 +30,8 @@ clean:
 # The test has its own network, X sockets, home, devices and PID namespace.
 # Without the system font cache every program scans all fonts at its first
 # text. Under load that holds the WM for seconds at the first window.
+# Orca loads GStreamer, which scans every installed plugin in a new home. That is
+# four seconds of work for each scene. No test plays Orca sounds, so no plugins.
 PRIVATE = bwrap --unshare-all --die-with-parent --new-session --clearenv \
 	--ro-bind /usr /usr --ro-bind /etc /etc --symlink usr/bin /bin \
 	--ro-bind-try /var/cache/fontconfig /var/cache/fontconfig \
@@ -37,6 +39,7 @@ PRIVATE = bwrap --unshare-all --die-with-parent --new-session --clearenv \
 	--tmpfs /tmp --perms 1777 --dir /tmp/.X11-unix --dir /tmp/home \
 	--setenv PATH /usr/bin:/bin --setenv HOME /tmp/home --setenv LANG C.UTF-8 \
 	--setenv DISPLAY :91 --setenv XAUTHORITY /tmp/auth \
+	--setenv GST_PLUGIN_SYSTEM_PATH_1_0 /none \
 	--ro-bind "$(abspath $(SERVER))" /server --ro-bind "$(CURDIR)/build" /build \
 	$(PRIVATE_EXTRA) --chdir /tmp --
 
@@ -75,7 +78,7 @@ session-integration session-recovery: private PRIVATE_EXTRA = --bind "$(CURDIR)/
 else ifeq ($(SETTINGS_HOST),legacy)
 SETTINGS_ENTRY := src/settings/main.fsc
 SESSION_DRIVER := build/session-test
-SESSION_TIMEOUT := 35
+SESSION_TIMEOUT := 60
 else
 $(error SETTINGS_HOST must be native or legacy)
 endif

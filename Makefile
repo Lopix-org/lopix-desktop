@@ -42,6 +42,13 @@ PRIVATE = bwrap --unshare-all --die-with-parent --new-session --clearenv \
 	--setenv GST_PLUGIN_SYSTEM_PATH_1_0 /none \
 	--ro-bind "$(abspath $(SERVER))" /server --ro-bind "$(CURDIR)/build" /build \
 	$(PRIVATE_EXTRA) --chdir /tmp --
+# For a test that hung before: $(call WATCHED,SECONDS) COMMAND. A failure or a
+# timeout prints the state and stack of each process in the sandbox. Reading a
+# stack needs the capability, which counts only inside the sandbox.
+WATCHED = $(subst --chdir /tmp --,--cap-add CAP_SYS_PTRACE --chdir /tmp --,$(PRIVATE)) \
+	timeout $$(($(1) + 60)) dbus-run-session -- /build/hang-report $(1)
+build/hang-report: tests/hang/report.fsc | build
+	$(COMPILE) $< -o $@
 
 COMPOSITE ?= ../lopix-composite/build/lopix-composite
 .PHONY: integration-composite

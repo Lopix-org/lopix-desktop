@@ -23,10 +23,10 @@ shell-test: shell-check build/lopix-shell build/lopix-wm build/shell-test
 	$(PRIVATE) timeout 35 /build/shell-test
 
 .PHONY: shell-session-test
-shell-session-test: shell-check build/lopix-shell build/lopix-wm build/shell-test build/lopix-session build/lopix-settings
-	$(PRIVATE) timeout 35 dbus-run-session -- /build/shell-test settings
-	$(PRIVATE) timeout 35 dbus-run-session -- /build/shell-test relist
-	$(PRIVATE) timeout 35 dbus-run-session -- /build/shell-test pins
+shell-session-test: shell-check build/lopix-shell build/lopix-wm build/shell-test build/lopix-session build/lopix-settings build/hang-report
+	$(call WATCHED,35) /build/shell-test settings
+	$(call WATCHED,35) /build/shell-test relist
+	$(call WATCHED,35) /build/shell-test pins
 
 .PHONY: shell-resize shell-resize-composite
 shell-test: shell-resize

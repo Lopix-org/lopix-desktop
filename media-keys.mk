@@ -4,7 +4,7 @@ include desktop-keys.mk
 # the real desktop, with stand-in services, without them, and locked.
 MEDIA_STAGE := build/media-keys-stage
 MEDIA_CASES := $(addprefix media-keys-,services missing locked print commands settings)
-KEYS_PROGRAM := $(wildcard src/keys/*.fsc) src/settings/placement.fsc src/session/lock_mark.fsc
+KEYS_PROGRAM := $(wildcard src/keys/*.fsc) src/settings/placement.fsc src/shared/lock_mark.fsc
 .PHONY: media-keys-check media-keys-test $(MEDIA_CASES)
 media-keys-test: media-keys-check $(MEDIA_CASES)
 media-keys-check: $(LIB_INPUTS)

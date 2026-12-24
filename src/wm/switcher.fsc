@@ -1,15 +1,63 @@
+// Alt+Tab: a row of windows with a picture, the icon and the title. Session
+// holds the keyboard and sends keys as strokes. The manager passes them to
+// stroke(), and src/main.fsc passes every event through take() and calls turn()
+// after it.
+//
+// Nothing is on the screen for the first DELAY_MS, so a quick Alt+Tab only
+// switches. The pictures are taken meanwhile, one in each turn, so that a key
+// never waits for more than one. They come from the compositor, never from the
+// application, so a program that hangs holds up nothing.
 import wm.x11
 import wm.frame
+import wm.manager as manager
 import wm.policy
+import wm.protocol as protocol
+import shared.lock_mark as lock
+import shared.app_icons as apps
+import shared.shortcuts as sc
+import shared.switch_input
+import shared.window_capture as wc
+import lopix.access.bridge as at
 import lopix.draw.canvas
+import lopix.draw.icons
 import lopix.draw.text
 import lopix.draw.xcb
-import lopix.ui.control
+import lopix.theme.index
+import lopix.theme.metrics
+import lopix.ui.layout
 import lopix.ui.paint
+import lopix.ui.popup
+import lopix.ui.state
 import lopix.x11.core
 import lopix.x11.events
+import lopix.x11.popups
 import lopix.x11.properties
 import lopix.x11.windows as win
+import std.env as env
+import std.math
+import std.mem
+import std.os as os
+
+const DELAY_MS = 120
+// In logical pixels, from the concept. EDGE includes the border.
+const EDGE = 17
+const GAP = 12
+const PAD = 9
+const ICON = 20
+const THUMB_W = 294
+const THUMB_H = 184
+const THUMB_GOOD = 200
+// Smaller pictures say nothing. Then the rows scroll.
+const THUMB_MIN = 140
+const CARDS = 128
+const TITLE_BYTES = 512
+const POINTS = EXPOSURE | 0x4cu32
+const ICON_MS = 15
+const READER_MS = 20
+const READER_LAST_MS = 300
+const NAME = "Switch windows"
+
+// ---- the order of the windows ------------------------------------------------
 
 // XIDs survive registry compaction. Only actual focus promotes an entry.
 struct Order { ids: [4096]u32, count: i64 }
@@ -40,10 +88,6 @@ fn erase(order: *Order, id: u32) -> i64 {
     }
     return -1
 }
-fn dismiss() {
-    if preview != 0 { destroy(&display,preview); preview = 0 }
-    cycle.count = 0
-}
 fn remove_id(id: u32) {
     erase(&recent,id)
     let i = erase(&cycle,id)
@@ -51,54 +95,642 @@ fn remove_id(id: u32) {
     if cycle.count == 0 { dismiss(); return }
     if i < cursor || (i == cursor && backward) { cursor -= 1 }
     cursor = (cursor+cycle.count)%cycle.count
-    render()
+    arrange()
+    if preview != 0 { fit_window(); paint_all() }
 }
 
+// ---- how the cards lie -------------------------------------------------------
+
+struct Plan { cols: i64, rows: i64, visible: i64, thumb_w: i64, thumb_h: i64, head: i64 }
+fn card_w(p: *const Plan) -> i64 { return p.thumb_w+2*PAD }
+fn card_h(p: *const Plan) -> i64 { return p.thumb_h+p.head+3*PAD }
+
+// The fewest rows with pictures of a good size, or else with the largest.
+fn plan_cards(count: i64, room_w: i64, room_h: i64, head: i64) -> Plan {
+    var best = Plan { head:head }
+    for rows in 1..(count+1) {
+        if best.thumb_w >= THUMB_GOOD { break }
+        let cols = (count+rows-1)/rows
+        let wide = (room_w-2*EDGE-(cols-1)*GAP)/cols-2*PAD
+        let tall = (room_h-2*EDGE-(rows-1)*GAP)/rows-3*PAD-head
+        let w = min_i64(THUMB_W,min_i64(wide,tall*THUMB_W/THUMB_H))
+        if w <= best.thumb_w { continue }
+        best.cols = cols; best.rows = rows; best.visible = rows; best.thumb_w = w
+    }
+    if best.thumb_w < THUMB_MIN || best.cols*best.rows > CARDS {
+        best.thumb_w = max_i64(32,min_i64(THUMB_MIN,room_w-2*EDGE-2*PAD))
+        best.cols = min_i64(count,max_i64(1,(room_w-2*EDGE+GAP)/(best.thumb_w+2*PAD+GAP)))
+        best.rows = (count+best.cols-1)/best.cols
+    }
+    best.thumb_h = (best.thumb_w*THUMB_H+THUMB_W/2)/THUMB_W
+    let fits = (room_h-2*EDGE+GAP)/(card_h(&best)+GAP)
+    best.visible = min_i64(best.rows,max_i64(1,min_i64(fits,CARDS/best.cols)))
+    return best
+}
+
+// Picture is ours. It stays until a better one is there.
+struct Card {
+    id: u32, box: Box, known: bool, wanted: bool, failed: bool,
+    picture: *void, w: i64, h: i64,
+    title: [TITLE_BYTES]u8, class: [256]u8, class_len: i64,
+    asked: bool, waiting: bool, icon: apps.AppIcon,
+}
+var cards: [CARDS]Card
+var card_count: i64
+var plan: Plan
+var first_row: i64
 var area: Rect
+var percent: i64
+
+fn in_row(row: i64) -> i64 { return min_i64(plan.cols,cycle.count-row*plan.cols) }
+fn panel_box() -> Box {
+    return Box { w:2*EDGE+plan.cols*(card_w(&plan)+GAP)-GAP,h:2*EDGE+plan.visible*(card_h(&plan)+GAP)-GAP }
+}
+fn thumb_box(b: Box) -> Box {
+    return Box { x:b.x+PAD,y:b.y+2*PAD+plan.head,w:plan.thumb_w,h:plan.thumb_h }
+}
+fn drop(c: *Card) {
+    if c.picture != null { cairo_surface_destroy(c.picture) }
+    *c = Card {}
+}
+
+fn line_height() -> i64 {
+    var c: Canvas
+    if !image(1,1,theme.scale,&c) { return theme.text_size+6 }
+    defer finish(&c)
+    return measure_text(&c,"Ag",text_style(&theme,TypeRole.Emphasis),TextOptions {}).logical.h
+}
+
+// Give every window in view a card. One that had a card keeps it.
+var spare: [CARDS]Card
+fn arrange() {
+    percent = theme_percent(&theme)
+    let head = max_i64(ICON,line_height())
+    plan = plan_cards(cycle.count,area.w as i64*95/percent,area.h as i64*95/percent,head)
+    let row = max_i64(0,cursor)/plan.cols
+    if first_row > row { first_row = row }
+    if first_row < row-plan.visible+1 { first_row = row-plan.visible+1 }
+    if first_row > plan.rows-plan.visible { first_row = plan.rows-plan.visible }
+    let from = first_row*plan.cols
+    let n = min_i64(plan.visible*plan.cols,cycle.count-from)
+    for i in 0..n {
+        let id = cycle.ids[from+i]
+        spare[i] = Card { id:id,wanted:true }
+        for j in 0..card_count {
+            if cards[j].id != id { continue }
+            spare[i] = cards[j]
+            cards[j] = Card {}
+            break
+        }
+    }
+    for j in 0..card_count { drop(&cards[j]) }
+    card_count = n
+    for i in 0..n {
+        let r = i/plan.cols
+        let short = plan.cols-in_row(first_row+r)
+        spare[i].box = Box { x:EDGE+(i%plan.cols)*(card_w(&plan)+GAP)+short*(card_w(&plan)+GAP)/2,
+            y:EDGE+r*(card_h(&plan)+GAP),w:card_w(&plan),h:card_h(&plan) }
+        cards[i] = spare[i]
+        spare[i] = Card {}
+        let now = snapped(thumb_box(cards[i].box),percent)
+        if cards[i].picture != null && (cards[i].w > now.w || cards[i].h > now.h || (cards[i].w < now.w && cards[i].h < now.h)) {
+            cards[i].wanted = true
+        }
+    }
+}
+
+// ---- what is on a card -------------------------------------------------------
+
+var capture: wc.Capture
+var capture_ready: bool
+
+extern "libcairo.so.2" fn cairo_image_surface_get_data(s: *void) -> *u8
+extern "libcairo.so.2" fn cairo_image_surface_get_stride(s: *void) -> i32
+extern "libcairo.so.2" fn cairo_surface_mark_dirty(s: *void)
+
+fn read_name(c: *Card) {
+    read_title(c.id,c.title[..])
+    if c.title[0] == 0 {
+        let none = "Untitled window"
+        mem_copy_bytes(&c.title[0],none,str_len(none)+1)
+    }
+}
+fn learn(c: *Card) {
+    if c.known { return }
+    c.known = true
+    read_name(c)
+    c.class_len = max_i64(0,protocol.head8(c.id,67,31,c.class[..]))
+    apps.ask(c.class[..c.class_len])
+    c.waiting = true
+    c.icon.kind = client_icon(c.id)
+    learn_icon(c)
+}
+// True when the answer has come.
+fn learn_icon(c: *Card) -> bool {
+    var found: apps.AppIcon
+    let state = apps.look(c.class[..c.class_len],&found)
+    if state == apps.State.Asked { return false }
+    c.waiting = false
+    if state == apps.State.Ready { c.icon = found }
+    return true
+}
+
+fn take_picture(c: *Card) {
+    c.wanted = false
+    let client = manager.find(c.id)
+    if client == null || client.hidden { c.failed = true; return }
+    if !capture_ready { capture_ready = wc.init(&display,&capture) }
+    let room = snapped(thumb_box(c.box),percent)
+    var shot: wc.Still
+    if !capture_ready || !wc.picture(&display,&capture,outer(client),
+        min_i64(room.w,wc.MAX_PICTURE_W),min_i64(room.h,wc.MAX_PICTURE_H),&shot) {
+        c.failed = c.picture == null
+        return
+    }
+    let s = cairo_image_surface_create(0,shot.width as i32,shot.height as i32)
+    let to = cairo_image_surface_get_data(s)
+    if to == null { cairo_surface_destroy(s); c.failed = c.picture == null; return }
+    cairo_surface_flush(s)
+    let stride = cairo_image_surface_get_stride(s) as i64
+    for y in 0..shot.height { mem_copy_bytes(to+y*stride,capture.pixels+y*capture.stride,shot.width*4) }
+    cairo_surface_mark_dirty(s)
+    if c.picture != null { cairo_surface_destroy(c.picture) }
+    c.picture = s
+    c.w = shot.width
+    c.h = shot.height
+    c.failed = false
+}
+
+// ---- painting ----------------------------------------------------------------
+
+extern "libcairo.so.2" fn cairo_identity_matrix(cr: *void)
+extern "libcairo.so.2" fn cairo_translate(cr: *void, x: f64, y: f64)
+extern "libcairo.so.2" fn cairo_set_operator(cr: *void, op: i32)
+extern "libcairo.so.2" fn cairo_mask_surface(cr: *void, s: *void, x: f64, y: f64)
+extern "libcairo.so.2" fn cairo_set_source_surface(cr: *void, s: *void, x: f64, y: f64)
+extern "libcairo.so.2" fn cairo_surface_set_device_offset(s: *void, x: f64, y: f64)
+extern "libcairo.so.2" fn cairo_image_surface_get_width(s: *void) -> i32
+extern "libcairo.so.2" fn cairo_image_surface_get_height(s: *void) -> i32
+
+// The whole popup, so that no half painted card reaches the screen.
+var sheet: Canvas
+var sheet_w: i64
+var sheet_h: i64
+var visual: PopupVisual
+var composited: bool
+
+fn margin() -> i64 {
+    if !composited { return 0 }
+    return snap_edge(POPUP_MARGIN,percent)
+}
+
+// Scale a picture into a box of device pixels, in the middle, never enlarged.
+fn put_picture(c: *const Canvas, s: *void, b: Box, grow: bool, mask: bool, ink: u32) {
+    let w = cairo_image_surface_get_width(s) as f64
+    let h = cairo_image_surface_get_height(s) as f64
+    if w <= 0.0 || h <= 0.0 { return }
+    var part = b.w as f64/w
+    if h*part > b.h as f64 { part = b.h as f64/h }
+    if part > 1.0 && !grow { part = 1.0 }
+    cairo_save(c.cr)
+    defer cairo_restore(c.cr)
+    cairo_identity_matrix(c.cr)
+    let x = b.x+((b.w as f64-w*part)/2.0) as i64
+    let y = b.y+((b.h as f64-h*part)/2.0) as i64
+    cairo_translate(c.cr,x as f64,y as f64)
+    cairo_scale(c.cr,part,part)
+    if mask { color(c,ink); cairo_mask_surface(c.cr,s,0.0,0.0); return }
+    cairo_set_source_surface(c.cr,s,0.0,0.0)
+    cairo_paint(c.cr)
+}
+fn put_icon(c: *const Canvas, card: *const Card, x: i64, y: i64, size: i64, ink: u32) {
+    if card.icon.picture == null {
+        paint_icon(c,card.icon.kind,measure_icon(x,y,size,percent),ink,false)
+        return
+    }
+    put_picture(c,card.icon.picture,snapped(Box { x:x,y:y,w:size,h:size },percent),true,card.icon.symbolic,ink)
+}
+
+fn paint_card(i: i64) {
+    let card = &cards[i]
+    let c = &sheet
+    let b = card.box
+    let chosen = first_row*plan.cols+i == cursor
+    device_fill(c,snapped(b,percent),percent,theme.base)
+    var ink = theme.ink
+    if chosen {
+        edge_fill(c,b,percent,6,theme.ring,theme.key,theme.tint)
+        ink = theme.on_tint
+    }
+    let head = Box { x:b.x+PAD+2,y:b.y+PAD,w:b.w-2*PAD-4,h:plan.head }
+    if !card.waiting { put_icon(c,card,head.x,head.y+(head.h-ICON)/2,ICON,ink) }
+    let text = Box { x:head.x+ICON+9,y:head.y,w:head.w-ICON-9,h:head.h }
+    paint_text_centered(c,text,text.x,&card.title[0],text_style(&theme,TypeRole.Emphasis),
+        TextOptions { width:text.w },ink)
+    let well = thumb_box(b)
+    let device = snapped(well,percent)
+    device_round(c,device,percent,4,theme.deep)
+    if card.picture != null {
+        cairo_save(c.cr)
+        defer cairo_restore(c.cr)
+        let unit = 100.0/percent as f64
+        cairo_scale(c.cr,unit,unit)
+        box_path(c,device,snap_edge(4,percent))
+        cairo_clip(c.cr)
+        put_picture(c,card.picture,device,false,false,0)
+    } else if card.failed && !card.waiting {
+        let side = max_i64(ICON,min_i64(plan.thumb_h/2,64))
+        put_icon(c,card,well.x+(well.w-side)/2,well.y+(well.h-side)/2,side,theme.sub)
+    }
+}
+
+// Only when the rows do not all fit.
+fn paint_thumb() {
+    if plan.visible >= plan.rows { return }
+    let p = panel_box()
+    let track = snapped(Box { x:p.w-EDGE+4,y:EDGE,w:EDGE-8,h:p.h-2*EDGE },percent)
+    let h = max_i64(track.w,track.h*plan.visible/plan.rows)
+    popup_thumb(&sheet,&theme,Box { x:track.x,y:track.y+(track.h-h)*first_row/(plan.rows-plan.visible),w:track.w,h:h },6,true,theme.base)
+}
+
+// Copy a part of the sheet to the window. Device pixels of the window.
+fn show_part(b: Box) {
+    var c: Canvas
+    var id = display.screen.visual
+    if composited { id = visual.visual }
+    if !visual_target(&display,preview,id,sheet_w as i32,sheet_h as i32,1.0,&c) { return }
+    defer finish(&c)
+    clip(&c,b)
+    cairo_set_source_surface(c.cr,sheet.surface,0.0,0.0)
+    cairo_set_operator(c.cr,1)
+    cairo_paint(c.cr)
+    restore(&c)
+    present(&display,&c)
+}
+fn show_all() { show_part(Box { w:sheet_w,h:sheet_h }) }
+
+fn paint_all() {
+    if preview == 0 || sheet.cr == null { return }
+    popup_begin(&sheet,&theme,snapped(panel_box(),percent),composited,theme.base)
+    for i in 0..card_count { paint_card(i) }
+    paint_thumb()
+    popup_end(&sheet)
+    show_all()
+}
+fn repaint(i: i64) {
+    if preview == 0 || sheet.cr == null || i < 0 || i >= card_count { return }
+    let m = margin()
+    cairo_surface_set_device_offset(sheet.surface,m as f64,m as f64)
+    paint_card(i)
+    cairo_surface_set_device_offset(sheet.surface,0.0,0.0)
+    var b = snapped(cards[i].box,percent)
+    b.x += m; b.y += m
+    show_part(b)
+}
+
+// A title, the theme or the decoration has changed.
 fn render() {
-    if cycle.count == 0 { return }
-    let scale = theme.scale
-    let w = clamp((392.0*scale) as i32,1,area.w)
-    let row = theme.text_size+26
-    var footer = 28
-    if theme.text_size > 18 { footer = theme.text_size+10 }
-    let available = ((area.h as f64/scale) as i64-footer-12)/row
-    var rows = cycle.count
-    if rows > 5 { rows = 5 }
-    if rows > available { rows = available }
-    if rows < 1 { rows = 1 }
-    let h = clamp(((rows*row+footer+12) as f64*scale) as i32,1,area.h)
-    let x = (area.x+(area.w-w)/2) as i16
-    let y = (area.y+(area.h-h)/2) as i16
+    if preview == 0 { return }
+    for i in 0..card_count { if cards[i].known { read_name(&cards[i]) } }
+    arrange()
+    fit_window()
+    paint_all()
+}
+
+// ---- the window --------------------------------------------------------------
+
+var show_at: i64
+var pointer_x: i32
+var pointer_y: i32
+var pressed: u32
+
+// Size and position for the present plan. False when there can be no popup.
+fn fit_window() -> bool {
+    let size = snapped(panel_box(),percent)
+    let b = popup_window(Box { x:area.x as i64+(area.w as i64-size.w)/2,y:area.y as i64+(area.h as i64-size.h)/2,
+        w:size.w,h:size.h },percent,composited)
+    if sheet.cr == null || b.w != sheet_w || b.h != sheet_h {
+        finish(&sheet)
+        if b.w > 32767 || b.h > 32767 || !begin(cairo_image_surface_create(0,b.w as i32,b.h as i32),theme.scale,&sheet) { return false }
+        sheet_w = b.w
+        sheet_h = b.h
+    }
     if preview == 0 {
-        preview = window(&display,root,x,y,w as u16,h as u16,theme.panel,EXPOSURE,true)
-        if preview == 0 { return }
+        preview = create_popup(&display,&visual,composited,b.x,b.y,b.w,b.h,theme.base,POINTS)
+        if preview == 0 { return false }
         put8(&display,preview,39,31,"Lopix Switcher"[..])
-        map_window(&display,preview)
-    } else {
-        win.configure(&display,preview,win.POSITION|win.SIZE,win.Changes { x:x,y:y,width:w as u16,height:h as u16 })
-        win.stack(&display,preview,0,0)
+        return true
     }
-    var canvas: Canvas
-    if !target(&display,preview,w,h,scale,&canvas) { return }
-    defer finish(&canvas)
-    clear(&canvas,theme.panel)
-    let span = (w as f64/scale) as i64-16
-    var first = cursor-rows/2
-    if first < 0 { first = 0 }
-    if first+rows > cycle.count { first = cycle.count-rows }
-    for i in 0..rows {
-        let id = cycle.ids[first+i]
-        var text: [8196]u8
-        read_title(id,text[..])
-        var item = Control { id:id as i64, role:Role.Task, selected:first+i == cursor,
-            bounds:Box { x:8,y:6+i*row,w:span,h:row }, name:&text }
-        if text[0] == 0 { item.name = "Untitled window" }
-        button(&canvas,&theme,&item)
+    win.configure(&display,preview,win.POSITION|win.SIZE,win.Changes { x:b.x as i16,y:b.y as i16,width:b.w as u16,height:b.h as u16 })
+    return true
+}
+
+fn locked() -> bool { return lock.screen_is_locked(&display) }
+
+fn show() {
+    if locked() { dismiss(); return }
+    for i in 0..card_count { learn(&cards[i]) }
+    popup_visual(&display,&visual)
+    composited = popup_composited(&display,&visual)
+    if !fit_window() { hide(); show_at = 0; return }
+    pointer_position(&pointer_x,&pointer_y)
+    paint_all()
+    map_window(&display,preview)
+    show_all()
+    start_reading()
+}
+
+fn hide() {
+    if preview != 0 { destroy(&display,preview); preview = 0 }
+    finish(&sheet)
+    if visual.owned { close_popup_visual(&display,&visual) }
+    pressed = 0
+}
+fn dismiss() {
+    hide()
+    for i in 0..card_count { drop(&cards[i]) }
+    card_count = 0
+    cycle.count = 0
+    first_row = 0
+    show_at = 0
+}
+fn raise() { if preview != 0 { win.stack(&display,preview,0,0) } }
+fn finish_all() {
+    dismiss()
+    if capture_ready { wc.shutdown(&display,&capture); capture_ready = false }
+    if reading { at.close(&bridge); reading = false }
+}
+
+// ---- choosing ----------------------------------------------------------------
+
+fn class_text(id: u32, out: []u8) -> i64 { return max_i64(0,protocol.head8(id,67,31,out)) }
+// The class is the second word. A window without one is an application by itself.
+fn same_app(a: u32, b: u32) -> bool {
+    if a == b { return true }
+    var x: [256]u8
+    var y: [256]u8
+    var instance: []const u8
+    var one: []const u8
+    var two: []const u8
+    apps.split_class(x[..class_text(a,x[..])],&instance,&one)
+    apps.split_class(y[..class_text(b,y[..])],&instance,&two)
+    if one.len == 0 || one.len != two.len { return false }
+    for i in 0..one.len { if one[i] != two[i] { return false } }
+    return true
+}
+
+fn start(same: bool) -> bool {
+    if locked() { return false }
+    dismiss()
+    area = Rect { w:screen.w,h:screen.h }
+    cursor = -1
+    for i in 0..recent.count {
+        let c = manager.find(recent.ids[i])
+        if c == null || !eligible(c) || manager.destination(c) != c { continue }
+        if same && focused != 0 && !same_app(focused,c.id) { continue }
+        if c.id == focused { cursor = cycle.count; area = c.output }
+        append_id(&cycle,c.id)
     }
-    var hint = "Release Alt to switch    ·    Esc to cancel"
-    if theme.text_size > 16 { hint = "Release Alt · Esc cancel" }
-    label(&canvas,Box { x:18,y:rows*row+6,w:span-20,h:footer },hint,
-        theme.font,theme.text_size,400,theme.sub)
-    present(&display,&canvas)
+    if cycle.count == 0 { return false }
+    if cursor < 0 && backward { cursor = 0 }
+    show_at = os.os_clock_ns()+DELAY_MS*1000000
+    return true
+}
+
+fn choose(to: i64) {
+    if to < 0 || to >= cycle.count || (to == cursor && card_count > 0) { return }
+    let before = cursor
+    cursor = to
+    if card_count == 0 || to < first_row*plan.cols || to >= (first_row+plan.visible)*plan.cols {
+        arrange()
+        // Cards that came into view have no title yet.
+        if preview != 0 { for i in 0..card_count { learn(&cards[i]) } }
+        paint_all()
+        return
+    }
+    repaint(before-first_row*plan.cols)
+    repaint(cursor-first_row*plan.cols)
+}
+
+fn step(by: i64) { choose((cursor+by+cycle.count)%cycle.count) }
+// The nearest card in the next row. The last row may be shorter and centred.
+fn step_row(by: i64) {
+    if plan.rows < 2 { return }
+    let row = cursor/plan.cols
+    let to = (row+by+plan.rows)%plan.rows
+    let col = (2*(cursor%plan.cols)+in_row(to)-in_row(row))/2
+    choose(to*plan.cols+max_i64(0,min_i64(col,in_row(to)-1)))
+}
+
+fn commit(time: u32) {
+    if cycle.count == 0 { return }
+    let target = manager.find(cycle.ids[cursor])
+    dismiss()
+    if target == null || !eligible(target) { return }
+    if time != 0 { server_time = time }
+    manager.activate(target)
+}
+
+fn stroke(input: *const Stroke) {
+    let a = input.action
+    if a == ALT_UP { commit(input.time); return }
+    let same = a == sc.Action.NextSame || a == sc.Action.PreviousSame
+    if sc.switch_slot(a) {
+        backward = a == sc.Action.Previous || a == sc.Action.PreviousSame
+        let fresh = cycle.count == 0
+        if fresh && !start(same) { return }
+        var by = 1
+        if backward { by = -1 }
+        if fresh || !same { step(by); return }
+        // Among all windows, the next one of the chosen application.
+        var to = cursor
+        for i in 0..cycle.count {
+            to = (to+by+cycle.count)%cycle.count
+            if same_app(cycle.ids[cursor],cycle.ids[to]) { choose(to); return }
+        }
+        return
+    }
+    if cycle.count == 0 { return }
+    match a {
+        GO_LEFT => { backward = true; step(-1) }
+        GO_RIGHT => { backward = false; step(1) }
+        GO_UP => { backward = true; step_row(-1) }
+        GO_DOWN => { backward = false; step_row(1) }
+        CLOSE_CHOSEN => {
+            let c = manager.find(cycle.ids[cursor])
+            if c != null { manager.close_client(c,input.time) }
+        }
+        _ => {}
+    }
+}
+
+// ---- events ------------------------------------------------------------------
+
+fn card_at(e: *const Event) -> i64 {
+    let m = margin()
+    let x = e.x as i64-m
+    let y = e.y as i64-m
+    for i in 0..card_count {
+        let b = snapped(cards[i].box,percent)
+        if x >= b.x && y >= b.y && x < b.x+b.w && y < b.y+b.h { return i }
+    }
+    return -1
+}
+
+// True when the event is used up.
+fn take(e: *const Event) -> bool {
+    if cycle.count == 0 { return false }
+    // The lock screen comes up while Alt is still down.
+    if (e.kind == 28 && e.window == root) || (e.kind == 19 && e.override_redirect && e.window != preview) {
+        if locked() { dismiss() }
+        return false
+    }
+    if preview == 0 { return false }
+    if e.window != preview {
+        if e.kind == 4 && !e.synthetic { dismiss() }
+        return false
+    }
+    if e.kind == 12 { show_all(); return true }
+    if e.kind < 4 || e.kind > 6 || e.synthetic { return false }
+    server_time = e.time
+    let i = card_at(e)
+    match e.kind {
+        6 => {
+            // A popup that opens under the pointer changes nothing.
+            if e.root_x as i32 == pointer_x && e.root_y as i32 == pointer_y { return true }
+            pointer_x = e.root_x as i32
+            pointer_y = e.root_y as i32
+            if i >= 0 { choose(first_row*plan.cols+i) }
+        }
+        4 => {
+            pressed = 0
+            if e.detail == 1 && i >= 0 { pressed = cards[i].id; choose(first_row*plan.cols+i) }
+        }
+        _ => {
+            if e.detail == 1 && i >= 0 && pressed == cards[i].id {
+                last_user_time = e.time
+                choose(first_row*plan.cols+i)
+                commit(e.time)
+                return true
+            }
+            if e.detail == 1 { pressed = 0 }
+        }
+    }
+    return true
+}
+
+// After every event and every stroke: show the popup when it is time, and take
+// one picture.
+fn turn() {
+    switch_deadline = 0
+    if cycle.count != 0 {
+        if preview == 0 && show_at != 0 && os.os_clock_ns() >= show_at { show() }
+        var icons_due = false
+        for i in 0..card_count {
+            let c = &cards[i]
+            if c.waiting { if learn_icon(c) { repaint(i) } else { icons_due = true } }
+        }
+        if icons_due { wake_in(ICON_MS) }
+        for i in 0..card_count {
+            let c = &cards[i]
+            if !c.wanted { continue }
+            learn(c)
+            take_picture(c)
+            repaint(i)
+            wake_in(0)
+            break
+        }
+        if preview == 0 && show_at != 0 { wake_at(show_at) }
+    }
+    if reading { read(); if reading { wake_in(READER_MS) } }
+}
+fn wake_at(t: i64) { if switch_deadline == 0 || t < switch_deadline { switch_deadline = t } }
+fn wake_in(ms: i64) { wake_at(os.os_clock_ns()+ms*1000000) }
+
+// ---- screen reader -----------------------------------------------------------
+
+var bridge: at.Bridge
+var nodes: [CARDS+2]at.Node
+var reading: bool
+var reading_until: i64
+var told: [CARDS]u32
+var told_count: i64
+
+fn list_key() -> ControlKey { return ControlKey { surface:1,page:1,object:1,generation:1,name:1 } }
+fn card_key(id: u32) -> ControlKey { return ControlKey { surface:1,page:1,object:id as i64,generation:1,name:2 } }
+fn asked_by_reader(context: *void, key: ControlKey, request: at.Request) -> bool {
+    if preview == 0 || (request != at.Request.Activate && request != at.Request.Select && request != at.Request.Focus) { return false }
+    for i in 0..cycle.count {
+        if !same_key(card_key(cycle.ids[i]),key) { continue }
+        choose(i)
+        if request == at.Request.Activate { commit(0) }
+        return true
+    }
+    return false
+}
+fn start_reading() {
+    reading_until = 0
+    if reading { return }
+    var address: [4096]u8
+    let n = env.env_get("AT_SPI_BUS_ADDRESS",address[..])
+    if n <= 0 || n >= address[..].len { return }
+    told_count = 0
+    reading = at.open_keyed(&bridge,&address[0],"Lopix Window Switcher",nodes[..],asked_by_reader,null)
+}
+fn shown_card(id: u32) -> bool {
+    for i in 0..card_count { if cards[i].id == id { return true } }
+    return false
+}
+fn publish_card(i: i64, chosen: bool) -> bool {
+    let c = &cards[i]
+    var why: *const u8
+    let client = manager.find(c.id)
+    if client != null && client.hidden { why = "Minimized" }
+    return at.publish_key(&bridge,at.Publication { key:card_key(c.id),parent:list_key(),role:at.NativeRole.Item,
+        name:&c.title[0],reason:why,device:snapped(c.box,percent),
+        state:InputSemantics { visible:true,enabled:true,actionable:true,focused:chosen,selected:chosen } })
+}
+fn describe() -> bool {
+    let on = preview != 0
+    var b = Box { w:1,h:1 }
+    var x: i64
+    var y: i64
+    if on {
+        b = snapped(panel_box(),percent)
+        x = area.x as i64+(area.w as i64-b.w)/2
+        y = area.y as i64+(area.h as i64-b.h)/2
+    }
+    if on && !at.geometry(&bridge,x,y,theme.scale) { return false }
+    if !at.frame(&bridge,NAME,b.w,b.h,on,on) { return false }
+    var i: i64
+    while i < told_count {
+        if on && shown_card(told[i]) { i += 1; continue }
+        if !at.remove_key(&bridge,card_key(told[i])) { return false }
+        told_count -= 1
+        told[i] = told[told_count]
+    }
+    if !on { return true }
+    if !at.publish_key(&bridge,at.Publication { key:list_key(),role:at.NativeRole.List,name:NAME,device:b,
+        state:InputSemantics { visible:true,enabled:true } }) { return false }
+    let chosen = cursor-first_row*plan.cols
+    for j in 0..card_count {
+        // A node that appears with the focus is not announced, so it comes first
+        // without.
+        let new = at.access_find_key(&bridge,card_key(cards[j].id)) == null
+        if new { told[told_count] = cards[j].id; told_count += 1 }
+        if !publish_card(j,j == chosen && !new) { return false }
+    }
+    return chosen < 0 || chosen >= card_count || publish_card(chosen,true)
+}
+fn read() {
+    let now = os.os_clock_ns()/1000000
+    if preview != 0 { reading_until = 0 } else if reading_until == 0 { reading_until = now+READER_LAST_MS }
+    var ok = describe()
+    for i in 0..32 {
+        if !ok { break }
+        let r = at.pump(&bridge)
+        if r < 0 { ok = false }
+        if r <= 0 { break }
+    }
+    if !ok || (reading_until != 0 && now >= reading_until) { at.close(&bridge); reading = false }
 }

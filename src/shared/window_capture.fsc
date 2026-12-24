@@ -20,6 +20,11 @@ const MAX_SOURCE_PIXELS = MAX_SOURCE_W * MAX_SOURCE_H
 const MAX_SOURCE_DIM = 4096
 const MAX_ROW_BATCH = 8
 const PUMP_LIMIT = 16
+// Alt+Tab and Overview choose their own size. See picture().
+const MAX_PICTURE_W = 1280
+const MAX_PICTURE_H = 1280
+const PICTURE_ROWS = 3
+const PICTURE_BATCH = 32
 const NO_PIXEL = 0xffffffffu32
 
 struct QueryReply {
@@ -367,6 +372,126 @@ fn read_rows(d: *const Display, cap: *Capture, drawable: u32, w: i64, h: i64,
     return true
 }
 
+// The largest size inside a box that keeps the shape. Never larger than the window.
+fn fit(w: i64, h: i64, box_w: i64, box_h: i64, out_w: *i64, out_h: *i64) {
+    var tw = w
+    var th = h
+    if tw > box_w { tw = box_w; th = (h*box_w+w/2)/w }
+    if th > box_h { th = box_h; tw = (w*box_h+h/2)/h }
+    if tw < 1 { tw = 1 }
+    if th < 1 { th = 1 }
+    *out_w = tw
+    *out_h = th
+}
+
+// Sums of one source row for each column of the picture. A source pixel counts
+// tw in all and is shared by the two columns it touches, so a column gets w.
+fn sum_row(line: *noalias u32, row: *noalias const u8, w: i64, tw: i64) {
+    mem_set_bytes(line as *u8, 0, tw*16)
+    var column: i64
+    var room = w
+    for x in 0..w {
+        let p = row+x*4
+        let out = line+column*4
+        if room > tw {
+            for i in 0..4 { out[i] += p[i] as u32*tw as u32 }
+            room -= tw
+            continue
+        }
+        for i in 0..4 { out[i] += p[i] as u32*room as u32 }
+        let rest = tw-room
+        room = w-rest
+        column += 1
+        if column < tw { for i in 0..4 { out[4+i] += p[i] as u32*rest as u32 } }
+    }
+}
+
+struct Mean { line: [MAX_PICTURE_W*4]u32, sums: [MAX_PICTURE_W*4]u32, opaque: bool }
+fn add_mean(m: *Mean, tw: i64, weight: u32) {
+    for i in 0..tw*4 { m.sums[i] += m.line[i]*weight }
+}
+// Write one row of the picture and begin the next one.
+fn end_mean(m: *Mean, cap: *Capture, y: i64, tw: i64, total: i64) {
+    let out = cap.pixels+y*tw*4
+    let part = 1.0f32/total as f32
+    for i in 0..tw*4 { out[i] = (m.sums[i] as f32*part+0.5f32) as u8 }
+    if m.opaque { for x in 0..tw { out[x*4+3] = 255 } }
+    mem_set_bytes(&m.sums as *u8, 0, tw*16)
+}
+
+// Shrink by averaging, so that text in a preview looks like text. A window
+// more than PICTURE_ROWS times as high gives that many rows for each row of the
+// picture, evenly spread. The largest sum, 255*4096*4096, fits in 32 bits.
+fn read_mean(d: *const Display, cap: *Capture, drawable: u32, w: i64, h: i64, box_w: i64, box_h: i64) -> bool {
+    if w <= 0 || h <= 0 || w > MAX_SOURCE_DIM || h > MAX_SOURCE_DIM ||
+       box_w <= 0 || box_h <= 0 || box_w > MAX_PICTURE_W || box_h > MAX_PICTURE_H { return false }
+    var tw: i64
+    var th: i64
+    fit(w, h, box_w, box_h, &tw, &th)
+    let size = tw*th*4
+    if size <= 0 || size > MAX_PICTURE_W*MAX_PICTURE_H*4 { return false }
+    if size > cap.capacity {
+        let more = heap_alloc_zeroed(size)
+        if more == null { return false }
+        heap_free(cap.pixels)
+        cap.pixels = more
+        cap.capacity = size
+    }
+    let spread = h > th*PICTURE_ROWS
+    var rows = h
+    if spread { rows = th*PICTURE_ROWS }
+    var m: Mean
+    var y: i64
+    while y < rows {
+        var count = rows-y
+        if count > PICTURE_BATCH { count = PICTURE_BATCH }
+        var cookies: [PICTURE_BATCH]u32
+        for i in 0..count {
+            var sy = y+i
+            if spread { sy = ((2*sy+1)*h)/(2*rows) }
+            cookies[i] = xcb_get_image(d.conn, 2, drawable, 0, sy as i16, w as u16, 1, 0xffffffff)
+        }
+        var ok = true
+        // Collect every answer, also after one that failed.
+        for i in 0..count {
+            var err: *u8
+            let raw = xcb_get_image_reply(d.conn, cookies[i], &err)
+            if raw == null {
+                if err != null { d.release(err as *void) }
+                ok = false
+                continue
+            }
+            defer d.release(raw as *void)
+            let depth = (raw as *ImageReply).depth
+            let data = xcb_get_image_data(raw as *const void)
+            if (depth != 24 && depth != 32) || data == null ||
+               xcb_get_image_data_length(raw as *const void) as i64 < w*4 { ok = false }
+            if !ok { continue }
+            m.opaque = depth == 24
+            sum_row(&m.line[0], data, w, tw)
+            let at = y+i
+            if spread {
+                add_mean(&m, tw, 1)
+                if at%PICTURE_ROWS == PICTURE_ROWS-1 { end_mean(&m, cap, at/PICTURE_ROWS, tw, w*PICTURE_ROWS) }
+                continue
+            }
+            let line = at*th/h
+            let left = (line+1)*h-at*th
+            if left > th { add_mean(&m, tw, th as u32); continue }
+            add_mean(&m, tw, left as u32)
+            end_mean(&m, cap, line, tw, w*h)
+            if left < th { add_mean(&m, tw, (th-left) as u32) }
+        }
+        if !ok { return false }
+        y += count
+    }
+    cap.width = tw
+    cap.height = th
+    cap.stride = tw*4
+    cap.valid = true
+    return true
+}
+
 // Read a bounded whole-window snapshot and retain a nearest-neighbour
 // thumbnail whose aspect ratio matches the source. Sources up to
 // MAX_SOURCE_W x MAX_SOURCE_H use one reply; larger sources up to
@@ -454,7 +579,7 @@ fn acquire(d: *const Display, cap: *Capture, target: groups.Target, source: i64,
     return true
 }
 
-fn read_still(d: *const Display, cap: *Capture, window: u32) -> bool {
+fn read_still(d: *const Display, cap: *Capture, window: u32, box_w: i64, box_h: i64) -> bool {
     var g: win.Geometry
     if win.geometry(d, window, &g) != 0 || g.width == 0 || g.height == 0 { return false }
     let pixmap = xcb_generate_id(d.conn)
@@ -466,7 +591,9 @@ fn read_still(d: *const Display, cap: *Capture, window: u32) -> bool {
     }
     cap.pixmap = pixmap
     cap.created_pixmaps += 1
-    let ok = read_pixels(d, cap, pixmap, g.width as i64, g.height as i64)
+    var ok: bool
+    if box_w > 0 { ok = read_mean(d, cap, pixmap, g.width as i64, g.height as i64, box_w, box_h) }
+    else { ok = read_pixels(d, cap, pixmap, g.width as i64, g.height as i64) }
     release_pixmap(d, cap)
     return ok
 }
@@ -476,6 +603,18 @@ fn read_still(d: *const Display, cap: *Capture, window: u32) -> bool {
 // no X resource and no event subscription outlives the call. False means that
 // only an icon is available, and out.reason says why.
 fn still(d: *const Display, cap: *Capture, window: u32, out: *Still) -> bool {
+    return take_still(d, cap, window, 0, 0, out)
+}
+
+// The same in the size the caller will show: as large as fits in the box, never
+// larger than the window, averaged and not sampled. The pixels are Cairo's
+// ARGB32, with the transparent corners of a frame that has them.
+fn picture(d: *const Display, cap: *Capture, window: u32, box_w: i64, box_h: i64, out: *Still) -> bool {
+    if box_w < 1 || box_h < 1 { *out = Still { reason:Reason.Unreadable }; return false }
+    return take_still(d, cap, window, box_w, box_h, out)
+}
+
+fn take_still(d: *const Display, cap: *Capture, window: u32, box_w: i64, box_h: i64, out: *Still) -> bool {
     out[0] = Still {}
     cap.requests += 1
     discard(d, cap)
@@ -488,7 +627,7 @@ fn still(d: *const Display, cap: *Capture, window: u32, out: *Still) -> bool {
         out.reason = Reason.NoCompositor
         return false
     }
-    if !read_still(d, cap, window) {
+    if !read_still(d, cap, window, box_w, box_h) {
         blank(cap)
         // The window may have closed or been hidden meanwhile.
         out.reason = no_image(d, window)

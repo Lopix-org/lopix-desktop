@@ -1,6 +1,6 @@
 include Makefile
 
-PREVIEW_INPUTS = src/shell/task_preview.fsc src/shell/task_preview_x11.fsc src/shell/task_preview_paint.fsc
+PREVIEW_INPUTS = src/shared/window_capture.fsc src/shell/task_preview.fsc src/shell/task_preview_x11.fsc src/shell/task_preview_paint.fsc
 FILTER_INPUTS = src/shell/task_filter.fsc src/shared/task_groups.fsc src/shared/workareas.fsc src/shared/workspaces.fsc
 
 .PHONY: task-preview task-preview-pure task-preview-plain task-preview-composite

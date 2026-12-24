@@ -1,0 +1,407 @@
+// The name of a desktop icon as a small field below its picture. It is a
+// window of its own on the desktop, so that dead keys and input methods work
+// as in every other field. Enter or a click elsewhere saves the name, Escape
+// leaves it.
+import shell.desktop_files as files
+import shell.desktop_icon_access as icon_access
+import shell.desktop_icon_input as input
+import shell.desktop_icons as icons
+import shell.file_work as work
+import shell.menus as menus
+import shell.run_dialog as run_box
+import shell.shell_state as st
+import lopix.access.bridge as at
+import lopix.access.text as tx
+import lopix.draw.canvas as canvas
+import lopix.draw.xcb as render
+import lopix.platform.editor as ed
+import lopix.platform.field_input as fi
+import lopix.platform.field_selection as field
+import lopix.theme.index
+import lopix.ui.edit
+import lopix.ui.fields
+import lopix.ui.layout
+import lopix.ui.paint
+import lopix.ui.popup
+import lopix.ui.state
+import lopix.x11.core as x
+import lopix.x11.events as ev
+import lopix.x11.keyboard as kb
+import lopix.x11.selection as clip
+import lopix.x11.windows as win
+import std.math
+import std.mem
+import std.os
+
+extern "libcairo.so.2" fn cairo_set_source_surface(cr: *void, surface: *void, x: f64, y: f64)
+extern "libcairo.so.2" fn cairo_set_operator(cr: *void, op: i32)
+
+// The picture of the concept, in units inside the cell.
+const X = 4
+const Y = 59
+const W = 84
+const H = 25
+const PAD = 7
+const RADIUS = 3
+const EVENTS = ev.EXPOSURE | ev.KEYBOARD | ev.POINTER | ev.PROPERTY | 0x200000u32
+const SURFACE = 17
+
+struct Rename {
+    exchange: clip.Exchange, ready: bool,
+    open: bool, window: u32, at: canvas.Box, theme: Theme, percent: i64,
+    id: i64,                           // The icon.
+    old: [files.NAME_BYTES]u8, shown: EditText,
+    busy: bool, keep: bool,            // A job is at work; an error leaves the field open.
+    active: bool, dirty: bool,
+    keys: kb.Keyboard, held: [256]bool,
+    field: FieldFrame, state: FieldState, input: InputState, nodes: [40]InputNode, count: i64,
+    editor: ed.Editor, serial: i64, epoch: i64, published: i64, bridge: *at.Bridge,
+}
+var R: Rename
+
+fn shown() -> bool { return R.open }
+// The label of this icon is in the field now.
+fn covers(id: i64) -> bool { return R.open && R.id == id }
+fn now() -> i64 { return os_clock_ns()/1000000 }
+fn key_of() -> ControlKey { return ControlKey { surface:SURFACE,page:1,object:1,generation:R.epoch,name:1 } }
+fn site() -> fi.Site {
+    return ed.site(&R.editor,R.window,field.Target { frame:&R.field,state:&R.state,input:&R.input,
+        nodes:R.nodes[..R.count],generation:R.epoch })
+}
+
+fn box_of(i: i64) -> canvas.Box {
+    let b = icons.items[i].box
+    return canvas.Box { x:b.x+st.px(X),y:b.y+st.px(Y),w:st.px(W),h:st.px(H) }
+}
+
+// ---- Opening and closing -----------------------------------------------------
+
+fn open(i: i64) {
+    let f = icons.file_of(i)
+    if f == null || !icons.shown(i) { return }
+    if f.app != null { icons.say("This is an app. Its name on the desktop cannot be changed."); return }
+    close()
+    let d = &st.d
+    if !R.ready { R.ready = clip.open_exchange(&R.exchange,d) }
+    if !R.ready { return }
+    menus.hush()
+    R.theme = st.surfaces.desktop
+    R.theme.text_size -= 1
+    R.percent = theme_percent(&R.theme)
+    R.epoch += 1
+    R.id = icons.items[i].id
+    mem_copy_bytes(&R.old,&f.name,files.NAME_BYTES)
+    R.state = FieldState {}
+    // A name can have bytes that no field takes. Then this is how it reads, and
+    // only another text changes it.
+    var name: [files.LABEL_BYTES]u8
+    files.readable(name[..],&f.name)
+    let m = &R.state.edit
+    edit_paste(m,name[0..str_len(&name)])
+    var end = str_len(&name)
+    if !f.folder { end = work.stem(&name) }
+    edit_hit(m,0,false)
+    edit_hit(m,end,true)
+    R.shown = m.line.text
+    R.input = InputState { scope:1,focus:key_of() }
+    R.editor = ed.Editor {}
+    R.editor.stream = fi.Stream { keys:&R.keys,exchange:&R.exchange }
+    R.busy = false
+    R.active = false
+    for k in 0..256 { R.held[k] = false }
+    if !kb.open(d,null,&R.keys) { return }
+    R.at = box_of(i)
+    let b = R.at
+    R.window = x.window(d,st.desktop,b.x as i16,b.y as i16,b.w as u16,b.h as u16,R.theme.deep,EVENTS,true)
+    if R.window == 0 || !refresh() || !x.map_window(d,R.window) || win.set_input_focus(d,R.window,2,0) != 0 {
+        if R.window != 0 { x.destroy(d,R.window); R.window = 0 }
+        close_field(&R.field)
+        kb.close(&R.keys)
+        icons.say("The name cannot be changed now.")
+        return
+    }
+    R.open = true
+    icons.touch(i)
+}
+
+fn close() {
+    if !R.open { return }
+    ed.retire(&R.editor,site())
+    R.open = false
+    x.destroy(&st.d,R.window)
+    R.window = 0
+    close_field(&R.field)
+    kb.close(&R.keys)
+    R.state = FieldState {}
+    let i = input.index(R.id)
+    if i >= 0 { icons.touch(i) }
+    if R.active { input.take_keyboard(0) }
+    R.active = false
+    R.dirty = true
+    st.dirty = true
+}
+
+fn stop() {
+    close()
+    if R.ready { clip.close_exchange(&R.exchange); R.ready = false }
+}
+
+// ---- Saving ------------------------------------------------------------------
+
+fn refuse(text: *const u8, stay: bool) {
+    icons.say(text)
+    if !stay { close() }
+}
+
+// Stay is true for Enter: then a name that cannot be can be corrected.
+fn save(stay: bool) {
+    if R.busy { if !stay { close() } return }
+    let line = &R.state.edit.line.text
+    if line.len == R.shown.len && mem_cmp_bytes(&line.bytes,&R.shown.bytes,line.len) == 0 { close(); return }
+    var blank = true
+    for b in line.bytes[..line.len] {
+        if b == '/' { refuse("A name cannot contain /",stay); return }
+        if b != ' ' { blank = false }
+    }
+    if blank { refuse("A name cannot be empty",stay); return }
+    if line.len >= files.NAME_BYTES { refuse("This name is too long",stay); return }
+    var name: [files.NAME_BYTES]u8
+    mem_copy_bytes(&name,&line.bytes,line.len)
+    if work.dots(&name) { refuse("This name belongs to the system",stay); return }
+    R.busy = true
+    R.keep = stay
+    start(&R.old,&name,R.epoch)
+    if !stay { close() }
+}
+
+fn start(old: *const u8, new: *const u8, tag: i64) {
+    if icons.known == null { return }
+    let j = work.make(work.Act.Rename,null,done)
+    j.tag = tag
+    let from = work.join([&icons.known.path[0],"/",old][..])
+    let to = work.join([&icons.known.path[0],"/",new][..])
+    work.add(j,from,to)
+    work.g_free(from as *void)
+    work.g_free(to as *void)
+    work.start(j)
+}
+
+var last_old: [files.NAME_BYTES]u8
+var last_new: [files.NAME_BYTES]u8
+
+fn done(j: *work.Job) {
+    let e = &j.entries[0]
+    let old = work.base(e.from)
+    let new = work.base(e.to)
+    let mine = R.open && R.epoch == j.tag
+    if mine { R.busy = false }
+    var label: [files.LABEL_BYTES]u8
+    if e.fault != 0 {
+        var text: *u8
+        if e.fault == work.EXISTS {
+            files.readable(label[..],new)
+            text = work.join(["There is already something called ",&label[0]][..])
+        } else {
+            files.readable(label[..],old)
+            text = work.join([&label[0]," could not be renamed: ",work.why(e.fault)][..])
+        }
+        icons.say(text)
+        work.g_free(text as *void)
+        if mine && !R.keep { close() }
+        return
+    }
+    icons.renamed(old,new)
+    if mine { close() }
+    // It is there, but nobody sees it.
+    if new[0] == '.' {
+        mem_copy_bytes(&last_old,old,str_len(old)+1)
+        mem_copy_bytes(&last_new,new,str_len(new)+1)
+        files.readable(label[..],new)
+        let text = work.join([&label[0]," is hidden now, because its name starts with a dot"][..])
+        icons.say_undo(text,undo)
+        work.g_free(text as *void)
+    }
+}
+fn undo(data: *void, token: i64) { start(&last_new,&last_old,0); icons.expect(&last_old,0,0,false,null) }
+
+// ---- Layout and paint --------------------------------------------------------
+
+fn refresh() -> bool {
+    var c: canvas.Canvas
+    if !canvas.image(1,1,R.theme.scale,&c) { return false }
+    defer canvas.finish(&c)
+    let v = Viewport { clip:canvas.Box { w:W,h:H },percent:R.percent }
+    let spec = FieldSpec { key:key_of(),name:"Name",compact:true }
+    close_field(&R.field)
+    // The toolkit's field is a little higher and has another edge. Only its
+    // text is used, in the middle.
+    var probe: FieldFrame
+    if !arrange_field(&c,&R.theme,v,canvas.Box { w:W },spec,&R.state,&probe) { return false }
+    let lead = probe.geo.content.logical.x
+    let high = probe.geo.outer.logical.h
+    close_field(&probe)
+    let area = canvas.Box { x:PAD-lead,y:-(high-H)/2,w:W+2*(lead-PAD) }
+    if !arrange_field(&c,&R.theme,v,area,spec,&R.state,&R.field) { return false }
+    R.field.geo.outer = place_box(v,v.clip)
+    let base = field_nodes(&R.field,1)
+    R.nodes[0] = base[0]
+    R.nodes[1] = base[1]
+    R.count = 2
+    for node in ed.menu_nodes(&R.editor) { R.nodes[R.count] = node; R.count += 1 }
+    ed.reconcile(&R.editor,site(),1,1)
+    if R.editor.popup == 0 { R.count = 2 }
+    reconcile_input(&R.input,R.nodes[..R.count])
+    R.dirty = true
+    return true
+}
+
+fn draw() -> bool {
+    let d = &st.d
+    let w = R.at.w as i32; let h = R.at.h as i32
+    var whole: canvas.Canvas
+    if !canvas.image(w,h,R.theme.scale,&whole) { return false }
+    defer canvas.finish(&whole)
+    let t = &R.theme
+    var width = max_i64(1,t.border)
+    if t.ring >= 3 { width = max_i64(width,t.ring) }
+    canvas.clear(&whole,t.deep)
+    edge_fill(&whole,canvas.Box { w:W,h:H },R.percent,RADIUS,width,t.key,t.deep)
+    device_clip(&whole,R.field.geo.content.device,R.percent)
+    paint_field_value(&whole,t,&R.field,R.active || R.editor.popup != 0,t.deep,t.ink)
+    canvas.restore(&whole)
+    if !canvas.flush(&whole) { return false }
+    var c: canvas.Canvas
+    if !render.target(d,R.window,w,h,1.0,&c) { return false }
+    defer canvas.finish(&c)
+    cairo_set_source_surface(c.cr,whole.surface,0.0,0.0)
+    cairo_set_operator(c.cr,1)
+    canvas.cairo_paint(c.cr)
+    if !render.present(d,&c) { return false }
+    return R.editor.popup == 0 || ed.paint(&R.editor,&R.theme,&R.input)
+}
+
+// ---- Events ------------------------------------------------------------------
+
+fn show_menu(anchor: canvas.Box, keyboard: bool) {
+    var c: canvas.Canvas
+    if !canvas.image(1,1,R.theme.scale,&c) { return }
+    defer canvas.finish(&c)
+    R.serial += 1
+    var from = anchor
+    from.x += R.at.x
+    from.y += R.at.y
+    let words = run_box.labels()
+    let measure = PopupMeasure { monitor:1,topology:1,work:st.room,anchor:from }
+    ed.open(&R.editor,site(),&c,&R.theme,&words,measure,17179869184+R.serial,keyboard,R.nodes[..])
+}
+
+// True when the event was only for the field. Text copied here stays on the
+// clipboard after the field is gone.
+fn event(e: *const ev.Event) -> bool {
+    if !R.ready { return false }
+    if !R.open { clip.dispatch(&R.exchange,e,now()); return false }
+    let popup = R.editor.popup
+    let mine = e.window == R.window
+    // A press on anything else of the Shell saves, and then does what it does.
+    if !mine && e.kind == 4 && popup == 0 { save(false); return false }
+    var repeat = false
+    if mine && (e.kind == 2 || e.kind == 3) {
+        repeat = e.kind == 2 && R.held[e.detail]
+        R.held[e.detail] = e.kind == 2
+    }
+    let turn = ed.dispatch(&R.editor,site(),e,false,repeat,now())
+    if !mine {
+        if popup != 0 && e.window == popup { R.dirty = true; return true }
+        if ed.complete(&R.editor,site(),now()).handled && !refresh() { close() }
+        return false
+    }
+    let r = &turn.result
+    match e.kind {
+        2 => {
+            if r.action == FieldAction.Submit { if !repeat { save(true) } }
+            else if r.action == FieldAction.Context { show_menu(r.anchor,true) }
+            else if !r.handled && turn.resolved && R.editor.popup == 0 && popup == 0 && turn.key.sym == 0xff1b { close() }
+        }
+        4 => { if r.action == FieldAction.Context { show_menu(r.anchor,false) } }
+        9 => {
+            if e.state == 0 || e.state == 3 {
+                R.active = true
+                R.input.focus = key_of()
+                fi.bind(&R.editor.stream,site())
+            }
+        }
+        10 => {
+            // Another window has the keyboard now.
+            if (e.state == 0 || e.state == 3) && R.active { R.active = false; save(false) }
+        }
+        _ => {}
+    }
+    if R.open && ed.complete(&R.editor,site(),now()).handled { R.dirty = true }
+    if R.open && !refresh() { close() }
+    return true
+}
+
+// Once per turn of the Shell's loop. True when something changed.
+fn service() -> bool {
+    if R.ready { clip.expire(&R.exchange,now()) }
+    if R.open {
+        let i = input.index(R.id)
+        if !icons.shown(i) || R.percent != theme_percent(&st.surfaces.desktop) || R.theme.base != st.surfaces.desktop.base { close() }
+        else {
+            let to = box_of(i)
+            if to.x != R.at.x || to.y != R.at.y {
+                R.at = to
+                win.configure(&st.d,R.window,3,win.Changes { x:to.x as i16,y:to.y as i16 })
+            }
+            if ed.complete(&R.editor,site(),now()).handled && !refresh() { close() }
+        }
+    }
+    if !R.dirty { return false }
+    R.dirty = false
+    if R.open && !draw() { close(); R.dirty = false }
+    return true
+}
+
+// ---- Screen reader -----------------------------------------------------------
+
+fn on_root(b: canvas.Box) -> canvas.Box { return canvas.Box { x:b.x+R.at.x,y:b.y+R.at.y,w:b.w,h:b.h } }
+
+fn character(context: *void, key: ControlKey, offset: i64, out: *canvas.Box) -> bool {
+    if !R.open || !ed.character(site().target,key,offset,out) { return false }
+    *out = on_root(*out)
+    return true
+}
+fn mutate(context: *void, key: ControlKey, r: *const tx.TextRequest) -> bool {
+    return R.open && ed.mutate(&R.editor,site(),key,r) && refresh()
+}
+// The Run dialog's handler asks here while its own fields are closed.
+fn clipboard(phase: tx.ClipboardPhase, r: *const tx.ClipboardRequest, out: *EditText) -> tx.ClipboardResult {
+    if !R.open { return tx.ClipboardResult.Failed }
+    return ed.clipboard(&R.editor,site(),phase,r,out)
+}
+
+fn access_key(context: *void, key: ControlKey, request: at.Request) -> bool {
+    if !R.open || key.generation != R.epoch { return false }
+    if R.editor.popup != 0 {
+        return ed.menu_request(&R.editor,ed.standalone(&R.editor),site(),key,request,now()) && refresh()
+    }
+    return key.surface == SURFACE && request == at.Request.Focus && R.active
+}
+
+fn access_sync(b: *at.Bridge) -> bool {
+    if b == null || b.bus == null || b.failed { return true }
+    if R.bridge != b { R.bridge = b; R.published = 0 }
+    if R.published != 0 && (!R.open || R.published != R.epoch) {
+        var key = key_of()
+        key.generation = R.published
+        at.remove_key(b,key)
+        R.published = 0
+    }
+    if !R.open { return true }
+    R.published = R.epoch
+    let entry = at.Publication { key:key_of(),parent:icon_access.list_key(),role:at.NativeRole.Entry,name:"Name",
+        device:R.at,character:character,state:describe_input(&R.input,R.nodes[..R.count],key_of()) }
+    if !at.publish_entry(b,entry,&R.state.edit,mutate) { return false }
+    ed.publish_menu(&R.editor,b,site().target,"Edit")
+    return true
+}

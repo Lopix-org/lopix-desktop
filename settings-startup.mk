@@ -1,16 +1,10 @@
-include settings-candidate.mk
+include Makefile
 
-# Both recursive observer runs use the same build directory under -B.
-.NOTPARALLEL:
-
-build/settings-startup: tests/settings_startup/run.fsc settings-startup.mk $(SHARED_INPUTS) | build
+build/settings-startup build/settings-no-display: build/settings-%: tests/settings_startup/%.fsc settings-startup.mk $(SHARED_INPUTS) | build
 	$(COMPILE) --check $<
 	$(COMPILE) $< -o $@
 
-.PHONY: settings-startup settings-startup-public settings-startup-candidate
-settings-startup: settings-startup-public settings-startup-candidate
-settings-startup-candidate: build/lopix-settings-candidate
-settings-startup-candidate: private PRIVATE_EXTRA = --ro-bind "$(CURDIR)/build/lopix-settings-candidate" /build/lopix-settings
-settings-startup-public settings-startup-candidate: build/lopix-settings build/settings-startup
+.PHONY: settings-startup
+settings-startup: build/lopix-settings build/settings-startup build/settings-no-display
 	$(PRIVATE) timeout 20 dbus-run-session -- /build/settings-startup
-	$(MAKE) -f handler-editor.mk handler-editor-startup PRIVATE_EXTRA='$(PRIVATE_EXTRA)'
+	$(PRIVATE) timeout 15 dbus-run-session -- /build/settings-no-display

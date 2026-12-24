@@ -1,7 +1,7 @@
 include screenshot-tool.mk
 
 .PHONY: screenshot-overlay-check screenshot-overlay-test
-build/lopix-screenshot-overlay: src/shell/screenshot_overlay.fsc src/shared/extended_shortcuts.fsc src/shared/shortcuts.fsc screenshot-overlay.mk $(SHARED_INPUTS) | build
+build/lopix-screenshot-overlay: src/shell/screenshot_overlay.fsc src/shared/extended_shortcuts.fsc src/shared/shortcuts.fsc $(CAPTURE_INPUTS) src/settings/placement.fsc screenshot-overlay.mk $(SHARED_INPUTS) | build
 	$(COMPILE) --check $<
 	$(COMPILE) $< -o $@
 

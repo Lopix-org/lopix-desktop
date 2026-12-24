@@ -1,0 +1,18 @@
+include ux-review.mk
+
+# The widgets that open a box, in the real desktop. SCALE=200 and THEME=silver
+# work too.
+WIDGET_BOXES_CASES := widget-boxes-playing
+.PHONY: widget-boxes-test $(WIDGET_BOXES_CASES)
+widget-boxes-test: $(WIDGET_BOXES_CASES)
+
+$(UX_BIN)/widget-boxes-test: tests/widget_boxes/run.fsc tests/settings_frame_access/reader.fsc tests/ux/stage.fsc tests/ux/named.fsc tests/ux/hardware.fsc tests/live/harness.fsc $(wildcard tests/integration/*.fsc) $(SHARED_INPUTS) widget-boxes.mk $(LIVE_STAMP) | $(UX_BIN)
+	$(COMPILE) -I tests $< -o $@
+
+$(WIDGET_BOXES_CASES): private PRIVATE_EXTRA = --bind "$(CURDIR)/$(LIVE_STAGE)" /opt/lopix/bin \
+	--ro-bind "$(CURDIR)/$(UX_BIN)" /opt/ux --bind "$(CURDIR)/build/$@" /out \
+	--setenv UX_THEME $(THEME) --setenv UX_SCALE $(SCALE)
+$(WIDGET_BOXES_CASES): $(UX_DESKTOP) $(UX_BIN)/widget-boxes-test $(UX_BIN)/sound-player
+	mkdir -p build/$@
+	rm -f build/$@/*.png
+	$(PRIVATE) timeout 150 dbus-run-session -- $(call UX_RUN,widget-boxes-test $(patsubst widget-boxes-%,%,$@))

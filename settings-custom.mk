@@ -2,7 +2,7 @@
 # window: Graphite at 100 percent and Silver at 200.
 include Makefile
 
-CUSTOM_PAGES := wallpaper window-behavior mouse-keyboard
+CUSTOM_PAGES := wallpaper window-behavior mouse-keyboard printers
 CUSTOM_SCENES := $(foreach p,$(CUSTOM_PAGES),custom-$(p)-graphite custom-$(p)-silver-200)
 .PHONY: settings-custom $(CUSTOM_PAGES:%=settings-%) $(CUSTOM_SCENES)
 settings-custom: $(CUSTOM_SCENES)
@@ -16,6 +16,11 @@ $(CUSTOM_SCENES): PRIVATE_EXTRA = --bind "$(CURDIR)/build/$@.out" /gallery --set
 	--setenv XDG_CONFIG_HOME /tmp/home/.config --setenv XDG_CONFIG_DIRS /tmp/etc \
 	--setenv XDG_DATA_HOME /tmp/data --setenv XDG_DATA_DIRS /tmp/share --setenv XDG_CACHE_HOME /tmp/cache \
 	--dir /tmp/share --setenv GIO_USE_VFS local --setenv XDG_CURRENT_DESKTOP Lopix
+# Never a real printer. Both commands are the fixture.
+custom-printers-graphite custom-printers-silver-200: PRIVATE_EXTRA += --overlay-src /usr/bin --tmp-overlay /usr/bin --ro-bind "$(CURDIR)/build/customization-cups-fixture" /usr/bin/lpstat --ro-bind "$(CURDIR)/build/customization-cups-fixture" /usr/bin/cancel
+custom-printers-graphite custom-printers-silver-200: build/customization-cups-fixture
+build/customization-cups-fixture: tests/customization/cups_fixture.fsc settings-custom.mk $(SHARED_INPUTS) | build
+	$(COMPILE) $< -o $@
 $(CUSTOM_PAGES:%=custom-%-silver-200): PRIVATE_EXTRA += --setenv SILVER 1
 $(CUSTOM_PAGES:%=custom-%-graphite): custom-%-graphite: build/custom-% build/lopix-settings build/lopix-session build/lopix-wm build/lopix-shell
 	mkdir -p build/$@.out

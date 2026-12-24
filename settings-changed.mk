@@ -7,7 +7,7 @@ changed-check: $(LIB_INPUTS)
 settings-changed: changed-check build/changed-model
 	$(PRIVATE) dbus-run-session -- /build/changed-model
 
-build/changed-%: tests/settings_changed/%.fsc $(wildcard tests/settings_changed/*.fsc tests/integration/*.fsc tests/response/*.fsc src/settings/*.fsc src/session/*.fsc) $(SHARED_INPUTS) settings-changed.mk | build
+build/changed-%: tests/settings_changed/%.fsc $(wildcard tests/settings_changed/*.fsc tests/arch_routes/* tests/integration/*.fsc tests/response/*.fsc src/settings/*.fsc src/session/*.fsc) $(SHARED_INPUTS) settings-changed.mk | build
 	$(COMPILE) -I tests --check $<
 	$(COMPILE) -I tests $< -o $@
 

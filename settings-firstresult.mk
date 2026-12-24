@@ -20,7 +20,8 @@ build/first-observer: tests/settings_firstresult/run.fsc build/first_fixture.fsc
 
 $(FIRST_CASES): PRIVATE_EXTRA = --ro-bind "$(abspath $(COMPOSITE))" /composite --bind "$(CURDIR)/build/$@" /gallery
 $(FIRST_CASES): build/timing-stock build/timing-native build/first-observer build/lopix-session build/lopix-wm build/lopix-shell
-	mkdir build/$@
+	rm -rf build/$@
+	mkdir -p build/$@
 	$(PRIVATE) timeout 90 dbus-run-session -- /build/first-observer $(subst -, ,$@)
 include tests/settings_firstresult/probes.mk
 

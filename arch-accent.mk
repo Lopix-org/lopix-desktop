@@ -1,3 +1,5 @@
+# This suite drives the classic editor.
+SETTINGS_HOST = legacy
 include Makefile
 
 build/arch-accent: tests/arch_accent/run.fsc $(wildcard tests/arch_accent/*.fsc) tests/integration/xlib.fsc tests/integration/process.fsc $(SHARED_INPUTS) arch-accent.mk | build

@@ -1,3 +1,5 @@
+# The classic editor. The shipped one has its own suites.
+SETTINGS_HOST = legacy
 include Makefile
 
 PHRASE_INPUTS = $(wildcard tests/settings_phrases/*.fsc tests/arch_routes/* src/settings/*.fsc) \

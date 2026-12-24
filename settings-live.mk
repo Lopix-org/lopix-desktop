@@ -1,0 +1,37 @@
+include Makefile
+# The pages of Settings that show a service, each on its stand-in.
+LIVE_PAGES := sound power network
+.PHONY: settings-live $(LIVE_PAGES:%=settings-live-%)
+settings-live: $(LIVE_PAGES:%=settings-live-%)
+build/settings-live-%: tests/settings_live/%.fsc tests/settings_live/stage.fsc $(wildcard tests/displays/page.fsc tests/integration/*.fsc tests/response/*.fsc tests/settings_flows/native.fsc tests/settings_frame_access/reader.fsc tests/settings_collection_parity/ui.fsc tests/shortcuts/product.fsc) $(SHARED_INPUTS) settings-live.mk | build
+	$(COMPILE) -I tests -I tests/shortcuts --check $<
+	$(COMPILE) -I tests -I tests/shortcuts $< -o $@
+build/live-audio: tests/audio/fixture.fsc settings-live.mk $(LIB_INPUTS) | build
+	$(COMPILE) -I tests $< -o $@
+$(LIVE_PAGES:%=settings-live-%): PRIVATE_EXTRA = --bind "$(CURDIR)/build/gallery-live-$*" /gallery \
+	--perms 0700 --dir /tmp/runtime --setenv XDG_RUNTIME_DIR /tmp/runtime --setenv GSETTINGS_BACKEND memory
+$(LIVE_PAGES:%=settings-live-%): settings-live-%: build/settings-live-% build/lopix-settings build/lopix-session build/lopix-wm build/lopix-shell
+	mkdir -p build/gallery-live-$*
+	@$(PRIVATE) timeout 90 dbus-run-session -- /build/settings-live-$*
+settings-live-sound: build/live-audio
+settings-live-sound: private PRIVATE_EXTRA += $(foreach tool,pw-dump wpctl pw-cat,--ro-bind "$(CURDIR)/build/live-audio" /usr/bin/$(tool))
+# powerd itself, with a stand-in for the lock screen beside it.
+LIVE_POWER := $(addprefix build/live-page-power/,lopix-powerd lopix-locker logind upower modes)
+build/live-page-power/lopix-powerd: src/session/power_daemon.fsc $(wildcard src/session/*.fsc)
+build/live-page-power/lopix-locker: tests/power_daemon/locker.fsc
+build/live-page-power/logind: tests/power_inhibitors/fixture.fsc
+build/live-page-power/upower: tests/battery/mock.fsc
+build/live-page-power/modes: tests/power_profiles/fixture.fsc
+$(LIVE_POWER): settings-live.mk $(SHARED_INPUTS) | build
+	mkdir -p $(@D)
+	$(COMPILE) -I tests $(firstword $(filter tests/% %/power_daemon.fsc,$^)) -o $@
+settings-live-power: $(LIVE_POWER)
+LIVE_NETWORK := $(addprefix build/live-page-network/,service chooser nmcli)
+build/live-page-network/service: tests/network_ops/fixture.fsc
+build/live-page-network/chooser: tests/portal_client/fixture.fsc
+build/live-page-network/nmcli: tests/settings_live/nmcli.fsc
+$(LIVE_NETWORK): settings-live.mk $(LIB_INPUTS) | build
+	mkdir -p $(@D)
+	$(COMPILE) -I tests $(firstword $(filter tests/%,$^)) -o $@
+settings-live-network: $(LIVE_NETWORK)
+settings-live-network: private PRIVATE_EXTRA += --ro-bind "$(CURDIR)/build/live-page-network/nmcli" /usr/bin/nmcli

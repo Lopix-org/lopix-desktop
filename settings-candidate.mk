@@ -8,7 +8,7 @@ NATIVE_BIND = $(if $(filter-out build/lopix-settings,$(NATIVE_SETTINGS)),--ro-bi
 # Stock suites replace the same sibling as native observers. Serialize mixed
 # goals and restore the public host even if a diagnostic fails. The legacy
 # submake runs the original suite directly, without another selector change.
-ifneq ($(filter settings-flows-stock settings-search-stock parity-stock settings-shell-parity,$(MAKECMDGOALS)),)
+ifneq ($(filter parity-stock settings-shell-parity,$(MAKECMDGOALS)),)
 .NOTPARALLEL:
 endif
 define run_stock

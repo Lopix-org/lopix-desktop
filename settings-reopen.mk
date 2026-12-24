@@ -1,4 +1,8 @@
-include settings-flows.mk
+include settings-candidate.mk
+
+FLOW_INPUTS = $(wildcard tests/settings_flows/*.fsc tests/settings_frame_access/reader.fsc tests/arch_routes/* \
+ tests/integration/*.fsc tests/response/*.fsc tests/workflows/driver.fsc \
+ tests/shortcuts/product.fsc src/settings/*.fsc src/session/*.fsc) $(SHELL_INPUTS)
 
 build/control: tests/settings_reopen/start_row.fsc
 build/button build/control build/publisher build/boundary: build/%: tests/settings_reopen/%.fsc tests/settings_reopen/tree.fsc tests/settings_collection_parity/ui.fsc tests/settings_route_access/trace.fsc $(FLOW_INPUTS) settings-reopen.mk | build

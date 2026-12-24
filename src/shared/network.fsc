@@ -27,6 +27,8 @@ const DEVICE_IFACE = "org.freedesktop.NetworkManager.Device"
 const SETTINGS_IFACE = "org.freedesktop.NetworkManager.Settings"
 const CONNECTION_IFACE = "org.freedesktop.NetworkManager.Settings.Connection"
 const ACTIVE_IFACE = "org.freedesktop.NetworkManager.Connection.Active"
+const WIRELESS_IFACE = "org.freedesktop.NetworkManager.Device.Wireless"
+const POINT_IFACE = "org.freedesktop.NetworkManager.AccessPoint"
 const CHANGED_RULE = "type='signal',sender='org.freedesktop.NetworkManager',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged'"
 // What is over a limit is left out. The connection in use is always kept.
 const MAX_DEVICES = 64
@@ -49,7 +51,7 @@ enum ActiveState { Unknown = 0, Activating = 1, Activated = 2, Deactivating = 3,
 enum Err { None, Absent, Unsupported, Denied, Timeout, Malformed, Cancelled, Remote, Transport, Busy, Unavailable, Stale, Recovery, Invalid }
 enum Status { Closed, Discovering, Absent, Ready, Refreshing, Activating, Deactivating, Failed }
 enum Phase { Idle, Discovering, Activating, Deactivating, Confirming }
-enum Step { Root, Devices, Device, SettingsList, Connection, Active, Done }
+enum Step { Root, Devices, Device, SettingsList, Connection, Active, Wireless, Point, Done }
 
 struct DeviceInfo {
     path: [256]u8, kind: DeviceKind, available: bool, managed: bool, state: u32,
@@ -70,6 +72,9 @@ struct Snapshot {
     active_count: i64, actives: [MAX_ACTIVES]ActiveInfo,
     // Path of the active connection the service calls primary, or empty.
     primary: [256]u8,
+    // The access point of the Wi-Fi in use, and its signal in percent.
+    // Without a value the service did not tell it.
+    point: [256]u8, has_signal: bool, signal: u8,
 }
 struct Observation {
     authority: u64, generation: u64, owner: [256]u8, expiry_us: u64,
@@ -94,6 +99,7 @@ struct Adapter {
     act_conn: [256]u8, act_dev: [256]u8, act_obs: Observation,
     deact_path: [256]u8, deact_obs: Observation,
     confirm_target: [256]u8, confirm_deactivate: bool,
+    wifi_path: [256]u8,
 }
 
 var nm_authority_counter: AtomicU64 = AtomicU64 { val: 0 }
@@ -269,7 +275,19 @@ fn props_changed(m: *void, data: *void, err: *void) -> i32 {
     if path == null || !valid_nm_path(path) { return 0 }
     var iface: *const u8
     if sd.sd_bus_message_read_basic(m, 's', &iface) <= 0 || iface == null { return 0 }
-    if !str_equal(iface, SERVICE) && !str_equal(iface, DEVICE_IFACE) &&
+    // All access points in reach report their signal every few seconds. Only
+    // the one in use counts, and it needs no new read of everything.
+    if str_equal(iface, POINT_IFACE) {
+        var signal: u8
+        if a.has_snapshot && str_equal(path, &a.snapshot.point) && find_value(m, "Strength", "y", &signal) && signal <= 100 {
+            a.snapshot.has_signal = true
+            a.snapshot.signal = signal
+        }
+        return 0
+    }
+    var point: *const u8
+    let moved = str_equal(iface, WIRELESS_IFACE) && find_value(m, "ActiveAccessPoint", "o", &point)
+    if !moved && !str_equal(iface, SERVICE) && !str_equal(iface, DEVICE_IFACE) &&
         !str_equal(iface, SETTINGS_IFACE) && !str_equal(iface, CONNECTION_IFACE) &&
         !str_equal(iface, ACTIVE_IFACE) { return 0 }
     a.dirty = true
@@ -404,6 +422,14 @@ fn start_request(a: *Adapter) -> bool {
     } else if a.step == Step.Active {
         a.getall_args = GetAllArgs { iface: ACTIVE_IFACE }
         method = svc.Method { path: &a.active_list[a.act_idx][0], interface: PROPS_IFACE,
+            member: "GetAll", signature: "a{sv}", encode: encode_getall, data: &a.getall_args }
+    } else if a.step == Step.Wireless {
+        a.getall_args = GetAllArgs { iface: WIRELESS_IFACE }
+        method = svc.Method { path: &a.wifi_path[0], interface: PROPS_IFACE,
+            member: "GetAll", signature: "a{sv}", encode: encode_getall, data: &a.getall_args }
+    } else if a.step == Step.Point {
+        a.getall_args = GetAllArgs { iface: POINT_IFACE }
+        method = svc.Method { path: &a.next.point[0], interface: PROPS_IFACE,
             member: "GetAll", signature: "a{sv}", encode: encode_getall, data: &a.getall_args }
     } else { return false }
     let rc = svc.request(&a.client, method, REQUEST_TIMEOUT_MS)
@@ -816,8 +842,34 @@ fn next_device(a: *Adapter) -> bool {
 fn next_profile(a: *Adapter) -> bool {
     a.prof_idx += 1
     if a.prof_idx < a.conn_paths_count { return start_request(a) }
+    return read_signal(a)
+}
+
+// Last, the signal of the Wi-Fi in use. Without an answer the rest still counts.
+fn read_signal(a: *Adapter) -> bool {
+    for &act in a.next.actives[..a.next.active_count] {
+        let dev = device_index(&a.next, &act.device_path[0])
+        if act.state != ActiveState.Activated || dev < 0 || a.next.devices[dev].kind != DeviceKind.Wifi { continue }
+        mem_copy_bytes(&a.wifi_path, &act.device_path, 256)
+        a.step = Step.Wireless
+        return start_request(a)
+    }
     publish(a)
     return true
+}
+
+// One property from a dictionary of them. Text lives as long as the message.
+fn find_value(m: *void, name: *const u8, kind: *const u8, out: *void) -> bool {
+    if m == null || sd.sd_bus_message_enter_container(m, 'a', "{sv}") <= 0 { return false }
+    while sd.sd_bus_message_enter_container(m, 'e', "sv") > 0 {
+        var key: *const u8
+        if sd.sd_bus_message_read_basic(m, 's', &key) <= 0 || key == null { return false }
+        if str_equal(key, name) {
+            return sd.sd_bus_message_enter_container(m, 'v', kind) > 0 && sd.sd_bus_message_read_basic(m, kind[0], out) > 0
+        }
+        if !skip_variant(m) || sd.sd_bus_message_exit_container(m) < 0 { return false }
+    }
+    return false
 }
 
 fn real_device(dev: *const DeviceInfo) -> bool {
@@ -886,7 +938,7 @@ fn advance_discovery(a: *Adapter) -> bool {
         }
         a.conn_paths_count = count
         a.prof_idx = 0
-        if count == 0 { publish(a); return true }
+        if count == 0 { return read_signal(a) }
         a.step = Step.Connection
         return start_request(a)
     }
@@ -917,6 +969,24 @@ fn advance_discovery(a: *Adapter) -> bool {
         a.act_idx += 1
         return after_actives(a)
     }
+    if a.step == Step.Wireless {
+        var point: *const u8
+        if find_value(a.client.reply, "ActiveAccessPoint", "o", &point) && !str_equal(point, "/") && copy_path(&a.next.point[0], point) {
+            a.step = Step.Point
+            return start_request(a)
+        }
+        publish(a)
+        return true
+    }
+    if a.step == Step.Point {
+        var signal: u8
+        if find_value(a.client.reply, "Strength", "y", &signal) && signal <= 100 {
+            a.next.has_signal = true
+            a.next.signal = signal
+        }
+        publish(a)
+        return true
+    }
     return false
 }
 
@@ -936,6 +1006,12 @@ fn complete(a: *Adapter) -> bool {
         } else { a.error = Err.Stale }
         a.need_refresh = svc.available(&a.client)
         if !svc.available(&a.client) { a.status = Status.Absent } else { a.status = Status.Failed }
+        return true
+    }
+    if (phase == Phase.Discovering || phase == Phase.Confirming) && (a.step == Step.Wireless || a.step == Step.Point) &&
+        (a.client.error == svc.Error.Remote || a.client.error == svc.Error.Denied || a.client.error == svc.Error.Timeout) {
+        a.phase = phase
+        publish(a)
         return true
     }
     // What went away after it was listed is no reason to fail.

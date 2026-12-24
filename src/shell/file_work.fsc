@@ -1,0 +1,861 @@
+// Everything that changes files for the desktop: copy, move, rename, a new
+// folder, the trash. Each job has a thread, because a drive can be slow, and
+// says at its end what became of every file.
+//
+// Nothing is lost here. A name is taken only when it is free, in one step with
+// the kernel, never by a look before. A copy grows under a hidden name and gets
+// its own name when it is complete. A move to another drive removes the source
+// after the copy is on the disk, and only the files that were copied. Links are
+// copied as links and never followed.
+import shell.desktop_files as files
+import std.mem
+import std.os as os
+import std.sync
+
+extern "libglib-2.0.so.0" fn g_malloc0(size: i64) -> *void
+extern "libglib-2.0.so.0" fn g_realloc(p: *void, size: i64) -> *void
+extern "libglib-2.0.so.0" fn g_free(p: *void)
+extern "libglib-2.0.so.0" fn g_strdup(text: *const u8) -> *u8
+extern "libglib-2.0.so.0" fn g_idle_add(cb: fn(*void) -> i32, data: *void) -> u32
+extern "libglib-2.0.so.0" fn g_path_get_dirname(path: *const u8) -> *u8
+extern "libglib-2.0.so.0" fn g_get_user_data_dir() -> *const u8
+extern "libglib-2.0.so.0" fn g_ascii_strcasecmp(a: *const u8, b: *const u8) -> i32
+extern "libglib-2.0.so.0" fn g_strcompress(text: *const u8) -> *u8
+extern "libglib-2.0.so.0" fn g_file_get_contents(path: *const u8, out: **u8, size: *u64, error: **void) -> i32
+extern "libglib-2.0.so.0" fn g_uri_unescape_string(text: *const u8, bad: *const u8) -> *u8
+extern "libglib-2.0.so.0" fn g_error_free(error: *void)
+extern "libglib-2.0.so.0" fn g_hash_table_new(hash: *void, equal: *void) -> *void
+extern "libglib-2.0.so.0" fn g_hash_table_add(table: *void, key: *void) -> i32
+extern "libglib-2.0.so.0" fn g_hash_table_contains(table: *void, key: *void) -> i32
+extern "libglib-2.0.so.0" fn g_hash_table_destroy(table: *void)
+extern "libgio-2.0.so.0" fn g_file_new_for_path(path: *const u8) -> *void
+extern "libgio-2.0.so.0" fn g_file_trash(file: *void, stop: *void, error: **void) -> i32
+extern "libgio-2.0.so.0" fn g_io_error_quark() -> u32
+extern "libgobject-2.0.so.0" fn g_object_unref(p: *void)
+extern "libc.so.6" fn __errno_location() -> *i32
+extern "libc.so.6" fn openat(dir: i32, name: *const u8, flags: i32, mode: u32) -> i32
+extern "libc.so.6" fn close(fd: i32) -> i32
+extern "libc.so.6" fn read(fd: i32, data: *u8, size: i64) -> i64
+extern "libc.so.6" fn write(fd: i32, data: *const u8, size: i64) -> i64
+extern "libc.so.6" fn mkdirat(dir: i32, name: *const u8, mode: u32) -> i32
+extern "libc.so.6" fn unlinkat(dir: i32, name: *const u8, flags: i32) -> i32
+extern "libc.so.6" fn renameat(from: i32, name: *const u8, to: i32, new: *const u8) -> i32
+extern "libc.so.6" fn renameat2(from: i32, name: *const u8, to: i32, new: *const u8, flags: u32) -> i32
+extern "libc.so.6" fn readlinkat(dir: i32, name: *const u8, out: *u8, size: i64) -> i64
+extern "libc.so.6" fn symlinkat(target: *const u8, dir: i32, name: *const u8) -> i32
+extern "libc.so.6" fn fstat(fd: i32, out: *files.RawStat) -> i32
+extern "libc.so.6" fn fstatat(dir: i32, name: *const u8, out: *files.RawStat, flags: i32) -> i32
+extern "libc.so.6" fn faccessat(dir: i32, name: *const u8, mode: i32, flags: i32) -> i32
+extern "libc.so.6" fn fchmod(fd: i32, mode: u32) -> i32
+extern "libc.so.6" fn futimens(fd: i32, times: *const i64) -> i32
+extern "libc.so.6" fn utimensat(dir: i32, name: *const u8, times: *const i64, flags: i32) -> i32
+extern "libc.so.6" fn copy_file_range(from: i32, a: *i64, to: i32, b: *i64, size: i64, flags: u32) -> i64
+extern "libc.so.6" fn syncfs(fd: i32) -> i32
+extern "libc.so.6" fn fdopendir(fd: i32) -> *void
+extern "libc.so.6" fn readdir(dir: *void) -> *Dirent
+extern "libc.so.6" fn closedir(dir: *void) -> i32
+extern "libc.so.6" fn getuid() -> u32
+
+struct Dirent { ino: u64, off: i64, size: u16, kind: u8, name: [256]u8 }
+
+// As the kernel has them on x86-64, for the owner.
+const PLACE = 0x290000i32       // O_PATH, O_DIRECTORY, O_CLOEXEC
+const LIST = 0xb0000i32         // O_DIRECTORY, O_NOFOLLOW, O_CLOEXEC
+const READ = 0xa0800i32         // O_NOFOLLOW, O_NONBLOCK, O_CLOEXEC
+const CREATE = 0xa00c1i32       // O_WRONLY, O_CREAT, O_EXCL, O_NOFOLLOW, O_CLOEXEC
+const NOFOLLOW = 0x100i32
+const DIR = 0x200i32            // AT_REMOVEDIR
+const HERE = -100i32
+const KIND = 0xf000u32
+const IS_DIR = 0x4000u32
+const IS_FILE = 0x8000u32
+const IS_LINK = 0xa000u32
+const SIZE = 1                  // Places in the rest of RawStat.
+const MTIME = 6
+const CTIME = 8
+
+// What went wrong: a number of the system, or one of these.
+const GONE = 2
+const DENIED = 13
+const EXISTS = 17
+const OTHER_DRIVE = 18
+const INVALID = 22
+const FULL = 28
+const READ_ONLY = 30
+const TOO_LONG = 36
+const NO_CALL = 38
+const NOT_EMPTY = 39
+const INSIDE = 1001
+const SPECIAL = 1002
+const CHANGED = 1003
+const NO_TRASH = 1004
+const STOPPED = 1005
+const DEEP = 1006
+const LEFT = 1007               // Copied, but the source is still there.
+const UNKNOWN = 1008
+const LOST = 1009               // Not found in the trash.
+const NO_PLACE = 1010           // The folder that it came from is away.
+
+const DEEPEST = 200
+const COPIES = 1000             // This many names of one kind are enough.
+const CHUNK = 1048576
+
+// Copy, Move: from goes into the folder of the job, to is its new path.
+// Rename: from becomes to. Folder: to is the wanted path and then the real one.
+// Trash: to is the place in the trash, null when it is not known. Restore takes
+// such an entry back. Count finds what is in the trash and Empty deletes it.
+// Measure adds up the size of one file or folder.
+enum Act { Copy, Move, Rename, Folder, Trash, Restore, Count, Empty, Measure }
+
+struct Entry { from: *u8, to: *u8, dev: u64, ino: u64, fault: i64 }
+struct Job {
+    act: i64, folder: *u8, entries: *Entry, count: i64, room: i64,
+    done: fn(*Job), tag: i64,
+    size: i64, found: i64, info: files.RawStat,     // of Measure
+    kept: bool,                                     // The owner drops it.
+    seen: *void, worker: Thread, ended: i32, next: *Job,
+}
+var jobs: *Job
+var stopping: i32
+
+// ---- For the main thread -----------------------------------------------------
+
+// Done runs in the loop of the Shell. The job goes away after it, unless done
+// sets kept.
+fn make(act: i64, folder: *const u8, done: fn(*Job)) -> *Job {
+    let j = g_malloc0(sizeof(Job)) as *Job
+    j.act = act
+    j.done = done
+    if folder != null { j.folder = g_strdup(folder) }
+    return j
+}
+
+fn add(j: *Job, from: *const u8, to: *const u8) -> *Entry {
+    if j.count == j.room {
+        j.room = j.room*2+8
+        j.entries = g_realloc(j.entries as *void,j.room*sizeof(Entry)) as *Entry
+    }
+    let e = &j.entries[j.count]
+    *e = Entry {}
+    if from != null { e.from = g_strdup(from) }
+    if to != null { e.to = g_strdup(to) }
+    j.count += 1
+    return e
+}
+
+fn drop(j: *Job) {
+    if j == null { return }
+    for i in 0..j.count { g_free(j.entries[i].from as *void); g_free(j.entries[i].to as *void) }
+    g_free(j.entries as *void)
+    g_free(j.folder as *void)
+    g_free(j as *void)
+}
+
+fn start(j: *Job) {
+    j.next = jobs
+    jobs = j
+    j.worker = thread_spawn(run,j)
+    if thread_valid(j.worker) { return }
+    for i in 0..j.count { j.entries[i].fault = UNKNOWN }
+    g_idle_add(ended,j as *void)
+}
+
+fn ended(data: *void) -> i32 {
+    let j = data as *Job
+    if thread_valid(j.worker) { let _ = thread_join(&j.worker) }
+    var at = &jobs
+    while *at != j && *at != null { at = &(*at).next }
+    if *at == j { *at = j.next }
+    j.done(j)
+    if !j.kept { drop(j) }
+    return 0
+}
+
+fn failed(j: *const Job) -> i64 {
+    var n: i64
+    for i in 0..j.count { if j.entries[i].fault != 0 { n += 1 } }
+    return n
+}
+
+// The end of the Shell. A copy that is not complete is taken away, so give the
+// threads a moment, but do not wait for a drive that does not answer.
+fn stop() {
+    @atomic_store(&stopping,1,release)
+    var turns = 200
+    var j = jobs
+    while j != null {
+        while turns > 0 && @atomic_load(&j.ended,acquire) == 0 { os.os_sleep_ms(10); turns -= 1 }
+        j = j.next
+    }
+    while jobs != null {
+        let one = jobs
+        jobs = one.next
+        if thread_valid(one.worker) { thread_detach(&one.worker) }
+    }
+}
+
+// The end of a sentence.
+fn why(fault: i64) -> *const u8 {
+    match fault {
+        GONE => { return "it is no longer there" }
+        EXISTS => { return "there is already something with this name" }
+        1,DENIED => { return "you do not have permission" }
+        READ_ONLY => { return "this place is read-only" }
+        FULL,122 => { return "there is no room left" }
+        16,26 => { return "it is still in use" }
+        TOO_LONG => { return "the name is too long" }
+        5 => { return "the drive reports an error" }
+        27 => { return "it is too large for this drive" }
+        INSIDE => { return "a folder cannot go into itself" }
+        SPECIAL => { return "it is not a normal file" }
+        CHANGED => { return "it changed at the same time" }
+        NO_TRASH => { return "there is no trash in this place" }
+        STOPPED => { return "the desktop is ending" }
+        DEEP => { return "its folders are too deep" }
+        LOST => { return "it was not found in the trash" }
+        NO_PLACE => { return "its folder is no longer there" }
+        LEFT => { return "it was copied, but the original could not be removed" }
+        _ => { return "the system does not allow it" }
+    }
+}
+
+// ---- Names -------------------------------------------------------------------
+
+fn base(path: *const u8) -> *const u8 {
+    var at = str_len(path)
+    while at > 0 && path[at-1] != '/' { at -= 1 }
+    return path+at
+}
+
+fn join(parts: []const *const u8) -> *u8 {
+    var size = 1
+    for p in parts { size += str_len(p) }
+    let out = g_malloc0(size) as *u8
+    var n: i64
+    for p in parts { let k = str_len(p); mem_copy_bytes(out+n,p,k); n += k }
+    return out
+}
+
+// Where the extension starts, or the end. A name can start with a dot.
+fn stem(name: *const u8) -> i64 {
+    let n = str_len(name)
+    for i in 1..n rev { if name[i] == '.' { return i } }
+    return n
+}
+
+// The name itself, then "name (2).txt" and so on.
+fn numbered(out: *u8, name: *const u8, folder: bool, k: i64) {
+    let n = str_len(name)
+    if k < 2 && n < 256 { mem_copy_bytes(out,name,n+1); return }
+    var cut = n
+    if !folder { cut = stem(name) }
+    if n-cut > 100 { cut = n }      // That is no extension.
+    var mark: [32]u8
+    var digits: [8]u8
+    var d = 8
+    var left = k
+    while left > 0 { d -= 1; digits[d] = '0'+(left%10) as u8; left /= 10 }
+    mark[0] = ' '; mark[1] = '('
+    mem_copy_bytes(&mark[2],&digits[d],8-d)
+    var m = 10-d
+    mark[m] = ')'; m += 1
+    var keep = cut
+    if keep+m+n-cut > 255 { keep = 255-m-(n-cut) }
+    while keep > 0 && keep < cut && (name[keep] & 0xc0) == 0x80 { keep -= 1 }
+    mem_copy_bytes(out,name,keep)
+    mem_copy_bytes(&out[keep],&mark,m)
+    mem_copy_bytes(&out[keep+m],name+cut,n-cut)
+    out[keep+m+n-cut] = 0
+}
+
+// ---- Steps -------------------------------------------------------------------
+
+fn errno() -> i64 { return *__errno_location() as i64 }
+fn quitting() -> bool { return @atomic_load(&stopping,acquire) != 0 }
+fn same(a: *const files.RawStat, b: *const files.RawStat) -> bool { return a.dev == b.dev && a.ino == b.ino }
+fn kind(s: *const files.RawStat) -> u32 { return s.mode & KIND }
+
+fn open_parent(path: *const u8) -> i32 {
+    let parent = g_path_get_dirname(path)
+    defer g_free(parent as *void)
+    return openat(HERE,parent,PLACE,0)
+}
+
+// Gives a file this name if nothing has it yet. Zero or the number of the error.
+fn place(from: i32, name: *const u8, to: i32, new: *const u8) -> i64 {
+    if renameat2(from,name,to,new,1) == 0 { return 0 }
+    let e = errno()
+    var info: files.RawStat
+    if fstatat(from,name,&info,NOFOLLOW) != 0 { return errno() }
+    if e == EXISTS && g_ascii_strcasecmp(name,new) == 0 {
+        // On some drives "a" and "A" are one name, so this is the file itself.
+        var there: files.RawStat
+        if fstatat(to,new,&there,NOFOLLOW) == 0 && same(&info,&there) && info.links == 1 && !str_equal(name,new) &&
+           renameat(from,name,to,new) == 0 { return 0 }
+    }
+    if e != INVALID && e != NO_CALL { return e }
+    // A drive without that call: take the name with something empty of our own.
+    let folder = kind(&info) == IS_DIR
+    if folder { if mkdirat(to,new,0x1c0) != 0 { return errno() } }
+    else {
+        let fd = openat(to,new,CREATE,0x180)
+        if fd < 0 { return errno() }
+        close(fd)
+    }
+    if renameat(from,name,to,new) == 0 { return 0 }
+    let second = errno()
+    if folder { unlinkat(to,new,DIR) } else { unlinkat(to,new,0) }
+    return second
+}
+
+// The first free name of its kind.
+fn publish(from: i32, name: *const u8, to: i32, wanted: *const u8, folder: bool, out: *u8) -> i64 {
+    for k in 1..COPIES {
+        numbered(out,wanted,folder,k)
+        let e = place(from,name,to,out)
+        if e != EXISTS { return e }
+    }
+    return EXISTS
+}
+
+// Folder is this one or lies in it.
+fn within(folder: i32, it: *const files.RawStat) -> bool {
+    var at = openat(folder,".",PLACE,0)
+    var last: files.RawStat
+    for i in 0..4096 {
+        var info: files.RawStat
+        if at < 0 || fstat(at,&info) != 0 { break }
+        if same(&info,it) { close(at); return true }
+        if i > 0 && same(&info,&last) { break }
+        last = info
+        let up = openat(at,"..",PLACE,0)
+        close(at)
+        at = up
+    }
+    if at >= 0 { close(at) }
+    return false
+}
+
+// What was copied, so that nothing else is removed. A second name of the same
+// file changes its ctime when the first one goes.
+fn stamp(s: *const files.RawStat) -> *void {
+    var sum = 14695981039346656037u64
+    var changed = s.rest[CTIME]*1000000007+s.rest[CTIME+1]
+    if s.links > 1 { changed = 0 }
+    for v in [s.dev as i64,s.ino as i64,s.rest[SIZE],s.rest[MTIME],s.rest[MTIME+1],changed] { sum = (sum ^ (v as u64))*1099511628211u64 }
+    return (sum | 1) as *void
+}
+
+fn copy_data(from: i32, to: i32) -> i64 {
+    // The kernel can do it alone on most drives.
+    var alone = true
+    var any = false
+    let data = g_malloc0(CHUNK) as *u8
+    defer g_free(data as *void)
+    loop {
+        if quitting() { return STOPPED }
+        if alone {
+            let n = copy_file_range(from,null,to,null,CHUNK*16,0)
+            if n > 0 { any = true; continue }
+            if n < 0 && errno() == 4 { continue }
+            if n < 0 && (errno() == FULL || errno() == 5 || errno() == 122) { return errno() }
+            // Zero is the end, or a file that has no size, such as in /proc.
+            if n == 0 && any { return 0 }
+            alone = false
+        }
+        let n = read(from,data,CHUNK)
+        if n < 0 { if errno() == 4 { continue } return errno() }
+        if n == 0 { return 0 }
+        var at: i64
+        while at < n {
+            let k = write(to,data+at,n-at)
+            if k < 0 { if errno() == 4 { continue } return errno() }
+            at += k
+        }
+    }
+}
+
+// The rights and the time of the source. Not the right to act as its owner.
+fn dress(fd: i32, info: *const files.RawStat) {
+    let times = [info.rest[4],info.rest[5],info.rest[MTIME],info.rest[MTIME+1]]
+    fchmod(fd,info.mode & 0x1ff)
+    futimens(fd,&times)
+}
+
+// A whole copy under a name that is not there yet. What is left after a fault
+// is for the caller to take away.
+fn copy_one(j: *Job, from: i32, name: *const u8, to: i32, new: *const u8, depth: i64) -> i64 {
+    if quitting() { return STOPPED }
+    if depth > DEEPEST { return DEEP }
+    var info: files.RawStat
+    if fstatat(from,name,&info,NOFOLLOW) != 0 { return errno() }
+    if kind(&info) == IS_LINK {
+        let target = g_malloc0(4097) as *u8
+        defer g_free(target as *void)
+        let n = readlinkat(from,name,target,4096)
+        if n < 0 { return errno() }
+        if symlinkat(target,to,new) != 0 { return errno() }
+        let times = [info.rest[4],info.rest[5],info.rest[MTIME],info.rest[MTIME+1]]
+        utimensat(to,new,&times,NOFOLLOW)
+    } else if kind(&info) == IS_FILE {
+        let a = openat(from,name,READ,0)
+        if a < 0 { return errno() }
+        defer close(a)
+        var now: files.RawStat
+        if fstat(a,&now) != 0 || !same(&now,&info) { return CHANGED }
+        let b = openat(to,new,CREATE,0x180)
+        if b < 0 { return errno() }
+        var e = copy_data(a,b)
+        if e == 0 {
+            dress(b,&info)
+            if fstat(a,&now) != 0 || stamp(&now) != stamp(&info) { e = CHANGED }
+        }
+        // A full drive in the network can say so only here.
+        if close(b) != 0 && e == 0 { e = errno() }
+        if e != 0 { return e }
+    } else if kind(&info) == IS_DIR {
+        let a = openat(from,name,LIST,0)
+        if a < 0 { return errno() }
+        let list = fdopendir(a)
+        if list == null { let e = errno(); close(a); return e }
+        defer closedir(list)
+        if mkdirat(to,new,0x1c0) != 0 { return errno() }
+        let b = openat(to,new,LIST,0)
+        if b < 0 { return errno() }
+        defer close(b)
+        loop {
+            *__errno_location() = 0
+            let d = readdir(list)
+            if d == null { if errno() != 0 { return errno() } break }
+            if dots(&d.name) { continue }
+            let e = copy_one(j,a,&d.name,b,&d.name,depth+1)
+            if e != 0 { return e }
+        }
+        if depth > 0 { dress(b,&info) }
+    } else { return SPECIAL }
+    if j.seen != null { g_hash_table_add(j.seen,stamp(&info)) }
+    return 0
+}
+
+fn dots(name: *const u8) -> bool { return name[0] == '.' && (name[1] == 0 || (name[1] == '.' && name[2] == 0)) }
+
+// Deletes a file or a whole folder on one drive. With a list of what was seen
+// everything else stays.
+fn erase(j: *Job, dir: i32, name: *const u8, drive: u64, depth: i64) -> i64 {
+    if quitting() { return STOPPED }
+    if depth > DEEPEST { return DEEP }
+    var info: files.RawStat
+    if fstatat(dir,name,&info,NOFOLLOW) != 0 { return errno() }
+    if info.dev != drive { return 16 }
+    if kind(&info) != IS_DIR {
+        if j.seen != null && g_hash_table_contains(j.seen,stamp(&info)) == 0 { return CHANGED }
+        if unlinkat(dir,name,0) != 0 { return errno() }
+        return 0
+    }
+    var fd = openat(dir,name,LIST,0)
+    if fd < 0 { return errno() }
+    var now: files.RawStat
+    if fstat(fd,&now) != 0 || !same(&now,&info) { close(fd); return CHANGED }
+    // Its owner can always empty it.
+    if j.act == Act.Empty && (info.mode & 0x1c0) != 0x1c0 { fchmod(fd,(info.mode & 0x1ff) | 0x1c0) }
+    let list = fdopendir(fd)
+    if list == null { let e = errno(); close(fd); return e }
+    var first: i64
+    loop {
+        let d = readdir(list)
+        if d == null { break }
+        if dots(&d.name) { continue }
+        let e = erase(j,fd,&d.name,drive,depth+1)
+        if e != 0 && first == 0 { first = e }
+        if e == STOPPED { break }
+    }
+    closedir(list)
+    if first != 0 { return first }
+    if unlinkat(dir,name,DIR) != 0 { return errno() }
+    return 0
+}
+
+// Takes away what a copy of our own has left.
+fn sweep(dir: i32, name: *const u8) {
+    var info: files.RawStat
+    if fstatat(dir,name,&info,NOFOLLOW) != 0 { return }
+    if kind(&info) != IS_DIR { unlinkat(dir,name,0); return }
+    let fd = openat(dir,name,LIST,0)
+    if fd < 0 { return }
+    fchmod(fd,0x1c0)
+    let list = fdopendir(fd)
+    if list == null { close(fd); return }
+    loop {
+        let d = readdir(list)
+        if d == null { break }
+        if !dots(&d.name) { sweep(fd,&d.name) }
+    }
+    closedir(list)
+    unlinkat(dir,name,DIR)
+}
+
+// ---- The jobs ----------------------------------------------------------------
+
+fn run(j: *Job) {
+    if j.act == Act.Count { count_trash(j) }
+    else {
+        for i in 0..j.count {
+            let e = &j.entries[i]
+            if quitting() { e.fault = STOPPED; continue }
+            match j.act {
+                Act.Copy,Act.Move => { e.fault = transfer(j,e) }
+                Act.Rename => { e.fault = rename(e) }
+                Act.Folder => { e.fault = new_folder(e) }
+                Act.Trash => { e.fault = trash(e) }
+                Act.Restore => { e.fault = restore(e) }
+                Act.Empty => { e.fault = delete_trashed(j,e) }
+                Act.Measure => { e.fault = measure(j,e) }
+                _ => {}
+            }
+        }
+    }
+    @atomic_store(&j.ended,1,release)
+    if !quitting() { g_idle_add(ended,j as *void) }
+}
+
+fn transfer(j: *Job, e: *Entry) -> i64 {
+    let from = open_parent(e.from)
+    if from < 0 { return errno() }
+    defer close(from)
+    let to = openat(HERE,j.folder,PLACE,0)
+    if to < 0 { return errno() }
+    defer close(to)
+    let name = base(e.from)
+    var info: files.RawStat
+    if fstatat(from,name,&info,NOFOLLOW) != 0 { return errno() }
+    let folder = kind(&info) == IS_DIR
+    if folder && within(to,&info) { return INSIDE }
+    var out: [256]u8
+    if j.act == Act.Move {
+        var a: files.RawStat; var b: files.RawStat
+        if fstat(from,&a) == 0 && fstat(to,&b) == 0 && same(&a,&b) { e.to = g_strdup(e.from); return 0 }
+        let fault = publish(from,name,to,name,folder,&out)
+        if fault == 0 { e.to = join([j.folder as *const u8,"/",&out[0]][..]); return 0 }
+        if fault != OTHER_DRIVE { return fault }
+    }
+    // It grows in a hidden folder of our own until it is complete.
+    var draft: [256]u8
+    var fault = EXISTS
+    for i in 0..COPIES {
+        numbered(&draft,".lopix-copy",true,os.os_clock_ns()%9000000+2)
+        fault = 0
+        if mkdirat(to,&draft,0x1c0) == 0 { break }
+        fault = errno()
+        if fault != EXISTS { break }
+    }
+    if fault != 0 { return fault }
+    let inner = openat(to,&draft,LIST,0)
+    if inner < 0 { fault = errno(); unlinkat(to,&draft,DIR); return fault }
+    defer close(inner)
+    if j.act == Act.Move { j.seen = g_hash_table_new(null,null) }
+    fault = copy_one(j,from,name,inner,"it",0)
+    if fault == 0 && j.act == Act.Move {
+        // On the disk before the source goes.
+        if syncfs(inner) != 0 { fault = errno() }
+    }
+    if fault == 0 { fault = publish(inner,"it",to,name,folder,&out) }
+    sweep(to,&draft)
+    if fault == 0 {
+        // A folder that nobody may write could not be moved to its place.
+        if folder { let fd = openat(to,&out,LIST,0); if fd >= 0 { dress(fd,&info); close(fd) } }
+        e.to = join([j.folder as *const u8,"/",&out[0]][..])
+        if j.act == Act.Move && erase(j,from,name,info.dev,0) != 0 { fault = LEFT }
+    }
+    if j.seen != null { g_hash_table_destroy(j.seen); j.seen = null }
+    return fault
+}
+
+fn rename(e: *Entry) -> i64 {
+    let dir = open_parent(e.from)
+    if dir < 0 { return errno() }
+    defer close(dir)
+    return place(dir,base(e.from),dir,base(e.to))
+}
+
+fn new_folder(e: *Entry) -> i64 {
+    let dir = open_parent(e.to)
+    if dir < 0 { return errno() }
+    defer close(dir)
+    var out: [256]u8
+    for k in 1..COPIES {
+        numbered(&out,base(e.to),true,k)
+        if mkdirat(dir,&out,0x1ff) == 0 {
+            let parent = g_path_get_dirname(e.to)
+            g_free(e.to as *void)
+            e.to = join([parent as *const u8,"/",&out[0]][..])
+            g_free(parent as *void)
+            return 0
+        }
+        if errno() != EXISTS { return errno() }
+    }
+    return EXISTS
+}
+
+// ---- The trash ---------------------------------------------------------------
+
+struct Error { domain: u32, code: i32, message: *u8 }
+
+fn trash(e: *Entry) -> i64 {
+    let dir = open_parent(e.from)
+    if dir < 0 { return errno() }
+    defer close(dir)
+    var info: files.RawStat
+    if fstatat(dir,base(e.from),&info,NOFOLLOW) != 0 { return errno() }
+    // GIO has one word for every reason, so look at the plain ones first.
+    if faccessat(dir,".",3,0) != 0 { return errno() }
+    let file = g_file_new_for_path(e.from)
+    defer g_object_unref(file)
+    var error: *Error
+    if g_file_trash(file,null,&error as **void) == 0 {
+        if error == null { return UNKNOWN }
+        defer g_error_free(error as *void)
+        if error.domain != g_io_error_quark() { return UNKNOWN }
+        match error.code {
+            1 => { return GONE }
+            12 => { return FULL }
+            14 => { return DENIED }
+            15 => { return NO_TRASH }
+            21 => { return READ_ONLY }
+            _ => { return UNKNOWN }
+        }
+    }
+    e.dev = info.dev
+    e.ino = info.ino
+    find_trashed(e)
+    return 0
+}
+
+fn user_name(out: *u8, head: *const u8) {
+    var n = str_len(head)
+    mem_copy_bytes(out,head,n)
+    var digits: [12]u8
+    var at = 12
+    var left = getuid() as i64
+    loop { at -= 1; digits[at] = '0'+(left%10) as u8; left /= 10; if left == 0 { break } }
+    mem_copy_bytes(&out[n],&digits[at],12-at)
+    out[n+12-at] = 0
+}
+
+fn home_trash() -> *u8 { return join([g_get_user_data_dir(),"/Trash"][..]) }
+
+// GIO does not say where the file went. It is the same file, so its number
+// tells: in the trash of the home folder, or at the top of its own drive.
+fn find_trashed(e: *Entry) {
+    let home = home_trash()
+    defer g_free(home as *void)
+    if find_in(home,e) { return }
+    var top = g_path_get_dirname(e.from)
+    defer g_free(top as *void)
+    loop {
+        var here: files.RawStat; var above: files.RawStat
+        let up = g_path_get_dirname(top)
+        if str_equal(up,top) || fstatat(HERE,top,&here,0) != 0 || fstatat(HERE,up,&above,0) != 0 || here.dev != above.dev {
+            g_free(up as *void)
+            break
+        }
+        g_free(top as *void)
+        top = up
+    }
+    for head in ["/.Trash/","/.Trash-"] {
+        var tail: [32]u8
+        user_name(&tail,head)
+        let dir = join([top as *const u8,&tail[0]][..])
+        let found = find_in(dir,e)
+        g_free(dir as *void)
+        if found { return }
+    }
+}
+
+fn info_of(path: *const u8) -> *u8 {
+    let kept = g_path_get_dirname(path)
+    defer g_free(kept as *void)
+    let dir = g_path_get_dirname(kept)
+    defer g_free(dir as *void)
+    return join([dir as *const u8,"/info/",base(path),".trashinfo"][..])
+}
+
+// The trash writes down the old path. A second name of the same file can be
+// there from another time.
+fn was_called(path: *const u8, name: *const u8) -> bool {
+    let info = info_of(path)
+    defer g_free(info as *void)
+    var text: *u8
+    var size: u64
+    if g_file_get_contents(info,&text,&size,null) == 0 { return false }
+    defer g_free(text as *void)
+    var at: i64
+    while text[at] != 0 {
+        var end = at
+        while text[end] != 0 && text[end] != '\n' { end += 1 }
+        let more = text[end] != 0
+        text[end] = 0
+        if end-at > 5 && mem_cmp_bytes(text+at,"Path=",5) == 0 {
+            let old = g_uri_unescape_string(text+at+5,null)
+            if old == null { return false }
+            let yes = str_equal(base(old),name)
+            g_free(old as *void)
+            return yes
+        }
+        if !more { break }
+        at = end+1
+    }
+    return false
+}
+
+fn find_in(trash_dir: *const u8, e: *Entry) -> bool {
+    let kept = join([trash_dir,"/files"][..])
+    defer g_free(kept as *void)
+    let fd = openat(HERE,kept,LIST,0)
+    if fd < 0 { return false }
+    let list = fdopendir(fd)
+    if list == null { close(fd); return false }
+    defer closedir(list)
+    loop {
+        let d = readdir(list)
+        if d == null { return false }
+        var info: files.RawStat
+        if dots(&d.name) || fstatat(fd,&d.name,&info,NOFOLLOW) != 0 || info.dev != e.dev || info.ino != e.ino { continue }
+        let path = join([kept as *const u8,"/",&d.name[0]][..])
+        if was_called(path,base(e.from)) { e.to = path; return true }
+        g_free(path as *void)
+    }
+}
+
+fn restore(e: *Entry) -> i64 {
+    if e.to == null { return LOST }
+    let from = open_parent(e.to)
+    if from < 0 { return LOST }
+    defer close(from)
+    var info: files.RawStat
+    if fstatat(from,base(e.to),&info,NOFOLLOW) != 0 { return LOST }
+    if info.dev != e.dev || info.ino != e.ino { return LOST }
+    let to = open_parent(e.from)
+    if to < 0 { return NO_PLACE }
+    defer close(to)
+    let fault = place(from,base(e.to),to,base(e.from))
+    if fault == 0 { forget_trashed(e.to) }
+    return fault
+}
+
+fn forget_trashed(path: *const u8) {
+    let info = info_of(path)
+    unlinkat(HERE,info,0)
+    g_free(info as *void)
+}
+
+fn delete_trashed(j: *Job, e: *Entry) -> i64 {
+    let dir = open_parent(e.from)
+    if dir < 0 { return errno() }
+    defer close(dir)
+    var info: files.RawStat
+    if fstatat(dir,base(e.from),&info,NOFOLLOW) != 0 { return errno() }
+    if info.dev != e.dev || info.ino != e.ino { return CHANGED }
+    let fault = erase(j,dir,base(e.from),e.dev,0)
+    if fault == 0 { forget_trashed(e.from) }
+    return fault
+}
+
+fn list_trash(j: *Job, trash_dir: *const u8) {
+    // Only a trash of our own, and no link to somewhere else.
+    let top = openat(HERE,trash_dir,LIST,0)
+    if top < 0 { return }
+    defer close(top)
+    var info: files.RawStat
+    if fstat(top,&info) != 0 || info.uid != getuid() { return }
+    let fd = openat(top,"files",LIST,0)
+    if fd < 0 { return }
+    let list = fdopendir(fd)
+    if list == null { close(fd); return }
+    defer closedir(list)
+    loop {
+        let d = readdir(list)
+        if d == null || quitting() { return }
+        if dots(&d.name) || fstatat(fd,&d.name,&info,NOFOLLOW) != 0 { continue }
+        // One drive can be there in two places.
+        var known = false
+        for i in 0..j.count { if j.entries[i].ino == info.ino && j.entries[i].dev == info.dev && str_equal(base(j.entries[i].from),&d.name) { known = true; break } }
+        if known { continue }
+        let path = join([trash_dir,"/files/",&d.name[0]][..])
+        let e = add(j,path,null)
+        g_free(path as *void)
+        e.dev = info.dev
+        e.ino = info.ino
+    }
+}
+
+// The trash of the home folder and of every drive.
+fn count_trash(j: *Job) {
+    let home = home_trash()
+    list_trash(j,home)
+    g_free(home as *void)
+    var text: *u8
+    var size: u64
+    if g_file_get_contents("/proc/self/mounts",&text,&size,null) == 0 { return }
+    defer g_free(text as *void)
+    var at: i64
+    while text[at] != 0 {
+        var words: [3]i64
+        var count = 1
+        words[0] = at
+        while text[at] != 0 && text[at] != '\n' {
+            if text[at] == ' ' { text[at] = 0; if count < 3 { words[count] = at+1 } count += 1 }
+            at += 1
+        }
+        if text[at] != 0 { text[at] = 0; at += 1 }
+        // Real drives have a device or a server. The rest belongs to the system.
+        let source = text+words[0]
+        var real = source[0] == '/'
+        for i in 0..str_len(source) { if source[i] == ':' { real = true } }
+        if count < 3 || !real { continue }
+        let mount = g_strcompress(text+words[1])    // A space is written as \040.
+        for head in ["/.Trash/","/.Trash-"] {
+            var tail: [32]u8
+            user_name(&tail,head)
+            let dir = join([mount as *const u8,&tail[0]][..])
+            if head[7] != '/' || sticky(mount) { list_trash(j,dir) }
+            g_free(dir as *void)
+        }
+        g_free(mount as *void)
+    }
+}
+
+// The shared one counts only when nobody can put another in its place.
+fn sticky(mount: *const u8) -> bool {
+    let path = join([mount,"/.Trash"][..])
+    defer g_free(path as *void)
+    var info: files.RawStat
+    return fstatat(HERE,path,&info,NOFOLLOW) == 0 && kind(&info) == IS_DIR && (info.mode & 0x200) != 0
+}
+
+// ---- The size ----------------------------------------------------------------
+
+fn add_size(j: *Job, dir: i32, name: *const u8, drive: u64, depth: i64) {
+    var info: files.RawStat
+    if quitting() || depth > DEEPEST || fstatat(dir,name,&info,NOFOLLOW) != 0 || info.dev != drive { return }
+    if depth > 0 { j.found += 1 }
+    if kind(&info) != IS_DIR { j.size += info.rest[SIZE]; return }
+    let fd = openat(dir,name,LIST,0)
+    if fd < 0 { return }
+    let list = fdopendir(fd)
+    if list == null { close(fd); return }
+    defer closedir(list)
+    loop {
+        let d = readdir(list)
+        if d == null { return }
+        if !dots(&d.name) { add_size(j,fd,&d.name,drive,depth+1) }
+    }
+}
+
+fn measure(j: *Job, e: *Entry) -> i64 {
+    let dir = open_parent(e.from)
+    if dir < 0 { return errno() }
+    defer close(dir)
+    if fstatat(dir,base(e.from),&j.info,NOFOLLOW) != 0 { return errno() }
+    add_size(j,dir,base(e.from),j.info.dev,0)
+    return 0
+}

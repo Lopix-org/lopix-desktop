@@ -1,6 +1,6 @@
 include Makefile
 
-SES05_INPUTS = src/session/locker.fsc src/session/polkit_agent.fsc src/session/lock_ctl.fsc src/session/lock_coordinator.fsc tests/ses05/run.fsc tests/ses05/polkit_helper.fsc ses05.mk $(SHARED_INPUTS)
+SES05_INPUTS = $(wildcard src/session/*.fsc) tests/ses05/run.fsc tests/ses05/polkit_helper.fsc ses05.mk $(SHARED_INPUTS)
 
 .PHONY: ses05-check ses05-test
 ses05-check: $(LIB_INPUTS)

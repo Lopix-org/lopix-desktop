@@ -2,7 +2,7 @@
 # window: Graphite at 100 percent and Silver at 200.
 include Makefile
 
-CUSTOM_PAGES := wallpaper window-behavior mouse-keyboard printers app-themes searching
+CUSTOM_PAGES := wallpaper window-behavior zones mouse-keyboard printers app-themes searching
 CUSTOM_SCENES := $(foreach p,$(CUSTOM_PAGES),custom-$(p)-graphite custom-$(p)-silver-200)
 .PHONY: settings-custom $(CUSTOM_PAGES:%=settings-%) $(CUSTOM_SCENES)
 settings-custom: $(CUSTOM_SCENES)

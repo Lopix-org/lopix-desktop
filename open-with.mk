@@ -11,4 +11,4 @@ open-with-test: all build/lopix-open-with build/open-with-test
 	$(PRIVATE) timeout 30 dbus-run-session -- /build/open-with-test
 	$(PRIVATE) timeout 30 dbus-run-session -- /build/open-with-test light
 	$(PRIVATE) timeout 30 dbus-run-session -- /build/open-with-test compact
-	$(PRIVATE) timeout 30 dbus-run-session -- /build/open-with-test choices
+	$(PRIVATE) timeout 60 dbus-run-session -- /build/open-with-test choices

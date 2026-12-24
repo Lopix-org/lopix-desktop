@@ -1,0 +1,502 @@
+// Reads and writes the .desktop file behind "Edit launcher…". Only the lines
+// that change are written, every other byte stays. System files are only read:
+// the change goes to a copy in the user's applications folder. No window and no
+// X11 here.
+import std.fs
+import std.mem
+import std.os
+
+extern "libglib-2.0.so.0" fn g_free(p: *void)
+extern "libglib-2.0.so.0" fn g_strfreev(items: **u8)
+extern "libglib-2.0.so.0" fn g_file_test(path: *const u8, what: i32) -> i32
+extern "libglib-2.0.so.0" fn g_get_user_data_dir() -> *const u8
+extern "libglib-2.0.so.0" fn g_get_system_data_dirs() -> *const *const u8
+extern "libglib-2.0.so.0" fn g_get_language_names() -> *const *const u8
+extern "libglib-2.0.so.0" fn g_mkdir_with_parents(path: *const u8, mode: i32) -> i32
+extern "libglib-2.0.so.0" fn g_find_program_in_path(name: *const u8) -> *u8
+extern "libglib-2.0.so.0" fn g_shell_parse_argv(line: *const u8, count: *i32, words: ***u8, error: **void) -> i32
+extern "libglib-2.0.so.0" fn g_utf8_validate(text: *const u8, size: i64, end: **const u8) -> i32
+extern "libglib-2.0.so.0" fn g_key_file_new() -> *void
+extern "libglib-2.0.so.0" fn g_key_file_unref(file: *void)
+extern "libglib-2.0.so.0" fn g_key_file_load_from_data(file: *void, text: *const u8, size: i64, flags: i32, error: **void) -> i32
+extern "libgobject-2.0.so.0" fn g_object_unref(object: *void)
+extern "libgio-2.0.so.0" fn g_desktop_app_info_new_from_keyfile(file: *void) -> *void
+extern "libc.so.6" fn fchmod(fd: i32, mode: u32) -> i32
+extern "libc.so.6" fn link(from: *const u8, to: *const u8) -> i32
+
+const LIMIT = 262144 // No launcher file comes near this.
+const TEXT = 1025 // The longest field content and its end.
+const PATH = 4096
+const LINK = 2 // g_file_test
+const EXISTS = 16
+
+const GROUP = "[Desktop Entry]"
+// Says that a file is Lopix's copy, and of what. Only such files are deleted.
+const ORIGINAL = "X-Lopix-Original"
+const HIDDEN = "X-Lopix-Hidden"
+
+struct Bytes { at: [LIMIT]u8, len: i64, mode: u32 }
+
+// What the window shows. A value the fields cannot hold is not usable, and its
+// line then stays as it is.
+struct Entry {
+    id: [256]u8, source: [PATH]u8, target: [PATH]u8,
+    name: [TEXT]u8, command: [TEXT]u8, icon: [PATH]u8,
+    name_ok: bool, command_ok: bool, terminal: bool, hidden: bool,
+    restorable: bool, // The file is Lopix's copy, and the original is there.
+}
+
+// Null keeps a text. The switches are always given.
+struct Change { name: *const u8, command: *const u8, icon: *const u8, terminal: bool, hidden: bool }
+
+// The step that Undo takes back.
+struct Past { path: [PATH]u8, had: bool, before: Bytes, has: bool, after: Bytes }
+
+// ---- Words ------------------------------------------------------------------
+
+const SHOWN = 80 // Bytes of a name inside a message.
+
+fn say(out: []u8, n: *i64, text: *const u8) {
+    for i in 0..str_len(text) { if *n < out.len-1 { out[*n] = text[i]; *n += 1 } }
+    out[*n] = 0
+}
+// Always false, so that a check can end with it.
+fn fault(out: []u8, before: *const u8, name: *const u8, after: *const u8) -> bool {
+    var n: i64
+    say(out,&n,before)
+    var size = str_len(name)
+    var short: [SHOWN+8]u8
+    var cut = size > SHOWN
+    if cut { size = SHOWN; while size > 0 && (name[size] & 192) == 128 { size -= 1 } }
+    mem_copy_bytes(&short,name,size)
+    if cut { mem_copy_bytes(&short[size],"…",4) } else { short[size] = 0 }
+    say(out,&n,&short)
+    say(out,&n,after)
+    return false
+}
+
+// ---- Lines ------------------------------------------------------------------
+
+struct Line { from: i64, end: i64, value: i64, stop: i64 } // Stop is before a carriage return.
+
+fn space(c: u8) -> bool { return c == ' ' || (c >= 9 && c <= 13) }
+
+fn same(b: *const Bytes, from: i64, end: i64, text: *const u8) -> bool {
+    let size = str_len(text)
+    if end-from != size { return false }
+    for i in 0..size { if b.at[from+i] != text[i] { return false } }
+    return true
+}
+
+// The line with this key in the main group. Of several the last counts, as in
+// GLib. Fresh is where a new line belongs, or -1 without the group.
+fn find(b: *const Bytes, key: *const u8, fresh: *i64) -> Line {
+    var found = Line { from:-1 }
+    var inside = false
+    var first = true
+    *fresh = -1
+    var at: i64
+    while at < b.len {
+        let from = at
+        while at < b.len && b.at[at] != '\n' { at += 1 }
+        let end = at
+        if at < b.len { at += 1 }
+        var a = from
+        while a < end && space(b.at[a]) { a += 1 }
+        var z = end
+        while z > a && space(b.at[z-1]) { z -= 1 }
+        if a == z { continue }
+        if b.at[a] == '[' {
+            if inside { first = false }
+            inside = same(b,a,z,GROUP)
+            if inside && first { *fresh = at }
+            continue
+        }
+        if !inside { continue }
+        if first { *fresh = at }
+        if b.at[a] == '#' { continue }
+        var e = a
+        while e < z && b.at[e] != '=' { e += 1 }
+        if e == z { continue }
+        var k = e
+        while k > a && space(b.at[k-1]) { k -= 1 }
+        if !same(b,a,k,key) { continue }
+        var v = e+1
+        while v < end && space(b.at[v]) { v += 1 }
+        found = Line { from:from,end:end,value:v,stop:end }
+        if end > v && b.at[end-1] == '\r' { found.stop = end-1 }
+    }
+    return found
+}
+
+// The value without its escapes. False when it is not plain text that fits.
+fn decode(b: *const Bytes, l: Line, out: []u8) -> bool {
+    var n: i64
+    var i = l.value
+    out[0] = 0
+    while i < l.stop {
+        var c = b.at[i]
+        i += 1
+        if c == '\\' {
+            if i == l.stop { return false }
+            c = b.at[i]
+            i += 1
+            if c == 's' { c = ' ' } else if c != '\\' { return false }
+        }
+        if c < 32 || c == 127 || n >= out.len-1 { out[0] = 0; return false }
+        out[n] = c
+        n += 1
+    }
+    out[n] = 0
+    if g_utf8_validate(out.ptr,n,null) == 0 { out[0] = 0; return false }
+    return true
+}
+
+fn get(b: *const Bytes, key: *const u8, out: []u8) -> bool {
+    var fresh: i64
+    let l = find(b,key,&fresh)
+    out[0] = 0
+    return l.from >= 0 && decode(b,l,out)
+}
+fn yes(b: *const Bytes, key: *const u8) -> bool {
+    var word: [16]u8
+    if !get(b,key,word[..]) { return false }
+    var n = str_len(&word)
+    while n > 0 && space(word[n-1]) { n -= 1 }
+    word[n] = 0
+    return str_equal(&word,"true") || str_equal(&word,"1")
+}
+
+// The key whose line this user sees: in the first of their languages that the
+// file has, otherwise the plain one. False when the file has none of them.
+fn spoken(b: *const Bytes, key: *const u8, out: []u8) -> bool {
+    let languages = g_get_language_names()
+    var fresh: i64
+    var i: i64
+    while languages[i] != null {
+        var n: i64
+        say(out,&n,key); say(out,&n,"["); say(out,&n,languages[i]); say(out,&n,"]")
+        if find(b,out.ptr,&fresh).from >= 0 { return true }
+        i += 1
+    }
+    var n: i64
+    say(out,&n,key)
+    return find(b,key,&fresh).from >= 0
+}
+
+fn splice(b: *Bytes, from: i64, end: i64, text: []const u8) -> bool {
+    let size = b.len-(end-from)+text.len
+    if size >= LIMIT { return false }
+    mem_move_bytes(&b.at[from+text.len],&b.at[end],b.len-end)
+    if text.len > 0 { mem_copy_bytes(&b.at[from],text.ptr,text.len) }
+    b.len = size
+    b.at[size] = 0
+    return true
+}
+
+fn set(b: *Bytes, key: *const u8, value: *const u8) -> bool {
+    var line: [2*PATH+256]u8
+    var n: i64
+    var fresh: i64
+    let l = find(b,key,&fresh)
+    if l.from < 0 {
+        if fresh < 0 { return false }
+        if fresh > 0 && b.at[fresh-1] != '\n' { line[0] = '\n'; n = 1 }
+        say(line[..],&n,key); say(line[..],&n,"=")
+    }
+    for i in 0..str_len(value) {
+        if n > 2*PATH+252 { return false }
+        let c = value[i]
+        if c == '\\' { line[n] = '\\'; line[n+1] = '\\'; n += 2 }
+        else if c == ' ' && i == 0 { line[n] = '\\'; line[n+1] = 's'; n += 2 }
+        else { line[n] = c; n += 1 }
+    }
+    if l.from >= 0 { return splice(b,l.value,l.stop,line[..n]) }
+    line[n] = '\n'
+    return splice(b,fresh,fresh,line[..n+1])
+}
+fn set_switch(b: *Bytes, key: *const u8, on: bool) -> bool {
+    if yes(b,key) == on { return true }
+    if on { return set(b,key,"true") }
+    return set(b,key,"false")
+}
+
+// ---- Files ------------------------------------------------------------------
+
+fn read(path: *const u8, b: *Bytes) -> bool {
+    b.len = 0
+    // O_NONBLOCK | O_CLOEXEC, so a pipe does not hold the Shell up. Links are
+    // followed: that is how Flatpak lists its apps.
+    let fd = os_open(path,0x80800,0)
+    if fd < 0 { return false }
+    defer os_close(fd)
+    var st: FsStat
+    if fs_fstat(fd,&st) != 0 || st.kind != FS_KIND_FILE { return false }
+    b.mode = st.mode & 511
+    loop {
+        let n = os_read(fd,&b.at[b.len],LIMIT-1-b.len)
+        if n == -4 { continue }
+        if n < 0 || b.len+n == LIMIT-1 { b.len = 0; return false }
+        if n == 0 { b.at[b.len] = 0; return true }
+        b.len += n
+    }
+    return false
+}
+
+fn exists(path: *const u8) -> bool { return g_file_test(path,EXISTS) != 0 || g_file_test(path,LINK) != 0 }
+
+fn folder_of(path: *const u8, out: []u8) {
+    var n: i64
+    say(out,&n,path)
+    while n > 0 && out[n] != '/' { n -= 1 }
+    out[n] = 0
+}
+
+fn failed(path: *const u8, code: i64, message: []u8) -> bool {
+    if code == -28 || code == -122 { return fault(message,"Nothing was changed. The disk is full.","","") }
+    var folder: [PATH]u8
+    folder_of(path,folder[..])
+    return fault(message,"Nothing was changed. Files in “",&folder,"” cannot be written.")
+}
+
+// Puts the whole file there or changes nothing. Fresh never replaces a file.
+fn write(path: *const u8, b: *const Bytes, fresh: bool, message: []u8) -> bool {
+    var side: [PATH]u8
+    folder_of(path,side[..])
+    g_mkdir_with_parents(&side,493)
+    var n = str_len(&side)
+    say(side[..],&n,"/.lopix-launcher.new")
+    fs_unlink(&side) // Left by a crash.
+    // O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC
+    let fd = os_open(&side,0x800c1,384)
+    if fd < 0 { return failed(path,fd,message) }
+    var code: i64
+    var at: i64
+    while at < b.len {
+        let sent = os_write(fd,&b.at[at],b.len-at)
+        if sent == -4 { continue }
+        if sent <= 0 { code = sent; break }
+        at += sent
+    }
+    var ok = at == b.len && fchmod(fd as i32,b.mode) == 0 && fs_fsync(fd) == 0
+    if os_close(fd) != 0 { ok = false }
+    if ok {
+        if fresh { ok = link(&side,path) == 0; fs_unlink(&side) }
+        else { ok = fs_rename(&side,path) == 0 }
+    }
+    if ok { return true }
+    fs_unlink(&side)
+    return failed(path,code,message)
+}
+
+fn alike(a: *const Bytes, b: *const Bytes) -> bool { return a.len == b.len && mem_cmp_bytes(&a.at,&b.at,a.len) == 0 }
+
+// The file this ID has without the user's folder, or false.
+fn original(b: *const Bytes, id: *const u8, out: []u8) -> bool {
+    if get(b,ORIGINAL,out) && out[0] == '/' && g_file_test(out.ptr,EXISTS) != 0 { return true }
+    let folders = g_get_system_data_dirs()
+    var i: i64
+    while folders[i] != null {
+        var n: i64
+        say(out,&n,folders[i]); say(out,&n,"/applications/"); say(out,&n,id)
+        if g_file_test(out.ptr,EXISTS) != 0 { return true }
+        i += 1
+    }
+    return false
+}
+
+// ---- Load, save, restore, undo ----------------------------------------------
+
+// Too large for the stack. The Shell edits one launcher at a time.
+var work: Bytes
+var other: Bytes
+var past: Past
+
+fn open(id: *const u8, path: *const u8, e: *Entry, message: []u8) -> bool {
+    *e = Entry {}
+    message[0] = 0
+    var own: [PATH]u8
+    var n: i64
+    say(own[..],&n,g_get_user_data_dir()); say(own[..],&n,"/applications/")
+    if id == null || path == null || str_len(id) > 240 || str_len(path) >= PATH || n+str_len(id) >= PATH || !read(path,&work) {
+        return fault(message,"The file of this app cannot be read.","","")
+    }
+    var at: i64
+    say(e.id[..],&at,id)
+    at = 0; say(e.source[..],&at,path)
+    at = 0
+    if at_start(path,&own) {
+        if g_file_test(path,LINK) != 0 {
+            return fault(message,"This launcher is a link to another file, so it cannot be changed here.","","")
+        }
+        say(e.target[..],&at,path)
+    } else { say(e.target[..],&at,&own); say(e.target[..],&at,id) }
+    var fresh: i64
+    find(&work,"Name",&fresh)
+    if fresh < 0 { return fault(message,"The file of this app cannot be read.","","") }
+    var key: [128]u8
+    e.name_ok = (spoken(&work,"X-GNOME-FullName",key[..]) || spoken(&work,"Name",key[..])) && get(&work,&key,e.name[..])
+    let line = find(&work,"Exec",&fresh)
+    e.command_ok = line.from < 0 || decode(&work,line,e.command[..])
+    if spoken(&work,"Icon",key[..]) { get(&work,&key,e.icon[..]) }
+    e.terminal = yes(&work,"Terminal")
+    e.hidden = yes(&work,HIDDEN)
+    var from: [PATH]u8
+    e.restorable = str_equal(&e.source,&e.target) && find(&work,ORIGINAL,&fresh).from >= 0 && original(&work,id,from[..])
+    return true
+}
+fn at_start(text: *const u8, start: *const u8) -> bool {
+    for i in 0..str_len(start) { if text[i] != start[i] { return false } }
+    return true
+}
+
+fn apply(b: *Bytes, c: *const Change) -> bool {
+    var key: [128]u8
+    if c.name != null {
+        // Some files have a longer name beside the usual one. GIO shows it.
+        if spoken(b,"X-GNOME-FullName",key[..]) && !set(b,&key,c.name) { return false }
+        spoken(b,"Name",key[..])
+        if !set(b,&key,c.name) { return false }
+    }
+    if c.icon != null {
+        spoken(b,"Icon",key[..])
+        if !set(b,&key,c.icon) { return false }
+    }
+    // An app started over D-Bus would not use its command.
+    if (c.command != null || c.terminal != yes(b,"Terminal")) && !set_switch(b,"DBusActivatable",false) { return false }
+    if c.command != null && !set(b,"Exec",c.command) { return false }
+    return set_switch(b,"Terminal",c.terminal) && set_switch(b,HIDDEN,c.hidden)
+}
+
+// Whether GIO takes the file as an app. It would vanish from Start otherwise.
+fn usable(b: *const Bytes) -> bool {
+    let file = g_key_file_new()
+    defer g_key_file_unref(file)
+    if g_key_file_load_from_data(file,&b.at,b.len,0,null) == 0 { return false }
+    let app = g_desktop_app_info_new_from_keyfile(file)
+    if app == null { return false }
+    g_object_unref(app)
+    return true
+}
+
+// The file is read again, so what others changed meanwhile stays.
+fn save(e: *const Entry, c: *const Change, message: []u8) -> bool {
+    message[0] = 0
+    if c.name != null && !check_name(c.name,message) { return false }
+    if c.command != null && !check_command(c.command,message) { return false }
+    if !read(&e.source,&work) { return fault(message,"Nothing was changed. The file of this app is gone.","","") }
+    let copy = !str_equal(&e.source,&e.target)
+    if copy && exists(&e.target) {
+        return fault(message,"Nothing was changed. There is already another file at “",&e.target,"”.")
+    }
+    if !copy && g_file_test(&e.target,LINK) != 0 {
+        return fault(message,"This launcher is a link to another file, so it cannot be changed here.","","")
+    }
+    other = work
+    if copy { work.mode = 420 }
+    if !apply(&work,c) || (copy && !set(&work,ORIGINAL,&e.source)) || !usable(&work) {
+        return fault(message,"Nothing was changed. The app could not be started like this.","","")
+    }
+    if !write(&e.target,&work,copy,message) { return false }
+    mem_copy_bytes(&past.path,&e.target,PATH)
+    past.had = !copy
+    past.before = other
+    past.has = true
+    past.after = work
+    return true
+}
+
+// Deletes the copy, and nothing else.
+fn restore(e: *const Entry, message: []u8) -> bool {
+    message[0] = 0
+    var fresh: i64
+    var from: [PATH]u8
+    if g_file_test(&e.target,LINK) != 0 || !read(&e.target,&work) || find(&work,ORIGINAL,&fresh).from < 0 || !original(&work,&e.id,from[..]) {
+        return fault(message,"Nothing was changed. There is no original to go back to.","","")
+    }
+    let code = fs_unlink(&e.target)
+    if code != 0 { return failed(&e.target,code,message) }
+    mem_copy_bytes(&past.path,&e.target,PATH)
+    past.had = true
+    past.before = work
+    past.has = false
+    return true
+}
+
+// Only while the file is as the last step left it.
+fn undo(message: []u8) -> bool {
+    message[0] = 0
+    if past.path[0] == 0 { return false }
+    var same = !exists(&past.path)
+    if past.has { same = g_file_test(&past.path,LINK) == 0 && read(&past.path,&work) && alike(&work,&past.after) }
+    if !same { return fault(message,"The launcher has changed since then, so it stays as it is.","","") }
+    if past.had {
+        if !write(&past.path,&past.before,!past.has,message) { return false }
+    } else {
+        let code = fs_unlink(&past.path)
+        if code != 0 { return failed(&past.path,code,message) }
+    }
+    past.path[0] = 0
+    return true
+}
+
+// ---- Checks -----------------------------------------------------------------
+
+fn blank(text: *const u8) -> bool {
+    for i in 0..str_len(text) { if !space(text[i]) { return false } }
+    return true
+}
+fn check_name(text: *const u8, message: []u8) -> bool {
+    if blank(text) { return fault(message,"Type a name.","","") }
+    return true
+}
+
+// GIO leaves an app out whose program it cannot find, so that is said here.
+fn check_command(text: *const u8, message: []u8) -> bool {
+    if blank(text) { return fault(message,"Type a command.","","") }
+    var count: i32
+    var words: **u8
+    if g_shell_parse_argv(text,&count,&words,null) == 0 { return fault(message,"A quotation mark is not closed.","","") }
+    defer g_strfreev(words)
+    let name = words[0] as *const u8
+    let found = g_find_program_in_path(name)
+    if found == null {
+        if name[0] == '~' { return fault(message,"“",name,"” does not work here. Write the whole path, beginning with /.") }
+        if name[0] == '/' && g_file_test(name,EXISTS) != 0 { return fault(message,"“",name,"” is not a program.") }
+        return fault(message,"There is no program called “",name,"”.")
+    }
+    g_free(found as *void)
+    var i: i64
+    while text[i] != 0 {
+        if text[i] != '%' { i += 1; continue }
+        let c = text[i+1]
+        if !one_of(c,"fFuUickdDnNvm%") {
+            if c == 0 || c == ' ' || c > 127 { return fault(message,"A single % does nothing here. Write %% for a percent sign.","","") }
+            let code = ['%',c,0u8]
+            return fault(message,"“",&code[0],"” does nothing here. Write %% for a percent sign.")
+        }
+        i += 2
+    }
+    return true
+}
+fn one_of(c: u8, set: *const u8) -> bool {
+    if c == 0 { return false }
+    for i in 0..str_len(set) { if set[i] == c { return true } }
+    return false
+}
+
+// What stands for the opened file in this command, for the small line below
+// the word Command.
+fn note(text: *const u8) -> *const u8 {
+    var i: i64
+    while text[i] != 0 && text[i+1] != 0 {
+        if text[i] != '%' { i += 1; continue }
+        let c = text[i+1]
+        if c == 'u' { return "%u is the link or file to open." }
+        if c == 'U' { return "%U is the links or files to open." }
+        if c == 'f' { return "%f is the file to open." }
+        if c == 'F' { return "%F is the files to open." }
+        i += 2
+    }
+    return "%u is the link or file to open."
+}

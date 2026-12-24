@@ -4,7 +4,10 @@
 // Config. Handles unavailable scheduler, missing printers, active job listing,
 // safe job cancellation with refresh readback, denial, malformed output, and
 // bounded stdout capture. Zero writes on open/refresh/close; no auto-replay.
+// Programs start through shared.process_gate, as the Shell has a worker thread
+// that starts some too, and speak English, as their words are read here.
 import shared.event_wait as wait
+import shared.process_gate as gate
 import std.mem
 import std.os
 import std.process
@@ -22,6 +25,7 @@ const MAX_JOBS = 32
 const MAX_OUT = 65536
 const MAX_NAME = 64
 const MAX_JOB_ID = 80
+const MAX_REASON = 160
 
 struct Config {
     lpstat: [256]u8,
@@ -36,6 +40,7 @@ struct Printer {
     state: PrinterState,
     enabled: bool,
     job: [MAX_JOB_ID]u8, // What it prints now, the other jobs wait.
+    reason: [MAX_REASON]u8, // What the printer or the service says about it. Can be empty.
 }
 
 struct PrintJob {
@@ -177,9 +182,10 @@ fn close(c: *Controller) {
 fn run_capture(c: *const Controller, argv: []const *const u8, mode: *const u8, buf: *u8, cap: i64, out: *RunMeta) -> bool {
     *out = RunMeta {}
     if c == null || argv.len == 0 || buf == null || cap <= 0 { return false }
-    var envs: [3]ProcEnvPair
+    var envs: [4]ProcEnvPair
+    envs[0] = ProcEnvPair { key: "LC_ALL", val: "C.UTF-8" }
     var args_buf: [256]u8
-    var opts = ProcOpts { stdout_mode: PROC_STDIO_PIPE, stderr_mode: PROC_STDIO_NULL, stdin_mode: PROC_STDIO_NULL }
+    var opts = ProcOpts { stdout_mode: PROC_STDIO_PIPE, stderr_mode: PROC_STDIO_NULL, stdin_mode: PROC_STDIO_NULL, env_overrides: envs[..1] }
     if c.cfg.fixture_env {
         mem_set_bytes(&args_buf[0], 0, 256)
         var alen: i64 = 0
@@ -190,12 +196,12 @@ fn run_capture(c: *const Controller, argv: []const *const u8, mode: *const u8, b
             mem_copy_bytes(&args_buf[alen], argv[i], n)
             alen += n
         }
-        envs[0] = ProcEnvPair { key: "PRINT_MODE", val: mode }
-        envs[1] = ProcEnvPair { key: "PRINT_STATE", val: &c.cfg.state_path[0] }
-        envs[2] = ProcEnvPair { key: "PRINT_ARGS", val: &args_buf[0] }
+        envs[1] = ProcEnvPair { key: "PRINT_MODE", val: mode }
+        envs[2] = ProcEnvPair { key: "PRINT_STATE", val: &c.cfg.state_path[0] }
+        envs[3] = ProcEnvPair { key: "PRINT_ARGS", val: &args_buf[0] }
         opts.env_overrides = envs[..]
     }
-    let p = proc_spawn(argv, &opts)
+    let p = gate.spawn(argv, &opts)
     if p == null { out.spawn_failed = true; return false }
     let deadline = os_clock_ns() + c.cfg.timeout_ms * 1000000
     var done = false
@@ -203,8 +209,7 @@ fn run_capture(c: *const Controller, argv: []const *const u8, mode: *const u8, b
     while !done {
         let rem_ns = deadline - os_clock_ns()
         if rem_ns <= 0 {
-            proc_kill(p)
-            let _ = proc_wait(p, null)
+            gate.stop(p)
             out.timed_out = true
             return false
         }
@@ -219,8 +224,7 @@ fn run_capture(c: *const Controller, argv: []const *const u8, mode: *const u8, b
             r = proc_read_stdout(p, &chunk[0], 2048)
             if r > 0 {
                 if out.len + r > cap {
-                    proc_kill(p)
-                    let _ = proc_wait(p, null)
+                    gate.stop(p)
                     out.overflow = true
                     return false
                 }
@@ -233,14 +237,13 @@ fn run_capture(c: *const Controller, argv: []const *const u8, mode: *const u8, b
             if proc_try_wait(p, &st) == 1 { done = true }
         }
         if !done && os_clock_ns() > deadline {
-            proc_kill(p)
-            let _ = proc_wait(p, null)
+            gate.stop(p)
             out.timed_out = true
             return false
         }
         if pr > 0 && r == 0 && !done { os_sleep_ms(2) }
     }
-    proc_close(p)
+    gate.close(p)
     out.exit_code = st.exit_code
     return st.exited
 }
@@ -284,6 +287,12 @@ fn parse_printers(buf: *const u8, len: i64, snap: *Snapshot) -> Status {
         if llen > 0 && line[llen - 1] == '\r' { llen -= 1 }
         i = end + 1
         if llen == 0 { continue }
+        // An indented line is what is wrong with the printer above.
+        if line[0] == ' ' || line[0] == '\t' {
+            if snap.printer_count == 0 { return Status.Malformed }
+            read_reason(&snap.printers[snap.printer_count - 1], line, llen)
+            continue
+        }
         var pos: i64 = 0
         var ts: i64 = 0
         var tl: i64 = 0
@@ -315,6 +324,23 @@ fn parse_printers(buf: *const u8, len: i64, snap: *Snapshot) -> Status {
     }
     if snap.printer_count == 0 { return Status.NoPrinters }
     return Status.Ready
+}
+
+// Only the first line counts. It is cut at a whole character, and without control characters.
+fn read_reason(pr: *Printer, line: *const u8, len: i64) {
+    if pr.reason[0] != 0 { return }
+    var from: i64 = 0
+    while from < len && (line[from] == ' ' || line[from] == '\t') { from += 1 }
+    var n = len - from
+    if n > MAX_REASON - 1 {
+        n = MAX_REASON - 1
+        while n > 0 && (line[from + n] & 0xc0) == 0x80 { n -= 1 }
+    }
+    for i in 0..n {
+        pr.reason[i] = line[from + i]
+        if pr.reason[i] < ' ' || pr.reason[i] == 127 { pr.reason[i] = ' ' }
+    }
+    pr.reason[n] = 0
 }
 
 // "printer NAME now printing NAME-7.  enabled since": the job, without the dot.
@@ -472,9 +498,10 @@ struct SpawnedProc { proc: *Process, fd: i32 }
 
 fn spawn_async(c: *const Controller, argv: []const *const u8, mode: *const u8, out: *SpawnedProc) -> bool {
     if c == null || argv.len == 0 || out == null { return false }
-    var envs: [3]ProcEnvPair
+    var envs: [4]ProcEnvPair
+    envs[0] = ProcEnvPair { key: "LC_ALL", val: "C.UTF-8" }
     var args_buf: [256]u8
-    var opts = ProcOpts { stdout_mode: PROC_STDIO_PIPE, stderr_mode: PROC_STDIO_NULL, stdin_mode: PROC_STDIO_NULL }
+    var opts = ProcOpts { stdout_mode: PROC_STDIO_PIPE, stderr_mode: PROC_STDIO_NULL, stdin_mode: PROC_STDIO_NULL, env_overrides: envs[..1] }
     if c.cfg.fixture_env {
         mem_set_bytes(&args_buf[0], 0, 256)
         var alen: i64 = 0
@@ -485,12 +512,12 @@ fn spawn_async(c: *const Controller, argv: []const *const u8, mode: *const u8, o
             mem_copy_bytes(&args_buf[alen], argv[i], n)
             alen += n
         }
-        envs[0] = ProcEnvPair { key: "PRINT_MODE", val: mode }
-        envs[1] = ProcEnvPair { key: "PRINT_STATE", val: &c.cfg.state_path[0] }
-        envs[2] = ProcEnvPair { key: "PRINT_ARGS", val: &args_buf[0] }
+        envs[1] = ProcEnvPair { key: "PRINT_MODE", val: mode }
+        envs[2] = ProcEnvPair { key: "PRINT_STATE", val: &c.cfg.state_path[0] }
+        envs[3] = ProcEnvPair { key: "PRINT_ARGS", val: &args_buf[0] }
         opts.env_overrides = envs[..]
     }
-    let p = proc_spawn(argv, &opts)
+    let p = gate.spawn(argv, &opts)
     if p == null { return false }
     let fd = p.stdout_fd as i32
     let _ = fcntl(fd, 4, 0x800)
@@ -501,8 +528,7 @@ fn spawn_async(c: *const Controller, argv: []const *const u8, mode: *const u8, o
 fn async_abort(c: *Controller) {
     if c == null { return }
     if c.async_proc != null {
-        proc_kill(c.async_proc)
-        let _ = proc_wait(c.async_proc, null)
+        gate.stop(c.async_proc)
         c.async_proc = null
     }
     c.async_fd = -1
@@ -620,8 +646,7 @@ fn tick_async(c: *Controller) -> i64 {
     let dr = async_drain(c, exited)
     if dr < 0 {
         let was_cancel = c.async_phase == 3
-        proc_kill(c.async_proc)
-        let _ = proc_wait(c.async_proc, null)
+        gate.stop(c.async_proc)
         c.async_proc = null
         c.async_fd = -1
         if was_cancel {
@@ -635,8 +660,7 @@ fn tick_async(c: *Controller) -> i64 {
         return 1
     }
     if !exited && now >= c.async_deadline {
-        proc_kill(c.async_proc)
-        let _ = proc_wait(c.async_proc, null)
+        gate.stop(c.async_proc)
         c.async_proc = null
         c.async_fd = -1
         c.async_meta.timed_out = true
@@ -644,11 +668,10 @@ fn tick_async(c: *Controller) -> i64 {
     }
     if !exited { return 0 }
     if c.async_proc != null {
-        var st2 = ProcStatus {}
-        let _ = proc_wait(c.async_proc, &st2)
+        gate.close(c.async_proc)
         c.async_proc = null
         c.async_fd = -1
-        if !c.async_meta.timed_out { c.async_meta.exit_code = st2.exit_code }
+        if !c.async_meta.timed_out { c.async_meta.exit_code = st.exit_code }
     }
     c.async_meta.len = c.async_len
     let phase = c.async_phase

@@ -1,0 +1,509 @@
+// The menu of a window: a right click on its title bar, a click on the title
+// icon, its shortcut, or an application that draws its own title bar and asks
+// with _GTK_SHOW_WINDOW_MENU. The manager calls in here with a client, and
+// src/main.fsc passes every event through take() and calls turn() after it.
+//
+// The grab is on the window the menu belongs to. The server itself drops it
+// when that window goes away, and turn() closes the menu as soon as anything
+// else makes it wrong.
+import wm.manager as manager
+import wm.spaces as desk
+import wm.shortcut_keys as sk
+import wm.switcher as sw
+import wm.prompt as prompt
+import wm.x11
+import wm.policy as policy
+import wm.protocol as protocol
+import wm.frame as frame
+import shared.popup_menu as pm
+import shared.popup_message as pg
+import shared.process_gate as gate
+import shared.shortcuts as sc
+import shared.shortcut_bus as bus
+import shared.shortcut_text as words
+import shared.shortcut_x11 as sx
+import shared.preferences as prefs
+import shared.window_rules as wr
+import shared.workspaces as ws
+import lopix.access.bridge as at
+import lopix.draw.canvas
+import lopix.draw.icons as icons
+import lopix.ui.cue
+import lopix.ui.layout
+import lopix.ui.menu
+import lopix.ui.popup
+import lopix.ui.state
+import lopix.ui.title
+import lopix.x11.core
+import lopix.x11.events
+import lopix.x11.keyboard as kb
+import lopix.x11.properties
+import lopix.x11.windows as win
+import std.env as env
+import std.mem
+import std.os as os
+
+const NAME = "Window menu"
+const TILE = 20
+const DESK = 40
+const RULE = 70
+enum Row { Minimize = 1, Maximize, Snap, Desktop, Above, Rules, Close, All }
+// Bits of the functions word in _MOTIF_WM_HINTS. All turns the rest around.
+enum Allows { All = 1, Resize = 2, Minimize = 8, Maximize = 16, Close = 32 }
+
+// What the rows show. When it changes under an open menu, they change too.
+struct Shown { placed: bool, full: bool, above: bool, sticky: bool, home: u32 }
+struct Moved { token: i64, id: u32, from: u32, to: u32, sticky: bool }
+
+var list: pm.PopupMenu
+var notice: pg.PopupMessage
+var moved: Moved
+var client: u32
+var owner: u32
+var shown: Shown
+var revision: u32
+var room: Rect
+// The key that asked again is still down. The menu closes when it goes up,
+// or its repeats would open the menu once more.
+var closing: u8
+// A press on the title icon that has not become a drag.
+var held: u32
+
+var keys: kb.Keyboard
+var keys_ready: bool
+var class: [256]u8
+var texts: [sc.ACTIONS]bus.Document
+var names: [ws.LIMIT][ws.NAME_BYTES+1]u8
+
+var bridge: at.Bridge
+var slots: [64]at.Node
+var reading: bool
+var reading_until: i64
+// The bridge does its work in short turns while a menu is open.
+const READER_MS = 20
+const READER_LAST_MS = 300
+
+fn now_ms() -> i64 { return os.os_clock_ns()/1000000 }
+fn box(r: Rect) -> Box { return Box { x:r.x as i64,y:r.y as i64,w:r.w as i64,h:r.h as i64 } }
+fn row_key(n: i64) -> ControlKey { return ControlKey { surface:1,page:1,object:1,generation:1,name:n } }
+fn is_open() -> bool { return pm.popup_menu_shown(&list) }
+
+// ---- rows --------------------------------------------------------------------
+
+fn look(c: *const Client) -> Shown {
+    return Shown { placed:placed(c),full:c.fullscreen,above:c.above,sticky:c.sticky,home:c.home }
+}
+fn same_look(a: Shown, b: Shown) -> bool {
+    return a.placed == b.placed && a.full == b.full && a.above == b.above && a.sticky == b.sticky && a.home == b.home
+}
+
+fn forbidden(id: u32, what: u32) -> bool {
+    var hints: [5]u32
+    if get32(&display,id,motif,motif,hints[..]) < 2 || (hints[0]&1) == 0 { return false }
+    let all = (hints[1]&(Allows.All as u32)) != 0
+    return ((hints[1]&what) != 0) == all
+}
+
+// Session sends the keys that are really held. Without it there are none.
+fn key_text(action: i64) -> *const u8 {
+    words.chord_text(&texts[action],bound.keys[action])
+    return &texts[action].data[0]
+}
+
+// The class for the page with the rules, empty when no rule could hold it.
+fn read_class(id: u32) {
+    class[0] = 0
+    var raw: [512]u8
+    let n = head8(id,67,31,raw[..])
+    var i: i64
+    while i < n && raw[i] != 0 { i += 1 }
+    let first = i+1
+    i = first
+    while i < n && raw[i] != 0 { i += 1 }
+    if i <= first { return }
+    let size = rule_text(class[..class[..].len-1],raw[first..i])
+    class[size] = 0
+    if size > 63 || !wr.pattern_valid(&class[0],size) { class[0] = 0 }
+}
+
+fn settings_path(path: []u8) -> bool {
+    let file = "lopix-settings"
+    var n = readlink("/proc/self/exe",path.ptr,path.len)
+    if n <= 0 || n >= path.len { return false }
+    while n > 0 && path[n-1] != '/' { n -= 1 }
+    if n == 0 || n+str_len(file) >= path.len { return false }
+    mem_copy_bytes(&path[n],file,str_len(file)+1)
+    return access(path.ptr,1) == 0
+}
+extern "libc.so.6" fn readlink(path: *const u8, buf: *u8, size: i64) -> i64
+extern "libc.so.6" fn access(path: *const u8, mode: i32) -> i32
+
+fn add(out: []MenuItem, n: *i64, item: MenuItem) { out[*n] = item; *n += 1 }
+fn rule(out: []MenuItem, n: *i64) {
+    add(out,n,MenuItem { target:row_key(RULE+*n),role:MenuRole.Separator })
+}
+
+fn main_rows(c: *const Client, out: []MenuItem) -> i64 {
+    let refused = "This app does not allow it"
+    var small: *const u8; var big: *const u8; var tile: *const u8; var shut: *const u8
+    if forbidden(c.id,Allows.Minimize as u32) { small = refused }
+    if forbidden(c.id,Allows.Maximize as u32) || forbidden(c.id,Allows.Resize as u32) { big = refused }
+    if forbidden(c.id,Allows.Resize as u32) { tile = refused }
+    if fixed(c.hints) { big = "The window has a fixed size"; tile = big }
+    if c.fullscreen { tile = "The window fills the screen" }
+    if forbidden(c.id,Allows.Close as u32) { shut = refused }
+    var n: i64
+    add(out,&n,MenuItem { target:row_key(Row.Minimize),name:"Minimize",icon:icons.Icon.Minus,
+        reason:small,shortcut:key_text(sc.Action.Minimize) })
+    if c.fullscreen || placed(c) {
+        var key: *const u8
+        if !c.fullscreen { key = key_text(sc.Action.Float) }
+        add(out,&n,MenuItem { target:row_key(Row.Maximize),name:"Restore",icon:icons.Icon.Maximize,shortcut:key })
+    } else {
+        add(out,&n,MenuItem { target:row_key(Row.Maximize),name:"Maximize",icon:icons.Icon.Maximize,
+            reason:big,shortcut:key_text(sc.Action.Up) })
+    }
+    add(out,&n,MenuItem { target:row_key(Row.Snap),name:"Snap to",icon:icons.Icon.Tile,role:MenuRole.Submenu,reason:tile })
+    if desk.spaces.count > 1 {
+        add(out,&n,MenuItem { target:row_key(Row.Desktop),name:"Move to desktop",icon:icons.Icon.Windows,role:MenuRole.Submenu })
+    }
+    rule(out,&n)
+    add(out,&n,MenuItem { target:row_key(Row.Above),name:"Keep above others",icon:icons.Icon.Up,role:MenuRole.Check,checked:c.above })
+    var path: [4096]u8
+    if class[0] != 0 && settings_path(path[..]) {
+        add(out,&n,MenuItem { target:row_key(Row.Rules),name:"Rules for this app…",icon:icons.Icon.Settings })
+    }
+    rule(out,&n)
+    add(out,&n,MenuItem { target:row_key(Row.Close),name:"Close",icon:icons.Icon.Close,danger:true,
+        reason:shut,shortcut:key_text(sc.Action.Close) })
+    return n
+}
+
+fn rows(data: *void, level: i64, parent: ControlKey, out: []MenuItem) -> i64 {
+    let c = find(client)
+    if c == null { return 0 }
+    if level == 0 { return main_rows(c,out) }
+    var n: i64
+    if parent.name == Row.Snap {
+        let places = ["Left half","Right half","Top left","Top right","Bottom left","Bottom right"]
+        for i,name in places { add(out,&n,MenuItem { target:row_key(TILE+i),name:name,icon:icons.Icon.Tile }) }
+        return n
+    }
+    if parent.name != Row.Desktop { return 0 }
+    for i in 0..desk.spaces.count {
+        let s = &desk.spaces.order[i]
+        mem_copy_bytes(&names[i][0],&s.name[0],s.length)
+        names[i][s.length] = 0
+        add(out,&n,MenuItem { target:row_key(DESK+i),name:&names[i][0],role:MenuRole.Radio,checked:!c.sticky && c.home == s.id })
+    }
+    rule(out,&n)
+    add(out,&n,MenuItem { target:row_key(Row.All),name:"All desktops",role:MenuRole.Radio,checked:c.sticky })
+    return n
+}
+
+// ---- what the rows do --------------------------------------------------------
+
+fn restore(c: *Client) {
+    if c.fullscreen { set_fullscreen(c,false) }
+    else if c.horizontal && c.vertical { toggle(c) }
+    else { snap_action(c,c.monitor,policy.Handle {},true) }
+}
+
+// The same request a pager makes, so both follow the same rules.
+fn send_to(id: u32, ordinal: u32) { workspace_change(sk.request(desktop_key,id,ordinal as i64),false) }
+
+fn take_back(data: *void, token: i64) {
+    let m = moved
+    moved = Moved {}
+    let c = find(m.id)
+    if m.token != token || c == null || c.sticky || c.home != m.to { return }
+    var ordinal = ws.ALL_DESKTOPS
+    if !m.sticky {
+        let i = ws.index(&desk.spaces,m.from)
+        if i < 0 { return }
+        ordinal = i as u32
+    }
+    send_to(m.id,ordinal)
+    let back = find(m.id)
+    if back != null && !back.hidden { activate(back) }
+}
+
+fn send_away(c: *Client, ordinal: u32) {
+    let before = Moved { id:c.id,from:c.home,sticky:c.sticky }
+    let work = box(c.work)
+    send_to(before.id,ordinal)
+    let now = find(before.id)
+    // Only a window that disappears needs a word about where it went.
+    if now == null || !now.suppressed { return }
+    let i = ws.index(&desk.spaces,now.home)
+    if i < 0 { return }
+    let s = &desk.spaces.order[i]
+    var text: [ws.NAME_BYTES+16]u8
+    let start = "Moved to "
+    let n = str_len(start)
+    mem_copy_bytes(&text[0],start,n)
+    mem_copy_bytes(&text[n],&s.name[0],s.length)
+    text[n+s.length] = 0
+    open_keys()
+    moved = before
+    moved.to = now.home
+    moved.token = pg.popup_message_show(&notice,&display,&text[0],"Undo",work,&theme,false,take_back,null)
+}
+
+fn open_rules() {
+    var path: [4096]u8
+    if class[0] == 0 || !settings_path(path[..]) { return }
+    let args: [5]*const u8 = [&path[0],"--open","window-rules","--app",&class[0]]
+    gate.close(gate.spawn(args[..],null))
+}
+
+fn chosen(data: *void, target: ControlKey, time: u32) {
+    let c = find(client)
+    if c == null || c.hidden || c.suppressed { return }
+    let n = target.name
+    if n >= TILE && n < TILE+6 {
+        let x: [6]i32 = [-1,1,-1,1,-1,1]
+        let y: [6]i32 = [0,0,-1,-1,1,1]
+        snap_action(c,c.monitor,policy.Handle { x:x[n-TILE],y:y[n-TILE] },true)
+        return
+    }
+    if n >= DESK && n < DESK+ws.LIMIT { send_away(c,(n-DESK) as u32); return }
+    match n {
+        Row.Minimize => { minimize(c) }
+        Row.Maximize => { if c.fullscreen || placed(c) { restore(c) } else { toggle(c) } }
+        Row.All => { send_to(c.id,ws.ALL_DESKTOPS) }
+        Row.Above => {
+            var m = Message { window:c.id,atom:protocol.state }
+            m.data[0] = 2; m.data[1] = above_key
+            message(m)
+        }
+        Row.Rules => { open_rules() }
+        Row.Close => { close_client(c,time) }
+    }
+}
+
+// ---- opening -----------------------------------------------------------------
+
+fn open_keys() {
+    if keys_ready { return }
+    keys_ready = kb.open(&display,null,&keys)
+    // A key that is held must not look released in between.
+    if keys_ready { sx.detectable(&keys) }
+}
+
+fn open(c: *Client, anchor: Box, keyboard: bool, button: u8, time: u32) {
+    if c.dock || c.popup || c.hidden || c.suppressed || prompt.popup != 0 || destination(c) != c { return }
+    cancel_snap()
+    sw.dismiss()
+    end_drag()
+    frame.cancel_input(c)
+    draw(c)
+    last_click = 0
+    if focused != c.id { activate(c) }
+    if focused != c.id { return }
+    client = c.id
+    owner = outer(c)
+    shown = look(c)
+    revision = desk.revision
+    room = c.work
+    closing = 0
+    read_class(c.id)
+    open_keys()
+    // The shortcut comes from Session and never was a key event here.
+    if keyboard { cue_key(' ') } else { cue_pointer() }
+    let r = pm.PopupMenuRequest { owner:owner,anchor:anchor,work:box(c.work),monitor:box(c.output),
+        edge:PopupEdge.Below,theme:&theme,compact:base_request.words[prefs.Word.Compact] == 1,keyboard:keyboard,button:button,time:time }
+    if pm.popup_menu_open(&list,&display,pm.PopupModel { rows:rows,chosen:chosen },r) { start_reading() }
+}
+
+fn at_point(c: *Client, x: i32, y: i32, button: u8, time: u32) {
+    open(c,Box { x:x as i64,y:y as i64,w:1,h:1 },false,button,time)
+}
+
+// Below the title icon, or in the corner of a window without our title bar.
+fn below_icon(c: *Client, keyboard: bool, time: u32) {
+    let r = client_rect(*c,c.work)
+    var a = Box { x:r.x as i64,y:r.y as i64,w:1,h:1 }
+    let bar = title_inset(c)
+    if bar > 0 { a.x += (ICON_LEFT*theme.scale) as i64; a.y -= bar as i64; a.h = bar as i64 }
+    // A window may stand past an edge, its menu may not.
+    let w = box(c.work)
+    if a.x < w.x { a.x = w.x }
+    if a.x >= w.x+w.w { a.x = w.x+w.w-1 }
+    if a.y < w.y { a.y = w.y }
+    if a.y >= w.y+w.h { a.y = w.y+w.h-1; a.h = 1 }
+    open(c,a,keyboard,0,time)
+}
+
+// The shortcut. While a menu is open its keys come to take() instead.
+fn ask(time: u32) {
+    let c = find(focused)
+    if c != null { below_icon(c,true,time) }
+}
+
+// _GTK_SHOW_WINDOW_MENU: device, then the point on the root in pixels.
+fn asked(c: *Client, m: Message) {
+    let x = m.data[1] as i32; let y = m.data[2] as i32
+    let s = c.output
+    if x < s.x || y < s.y || x >= s.x+s.w || y >= s.y+s.h { below_icon(c,false,server_time); return }
+    at_point(c,x,y,3,server_time)
+}
+
+// ---- the title icon ----------------------------------------------------------
+
+// The icon and the space around it, as paint() in wm.frame places it.
+const ICON_LEFT = 6.0
+const ICON_RIGHT = 30.0
+fn on_icon(c: *const Client, e: *const Event) -> bool {
+    let w = width(c,client_rect(*c,c.work))
+    let bar = layout_bar(c,w,true,"")
+    let x = e.x as f64/theme.scale
+    return (w as f64/theme.scale+0.5) as i64-bar.reserve-10 >= 64 && x >= ICON_LEFT && x < ICON_RIGHT &&
+        e.y >= 0 && e.y as i32 < c.top
+}
+fn hold(c: *const Client, e: *const Event) {
+    held = 0
+    if on_icon(c,e) { held = c.id }
+}
+// True while the pointer has not gone far enough to be a drag.
+fn holding(e: *const Event) -> bool {
+    if held == 0 || held != dragging { return false }
+    let slack = (4.0*theme.scale+0.5) as i32
+    let dx = e.root_x as i32-px; let dy = e.root_y as i32-py
+    if dx >= -slack && dx <= slack && dy >= -slack && dy <= slack { return true }
+    held = 0
+    return false
+}
+fn let_go(c: *Client, e: *const Event) {
+    let was = held
+    held = 0
+    if was == c.id && e.detail == 1 { below_icon(c,false,e.time) }
+}
+
+// ---- events ------------------------------------------------------------------
+
+// The shortcut again, while the menu has the keyboard.
+fn again(e: *const Event) -> bool {
+    let k = bound.keys[sc.Action.Menu]
+    let mods = sc.SHIFT | sc.CONTROL | sc.ALT | sc.SUPER
+    return e.kind == 2 && k.sym != 0 && (e.state&mods) == k.mods && prompt_symbol(e.detail) == k.sym
+}
+
+// True when the event is used up.
+fn take(e: *Event) -> bool {
+    if keys_ready { kb.observe(&keys,e) }
+    if pg.popup_message_event(&notice,&keys,e) { seen(e); return true }
+    if !pm.popup_menu_live(&list) { return false }
+    if closing != 0 && e.kind == 3 && e.detail == closing {
+        seen(e)
+        pm.popup_menu_cancel(&list)
+        return true
+    }
+    if closing != 0 && (e.kind == 2 || e.kind == 3) { return true }
+    if is_open() && again(e) { closing = e.detail; return true }
+    let r = pm.popup_menu_event(&list,e,now_ms())
+    if !r.handled { return false }
+    seen(e)
+    // A right click on another title bar moves the menu there. With Alt it
+    // would start a drag, whose release still belongs to this menu.
+    if r.again && (r.event.state&8) == 0 && titled(r.event.window) != null {
+        var next = r.event
+        manager.dispatch(&next)
+    }
+    return true
+}
+fn seen(e: *const Event) {
+    if e.time == 0 || e.synthetic { return }
+    server_time = e.time
+    if e.kind == 2 || e.kind == 4 || e.kind == 5 { last_user_time = e.time }
+}
+
+// Is it still the menu of the active window, as it was when it opened?
+fn stale() -> bool {
+    let c = find(client)
+    return c == null || c.hidden || c.suppressed || focused != client || outer(c) != owner || destination(c) != c ||
+        prompt.popup != 0 || desk.revision != revision || c.work.x != room.x || c.work.y != room.y ||
+        c.work.w != room.w || c.work.h != room.h
+}
+
+// After every event and every stroke.
+fn turn() {
+    gate.clear_ended()
+    if pm.popup_menu_live(&list) {
+        if is_open() && stale() { pm.popup_menu_cancel(&list) }
+        else if pm.popup_menu_sync(&list) && is_open() {
+            let now = look(find(client))
+            if !same_look(now,shown) { shown = now; pm.popup_menu_refresh(&list) }
+            if pm.popup_menu_timeout(&list,now_ms()) == 0 { pm.popup_menu_tick(&list,now_ms()) }
+        }
+        // Hung applications are asked about again once the menu is gone.
+        if !is_open() { check_closes() }
+    }
+    if moved.token != 0 && find(moved.id) == null {
+        pg.popup_message_close(&notice,moved.token)
+        moved = Moved {}
+    }
+    read()
+    var wait = pg.popup_message_turn(&notice) as i64
+    if notice.display != null && notice.token == 0 { pg.popup_message_dispose(&notice); wait = -1 }
+    let next = pm.popup_menu_timeout(&list,now_ms()) as i64
+    if next >= 0 && (wait < 0 || next < wait) { wait = next }
+    if reading && (wait < 0 || wait > READER_MS) { wait = READER_MS }
+    popup_deadline = 0
+    if wait >= 0 { popup_deadline = os.os_clock_ns()+wait*1000000 }
+    if keys_ready && !pm.popup_menu_live(&list) && notice.display == null { kb.close(&keys); keys_ready = false }
+}
+
+// The manager has put windows on top of everything.
+fn raise() {
+    if notice.token != 0 { win.stack(&display,notice.host.window,0,0) }
+    pm.popup_menu_raise(&list)
+}
+
+// Moves the keyboard to Undo of the message, when there is one.
+fn reach() {
+    cue_key(' ')
+    pg.popup_message_focus(&notice)
+}
+
+// Before the frames go and before disconnecting.
+fn finish() {
+    pm.popup_menu_cancel_any()
+    pg.popup_message_dispose(&notice)
+    if reading { at.close(&bridge); reading = false }
+    if keys_ready { kb.close(&keys); keys_ready = false }
+}
+
+// ---- screen reader -----------------------------------------------------------
+
+fn asked_by_reader(context: *void, key: ControlKey, request: at.Request) -> bool {
+    return pm.popup_menu_request(&list,key,request)
+}
+fn start_reading() {
+    reading_until = 0
+    if reading { return }
+    var address: [4096]u8
+    let n = env.env_get("AT_SPI_BUS_ADDRESS",address[..])
+    if n > 0 && n < address[..].len {
+        reading = at.open_keyed(&bridge,&address[0],"Lopix Window Menu",slots[..],asked_by_reader,null)
+    }
+}
+fn describe() -> bool {
+    let on = is_open()
+    if !at.geometry(&bridge,0,0,theme.scale) || !at.frame(&bridge,NAME,screen.w as i64,screen.h as i64,on,on) { return false }
+    return pm.popup_menu_publish(&list,&bridge,NAME)
+}
+fn read() {
+    if !reading { return }
+    if is_open() { reading_until = 0 }
+    else if reading_until == 0 { reading_until = now_ms()+READER_LAST_MS }
+    var ok = describe()
+    for i in 0..32 {
+        if !ok { break }
+        let r = at.pump(&bridge)
+        if r < 0 { ok = false }
+        if r <= 0 { break }
+    }
+    if ok { ok = describe() }
+    if !ok || (reading_until != 0 && now_ms() >= reading_until) { at.close(&bridge); reading = false }
+}

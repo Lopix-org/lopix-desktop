@@ -1,0 +1,407 @@
+// The Desktop folder, read by a thread. The folder can be missing, a link or on
+// a slow drive, so the loop of the Shell never asks the file system about it.
+// The thread sleeps until something in the folder, its place, the setting for
+// it or the mounted drives changes, and then reads the folder again.
+//
+// What stands in the folder is not trusted. A name can be any bytes, and a
+// .desktop file counts as a launcher only when trusted() says so. All others
+// are plain files, whatever they contain.
+import lopix.draw.canvas
+import shared.app_icons as pictures
+import shared.bluetooth as marks
+import shared.window_title as titles
+import std.fs
+import std.mem
+import std.os as os
+import std.sync
+
+const FILES = 512
+const NAME_BYTES = 256
+const LABEL_BYTES = 256
+const PATH_BYTES = 4096
+const LAUNCHER_BYTES = 65536
+const NAMELESS = "(no name)"
+
+extern "libglib-2.0.so.0" fn g_malloc0(size: i64) -> *void
+extern "libglib-2.0.so.0" fn g_free(p: *void)
+extern "libglib-2.0.so.0" fn g_idle_add(cb: fn(*void) -> i32, data: *void) -> u32
+extern "libglib-2.0.so.0" fn g_get_user_config_dir() -> *const u8
+extern "libglib-2.0.so.0" fn g_get_home_dir() -> *const u8
+extern "libglib-2.0.so.0" fn g_reload_user_special_dirs_cache()
+extern "libglib-2.0.so.0" fn g_get_user_special_dir(kind: i32) -> *const u8
+extern "libglib-2.0.so.0" fn g_utf8_collate(a: *const u8, b: *const u8) -> i32
+extern "libglib-2.0.so.0" fn g_key_file_new() -> *void
+extern "libglib-2.0.so.0" fn g_key_file_load_from_data(file: *void, data: *const u8, size: i64, flags: i32, error: **void) -> i32
+extern "libglib-2.0.so.0" fn g_key_file_unref(file: *void)
+extern "libgio-2.0.so.0" fn g_desktop_app_info_new_from_keyfile(file: *void) -> *void
+extern "libgio-2.0.so.0" fn g_app_info_get_display_name(app: *void) -> *const u8
+extern "libgio-2.0.so.0" fn g_content_type_guess(name: *const u8, data: *const u8, size: i64, unsure: *i32) -> *u8
+extern "libgobject-2.0.so.0" fn g_object_unref(p: *void)
+extern "libc.so.6" fn eventfd(initial: u32, flags: i32) -> i32
+extern "libc.so.6" fn poll(fds: *PollFd, n: i64, timeout: i32) -> i32
+extern "libc.so.6" fn inotify_init1(flags: i32) -> i32
+extern "libc.so.6" fn inotify_add_watch(fd: i32, path: *const u8, mask: u32) -> i32
+extern "libc.so.6" fn fstat(fd: i32, out: *RawStat) -> i32
+extern "libc.so.6" fn getuid() -> u32
+
+struct PollFd { fd: i32, events: i16, ready: i16 }
+// As the kernel writes it on x86-64, for the owner.
+struct RawStat { dev: u64, ino: u64, links: u64, mode: u32, uid: u32, gid: u32, pad: u32, rest: [16]i64 }
+
+// App belongs to the snapshot, and so does Picture. A file without App is
+// opened, never run.
+struct File {
+    name: [NAME_BYTES]u8, label: [LABEL_BYTES]u8, mime: [96]u8, folder: bool,
+    app: *void, kind: i64, picture: *void, symbolic: bool,
+}
+enum State { Off, Missing, Ready }
+// Total also counts the files behind the last one that is kept.
+struct Snapshot { state: i64, path: [PATH_BYTES]u8, files: [FILES]File, count: i64, total: i64 }
+
+var lock: Mutex
+var fresh: *Snapshot
+var stopping: bool
+var reading: bool
+var ended: bool
+var wake: i32 = -1
+var worker: Thread
+var token: i64
+
+fn wake_main(data: *void) -> i32 { return 0 }
+
+fn release(s: *Snapshot) {
+    if s == null { return }
+    for &f in s.files[..s.count] {
+        if f.app != null { g_object_unref(f.app) }
+        if f.picture != null { cairo_surface_destroy(f.picture) }
+    }
+    g_free(s as *void)
+}
+
+// The newest list of files, or null when it is the one that was taken before.
+// The caller releases it.
+fn take() -> *Snapshot {
+    mutex_lock(&lock)
+    let s = fresh
+    fresh = null
+    mutex_unlock(&lock)
+    return s
+}
+
+fn publish(s: *Snapshot) {
+    mutex_lock(&lock)
+    let old = fresh
+    fresh = s
+    mutex_unlock(&lock)
+    release(old)
+    g_idle_add(wake_main,null)
+}
+
+// ---- One file ----------------------------------------------------------------
+
+// Letters that can be drawn: no control characters, no broken bytes and nothing
+// that turns the direction of the text around.
+fn readable(out: []u8, name: *const u8) {
+    var clean: [LABEL_BYTES]u8
+    let n = titles.clean(clean[..],name[0..str_len(name)],false)
+    var at: i64
+    var to: i64
+    while at < n {
+        var code: u32
+        let size = titles.letter(&clean[at],n-at,&code)
+        if size == 0 { break }
+        if !marks.is_bidi_or_format(code) {
+            if to+size >= out.len { break }
+            mem_copy_bytes(&out[to],&clean[at],size)
+            to += size
+        }
+        at += size
+    }
+    out[to] = 0
+    if to == 0 { mem_copy_bytes(out.ptr,NAMELESS,str_len(NAMELESS)+1) }
+}
+
+fn ends(name: *const u8, tail: *const u8) -> bool {
+    let n = str_len(name); let k = str_len(tail)
+    return n > k && str_equal(name+n-k,tail)
+}
+
+// A launcher runs a program, so somebody must have said that it may: the person
+// by making their own file executable, or the system. Nobody else may be able
+// to write it.
+fn trusted(s: *const RawStat) -> bool {
+    if (s.mode & 0xf000) != 0x8000 || (s.mode & 0x12) != 0 { return false }
+    return s.uid == 0 || (s.uid == getuid() && (s.mode & 0x40) != 0)
+}
+
+// The launcher is made from the bytes that were read, so what starts later is
+// what was looked at now.
+fn read_launcher(path: *const u8) -> *void {
+    // Without waiting for the other end of a pipe.
+    let fd = os.os_open(path,0x80800,0)
+    if fd < 0 { return null }
+    defer os.os_close(fd)
+    var info: RawStat
+    if fstat(fd as i32,&info) != 0 || !trusted(&info) { return null }
+    let data = g_malloc0(LAUNCHER_BYTES) as *u8
+    defer g_free(data as *void)
+    var n: i64
+    while n < LAUNCHER_BYTES {
+        let got = os.os_read(fd,data+n,LAUNCHER_BYTES-n)
+        if got == -4 { continue }
+        if got < 0 { return null }
+        if got == 0 { break }
+        n += got
+    }
+    if n == 0 || n == LAUNCHER_BYTES { return null }
+    let keys = g_key_file_new()
+    defer g_key_file_unref(keys)
+    if g_key_file_load_from_data(keys,data,n,0,null) == 0 { return null }
+    // Null for a link, for a folder and when the program is not here.
+    return g_desktop_app_info_new_from_keyfile(keys)
+}
+
+fn guess(f: *File, path: *const u8, regular: bool) {
+    var unsure: i32
+    var kind = g_content_type_guess(&f.name,null,0,&unsure)
+    if unsure != 0 && regular {
+        let fd = os.os_open(path,0x80800,0)
+        if fd >= 0 {
+            var data: [1024]u8
+            let n = os.os_read(fd,&data,1024)
+            os.os_close(fd)
+            if n > 0 { g_free(kind as *void); kind = g_content_type_guess(&f.name,&data,n,null) }
+        }
+    }
+    if kind == null { return }
+    let n = str_len(kind)
+    if n < 96 { mem_copy_bytes(&f.mime,kind,n+1) }
+    g_free(kind as *void)
+}
+
+fn read_file(f: *File, path: *const u8) {
+    var info: FsStat
+    let there = fs_stat(path,&info) == 0
+    f.folder = there && info.kind == FS_KIND_DIR
+    if there && info.kind == FS_KIND_FILE && ends(&f.name,".desktop") { f.app = read_launcher(path) }
+    if f.app != null {
+        f.kind = pictures.kind_of(f.app)
+        f.picture = pictures.picture_of(f.app,&f.symbolic)
+        let name = g_app_info_get_display_name(f.app)
+        if name != null && name[0] != 0 { readable(f.label[..],name); return }
+    } else if !f.folder { guess(f,path,there && info.kind == FS_KIND_FILE) }
+    readable(f.label[..],&f.name)
+}
+
+// ---- The folder --------------------------------------------------------------
+
+// Folders first, then by name.
+fn before(a: *const File, b: *const File) -> bool {
+    if a.folder != b.folder { return a.folder }
+    let by_label = g_utf8_collate(&a.label,&b.label)
+    if by_label != 0 { return by_label < 0 }
+    return str_compare(&a.name,&b.name) < 0
+}
+fn str_compare(a: *const u8, b: *const u8) -> i64 {
+    var i: i64
+    while a[i] != 0 && a[i] == b[i] { i += 1 }
+    return a[i] as i64-b[i] as i64
+}
+
+// Moves the numbers only, a file is large.
+fn sort(s: *Snapshot) {
+    var order: [FILES]i64
+    for i in 0..s.count {
+        var low = 0
+        var high = i
+        while low < high {
+            let mid = (low+high)/2
+            if before(&s.files[i],&s.files[order[mid]]) { high = mid } else { low = mid+1 }
+        }
+        for j in low..i rev { order[j+1] = order[j] }
+        order[low] = i
+    }
+    let sorted = g_malloc0(sizeof(File)*FILES) as *File
+    for i in 0..s.count { sorted[i] = s.files[order[i]] }
+    for i in 0..s.count { s.files[i] = sorted[i] }
+    g_free(sorted as *void)
+}
+
+fn scan(s: *Snapshot) {
+    let dir = fs_dir_open(&s.path)
+    if dir == null { s.state = State.Missing; return }
+    defer fs_dir_close(dir)
+    s.state = State.Ready
+    var path: [PATH_BYTES+NAME_BYTES]u8
+    let n = str_len(&s.path)
+    mem_copy_bytes(&path,&s.path,n)
+    path[n] = '/'
+    var entry: FsDirEntry
+    while !quitting() && fs_dir_next(dir,&entry) {
+        if entry.name[0] == '.' || entry.name_len <= 0 || entry.name_len >= NAME_BYTES { continue }
+        s.total += 1
+        if s.count == FILES { continue }
+        let f = &s.files[s.count]
+        mem_copy_bytes(&f.name,&entry.name,entry.name_len+1)
+        mem_copy_bytes(&path[n+1],&entry.name,entry.name_len+1)
+        read_file(f,&path)
+        s.count += 1
+    }
+    sort(s)
+}
+
+// ---- The thread --------------------------------------------------------------
+
+const DIRS = "user-dirs.dirs"
+const MASK = 0xfccu32           // new, gone, moved, written to the end, mode
+const LOST = 0xec00             // the folder itself went, or events were lost
+const NONBLOCK_CLOEXEC = 0x80800i32
+const BLIND_MS = 10000          // only while the kernel gives no watch
+const QUIET_MS = 200
+const LONGEST_MS = 1000
+
+// Folder is the folder itself, near the one above it or, when that is missing
+// too, the nearest one there is. Step is what has to appear or change there.
+struct Watch { fd: i32, folder: i32, near: i32, setting: i32, step: [NAME_BYTES]u8 }
+
+fn quitting() -> bool {
+    mutex_lock(&lock)
+    let stop = stopping
+    mutex_unlock(&lock)
+    return stop
+}
+
+fn watch_folder(w: *Watch, folder: *const u8) {
+    var path: [PATH_BYTES]u8
+    var n = str_len(folder)
+    mem_copy_bytes(&path,folder,n+1)
+    w.folder = inotify_add_watch(w.fd,&path,MASK)
+    while n > 1 {
+        var cut = n
+        while cut > 0 && path[cut-1] != '/' { cut -= 1 }
+        if n-cut >= NAME_BYTES { return }
+        mem_copy_bytes(&w.step,&path[cut],n-cut)
+        w.step[n-cut] = 0
+        n = cut
+        while n > 1 && path[n-1] == '/' { n -= 1 }
+        path[n] = 0
+        w.near = inotify_add_watch(w.fd,&path,MASK)
+        if w.near >= 0 { return }
+    }
+}
+
+// Watches first and reads then, so that no change is missed in between.
+fn look(w: *Watch) {
+    *w = Watch { fd:inotify_init1(NONBLOCK_CLOEXEC),folder:-1,near:-1,setting:-1 }
+    let config = g_get_user_config_dir()
+    if w.fd >= 0 && config != null { w.setting = inotify_add_watch(w.fd,config,MASK) }
+    let s = g_malloc0(sizeof(Snapshot)) as *Snapshot
+    g_reload_user_special_dirs_cache()
+    let path = g_get_user_special_dir(0)
+    let home = g_get_home_dir()
+    var n: i64
+    if path != null { n = str_len(path) }
+    while n > 1 && path[n-1] == '/' { n -= 1 }
+    // The settings give the home folder to somebody who wants no such folder.
+    if n > 1 && n < PATH_BYTES {
+        mem_copy_bytes(&s.path,path,n)
+        if home == null || !str_equal(&s.path,home) {
+            if w.fd >= 0 { watch_folder(w,&s.path) }
+            scan(s)
+        }
+    }
+    publish(s)
+}
+
+// True when one of the waiting events is about the folder.
+fn changed(w: *Watch) -> bool {
+    var data: [8192]u8
+    var found = false
+    loop {
+        let n = os.os_read(w.fd as i64,&data,8192)
+        if n <= 0 { return found }
+        var at: i64
+        while at+16 <= n {
+            var head: [4]u32
+            mem_copy_bytes(&head as *u8,&data[at],16)
+            let from = head[0] as i32
+            var name: *const u8 = ""
+            if head[3] > 0 { name = &data[at+16] }
+            at += 16+head[3] as i64
+            if (head[1] as i64 & LOST) != 0 || (from == w.folder && name[0] != '.') ||
+               (from == w.near && str_equal(name,&w.step)) || (from == w.setting && str_equal(name,DIRS)) { found = true }
+        }
+    }
+}
+
+// Sleeps until there is a reason to read again. False at the end.
+fn rest(w: *Watch, stop: i32, mounts: i32) -> bool {
+    var since: i64
+    loop {
+        var wait = -1
+        if w.fd < 0 { wait = BLIND_MS }
+        // A copy of many files is read once, at its end or after a while.
+        if since != 0 { wait = QUIET_MS }
+        var fds = [PollFd { fd:stop,events:1 },PollFd { fd:w.fd,events:1 },PollFd { fd:mounts,events:2 }]
+        let ready = poll(&fds[0],3,wait as i32)
+        if quitting() { return false }
+        if ready < 0 { continue }
+        if ready == 0 { return true }
+        let now = os.os_clock_ns()/1000000
+        // Another drive can have come over the folder, or left it.
+        if fds[2].ready != 0 && since == 0 { since = now }
+        if fds[1].ready != 0 && changed(w) && since == 0 { since = now }
+        if since != 0 && now-since > LONGEST_MS { return true }
+    }
+}
+
+fn mark(at_work: bool) {
+    mutex_lock(&lock)
+    reading = at_work
+    mutex_unlock(&lock)
+}
+
+fn run(data: *i64) {
+    mutex_lock(&lock)
+    let stop = wake
+    mutex_unlock(&lock)
+    let mounts = os.os_open("/proc/self/mounts",0x80000,0)
+    loop {
+        var w: Watch
+        mark(true)
+        look(&w)
+        mark(false)
+        let again = rest(&w,stop,mounts as i32)
+        if w.fd >= 0 { os.os_close(w.fd as i64) }
+        if !again { break }
+    }
+    if mounts >= 0 { os.os_close(mounts) }
+}
+
+fn start() -> bool {
+    let fd = eventfd(0,NONBLOCK_CLOEXEC)
+    if fd < 0 { return false }
+    mutex_lock(&lock)
+    wake = fd
+    stopping = false
+    mutex_unlock(&lock)
+    worker = thread_spawn(run,&token)
+    return thread_valid(worker)
+}
+
+fn stop() {
+    mutex_lock(&lock)
+    let fd = wake
+    let busy = reading
+    stopping = true
+    wake = -1
+    mutex_unlock(&lock)
+    if fd < 0 || !thread_valid(worker) { return }
+    let one = 1i64
+    let _ = os.os_write(fd as i64,&one as *const u8,8)
+    // A thread that waits for a slow drive must not hold up the end of the Shell.
+    if busy { thread_detach(&worker); return }
+    let _ = thread_join(&worker)
+    os.os_close(fd as i64)
+    release(take())
+}

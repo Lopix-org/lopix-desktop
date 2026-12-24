@@ -8,7 +8,7 @@ UX_OUT := build/ux
 UX_BIN := build/ux-bin
 UX_SCENES := $(patsubst tests/ux/%.fsc,%,$(filter-out tests/ux/app.fsc tests/ux/blue.fsc tests/ux/clock.fsc tests/ux/hardware.fsc tests/ux/hardware_check.fsc tests/ux/moment.fsc tests/ux/named.fsc tests/ux/notes.fsc tests/ux/sounds.fsc tests/ux/stage.fsc tests/ux/stress.fsc,$(wildcard tests/ux/*.fsc)))
 # Stand-in hardware, see tests/ux/hardware.fsc.
-UX_SERVICES := $(addprefix $(UX_BIN)/,fake-network full-network fake-bluetooth fake-audio fake-battery fake-power-profiles fake-printers)
+UX_SERVICES := $(addprefix $(UX_BIN)/,fake-network full-network fake-bluetooth fake-audio fake-battery fake-power-profiles fake-printers fake-drives)
 UX_SUFFIX := $(if $(filter silver,$(THEME)),-silver)$(if $(filter 200,$(SCALE)),-200)
 UX_DESKTOP = $(addprefix $(LIVE_STAGE)/,lopix-wm lopix-session lopix-shell lopix-settings lopix-notifications lopix-powerd lopix-composite lopix-open-with lopix-screenshot lopix-screenshot-overlay lopix-screen-share) build/live-logind $(UX_BIN)/ux-app $(UX_BIN)/clock.so $(UX_BIN)/moment.so $(UX_SERVICES)
 UX_RUN = bash -c 'DBUS_SYSTEM_BUS_ADDRESS="$$DBUS_SESSION_BUS_ADDRESS" exec /opt/ux/$(1)'
@@ -32,6 +32,7 @@ $(UX_BIN)/fake-audio: tests/audio/fixture.fsc
 $(UX_BIN)/fake-battery: tests/battery/mock.fsc
 $(UX_BIN)/fake-printers: tests/customization/cups_fixture.fsc
 $(UX_BIN)/fake-power-profiles: tests/power_profiles/fixture.fsc
+$(UX_BIN)/fake-drives: tests/removable_media/fixture.fsc
 $(UX_SERVICES): ux-review.mk $(LIB_INPUTS) $(LIVE_STAMP) | $(UX_BIN)
 	$(COMPILE) -I tests $(firstword $(filter tests/%,$^)) -o $@
 
@@ -57,6 +58,12 @@ $(UX_BIN)/clock.so $(UX_BIN)/moment.so: $(UX_BIN)/%.so: tests/ux/%.fsc ux-review
 $(UX_BIN)/sound-player: tests/mpris/player.fsc ux-review.mk $(LIB_INPUTS) $(LIVE_STAMP) | $(UX_BIN)
 	$(COMPILE) $< -o $@
 $(UX_BIN)/tray-sound $(UX_BIN)/tray-sound-output $(UX_BIN)/tray-power: tests/ux/sounds.fsc | $(UX_BIN)/sound-player
+$(UX_BIN)/desktop-icons $(UX_BIN)/desktop-icons-drive: tests/desktop_icons/home.fsc src/shared/icon_places.fsc
+
+# The apps in the scene with their icons on the taskbar.
+$(UX_BIN)/tray-app: tests/tray_icons/app.fsc tests/tray_icons/glyph.fsc ux-review.mk $(LIB_INPUTS) $(LIVE_STAMP) | $(UX_BIN)
+	$(COMPILE) -I tests $< -o $@
+$(UX_BIN)/tray-overflow: tests/tray_icons/apps.fsc tests/ux/named.fsc tests/settings_frame_access/reader.fsc | $(UX_BIN)/tray-app
 
 # The app that copies in the scenes and tests of the clipboard history.
 $(UX_BIN)/clipboard-owner: tests/clipboard_panel/owner.fsc ux-review.mk $(LIB_INPUTS) $(LIVE_STAMP) | $(UX_BIN)

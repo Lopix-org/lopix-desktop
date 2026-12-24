@@ -24,7 +24,6 @@ TRAY_INTERACT_DEPS = build/lopix-wm build/lopix-shell build/tray-interact-menu-a
 
 tray-interact-check: $(LIB_INPUTS)
 	$(COMPILE) -I tests --check tests/tray_interact/x11.fsc
-	$(COMPILE) -I tests --check tests/tray_interact/panel_bridge.fsc
 	$(COMPILE) -I tests --check tests/tray_interact/menu_app.fsc
 	$(COMPILE) -I tests --check tests/tray_interact/controls.fsc
 	$(COMPILE) -I tests --check tests/tray_interact/run.fsc
@@ -32,7 +31,6 @@ tray-interact-check: $(LIB_INPUTS)
 tray-interact-controls-plain: PRIVATE_EXTRA = --bind "$(CURDIR)/$(TRAY_INTERACT_GALLERY)" /gallery
 tray-interact-controls-plain: tray-interact-check $(TRAY_INTERACT_DEPS)
 	mkdir -p $(TRAY_INTERACT_GALLERY)
-	$(PRIVATE) timeout 60 dbus-run-session -- /build/tray-interact-controls overflow
 	$(PRIVATE) timeout 90 dbus-run-session -- /build/tray-interact-controls menu plain
 
 tray-interact-controls-composite: PRIVATE_EXTRA = --bind "$(CURDIR)/$(TRAY_INTERACT_GALLERY)" /gallery \

@@ -1,0 +1,368 @@
+// Receives every copy that an app makes, while the clipboard history is on.
+// First it asks only which kinds of content there are. If one of them says that
+// the content is secret, or if the list cannot be read, that was all: the
+// content is never asked for. Nothing here waits: an app that does not answer
+// only loses its copy in the list.
+import lopix.x11.core as x
+import lopix.x11.events as ev
+import lopix.x11.properties as prop
+import lopix.x11.selection as clip
+import lopix.x11.windows as win
+import settings.popup_surface as surface
+import shared.clipboard_switch as switches
+import shared.lock_mark as locks
+import shell.clipboard_history as store
+import shell.status_text as texts
+import std.mem
+import std.os
+
+extern "libxcb.so.1" fn xcb_get_atom_name(c: *void, atom: u32) -> u32
+extern "libxcb.so.1" fn xcb_get_atom_name_reply(c: *void, seq: u32, err: **void) -> *u8
+extern "libxcb.so.1" fn xcb_grab_server(c: *void) -> u32
+extern "libxcb.so.1" fn xcb_ungrab_server(c: *void) -> u32
+extern "libc.so.6" fn strstr(text: *const u8, needle: *const u8) -> *const u8
+
+const LIFETIME_MS = 5000
+const LATE_MS = 30000
+const PIECES = 4096
+const KINDS = 128
+const NAME = 256
+const STRING = 31u32
+
+enum Step { Idle, Kinds, Text, Pieces }
+
+// A window whose answer nobody wants any more. It goes once the app has
+// written that answer, because some apps end when they write to a window that
+// is gone.
+struct Late { window: u32, due: i64, pieces: bool }
+
+struct Watch {
+    display: *const x.Display, event: u8, window: u32, on: bool,
+    toggle: u32, clipboard: u32, targets: u32, utf8: u32, plain: u32, incr: u32, key: u32,
+    step: i64, request: u32, source: u32, time: u32, kind: u32, due: i64, pieces: i64,
+    into: *store.Entry,
+    late: [16]Late,
+    // Kinds of content that say nothing about a secret.
+    known: [256]u32, known_count: i64,
+    // A lock screen has just come, whoever started it.
+    lock: u32, locked: bool,
+    // The newest time of the server that is known here.
+    now: u32,
+}
+var W: Watch
+var S: store.Store
+
+fn now_ms() -> i64 { return os_clock_ns()/1000000 }
+
+// ---- Life -------------------------------------------------------------------
+
+fn start(d: *const x.Display) {
+    W = Watch { display:d }
+    W.toggle = prop.atom(d,switches.HISTORY_KEY[..])
+    W.clipboard = prop.atom(d,"CLIPBOARD"[..])
+    W.targets = prop.atom(d,"TARGETS"[..])
+    W.utf8 = prop.atom(d,"UTF8_STRING"[..])
+    W.plain = prop.atom(d,"text/plain;charset=utf-8"[..])
+    W.incr = prop.atom(d,"INCR"[..])
+    W.key = prop.atom(d,"_LOPIX_COPIED"[..])
+    W.lock = prop.atom(d,locks.LOCK_PROPERTY[..])
+    let q = win.xcb_query_extension_reply(d.conn,win.xcb_query_extension(d.conn,6,"XFIXES"),null)
+    if q == null { return }
+    let base = q.bytes[10]
+    let present = q.bytes[8] != 0 && base >= 64
+    d.release(q as *void)
+    if !present { return }
+    let v = surface.xcb_xfixes_query_version_reply(d.conn,surface.xcb_xfixes_query_version(d.conn,1,0),null)
+    if v == null { return }
+    d.release(v as *void)
+    W.window = x.window(d,d.screen.root,0,0,1,1,0,0,true)
+    if W.window == 0 { return }
+    W.event = base
+    follow()
+}
+fn stop() {
+    if W.window == 0 { return }
+    turn_off()
+    for &l in W.late { if l.window != 0 { x.destroy(W.display,l.window) } }
+    x.destroy(W.display,W.window)
+    W.window = 0
+    W.event = 0
+}
+
+// The switch of the Session, on the root window.
+fn follow() {
+    if W.event == 0 { return }
+    let on = switches.shown_history(W.display,W.toggle)
+    if on == W.on { return }
+    if !on { turn_off(); return }
+    // Only copies from now on. What is in the clipboard already came before.
+    if x.check(W.display,surface.xcb_xfixes_select_selection_input_checked(W.display.conn,W.window,W.clipboard,7)) != 0 { return }
+    W.on = true
+    S.revision += 1
+}
+fn turn_off() {
+    if W.on { x.check(W.display,surface.xcb_xfixes_select_selection_input_checked(W.display.conn,W.window,W.clipboard,0)) }
+    W.on = false
+    abandon()
+    forget_offer(null)
+    store.clear(&S)
+    rinse()
+}
+// The library that talks to the X server has two buffers of 16 KB, and parts of
+// clips stay in them until other data takes their place. This is that data.
+fn rinse() {
+    let c = W.display.conn
+    var zeros: [4096]u8
+    // Many small pieces go through the one, and the whole comes back in the other.
+    for i in 0..8 {
+        var mode = 2u8
+        if i == 0 { mode = 0 }
+        x.check(W.display,prop.xcb_change_property_checked(c,mode,W.window,W.key,STRING,8,4096,&zeros))
+    }
+    let p = prop.xcb_get_property_reply(c,prop.xcb_get_property(c,1,W.window,W.key,0,0,8192),null)
+    if p != null { W.display.release(p as *void) }
+}
+// The Shell itself hands on a clip that was chosen. When that clip leaves the
+// list, the Shell must not keep it either. Null means whichever it is.
+fn forget_offer(e: *const store.Entry) {
+    if !texts.ready { return }
+    let x1 = &texts.exchange
+    let list = [&x1.clipboard,&x1.primary]
+    for c in list {
+        if c.offer.id == 0 { continue }
+        if e == null || (e.len == c.offer.size && mem_cmp_bytes(&e.bytes,&c.offer.bytes,e.len) == 0) { clip.release_text(x1,c.atom) }
+    }
+    // A transfer that has begun goes on from a copy of its own.
+    if e == null { clip.stop_send(x1) }
+}
+
+// ---- One copy ---------------------------------------------------------------
+
+fn abandon() {
+    if W.request != 0 {
+        var slot = 0
+        for i,&l in W.late {
+            if l.window == 0 { slot = i; break }
+            if l.due < W.late[slot].due { slot = i }
+        }
+        let l = &W.late[slot]
+        if l.window != 0 { x.destroy(W.display,l.window) }
+        *l = Late { window:W.request,due:now_ms()+LATE_MS,pieces:W.step == Step.Pieces }
+    }
+    done()
+}
+// The app has given its whole answer, so the window can go.
+fn end_request() {
+    if W.request != 0 { x.destroy(W.display,W.request) }
+    done()
+}
+fn done() {
+    if W.into != null { store.wipe_entry(W.into) }
+    W.into = null
+    W.request = 0
+    W.step = Step.Idle
+}
+
+// Asks the owner, but nobody else: with the server held for this moment, no
+// other app can become the owner between the look and the question.
+fn ask(kind: u32) -> bool {
+    let d = W.display
+    W.kind = kind
+    xcb_grab_server(d.conn)
+    var owner: u32
+    let same = prop.owner(d,W.clipboard,&owner) && owner == W.source
+    var asked: u32
+    if same { asked = ev.xcb_convert_selection_checked(d.conn,W.request,W.clipboard,kind,W.key,W.time) }
+    xcb_ungrab_server(d.conn)
+    x.xcb_flush(d.conn)
+    return same && x.check(d,asked) == 0
+}
+
+fn copied(owner: u32, time: u32) {
+    abandon()
+    if !W.on || owner == 0 || (texts.ready && owner == texts.exchange.clipboard.offer.id) { return }
+    W.into = store.spare(&S)
+    if W.into == null { return }
+    W.request = x.window(W.display,W.display.screen.root,0,0,1,1,0,ev.PROPERTY,true)
+    if W.request == 0 { return }
+    W.source = owner
+    W.time = time
+    W.due = now_ms()+LIFETIME_MS
+    W.pieces = 0
+    W.step = Step.Kinds
+    if !ask(W.targets) { end_request() }
+}
+
+// What the app wrote, read and removed at once.
+fn answer(most: i64) -> *prop.PropertyReply {
+    let c = W.display.conn
+    return prop.xcb_get_property_reply(c,prop.xcb_get_property(c,1,W.request,W.key,0,0,((most+3)/4) as u32),null)
+}
+fn release(p: *prop.PropertyReply) {
+    store.wipe((p as *u8)+32,p.length as i64*4)
+    W.display.release(p as *void)
+}
+
+fn secret(name: []const u8) -> bool {
+    var low: [NAME]u8
+    for i,b in name {
+        low[i] = b
+        if b >= 'A' && b <= 'Z' { low[i] = b+32 }
+    }
+    // KDE and the password managers, macOS, and Windows.
+    for mark in ["passwordmanager","concealed","transienttype","excludeclipboardcontentfrommonitor",
+                 "canincludeinclipboardhistory","clipboard viewer ignore"] {
+        if strstr(&low,mark) != null { return true }
+    }
+    return false
+}
+// True only when every kind has a name, and none says that this is secret.
+fn harmless(kinds: []const u32) -> bool {
+    let d = W.display
+    var asked: [KINDS]u32
+    var ids: [KINDS]u32
+    var n = 0
+    for id in kinds {
+        if id == 0 { return false }
+        var old = false
+        for one in W.known[..W.known_count] { if one == id { old = true; break } }
+        if old { continue }
+        ids[n] = id
+        asked[n] = xcb_get_atom_name(d.conn,id)
+        n += 1
+    }
+    var good = true
+    for i in 0..n {
+        // Every answer has to be fetched, also after a bad one.
+        var err: *void
+        let r = xcb_get_atom_name_reply(d.conn,asked[i],&err)
+        if err != null { d.release(err) }
+        if r == null { good = false; continue }
+        let size = (r as *u16)[4] as i64
+        if size == 0 || size >= NAME || secret((r+32)[0..size]) { good = false }
+        else if W.known_count < W.known[..].len { W.known[W.known_count] = ids[i]; W.known_count += 1 }
+        d.release(r as *void)
+    }
+    return good
+}
+
+fn read_kinds() {
+    let p = answer(KINDS*4)
+    if p == null { end_request(); return }
+    var kinds: [KINDS]u32
+    let n = p.count as i64
+    let good = p.kind == clip.ATOM && p.format == 32 && n > 0 && n <= KINDS && n == p.length as i64 && p.remaining == 0
+    if good { mem_copy_bytes(&kinds as *u8,(p as *u8)+32,n*4) }
+    release(p)
+    if !good || !harmless(kinds[..n]) { end_request(); return }
+    for want in [W.utf8,W.plain,STRING] {
+        for id in kinds[..n] {
+            if id != want { continue }
+            W.step = Step.Text
+            if !ask(want) { end_request() }
+            return
+        }
+    }
+    end_request() // A picture, or something else without text.
+}
+
+// Latin-1 becomes UTF-8. False when it does not fit.
+fn append(data: []const u8) -> bool {
+    let e = W.into
+    if W.kind != STRING {
+        if e.len+data.len > store.ENTRY_MAX { return false }
+        mem_copy_bytes(&e.bytes[e.len],data.ptr,data.len)
+        e.len += data.len
+        return true
+    }
+    for b in data {
+        if e.len+2 > store.ENTRY_MAX { return false }
+        if b < 0x80 { e.bytes[e.len] = b; e.len += 1; continue }
+        e.bytes[e.len] = 0xc0 | (b >> 6)
+        e.bytes[e.len+1] = 0x80 | (b & 0x3f)
+        e.len += 2
+    }
+    return true
+}
+fn keep() {
+    // It belongs to the store now, unless the store does not want it.
+    if store.commit(&S,W.into) { W.into = null }
+    end_request()
+}
+fn read_text() {
+    let p = answer(store.ENTRY_MAX)
+    if p == null { end_request(); return }
+    let data = (p as *u8)+32
+    let n = p.count as i64
+    if W.step == Step.Text && p.kind == W.incr {
+        var size = 0
+        if p.format == 32 && n == 1 { size = (data as *u32)[0] as i64 }
+        release(p)
+        W.step = Step.Pieces
+        if size > store.ENTRY_MAX { store.too_long(&S); abandon() }
+        return
+    }
+    let whole = p.remaining == 0
+    let good = p.kind == W.kind && p.format == 8 && n <= p.length as i64*4
+    var fits = whole
+    if good && whole { fits = append(data[0..n]) }
+    release(p)
+    if !fits { store.too_long(&S) }
+    if !good || !fits {
+        if W.step == Step.Pieces { abandon() } else { end_request() }
+        return
+    }
+    if W.step == Step.Text || n == 0 { keep(); return }
+    W.pieces += 1
+    if W.pieces >= PIECES { abandon() }
+}
+
+// ---- Events -----------------------------------------------------------------
+
+// Before anything else sees it. True when the event was for this file.
+fn event(e: *const ev.Event) -> bool {
+    if W.lock != 0 && e.kind == 28 && e.window == W.display.screen.root && e.atom == W.lock {
+        var mark: locks.LockMark
+        if locks.read_lock_mark(W.display,W.lock,&mark) { W.locked = true }
+        return false
+    }
+    if W.event == 0 { return false }
+    // The desktop asks for the same event with a window of its own.
+    if e.kind == W.event && e.raw.words[1] == W.window && e.raw.words[3] == W.clipboard {
+        W.now = e.raw.words[4]
+        // The time when the app became the owner. It answers only for this copy,
+        // and not for one that it made since.
+        if e.raw.bytes[1] == 0 { copied(e.raw.words[2],e.raw.words[5]) } else { abandon() }
+        return true
+    }
+    if e.kind == 28 && e.window == W.display.screen.root {
+        if e.atom == W.toggle { follow(); return true }
+        return false
+    }
+    if e.kind != 28 && e.kind != 31 { return false }
+    var q: ev.Selection
+    var id = e.window
+    if e.kind == 31 { if !ev.selection(e,&q) { return false } id = q.requestor }
+    if id == 0 { return false }
+    for &l in W.late {
+        if l.window != id { continue }
+        if e.kind == 31 || (l.pieces && e.atom == W.key && e.state == 0) { x.destroy(W.display,id); l.window = 0 }
+        return true
+    }
+    if id != W.request { return false }
+    if e.kind == 31 {
+        if q.target != W.kind || W.step == Step.Pieces { return true }
+        if q.property != W.key { end_request() }
+        else if W.step == Step.Kinds { read_kinds() }
+        else { read_text() }
+    } else if W.step == Step.Pieces && e.atom == W.key && e.state == 0 { read_text() }
+    return true
+}
+
+// Once per turn of the Shell's loop.
+fn service() {
+    if W.event == 0 { return }
+    let now = now_ms()
+    if W.request != 0 && now >= W.due { abandon() }
+    for &l in W.late { if l.window != 0 && now >= l.due { x.destroy(W.display,l.window); l.window = 0 } }
+}

@@ -1,0 +1,305 @@
+// The window of the calendar: opened by a clock, beside it on whichever edge
+// the taskbar is. The content is calendar_view.
+import lopix.access.bridge as at
+import lopix.draw.canvas as canvas
+import lopix.draw.xcb as render
+import lopix.theme.index
+import lopix.ui.layout
+import lopix.ui.paint
+import lopix.ui.popup
+import lopix.ui.state
+import lopix.x11.core as x
+import lopix.x11.events as ev
+import lopix.x11.grabs
+import lopix.x11.keyboard as kb
+import lopix.x11.popups
+import lopix.x11.properties as prop
+import lopix.x11.windows as win
+import shared.popup_menu as menus
+import shared.status_widgets as sw
+import shell.calendar_view as view
+import shell.desktop_host as zones
+import shell.platform as libc
+import shell.status_widgets_ctl as region
+import std.math
+
+extern "libcairo.so.2" fn cairo_surface_create_similar(surface: *void, content: i32, w: i32, h: i32) -> *void
+extern "libcairo.so.2" fn cairo_set_source_surface(cr: *void, surface: *void, x: f64, y: f64)
+extern "libcairo.so.2" fn cairo_identity_matrix(cr: *void)
+extern "libcairo.so.2" fn cairo_set_operator(cr: *void, op: i32)
+
+const SURFACE = 10
+const DIALOG = 100
+const EDGE = 1
+const MARGIN = 8 // To the edges of the screen, and to the clock.
+
+// Root pixels. Owner is the window with the clock, which gets the grabbed input.
+struct Place { owner: u32, anchor: Box, room: Box, monitor: Box, edge: i64, panel: i64, widget: i64 }
+
+struct Showing {
+    display: *const x.Display, host: *zones.DesktopHost,
+    visual: PopupVisual, ready: bool,
+    open: bool, place: Place, window: u32, composited: bool, at: Box, margin: i64,
+    theme: Theme, percent: i64,
+    grabs: ActiveGrabs, watched: u32,
+    // The button that closed the panel by a press elsewhere. Its release still
+    // comes here, or the window below would get half a click.
+    drain: u8,
+    held: [256]bool,
+    calendar: view.Calendar, input: InputState, nodes: [view.NODES]InputNode, count: i64,
+    minute: i64, epoch: i64, dirty: bool,
+    bridge: *at.Bridge, published: i64,
+}
+var P: Showing
+
+fn shown() -> bool { return P.open }
+// Whether this clock looks open.
+fn shown_by(panel: i64, widget: i64) -> bool { return P.open && P.place.panel == panel && P.place.widget == widget }
+fn all() -> []const InputNode { return P.nodes[..P.count] }
+fn root_key(epoch: i64) -> ControlKey { return ControlKey { surface:SURFACE,page:1,object:DIALOG,generation:epoch,name:1 } }
+
+// ---- Content ----------------------------------------------------------------
+
+fn read_time() -> bool {
+    let now = libc.time(null)
+    var tm: [16]i32
+    if libc.localtime_r(&now,&tm as *i64) == null { return false }
+    P.minute = now/60
+    let year = tm[5] as i64+1900
+    let month = tm[4] as i64+1
+    let day = tm[3] as i64
+    if !P.calendar.popup.open {
+        P.epoch += 1
+        if !view.open(&P.calendar,SURFACE,P.epoch,year,month,day,region.region_week_start()) { return false }
+    }
+    var clocks: [sw.MAX_WIDGETS]sw.ZoneClock
+    var n: i64
+    if P.host != null { n = zones.zone_clocks(P.host,now,sw.days_from_civil(year,month,day),clocks[..]) }
+    return view.set_time(&P.calendar,year,month,day,clocks[..n])
+}
+
+// After every change, and before the next event.
+fn refresh() -> bool {
+    P.count = view.nodes(&P.calendar,1,P.nodes[..])
+    reconcile_input(&P.input,all())
+    // An arrow at the end of the calendar cannot keep the keyboard.
+    if !valid_key(P.input.focus) { P.input.focus = view.key_of(&P.calendar,view.Part.Days) }
+    var c: canvas.Canvas
+    if !canvas.image(1,1,P.theme.scale,&c) { return false }
+    defer canvas.finish(&c)
+    let edge = max_i64(EDGE,P.theme.border)
+    let margin = snap_edge(MARGIN,P.percent)
+    let room = P.place.room
+    let wide = min_i64(view.WIDTH,popup_extent(room.w-2*margin,P.percent))
+    let tall = popup_extent(room.h-2*margin,P.percent)
+    let high = 2*edge+view.arrange(&P.calendar,&c,&P.theme,edge,edge,wide-2*edge,tall-2*edge)
+    // The middle of the clock is the middle of the panel, where there is room.
+    var a = P.place.anchor
+    let w = snap_edge(wide,P.percent)
+    let h = snap_edge(high,P.percent)
+    if P.place.edge >= PopupEdge.Trailing { a.y += (a.h-h)/2; a.h = h }
+    else { a.x += (a.w-w)/2; a.w = w }
+    let placed = place_popup(PopupMeasure { monitor:1,topology:1,work:room,anchor:a,width:w,height:h,
+        edge:P.place.edge,margin:margin,gap:margin,shift:true })
+    if !placed.ok { return false }
+    let before = P.at
+    P.at = Box { x:placed.bounds.x,y:placed.bounds.y,w:w,h:h }
+    P.dirty = true
+    if P.window == 0 || (before.x == P.at.x && before.y == P.at.y && before.w == w && before.h == h) { return true }
+    let b = popup_window(P.at,P.percent,P.composited)
+    return win.configure(P.display,P.window,win.POSITION | win.SIZE,win.Changes {
+        x:b.x as i16,y:b.y as i16,width:b.w as u16,height:b.h as u16 }) == 0
+}
+
+fn draw() -> bool {
+    let d = P.display
+    let b = popup_window(P.at,P.percent,P.composited)
+    var visual = d.screen.visual
+    if P.composited { visual = P.visual.visual }
+    var c: canvas.Canvas
+    if !render.visual_target(d,P.window,visual,b.w as i32,b.h as i32,P.theme.scale,&c) { return false }
+    defer canvas.finish(&c)
+    // One copy at the end: a compositor would show a half drawn window.
+    var whole: canvas.Canvas
+    if !canvas.begin(cairo_surface_create_similar(c.surface,0x3000,b.w as i32,b.h as i32),P.theme.scale,&whole) { return false }
+    defer canvas.finish(&whole)
+    popup_begin(&whole,&P.theme,Box { w:P.at.w,h:P.at.h },P.composited,P.theme.base)
+    view.paint_calendar(&P.calendar,&whole,&P.theme,&P.input,all())
+    popup_end(&whole)
+    cairo_identity_matrix(c.cr)
+    cairo_set_source_surface(c.cr,whole.surface,0.0,0.0)
+    cairo_set_operator(c.cr,1)
+    canvas.cairo_paint(c.cr)
+    return render.present(d,&c)
+}
+
+// ---- Window -----------------------------------------------------------------
+
+// Host has the extra clocks, which are read again: they may have changed.
+fn open(d: *const x.Display, theme: *const Theme, host: *zones.DesktopHost, place: Place) -> bool {
+    close()
+    finish_drain()
+    if place.owner == 0 || place.room.w <= 0 || place.room.h <= 0 || !menus.popup_viewable(d,place.owner) { return false }
+    P.display = d
+    if !P.ready { popup_visual(d,&P.visual); P.ready = true }
+    P.host = host
+    if host != null && host.widgets_ready { region.reload(&host.widgets) } else { P.host = null }
+    P.place = place
+    P.theme = *theme
+    P.percent = theme_percent(theme)
+    P.calendar.popup.open = false
+    P.input = InputState { scope:1 }
+    for i in 0..256 { P.held[i] = false }
+    if !read_time() { return false }
+    P.input.focus = view.key_of(&P.calendar,view.Part.Days)
+    if !refresh() || !menus.popup_watch(d,&P.watched,true) { return false }
+    // Grab before the window shows, so that a refused one never flashes.
+    if !acquire_grabs(d,&P.grabs,place.owner,0) { menus.popup_watch(d,&P.watched,false); return false }
+    P.composited = popup_composited(d,&P.visual)
+    let b = popup_window(P.at,P.percent,P.composited)
+    P.window = create_popup(d,&P.visual,P.composited,b.x,b.y,b.w,b.h,P.theme.base,ev.EXPOSURE | ev.STRUCTURE)
+    P.open = true
+    if P.window == 0 { close(); return false }
+    prop.put8(d,P.window,39,31,"Lopix Calendar"[..])
+    if !x.map_window(d,P.window) || !draw() { close(); return false }
+    return true
+}
+
+fn hide() {
+    if P.window != 0 { x.destroy(P.display,P.window); P.window = 0 }
+    P.open = false
+    P.calendar.popup.open = false
+    P.dirty = true
+}
+
+fn finish_drain() {
+    if P.grabs.connection == null { return }
+    P.drain = 0
+    release_grabs(P.display,&P.grabs)
+    menus.popup_watch(P.display,&P.watched,false)
+}
+
+// Everything goes. The window from before still has the keyboard, because the
+// panel only borrows it.
+fn close() {
+    if !P.open { return }
+    hide()
+    finish_drain()
+}
+
+fn shutdown() {
+    close()
+    finish_drain()
+    if P.visual.owned { close_popup_visual(P.display,&P.visual) }
+    P.ready = false
+}
+
+// Another theme while open. Another size moves the clock, so then it closes.
+fn restyle(theme: *const Theme) {
+    if !P.open { return }
+    if theme_percent(theme) != P.percent { close(); return }
+    P.theme = *theme
+    if !refresh() { close() }
+}
+
+// ---- Events -----------------------------------------------------------------
+
+// Before anything else sees it. True when the event was for this panel.
+fn event(e: *const ev.Event, keys: *kb.Keyboard) -> bool {
+    if P.grabs.connection == null { return false }
+    let root = P.display.screen.root
+    if e.kind >= 16 && e.kind <= 28 {
+        if e.window == P.window && P.window != 0 {
+            if e.kind == 17 { P.window = 0; close() }
+            return true
+        }
+        let cover = e.kind == 19 && e.parent == root && e.override_redirect && menus.popup_covered(P.display,P.place.monitor,e.window)
+        let resized = e.kind == 22 && e.window == root
+        let gone = (e.kind == 17 || e.kind == 18) && !menus.popup_viewable(P.display,P.place.owner)
+        // Only events nobody asked for before stay here.
+        let extra = e.parent == root && e.window != root && (P.watched & ev.SUBSTRUCTURE) != 0
+        if cover || resized || gone { close(); finish_drain() }
+        return extra
+    }
+    if P.open && e.window == P.window && e.kind == 12 { P.dirty = true; return true }
+    if (e.window != P.place.owner && e.window != P.window) || e.kind < 2 || e.kind > 8 || e.kind == 7 { return false }
+    if P.drain != 0 {
+        if e.kind == 5 && e.detail == P.drain { finish_drain() }
+        return true
+    }
+    if e.kind == 2 || e.kind == 3 { typed(e,keys) } else { pointed(e) }
+    if P.open && !refresh() { close() }
+    return true
+}
+
+fn typed(e: *const ev.Event, keys: *kb.Keyboard) {
+    var key: kb.Key
+    if !kb.resolve(keys,e,&key) { return }
+    let down = e.kind == 2
+    let repeat = down && P.held[e.detail]
+    P.held[e.detail] = down
+    var sym = key.sym
+    if sym == 0xfe20 { sym = 0xff09 } // ISO_Left_Tab
+    if down && (key.mods & (4u8 | 8 | 64)) == 0 && view.walk(&P.calendar,sym,&P.input,all()) { return }
+    var step = InputEvent { kind:InputKind.KeyUp,sym:sym,backwards:(key.mods & 1) != 0 }
+    if down { step.kind = InputKind.KeyDown; step.repeat = repeat }
+    let intent = dispatch_input(&P.input,all(),step)
+    if intent.kind == IntentKind.Cancel { close() }
+    else if intent.kind == IntentKind.Invoke { view.act(&P.calendar,intent.target) }
+}
+
+fn pointed(e: *const ev.Event) {
+    let px = e.root_x as i64-P.at.x
+    let py = e.root_y as i64-P.at.y
+    let inside = px >= 0 && py >= 0 && px < P.at.w && py < P.at.h
+    if e.kind == 4 && !inside && e.detail <= 3 {
+        hide()
+        P.drain = e.detail
+        return
+    }
+    var step = InputEvent { kind:InputKind.Move }
+    if inside && e.kind != 8 { step.target = view.hit(&P.calendar,px,py) }
+    if e.kind == 4 || e.kind == 5 {
+        if e.detail != 1 { return }
+        step.kind = InputKind.Up
+        if e.kind == 4 { step.kind = InputKind.Down }
+    }
+    let intent = dispatch_input(&P.input,all(),step)
+    if intent.kind == IntentKind.Invoke { view.act(&P.calendar,intent.target) }
+}
+
+// Once per turn of the Shell's loop. True when something changed.
+fn service() -> bool {
+    if P.open && (libc.time(null)/60 != P.minute) && (!read_time() || !refresh()) { close() }
+    if !P.dirty { return false }
+    P.dirty = false
+    if P.open && !draw() { close(); P.dirty = false }
+    return true
+}
+
+// ---- Screen reader ----------------------------------------------------------
+
+fn access_key(context: *void, key: ControlKey, request: at.Request) -> bool {
+    if !P.open || key.surface != SURFACE || key.generation != P.epoch { return false }
+    if request != at.Request.Focus && request != at.Request.Activate { return false }
+    if view.request_day(&P.calendar,key,&P.input,all()) { return refresh() }
+    if request == at.Request.Focus { return focus_input(&P.input,all(),key) && refresh() }
+    if input_target(&P.input,all(),key) < 0 { return false }
+    return view.act(&P.calendar,key) && refresh()
+}
+
+fn access_sync(b: *at.Bridge) -> bool {
+    if b == null || b.bus == null || b.failed { return true }
+    if P.bridge != b { P.bridge = b; P.published = 0 }
+    if P.published != 0 && (!P.open || P.published != P.epoch) {
+        // The panel's node takes everything in it along.
+        at.remove_key(b,root_key(P.published))
+        P.published = 0
+    }
+    if !P.open { return true }
+    P.published = P.epoch
+    let root = root_key(P.epoch)
+    return at.publish_key(b,at.Publication { key:root,role:at.NativeRole.Dialog,name:"Calendar",device:P.at,
+        state:InputSemantics { visible:true,enabled:true } }) &&
+        view.publish(&P.calendar,b,root,P.at,&P.input,all())
+}

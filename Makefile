@@ -95,7 +95,7 @@ $(SETTINGS_STAMP): | build
 	rm -f build/.settings-native build/.settings-legacy
 	touch $@
 
-SETTINGS_INPUTS := $(wildcard src/settings/*.fsc src/settings/modules/*.fsc) $(SHARED_INPUTS)
+SETTINGS_INPUTS := $(wildcard src/settings/*.fsc src/settings/modules/*.fsc) $(addprefix src/shell/,art.fsc quick_audio.fsc) $(SHARED_INPUTS)
 build/lopix-settings: $(SETTINGS_ENTRY) $(SETTINGS_INPUTS) $(SETTINGS_STAMP) | build
 	$(COMPILE) $< -o $@
 

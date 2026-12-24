@@ -1,0 +1,154 @@
+// Night light: warmer colours through the gamma ramps of every monitor.
+// Nothing is touched while it has never been on. Turning it off writes the
+// plain ramps, so a colour profile loaded there by another program is lost.
+import shared.a11y_notify as limits
+import shared.accessibility
+import lopix.x11.core
+import lopix.x11.properties
+import lopix.x11.windows
+import std.os
+
+extern "libc.so.6" fn time(out: *i64) -> i64
+extern "libc.so.6" fn tzset()
+extern "libc.so.6" fn localtime_r(seconds: *const i64, tm: *i32) -> *i32
+extern "libc.so.6" fn mktime(tm: *i32) -> i64
+extern "libc.so.6" fn timerfd_create(clock: i32, flags: i32) -> i32
+extern "libc.so.6" fn timerfd_settime(fd: i32, flags: i32, new: *const i64, old: *i64) -> i32
+extern "libxcb-randr.so.0" fn xcb_randr_get_screen_resources_current(c: *void, root: u32) -> u32
+extern "libxcb-randr.so.0" fn xcb_randr_get_screen_resources_current_reply(c: *void, s: u32, e: **u8) -> *Reply
+extern "libxcb-randr.so.0" fn xcb_randr_get_crtc_gamma(c: *void, crtc: u32) -> u32
+extern "libxcb-randr.so.0" fn xcb_randr_get_crtc_gamma_reply(c: *void, s: u32, e: **u8) -> *Reply
+extern "libxcb-randr.so.0" fn xcb_randr_set_crtc_gamma_checked(c: *void, crtc: u32, n: u16,
+    red: *const u16, green: *const u16, blue: *const u16) -> u32
+extern "libxcb.so.1" fn xcb_query_extension(c: *void, n: u16, name: *const u8) -> u32
+extern "libxcb.so.1" fn xcb_query_extension_reply(c: *void, s: u32, e: **u8) -> *Reply
+
+const MAX_RAMP = 4096
+// The hours of the day are looked at again this often, for a new time zone.
+const LOOK_AGAIN = 3600i64
+
+struct Light {
+    randr: bool, state: u32,
+    // On the root window while the picture is changed. A Session that comes
+    // after a crash finds it there.
+    key: u32, changed: bool,
+    // Fires at a time of day, also after a sleep, and when the clock is set.
+    timer: i32,
+    due: bool,
+}
+
+fn open_light(l: *Light, d: *const Display) {
+    *l = Light { timer:-1 }
+    l.key = atom(d,"_LOPIX_NIGHT_LIGHT"[..])
+    var mark: [3]u32
+    l.changed = get32(d,d.screen.root,l.key,6,mark[..]) == 3
+    let ext = xcb_query_extension_reply(d.conn,xcb_query_extension(d.conn,5,"RANDR"),null)
+    if ext != null { l.randr = ext.bytes[8] == 1; d.release(ext as *void) }
+    if !l.randr || ramps(d,null) == 0 { l.state = State.Unsupported as u32 }
+}
+
+fn close_light(l: *Light) {
+    if l.timer >= 0 { os_close(l.timer as i64) }
+    l.timer = -1
+}
+
+// The number of monitors with ramps, or -1 when one refuses the new ones.
+// Without a gain it only counts.
+fn ramps(d: *const Display, gain: *const limits.RgbGainPm) -> i64 {
+    let all = xcb_randr_get_screen_resources_current_reply(d.conn,xcb_randr_get_screen_resources_current(d.conn,d.screen.root),null)
+    if all == null { return 0 }
+    defer d.release(all as *void)
+    let count = all.shorts[8] as i64
+    var found: i64
+    for i in 0..count {
+        let result = ramp(d,((all as *u8)+32+i*4) as *u32,gain)
+        if result < 0 { return -1 }
+        found += result
+    }
+    return found
+}
+
+fn ramp(d: *const Display, crtc: *const u32, gain: *const limits.RgbGainPm) -> i64 {
+    let now = xcb_randr_get_crtc_gamma_reply(d.conn,xcb_randr_get_crtc_gamma(d.conn,*crtc),null)
+    if now == null { return 0 }
+    defer d.release(now as *void)
+    let n = now.shorts[4] as i64
+    if n < 2 || n > MAX_RAMP { return 0 }
+    if gain == null { return 1 }
+    let old = ((now as *u8)+32) as *u16
+    var new: [3*MAX_RAMP]u16
+    var same = true
+    let gains = [gain.r,gain.g,gain.b]
+    for c in 0..3 {
+        for i in 0..n {
+            let value = (i*65535/(n-1)*gains[c]/1000) as u16
+            if old[c*n+i] != value { same = false }
+            new[c*n+i] = value
+        }
+    }
+    // Each write repaints the whole monitor.
+    if same { return 1 }
+    if check(d,xcb_randr_set_crtc_gamma_checked(d.conn,*crtc,n as u16,&new[0],&new[n],&new[2*n])) != 0 { return -1 }
+    return 1
+}
+
+// The next time the schedule turns the light on or off.
+fn next_change(now: i64, start: i64, end: i64) -> i64 {
+    var best = now+LOOK_AGAIN
+    let times = [start,end]
+    for minute in times {
+        for day in 0..2 {
+            var tm: [16]i32
+            if localtime_r(&now,&tm[0]) == null { continue }
+            tm[0] = 0
+            tm[1] = (minute%60) as i32
+            tm[2] = (minute/60) as i32
+            tm[3] += day as i32
+            tm[8] = -1
+            let at = mktime(&tm[0])
+            if at > now && at < best { best = at }
+        }
+    }
+    return best
+}
+
+fn arm(l: *Light, at: i64) {
+    if at == 0 && l.timer < 0 { return }
+    if l.timer < 0 { l.timer = timerfd_create(0,0x80800) } // realtime, non-blocking, close-on-exec
+    if l.timer < 0 { return }
+    let moment: [4]i64 = [0,0,at,0]
+    timerfd_settime(l.timer,3,&moment[0],null) // absolute, and wakes when the clock is set
+}
+
+fn follow(l: *Light, d: *const Display, s: *const Settings) {
+    l.due = false
+    if l.state == State.Unsupported as u32 { return }
+    tzset()
+    let now = time(null)
+    var tm: [16]i32
+    var minute = -1i64
+    if localtime_r(&now,&tm[0]) != null { minute = tm[2] as i64*60+tm[1] as i64 }
+    let wanted = night(s)
+    let gain = limits.night_rgb_gain(&wanted,minute)
+    var at: i64
+    if wanted.enabled && wanted.auto_schedule { at = next_change(now,wanted.start_min,wanted.end_min) }
+    arm(l,at)
+    let plain = gain.r == 1000 && gain.g == 1000 && gain.b == 1000
+    if plain && !l.changed { return }
+    let root = d.screen.root
+    let mark = [gain.r as u32,gain.g as u32,gain.b as u32]
+    if !plain { put32(d,root,l.key,6,mark[..]); l.changed = true }
+    l.state = State.Ready as u32
+    if ramps(d,&gain) < 1 { l.state = State.Failed as u32; return }
+    if plain { check(d,xcb_delete_property_checked(d.conn,root,l.key)); l.changed = false }
+}
+
+// True when it had something to do.
+fn tick_light(l: *Light, d: *const Display, s: *const Settings) -> bool {
+    var count: [8]u8
+    // A clock that was set shows as an error here. It counts as well.
+    if l.timer >= 0 && os_read(l.timer as i64,&count[0],8) != -11 { l.due = true }
+    if !l.due { return false }
+    follow(l,d,s)
+    return true
+}

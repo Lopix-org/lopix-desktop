@@ -1,6 +1,6 @@
 include ux-review.mk
 
-SIGN_RUNS := use ends reader hidden
+SIGN_RUNS := use ends reader hidden full
 SIGN_TESTS := $(addprefix screen-share-sign-,$(SIGN_RUNS))
 .PHONY: screen-share-check screen-share-capture-test screen-share-question-test screen-share-window-test screen-share-test $(SIGN_TESTS)
 build/lopix-screen-share: src/session/screen_share_cli.fsc $(wildcard src/session/screen_share*.fsc) src/settings/placement.fsc screen-share.mk $(SHARED_INPUTS) | build

@@ -1,0 +1,681 @@
+// The menu of an app on the taskbar: its recent files, its own actions, a new
+// window, its pin and what can be done with its windows. The cards of the
+// picker and a running window in Start open the same menu for one window.
+// Nothing changes before a row is chosen.
+import lopix.draw.canvas as canvas
+import lopix.draw.icons as icons
+import lopix.draw.text as drawn
+import lopix.theme.index
+import lopix.ui.control
+import lopix.ui.menu
+import lopix.ui.popup
+import lopix.ui.state
+import lopix.x11.core
+import lopix.x11.events
+import lopix.x11.properties
+import shared.app_actions
+import shared.app_recent
+import shared.layout
+import shared.pins as contract
+import shared.popup_menu as pm
+import shared.task_groups as groups
+import shared.workspaces as ws
+import shell.actions as actions
+import shell.art
+import shell.catalog as catalog
+import shell.desktop_menu as desktop_menu
+import shell.docks as docks
+import shell.menus as menus
+import shell.panel as panel
+import shell.platform as platform
+import shell.question as question
+import shell.shell_state as st
+import shell.spaces as spaces
+import shell.start_host as shost
+import shell.task_buttons as tb
+import shell.task_live as tl
+import shell.task_pins as store
+import shell.taskbar_menu as taskbar_menu
+import shell.tasks as tasks
+import shell.widget_live as live
+import shell.window_icon as window_icon
+import std.math
+import std.mem
+
+extern "libcairo.so.2" fn cairo_surface_reference(surface: *void) -> *void
+extern "libgobject-2.0.so.0" fn g_object_ref(p: *void) -> *void
+extern "libgio-2.0.so.0" fn g_app_info_launch(app: *void, files: *const void, context: *void, error: **void) -> i32
+
+enum List { Menu = 1, Recent, Actions, Desktops }
+enum Row { Recent = 1, LineActions, LineApp, Window, Pin, LineWindows, Desktop, Minimize, Maximize, Close, LineAll }
+// Bits of the functions word in _MOTIF_WM_HINTS. All turns the rest around.
+enum Allows { All = 1, Resize = 2, Minimize = 8, Maximize = 16, Close = 32 }
+
+const LIMIT = 4096
+const NAME = 256
+const OWN = 10
+const REFUSED = "This app does not allow it"
+const FIXED = "The window has a fixed size"
+// Of a window without a desktop, and of a window on all of them.
+const NOWHERE = 0xfffffffe
+
+struct Window {
+    target: groups.Target, state: actions.State, route: actions.CloseRoute,
+    desktop: u32, small: *const u8, big: *const u8, shut: *const u8,
+}
+// Key is the button, or one the only window that this menu is about. The app
+// has its own copies: the list of apps can be read again under an open menu.
+struct Menu {
+    item: i64, key: u32, one: u32, room: Box,
+    known: bool, pinnable: bool, pinned: bool,
+    id: [NAME]u8, name: [NAME]u8, picture: *void,
+    app: *void, own_count: i64, own: [OWN]AppAction, recent: RecentFiles,
+    count: i64, chosen: i64, windows: [LIMIT]Window,
+}
+var M: Menu
+var found: [LIMIT]Window
+var found_count: i64
+var found_chosen: i64
+// Something may have changed that the open menu shows.
+var stale: bool
+var spaces_seen: u32
+var desk_names: [ws.LIMIT][ws.NAME_BYTES+1]u8
+var words: [640]u8
+var close_name: [48]u8
+
+fn key(list: i64, row: i64) -> ControlKey { return ControlKey { surface:1,page:list,object:row,generation:1,name:1 } }
+
+// ---- Text ----
+
+fn put(out: []u8, at: *i64, s: *const u8) {
+    var n = str_len(s)
+    if n > out.len-1-*at { n = out.len-1-*at; while n > 0 && (s[n] & 0xc0) == 0x80 { n -= 1 } }
+    mem_copy_bytes(&out[*at],s,n)
+    *at += n
+    out[*at] = 0
+}
+fn put_number(out: []u8, at: *i64, n: i64) {
+    if n >= 10 { put_number(out,at,n/10) }
+    let digit: [2]u8 = [(48+n%10) as u8,0]
+    put(out,at,&digit)
+}
+fn say(undo: fn(*void,i64)) {
+    var label: *const u8
+    if undo != null { label = "Undo" }
+    menus.say(&words,label,M.room,&st.surfaces.desktop,undo,null)
+}
+fn tell(a: *const u8, b: *const u8, undo: fn(*void,i64)) {
+    var n: i64
+    put(words[..],&n,a)
+    put(words[..],&n,b)
+    say(undo)
+}
+
+// ---- The windows ----
+
+fn forbidden(id: u32, what: u32) -> bool {
+    let d = menus.display
+    let motif = atom(d,"_MOTIF_WM_HINTS"[..])
+    var hints: [5]u32
+    if get32(d,id,motif,motif,hints[..]) < 2 || (hints[0]&1) == 0 { return false }
+    let all = (hints[1]&(Allows.All as u32)) != 0
+    return ((hints[1]&what) != 0) == all
+}
+fn fixed(id: u32) -> bool {
+    var h: [18]u32
+    if get32(menus.display,id,40,41,h[..]) < 9 || (h[0]&0x30) != 0x30 { return false }
+    return h[5] != 0 && h[6] != 0 && h[5] == h[7] && h[6] == h[8]
+}
+
+fn look(target: groups.Target, out: *Window) -> bool {
+    let d = menus.display
+    *out = Window { target:target,desktop:NOWHERE }
+    if !actions.inspect(d,target.id,&out.state) { return false }
+    if forbidden(target.id,Allows.Minimize as u32) { out.small = REFUSED }
+    if forbidden(target.id,Allows.Maximize as u32) || forbidden(target.id,Allows.Resize as u32) { out.big = REFUSED }
+    else if fixed(target.id) { out.big = FIXED }
+    if out.state.closable { out.state.closable = actions.discover(d,target.id,&out.route) }
+    if !out.state.closable || forbidden(target.id,Allows.Close as u32) { out.shut = REFUSED }
+    var at: [1]u32
+    if get32(d,target.id,spaces.client_key,6,at[..]) == 1 { out.desktop = at[0] }
+    return true
+}
+fn same_window(a: *const Window, b: *const Window) -> bool {
+    return a.target.id == b.target.id && a.target.serial == b.target.serial && a.state.maximized == b.state.maximized &&
+        a.state.full == b.state.full && a.state.iconic == b.state.iconic && a.state.closable == b.state.closable &&
+        a.desktop == b.desktop && a.small == b.small && a.big == b.big && a.shut == b.shut && actions.same_route(a.route,b.route)
+}
+
+fn button_of(item: i64, wanted: u32) -> i64 {
+    for i in 0..tb.button_count(item) { if tb.button_at(item,i).key == wanted { return i } }
+    return -1
+}
+
+fn take(target: groups.Target) {
+    if look(target,&found[found_count]) { found_count += 1 }
+}
+// The windows as they are now, into found. False when the button has gone.
+fn collect() -> bool {
+    found_count = 0
+    found_chosen = 0
+    if M.one != 0 {
+        let m = &live.models[0]
+        let i = groups.locate(m,M.one)
+        if i >= 0 { take(m.members[i].target) }
+        return true
+    }
+    let i = button_of(M.item,M.key)
+    if i < 0 || !tl.strip_clickable(M.item) { return false }
+    let row = tb.button_at(M.item,i).row
+    if row < 0 { return true }
+    let first = tl.strip_row_chosen_index(M.item,row)
+    for k in 0..min_i64(tl.strip_row_count(M.item,row),LIMIT) {
+        var target: groups.Target
+        if !tl.strip_row_member(M.item,row,k,&target,null) { continue }
+        if k == first { found_chosen = found_count }
+        take(target)
+    }
+    return true
+}
+// A window is still there, but not on this button. Then the menu is about
+// something else than what was asked.
+fn split() -> bool {
+    for &w in M.windows[..M.count] {
+        var here = false
+        for &f in found[..found_count] { if f.target.id == w.target.id { here = true; break } }
+        if !here && groups.locate(&live.models[0],w.target.id) >= 0 { return true }
+    }
+    return false
+}
+fn unchanged() -> bool {
+    if found_count != M.count || found_chosen != M.chosen { return false }
+    for i in 0..found_count { if !same_window(&found[i],&M.windows[i]) { return false } }
+    return true
+}
+fn adopt() {
+    M.count = found_count
+    M.chosen = found_chosen
+    for i in 0..found_count { M.windows[i] = found[i] }
+}
+
+// ---- The app ----
+
+fn forget() {
+    if shown() { pm.popup_menu_cancel(&menus.menu) }
+    if M.app != null { drawn.g_object_unref(M.app) }
+    if M.picture != null { cairo_surface_destroy(M.picture) }
+    M = Menu {}
+}
+
+// The same picture as on the taskbar, for the row of a new window.
+fn paint_picture_of(app: i64) {
+    var c: Canvas
+    let t = &st.surfaces.desktop
+    if !canvas.begin(cairo_image_surface_create(0,64,64),1.0,&c) { return }
+    if !catalog.app_icon(&c,t.ink,app,32,32,64) { pictogram(&c,t,32,32,56,window_icon.glyph_of(app,&M.name)) }
+    if canvas.flush(&c) { M.picture = cairo_surface_reference(c.surface) }
+    canvas.finish(&c)
+}
+
+// Recent files are private. They show only where the user has turned them on
+// for Start, and what was cleared there stays away here too.
+fn read_recent(app: *const catalog.App) {
+    let h = &shost.h
+    if h.recent_opt_out || h.want.recent_enabled != 1 || !h.recent_source_ok { return }
+    // One program can be several apps, and then only their names tell them apart.
+    var program = app.executable
+    for &other in catalog.apps[..catalog.installed] {
+        if other.id != app.id && other.executable != null && program != null && str_equal(other.executable,program) { program = null }
+    }
+    let named = RecentApp { id:app.id,name:app.name,program:program }
+    read_app_recent(&h.recent_source,&named,max_i64(h.want.clear_cutoff as i64,h.known.clear_cutoff as i64),&M.recent)
+}
+
+fn read_app(app: i64, id: *const u8) {
+    var n: i64
+    if app >= 0 && app < catalog.installed {
+        let a = &catalog.apps[app]
+        M.known = true
+        put(M.name[..],&n,a.name)
+        paint_picture_of(app)
+        if a.info != null { M.app = g_object_ref(a.info) }
+        M.own_count = list_actions(M.app,M.own[..])
+        read_recent(a)
+    } else if M.count > 0 { put(M.name[..],&n,tl.title_for(M.windows[M.chosen].target.id)) }
+    if M.name[0] == 0 { n = 0; put(M.name[..],&n,"App") }
+    if id == null { return }
+    n = 0
+    put(M.id[..],&n,id)
+    M.pinnable = true
+    M.pinned = tb.is_pinned(M.item,&M.id)
+}
+
+// ---- Rows ----
+
+fn row_of(row: i64, name: *const u8, icon: i64) -> MenuItem { return MenuItem { target:key(List.Menu,row),name:name,icon:icon } }
+fn rule(out: []MenuItem, n: *i64, row: i64) {
+    if *n > 0 { out[*n] = MenuItem { target:key(List.Menu,row),role:MenuRole.Separator }; *n += 1 }
+}
+fn all_iconic() -> bool {
+    for &w in M.windows[..M.count] { if !w.state.iconic { return false } }
+    return true
+}
+fn all_big() -> bool {
+    for &w in M.windows[..M.count] { if !w.state.maximized && !w.state.full { return false } }
+    return true
+}
+
+fn desktops(out: []MenuItem) -> i64 {
+    let list = &spaces.live.spaces
+    let at = M.windows[0].desktop
+    var together = true
+    for &w in M.windows[..M.count] { if w.desktop != at { together = false } }
+    for i in 0..list.count {
+        let s = &list.order[i]
+        mem_copy_bytes(&desk_names[i][0],&s.name[0],s.length)
+        desk_names[i][s.length] = 0
+        out[i] = MenuItem { target:key(List.Desktops,i+1),role:MenuRole.Radio,name:&desk_names[i][0],
+            checked:together && at == i as u32 }
+    }
+    out[list.count] = MenuItem { target:key(List.Menu,Row.LineAll),role:MenuRole.Separator }
+    out[list.count+1] = MenuItem { target:key(List.Desktops,ws.LIMIT+1),role:MenuRole.Radio,name:"All desktops",
+        checked:together && at == ws.ALL_DESKTOPS }
+    return list.count+2
+}
+
+fn window_rows(out: []MenuItem, n: *i64) {
+    let many = M.count > 1
+    // A reason only when it holds for every window.
+    var small = REFUSED; var big = REFUSED; var shut = REFUSED
+    for &w in M.windows[..M.count] {
+        if w.small == null || w.state.iconic { small = null }
+        if w.big == null || w.state.maximized || w.state.full { big = null }
+        else if big != null { big = w.big }
+        if w.shut == null { shut = null }
+    }
+    rule(out,n,Row.LineWindows)
+    if spaces.multiple() {
+        out[*n] = row_of(Row.Desktop,"Move to desktop",icons.Icon.Windows)
+        out[*n].role = MenuRole.Submenu
+        if !spaces.live.ready { out[*n].reason = "The desktops are being changed" }
+        *n += 1
+    }
+    let away = all_iconic()
+    var name = "Minimize"
+    if many { name = "Minimize all" }
+    if away { name = "Restore"; if many { name = "Restore all" } }
+    out[*n] = row_of(Row.Minimize,name,icons.Icon.Minus)
+    out[*n].reason = small
+    *n += 1
+    // Restore above brings a big window back as big as it was.
+    if !away || !all_big() {
+        name = "Maximize"
+        if many { name = "Maximize all" }
+        if all_big() { name = "Restore"; if many { name = "Restore all" } }
+        out[*n] = row_of(Row.Maximize,name,icons.Icon.Maximize)
+        out[*n].reason = big
+        *n += 1
+    }
+    name = "Close window"
+    if many { close_words("Close ",""); name = &close_name }
+    out[*n] = row_of(Row.Close,name,icons.Icon.Close)
+    out[*n].danger = true
+    out[*n].reason = shut
+    *n += 1
+}
+fn close_words(before: *const u8, after: *const u8) {
+    var at: i64
+    put(close_name[..],&at,before)
+    if M.count == 2 { put(close_name[..],&at,"both windows") }
+    else {
+        put(close_name[..],&at,"all ")
+        put_number(close_name[..],&at,M.count)
+        put(close_name[..],&at," windows")
+    }
+    put(close_name[..],&at,after)
+}
+
+fn rows(data: *void, level: i64, parent: ControlKey, out: []MenuItem) -> i64 {
+    if level == 1 && parent.page == List.Menu && parent.object == Row.Desktop && M.count > 0 { return desktops(out) }
+    if level != 0 { return 0 }
+    var n: i64
+    if M.recent.count > 0 {
+        out[n] = MenuItem { target:key(List.Menu,Row.Recent),role:MenuRole.Heading,name:"Recent" }; n += 1
+        for i in 0..M.recent.count {
+            let f = &M.recent.items[i]
+            var icon = icons.Icon.File
+            if f.folder { icon = icons.Icon.Files }
+            out[n] = MenuItem { target:key(List.Recent,i+1),name:&f.name,icon:icon }; n += 1
+        }
+    }
+    if M.own_count > 0 {
+        rule(out,&n,Row.LineActions)
+        for i in 0..M.own_count { out[n] = MenuItem { target:key(List.Actions,i+1),name:&M.own[i].name }; n += 1 }
+    }
+    let window = M.known && (M.count == 0 || many_windows(M.app))
+    if window || M.pinnable { rule(out,&n,Row.LineApp) }
+    if window {
+        var name = "Open"
+        if M.count > 0 { name = "New window" }
+        out[n] = row_of(Row.Window,name,icons.Icon.Applications)
+        out[n].picture = M.picture
+        n += 1
+    }
+    if M.pinnable {
+        var name = "Pin to taskbar"
+        if M.pinned { name = "Unpin from taskbar" }
+        out[n] = row_of(Row.Pin,name,icons.Icon.Pin); n += 1
+    }
+    if M.count > 0 { window_rows(out,&n) }
+    return n
+}
+
+// ---- What the rows do ----
+
+// A choice counts only for what the menu shows. Otherwise the menu stays, with
+// rows that are true again.
+fn accept(data: *void, target: ControlKey, time: u32) -> bool {
+    if M.count == 0 || (target.page == List.Menu && target.object < Row.LineWindows) ||
+        target.page == List.Recent || target.page == List.Actions { return true }
+    if spaces.fresh(menus.display) && collect() && unchanged() { return true }
+    stale = true
+    return false
+}
+
+fn chosen(data: *void, target: ControlKey, time: u32) {
+    let i = target.object-1
+    match target.page {
+        List.Recent => {
+            if !open_app_recent(M.app,&M.recent.items[i]) { tell(&M.recent.items[i].name," could not be opened",null) }
+            return
+        }
+        List.Actions => { launch_action(M.app,&M.own[i].id); return }
+        List.Desktops => { send(i,time); return }
+        _ => {}
+    }
+    match target.object {
+        Row.Window => { if !open_window() { tell(&M.name," could not be opened",null) } }
+        Row.Pin => { change_pin() }
+        Row.Minimize => { if all_iconic() { restore(time) } else { minimize() } }
+        Row.Maximize => { resize_all(time) }
+        Row.Close => { close(time) }
+        _ => {}
+    }
+}
+
+// One more window of the app, or its first one.
+fn open_window() -> bool {
+    if M.app == null { return false }
+    return (M.count > 0 && launch_window(M.app)) || g_app_info_launch(M.app,null,null,null) != 0
+}
+
+fn activate(w: *const Window, time: u32) {
+    let d = menus.display
+    if M.item == 0 || !tl.activate_selected(d,M.item,w.target.id,time) { tasks.select_task(d,w.target.id,time,false) }
+}
+// The window that was used last comes to the front.
+fn restore(time: u32) {
+    for i in 0..M.count { if i != M.chosen { activate(&M.windows[i],time) } }
+    activate(&M.windows[M.chosen],time)
+}
+fn minimize() {
+    for &w in M.windows[..M.count] {
+        if !w.state.iconic && w.small == null { platform.request(menus.display,w.target.id,tasks.atoms.change,3,0,0) }
+    }
+}
+fn resize_all(time: u32) {
+    let d = menus.display
+    let a = &tasks.atoms
+    let back = all_big()
+    for &w in M.windows[..M.count] {
+        let id = w.target.id
+        if back {
+            if w.state.full { platform.request(d,id,a.net_state,0,a.fullscreen,0) }
+            else { platform.request(d,id,a.net_state,0,a.horizontal,a.vertical) }
+            continue
+        }
+        if w.big != null || w.state.maximized || w.state.full { continue }
+        if w.state.iconic { activate(w,time) }
+        platform.request(d,id,a.net_state,1,a.horizontal,a.vertical)
+    }
+}
+
+// ---- Close ----
+
+struct Closing { id: u32, route: actions.CloseRoute }
+var closing: [LIMIT]Closing
+var closing_count: i64
+
+fn close(time: u32) {
+    closing_count = 0
+    for &w in M.windows[..M.count] {
+        if w.shut != null { continue }
+        closing[closing_count] = Closing { id:w.target.id,route:w.route }
+        closing_count += 1
+    }
+    if M.count == 1 { close_them(time); return }
+    close_words("Close ","?")
+    var n: i64
+    put(words[..],&n,"This closes ")
+    put_number(words[..],&n,closing_count)
+    put(words[..],&n," windows of ")
+    put(words[..],&n,&M.name)
+    put(words[..],&n,". It can still ask you about work that is not saved.")
+    if !question.ask(menus.display,&st.surfaces.desktop,M.room,question.Words { title:&close_name,body:&words,action:"Close all" },close_them,time) {
+        tell("The windows of ",&M.name,null)
+    }
+}
+fn close_them(time: u32) {
+    for c in closing[..closing_count] { actions.close_window(menus.display,c.id,c.route,time) }
+    closing_count = 0
+}
+
+// ---- Move to desktop ----
+
+struct Sent { id: u32, from: u32 }
+var sent: [LIMIT]Sent
+var sent_count: i64
+var sent_to: u32 // The desktop itself, not its place in the list.
+
+fn send(row: i64, time: u32) {
+    let d = menus.display
+    let list = &spaces.live.spaces
+    let all = row == ws.LIMIT
+    if !all && row >= list.count { return }
+    sent_count = 0
+    sent_to = 0
+    if !all { sent_to = list.order[row].id }
+    for &w in M.windows[..M.count] {
+        if w.desktop == row as u32 || (all && w.desktop == ws.ALL_DESKTOPS) { continue }
+        var from = 0u32 // On all desktops.
+        if (w.desktop as i64) < list.count { from = list.order[w.desktop].id }
+        sent[sent_count] = Sent { id:w.target.id,from:from }
+        sent_count += 1
+        spaces.send(d,w.target.id,sent_to,time,all)
+    }
+    // Only a window that disappears needs a word about where it went.
+    if all || sent_count == 0 || sent_to == list.current { return }
+    let s = &list.order[row]
+    mem_copy_bytes(&desk_names[row][0],&s.name[0],s.length)
+    desk_names[row][s.length] = 0
+    tell("Moved to ",&desk_names[row][0],bring_back)
+}
+fn bring_back(data: *void, token: i64) {
+    let d = menus.display
+    let there = ws.index(&spaces.live.spaces,sent_to)
+    for s in sent[..sent_count] {
+        var at: [1]u32
+        if there < 0 || get32(d,s.id,spaces.client_key,6,at[..]) != 1 || at[0] != there as u32 { continue }
+        spaces.send(d,s.id,s.from,0,s.from == 0)
+        if s.from == 0 || s.from == spaces.live.spaces.current { platform.request(d,s.id,tasks.atoms.active,2,0,0) }
+    }
+    sent_count = 0
+}
+
+// ---- Pin ----
+
+struct Pinned { item: i64, id: [NAME]u8, before: [NAME]u8 }
+var pinned: Pinned
+
+fn change_pin() {
+    if tb.is_pinned(M.item,&M.id) != M.pinned { return }
+    pinned = Pinned { item:M.item,id:M.id }
+    if !M.pinned {
+        if tb.pin(M.item,&M.id) { tell(&M.name," pinned to the taskbar",unpin_again); return }
+    } else {
+        let list = store.pins(M.item)
+        if list != null {
+            let i = contract.position(list,&M.id)
+            if i >= 0 && i+1 < list.size { pinned.before = list.ids[i+1].text }
+        }
+        if tb.unpin(M.item,&M.id) { tell(&M.name," unpinned from the taskbar",pin_again); return }
+    }
+    tell("The taskbar could not be saved","",null)
+}
+fn unpin_again(data: *void, token: i64) { tb.unpin(pinned.item,&pinned.id) }
+// To the place where it was, or to the end when what followed has gone.
+fn pin_again(data: *void, token: i64) {
+    var before: *const u8
+    if pinned.before[0] != 0 && tb.is_pinned(pinned.item,&pinned.before) { before = &pinned.before }
+    store.add(pinned.item,&pinned.id,before)
+}
+
+// ---- Opening ----
+
+fn shown() -> bool { return menus.menu_shown() && menus.menu.model.data == (&M as *void) }
+
+fn open(v: *const docks.Dock, r: *pm.PopupMenuRequest) -> bool {
+    stale = false
+    spaces_seen = spaces.live.revision
+    let root = Box { w:st.width,h:st.height }
+    let place = desktop_menu.place_at(&st.watch.current,root,r.anchor.x+r.anchor.w/2,r.anchor.y+r.anchor.h/2)
+    r.monitor = place.monitor
+    r.owner = st.desktop
+    r.work = place.work
+    r.theme = &st.surfaces.desktop
+    M.room = place.work
+    if v != null {
+        r.owner = v.xid
+        r.work = v.room
+        if v.usable.w > 0 && v.usable.h > 0 { M.room = v.usable }
+    }
+    return menus.open(pm.PopupModel { data:&M,rows:rows,chosen:chosen,accept:accept },*r,&M.name)
+}
+
+// For a right press on a button, or the Menu key while it has the focus. V is
+// its taskbar, null for a list on the desktop. True when a menu was asked for.
+fn ask(e: *const Event, sym: u32, button: Box, v: *const docks.Dock, item: i64, wanted: u32) -> bool {
+    var at = button
+    if e.kind == 4 { at = Box { x:e.root_x as i64,y:e.root_y as i64,w:1,h:1 } }
+    var r = pm.PopupMenuRequest { edge:PopupEdge.Above }
+    if !pm.popup_menu_asked(e,sym,at,&r) { return false }
+    let i = button_of(item,wanted)
+    if i < 0 || !spaces.fresh(menus.display) { return true }
+    forget()
+    M.item = item
+    M.key = wanted
+    if !collect() { return true }
+    adopt()
+    // A button that runs has windows, or they are just going away.
+    if tb.button_at(item,i).row >= 0 && M.count == 0 { return true }
+    read_app(tb.button_at(item,i).app,tb.app_id(item,wanted))
+    if v == null { r.anchor.y = button.y; r.anchor.h = button.h }
+    else {
+        let edge = taskbar_menu.edge_of(&live.saved,v.id)
+        if edge == PanelEdge.Left || edge == PanelEdge.Right {
+            r.anchor.x = v.bounds.x; r.anchor.w = v.bounds.w
+            r.edge = PopupEdge.Trailing
+            if edge == PanelEdge.Right { r.edge = PopupEdge.Leading }
+        } else {
+            r.anchor.y = v.bounds.y; r.anchor.h = v.bounds.h
+            if edge == PanelEdge.Top { r.edge = PopupEdge.Below }
+        }
+    }
+    open(v,&r)
+    return true
+}
+
+// The button that has this window, and with it the pin of its app.
+fn button_with(item: i64, id: u32) -> i64 {
+    for i in 0..tb.button_count(item) {
+        let row = tb.button_at(item,i).row
+        for k in 0..tl.strip_row_count(item,row) {
+            var target: groups.Target
+            if tl.strip_row_member(item,row,k,&target,null) && target.id == id { return i }
+        }
+    }
+    return -1
+}
+// The list of open apps on this taskbar, or any other one.
+fn some_list(id: i64) -> i64 {
+    var other = 0
+    for &w in live.saved.view.items[..live.saved.view.count] {
+        if w.kind != WidgetId.Tasks { continue }
+        if w.place.panel == id { return w.id }
+        if other == 0 { other = w.id }
+    }
+    return other
+}
+
+// The same menu for one window, beside the box at. Item is the list of open
+// apps where it was, zero for elsewhere.
+fn ask_window(v: *const docks.Dock, item: i64, id: u32, at: Box, keyboard: bool, time: u32) -> bool {
+    if !spaces.fresh(menus.display) { return false }
+    forget()
+    M.item = item
+    if item == 0 { M.item = some_list(v.id) }
+    M.one = id
+    collect()
+    if found_count == 0 { return false }
+    adopt()
+    var app = tl.app_for(id)
+    var pin: *const u8
+    let i = button_with(M.item,id)
+    if i >= 0 {
+        pin = tb.app_id(M.item,tb.button_at(M.item,i).key)
+        if app < 0 { app = tb.button_at(M.item,i).app }
+    }
+    read_app(app,pin)
+    // The button that asked can still be down.
+    var r = pm.PopupMenuRequest { anchor:at,edge:PopupEdge.Below,keyboard:keyboard,time:time,button:3 }
+    return open(v,&r)
+}
+
+// The button in this row of the list, for the keyboard. Window is what the row
+// showed: its window, or the key of an app that does not run.
+fn key_at(item: i64, row: i64, window: u32) -> u32 {
+    for i in 0..tb.button_count(item) {
+        let b = tb.button_at(item,i)
+        var target: groups.Target
+        if b.row != row { continue }
+        if row < 0 { if b.key == window { return b.key }; continue }
+        if tl.strip_row_target(item,row,&target) && target.id == window { return b.key }
+    }
+    return 0
+}
+
+// Windows or desktops may be different now.
+fn note() { stale = true }
+
+// Once per turn of the main loop, after the windows were read again.
+fn turn() -> bool {
+    if !stale { return false }
+    stale = false
+    if !shown() { return false }
+    let running = M.count > 0
+    // The buttons are not laid out again yet, or the window manager changes.
+    // Until then no row does anything.
+    let same = spaces.fresh(menus.display)
+    if !same || (M.one == 0 && !tl.strip_clickable(M.item)) { stale = true; return !same && spaces.rescan }
+    if !collect() || (running && found_count == 0) || split() {
+        pm.popup_menu_cancel(&menus.menu)
+        return true
+    }
+    if unchanged() && spaces_seen == spaces.live.revision { return false }
+    spaces_seen = spaces.live.revision
+    adopt()
+    pm.popup_menu_refresh(&menus.menu)
+    return true
+}
+
+fn stop() { forget() }

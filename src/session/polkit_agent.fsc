@@ -10,6 +10,7 @@ import lopix.draw.icons as icons
 import lopix.draw.text
 import lopix.draw.xcb as dxcb
 import lopix.service.bus as sb
+import lopix.service.patience as pt
 import lopix.theme.index
 import lopix.theme.metrics
 import lopix.theme.roles
@@ -28,6 +29,9 @@ import std.process
 import lopix.ui.paint
 import lopix.ui.cue
 
+const REGISTER_US = 5000000u64
+const STARTUP_US = 6000000u64
+const LOCK_US = 2000000u64
 const AGENT_PATH = "/org/lopix/PolkitAgent"
 const AGENT_IFACE = "org.freedesktop.PolicyKit1.AuthenticationAgent"
 const AUTHORITY_DEST = "org.freedesktop.PolicyKit1"
@@ -306,6 +310,8 @@ struct Agent {
     reg_err_msg: [256]u8,
     reg_slot: *void,
     lock_slot: *void,
+    reg_wait: pt.Patience,
+    lock_wait: pt.Patience,
     owner_slot: *void,
     exit_code: i64,
     req: Request,
@@ -503,11 +509,38 @@ fn pointer_monitor(a: *Agent, out_x: *i64, out_y: *i64, out_w: *i64, out_h: *i64
     }
 }
 
+// An unset slot also drops an answer that still comes.
+fn drop_register(a: *Agent) {
+    a.reg_slot = sb.sd_bus_slot_unref(a.reg_slot)
+    a.reg_pending = false
+    pt.settled(&a.reg_wait)
+}
+
+fn drop_lock_query(a: *Agent) {
+    a.lock_slot = sb.sd_bus_slot_unref(a.lock_slot)
+    pt.settled(&a.lock_wait)
+}
+
+// Ask after every sd_bus_process, with what it returned.
+fn expire_calls(a: *Agent, rc: i32) {
+    if pt.is_over(&a.reg_wait, rc) {
+        drop_register(a)
+        a.reg_failed = true
+        a.reg_done = true
+        copy_trunc(&a.reg_err_name[0], 128, "org.freedesktop.DBus.Error.NoReply")
+        copy_trunc(&a.reg_err_msg[0], 256, "no reply from polkitd")
+    }
+    if pt.is_over(&a.lock_wait, rc) {
+        drop_lock_query(a)
+        a.req.lock_ok = false
+        a.req.lock_done = true
+    }
+}
+
 fn reg_done(m: *void, data: *void, err: *void) -> i32 {
     let a = data as *Agent
-    a.reg_slot = sb.sd_bus_slot_unref(a.reg_slot)
     if !a.reg_pending { return 1 }
-    a.reg_pending = false
+    drop_register(a)
     let e = sb.sd_bus_message_get_error(m)
     if e != null {
         a.reg_failed = true
@@ -545,7 +578,7 @@ fn start_register(a: *Agent) -> bool {
         copy_trunc(&a.reg_err_msg[0], 256, "Cannot encode registration subject")
         return false
     }
-    let rc = sb.sd_bus_call_async(a.bus, &a.reg_slot, m, reg_done, a as *void, 5000000)
+    let rc = sb.sd_bus_call_async(a.bus, &a.reg_slot, m, reg_done, a as *void, pt.NEVER_US)
     let _ = sb.sd_bus_message_unref(m)
     if rc < 0 {
         a.reg_slot = sb.sd_bus_slot_unref(a.reg_slot)
@@ -554,6 +587,7 @@ fn start_register(a: *Agent) -> bool {
         copy_trunc(&a.reg_err_msg[0], 256, "Cannot queue registration call")
         return false
     }
+    pt.wait_for(&a.reg_wait, REGISTER_US)
     a.reg_pending = true
     a.reg_done = false
     a.reg_failed = false
@@ -576,10 +610,7 @@ fn on_owner_changed(m: *void, data: *void, err: *void) -> i32 {
     if old_owner != null && old_owner[0] != 0 && (new_owner == null || new_owner[0] == 0) {
         a.authority_owner[0] = 0
         a.registered = false
-        if a.reg_pending {
-            a.reg_slot = sb.sd_bus_slot_unref(a.reg_slot)
-            a.reg_pending = false
-        }
+        drop_register(a)
         return 0
     }
     if new_owner != null && new_owner[0] != 0 {
@@ -628,7 +659,7 @@ fn reply_begin_error(a: *Agent, p: *Request, name: *const u8, msg: *const u8) {
 
 fn lock_done(m: *void, data: *void, err: *void) -> i32 {
     let a = data as *Agent
-    a.lock_slot = sb.sd_bus_slot_unref(a.lock_slot)
+    drop_lock_query(a)
     let p = &a.req
     if !p.active || p.state != ReqState.CheckingLock { return 1 }
     let e = sb.sd_bus_message_get_error(m)
@@ -665,12 +696,13 @@ fn start_lock_query(a: *Agent) -> bool {
         let _ = sb.sd_bus_message_unref(m)
         return false
     }
-    let rc = sb.sd_bus_call_async(a.bus, &a.lock_slot, m, lock_done, a as *void, 2000000)
+    let rc = sb.sd_bus_call_async(a.bus, &a.lock_slot, m, lock_done, a as *void, pt.NEVER_US)
     let _ = sb.sd_bus_message_unref(m)
     if rc < 0 {
         a.lock_slot = sb.sd_bus_slot_unref(a.lock_slot)
         return false
     }
+    pt.wait_for(&a.lock_wait, LOCK_US)
     return true
 }
 
@@ -1551,7 +1583,7 @@ fn cancel_authentication(a: *Agent, m: *void) {
     }
     if p.active && str_equal(&p.cookie[0], cookie) {
         if p.state == ReqState.CheckingLock {
-            a.lock_slot = sb.sd_bus_slot_unref(a.lock_slot)
+            drop_lock_query(a)
             p.lock_done = false
         }
         end_request_cancelled(a, p, ERR_CANCELLED)
@@ -1724,8 +1756,8 @@ fn handle_x_event(a: *Agent, km: *const KeyMap, e: *const ev.Event) {
 
 fn cleanup_all(a: *Agent) {
     let p = &a.req
-    a.lock_slot = sb.sd_bus_slot_unref(a.lock_slot)
-    a.reg_slot = sb.sd_bus_slot_unref(a.reg_slot)
+    drop_lock_query(a)
+    drop_register(a)
     a.owner_slot = sb.sd_bus_slot_unref(a.owner_slot)
     if p.active {
         detach_helper(&p.helper, true)
@@ -1841,10 +1873,13 @@ fn main(argc: i64, argv: **u8) -> i64 {
             return 5
         }
         if !agent.reg_done {
-            let deadline = os_clock_ns() + 6000000000
-            while @atomic_load(&g_stopping, relaxed) == 0 && !agent.reg_done && os_clock_ns() < deadline {
+            // Also ends the wait when polkitd leaves and nobody comes back.
+            var patience: pt.Patience
+            pt.wait_for(&patience, STARTUP_US)
+            while @atomic_load(&g_stopping, relaxed) == 0 && !agent.reg_done {
                 var msg: *void
                 let brc = sb.sd_bus_process(bus, &msg)
+                expire_calls(&agent, brc)
                 if msg != null {
                     handle_bus_call(&agent, msg)
                     let _ = sb.sd_bus_message_unref(msg)
@@ -1853,6 +1888,7 @@ fn main(argc: i64, argv: **u8) -> i64 {
                     cleanup_all(&agent)
                     return 3
                 }
+                if pt.is_over(&patience, brc) { break }
                 if brc == 0 { os_sleep_ms(5) }
             }
         }
@@ -1883,6 +1919,7 @@ fn main(argc: i64, argv: **u8) -> i64 {
             let _ = sb.sd_bus_message_unref(msg)
         }
         if brc < 0 { agent.exit_code = 3; break }
+        expire_calls(&agent, brc)
         if use_system && agent.reg_done {
             agent.reg_done = false
             if agent.reg_failed {

@@ -1,6 +1,7 @@
 import shared.battery as batt
 import shared.power_profiles as pp
 import shared.quick_preferences as qp
+import shared.reopen
 import shell.quick_view as qv
 import lopix.service.client as svc
 import std.os as os
@@ -65,6 +66,11 @@ struct Worker {
     pp: pp.Adapter,
     batt_dead: bool,
     pp_dead: bool,
+    // Lost, and the bus has not answered a new connection yet.
+    batt_away: bool,
+    pp_away: bool,
+    batt_reopen: Reopen,
+    pp_reopen: Reopen,
     has_batt: bool,
     batt_snap: batt.Snapshot,
     has_pp: bool,
@@ -290,7 +296,7 @@ fn qp_publish(c: *Controller, w: *Worker) {
         next.recoverable = true
     } else if pp_current {
         next.status = Status.Ready
-    } else if w.batt_dead && w.pp_dead {
+    } else if w.batt_away && w.pp_away {
         next.status = Status.Unavailable
         next.recoverable = true
     } else if w.batt.status == batt.Status.Failed {
@@ -317,16 +323,55 @@ fn qp_publish(c: *Controller, w: *Worker) {
     if changed { qp_notify_host(c) }
 }
 
-fn qp_dispatch_providers(w: *Worker) {
-    if !w.batt_dead && batt.dispatch(&w.batt) < 0 { w.batt_dead = true }
-    if !w.pp_dead {
-        if pp.dispatch(&w.pp) < 0 { w.pp_dead = true }
-        else {
-            while pp.pending(&w.pp) && w.pp.client.state == svc.State.Complete {
-                pp.complete(&w.pp)
-            }
-        }
+// Drop the connection and plan the next one. What it showed is not true now.
+fn qp_batt_lost(w: *Worker) {
+    batt.close(&w.batt)
+    w.batt_dead = true
+    w.batt_away = true
+    w.has_batt = false
+    lost(&w.batt_reopen)
+}
+
+fn qp_pp_lost(w: *Worker) {
+    pp.close(&w.pp)
+    w.pp_dead = true
+    w.pp_away = true
+    w.has_pp = false
+    w.applying = false
+    w.bad_status = -1
+    lost(&w.pp_reopen)
+}
+
+fn qp_reopen(w: *Worker) {
+    if w.batt_dead && due_now(&w.batt_reopen) {
+        w.batt_dead = !batt.open(&w.batt)
+        if w.batt_dead { qp_batt_lost(w) }
     }
+    if w.pp_dead && due_now(&w.pp_reopen) {
+        w.pp_dead = !pp.open(&w.pp, true)
+        if w.pp_dead { qp_pp_lost(w) }
+    }
+}
+
+// Only a read may be repeated without being asked. A profile change that got
+// no answer keeps its message.
+fn qp_dispatch_providers(w: *Worker) {
+    if !w.batt_dead {
+        if batt.dispatch(&w.batt) < 0 ||
+            (w.batt.status == batt.Status.Failed && w.batt.error == batt.Err.Timeout) { qp_batt_lost(w) }
+        else if heard(&w.batt.client) { answered(&w.batt_reopen); w.batt_away = false }
+    }
+    if w.pp_dead { return }
+    let reading = w.pp.phase == pp.Phase.Refreshing
+    if pp.dispatch(&w.pp) < 0 { qp_pp_lost(w); return }
+    while pp.pending(&w.pp) && w.pp.client.state == svc.State.Complete {
+        pp.complete(&w.pp)
+    }
+    if heard(&w.pp.client) { answered(&w.pp_reopen); w.pp_away = false }
+    if !reading || pp.pending(&w.pp) { return }
+    if w.pp.error == pp.Err.Timeout { qp_pp_lost(w) }
+    // The service was replaced while it was read.
+    else if w.pp.error == pp.Err.Recovery && pp.available(&w.pp) { pp.refresh(&w.pp) }
 }
 
 fn qp_do_refresh(w: *Worker) {
@@ -335,14 +380,9 @@ fn qp_do_refresh(w: *Worker) {
     w.revision = qp_next_token()
     w.revision_authority = 0
     w.revision_generation = 0
-    if w.batt_dead {
-        batt.close(&w.batt)
-        if batt.open(&w.batt) { w.batt_dead = false; w.has_batt = false }
-    }
-    if w.pp_dead {
-        pp.close(&w.pp)
-        if pp.open(&w.pp, true) { w.pp_dead = false; w.has_pp = false }
-    }
+    if w.batt_dead { w.batt_away = false; at_once(&w.batt_reopen) }
+    if w.pp_dead { w.pp_away = false; at_once(&w.pp_reopen) }
+    qp_reopen(w)
     if !w.batt_dead && !w.batt.in_refresh { batt.refresh(&w.batt) }
     if !w.pp_dead && !pp.pending(&w.pp) { pp.refresh(&w.pp) }
 }
@@ -383,8 +423,10 @@ fn qp_worker(ctx: *Controller) {
     w.bad_status = -1
     w.prev_batt_gen = 0
     w.prev_pp_gen = 0
-    if !batt.open(&w.batt) { w.batt_dead = true }
-    if !pp.open(&w.pp, true) { w.pp_dead = true }
+    w.batt_dead = true
+    w.pp_dead = true
+    at_once(&w.batt_reopen)
+    at_once(&w.pp_reopen)
     var running = true
     while running {
         mutex_lock(&c.mutex)
@@ -404,6 +446,7 @@ fn qp_worker(ctx: *Controller) {
             if have { qp_do_apply(c, &w, token, target) }
             break
         }
+        qp_reopen(&w)
         qp_dispatch_providers(&w)
         mutex_lock(&c.mutex)
         if c.cmd_active {
@@ -441,34 +484,22 @@ fn qp_worker(ctx: *Controller) {
         var fds: [3]PollFd
         var n: i64 = 1
         fds[0] = PollFd { fd: c.wake, events: 1 }
+        // Sleep until something happens. Only a real deadline ends it early.
         var timeout: i32 = -1
-        var batt_int: svc.Interest
-        var pp_int: svc.Interest
-        var have_batt = !w.batt_dead && batt.interest(&w.batt, &batt_int)
-        var have_pp = !w.pp_dead && pp.interest(&w.pp, &pp_int)
-        if have_batt { fds[n] = PollFd { fd: batt_int.fd, events: batt_int.events }; n += 1 }
-        if have_pp { fds[n] = PollFd { fd: pp_int.fd, events: pp_int.events }; n += 1 }
-        if have_batt && have_pp {
-            var earliest = batt_int.deadline_us
-            if pp_int.deadline_us < earliest { earliest = pp_int.deadline_us }
-            if earliest != 0xffffffffffffffffu64 {
-                let now = (os.os_clock_ns() / 1000) as u64
-                if earliest <= now { timeout = 0 }
-                else { timeout = ((earliest - now + 999) / 1000) as i32; if timeout > 1000 { timeout = 1000 } }
-            } else { timeout = -1 }
-        } else if have_batt {
-            if batt_int.deadline_us != 0xffffffffffffffffu64 {
-                let now = (os.os_clock_ns() / 1000) as u64
-                if batt_int.deadline_us <= now { timeout = 0 }
-                else { timeout = ((batt_int.deadline_us - now + 999) / 1000) as i32; if timeout > 1000 { timeout = 1000 } }
-            }
-        } else if have_pp {
-            if pp_int.deadline_us != 0xffffffffffffffffu64 {
-                let now = (os.os_clock_ns() / 1000) as u64
-                if pp_int.deadline_us <= now { timeout = 0 }
-                else { timeout = ((pp_int.deadline_us - now + 999) / 1000) as i32; if timeout > 1000 { timeout = 1000 } }
-            }
+        var ni: svc.Interest
+        if !w.batt_dead {
+            if batt.interest(&w.batt, &ni) {
+                fds[n] = PollFd { fd: ni.fd, events: ni.events }; n += 1
+                timeout = until_us(ni.deadline_us)
+            } else { qp_batt_lost(&w); qp_publish(c, &w) }
         }
+        if !w.pp_dead {
+            if pp.interest(&w.pp, &ni) {
+                fds[n] = PollFd { fd: ni.fd, events: ni.events }; n += 1
+                timeout = sooner(timeout, until_us(ni.deadline_us))
+            } else { qp_pp_lost(&w); qp_publish(c, &w) }
+        }
+        timeout = sooner(timeout, sooner(wait_ms(&w.batt_reopen), wait_ms(&w.pp_reopen)))
         let rc = poll(&fds[0], n, timeout)
         if rc < 0 { continue }
         if (fds[0].ready & 1) != 0 { qp_drain_fd(c.wake) }

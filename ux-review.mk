@@ -45,6 +45,14 @@ ifeq ($(SCENE),settings-printers)
 ux-shot: private PRIVATE_EXTRA += --overlay-src /usr/bin --tmp-overlay /usr/bin --ro-bind "$(CURDIR)/$(UX_BIN)/fake-printers" /usr/bin/lpstat --ro-bind "$(CURDIR)/$(UX_BIN)/fake-printers" /usr/bin/cancel
 endif
 
+# Something that can lock the screen, or powerd offers neither that nor sleep.
+ifeq ($(SCENE),settings-power)
+ux-shot: $(UX_BIN)/fake-locker
+ux-shot: private PRIVATE_EXTRA += --overlay-src "$(CURDIR)/$(LIVE_STAGE)" --tmp-overlay /opt/lopix/bin --ro-bind "$(CURDIR)/$(UX_BIN)/fake-locker" /opt/lopix/bin/lopix-locker
+endif
+$(UX_BIN)/fake-locker: tests/power_daemon/locker.fsc ux-review.mk $(LIB_INPUTS) $(LIVE_STAMP) | $(UX_BIN)
+	$(COMPILE) $< -o $@
+
 $(UX_BIN) $(UX_OUT):
 	mkdir -p $@
 
@@ -58,6 +66,7 @@ $(UX_BIN)/clock.so $(UX_BIN)/moment.so: $(UX_BIN)/%.so: tests/ux/%.fsc ux-review
 $(UX_BIN)/sound-player: tests/mpris/player.fsc ux-review.mk $(LIB_INPUTS) $(LIVE_STAMP) | $(UX_BIN)
 	$(COMPILE) $< -o $@
 $(UX_BIN)/tray-sound $(UX_BIN)/tray-sound-output $(UX_BIN)/tray-power: tests/ux/sounds.fsc | $(UX_BIN)/sound-player
+$(UX_BIN)/settings-sound: tests/ux/sounds.fsc
 $(UX_BIN)/desktop-icons $(UX_BIN)/desktop-icons-drive $(UX_BIN)/desktop-icons-menu $(UX_BIN)/desktop-icons-rename $(UX_BIN)/start-drives: tests/desktop_icons/home.fsc src/shared/icon_places.fsc
 
 # The apps in the scene with their icons on the taskbar.

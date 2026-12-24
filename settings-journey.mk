@@ -9,10 +9,7 @@ KEY_JOURNEYS := journey-graphite-48-100-plain-orca-keys journey-silver-36-125-pl
 .NOTPARALLEL:
 .PHONY: settings-journey journey-keyboard $(JOURNEYS) $(KEY_JOURNEYS)
 journey-keyboard: $(KEY_JOURNEYS)
-settings-journey: journey-sources $(JOURNEYS) journey-keyboard
-.PHONY: journey-sources
-journey-sources:
-	$(MAKE) -f settings-panel-sources.mk settings-panel-sources
+settings-journey: $(JOURNEYS) journey-keyboard
 
 build/journey: tests/settings_journey/run.fsc $(wildcard tests/arch_routes/* tests/shortcuts/product.fsc tests/settings_journey/*.fsc tests/arch_accent/*.fsc tests/settings_flows/*.fsc tests/settings_host/*.fsc tests/settings_frame_access/*.fsc tests/settings_route_access/*.fsc tests/integration/*.fsc tests/response/*.fsc tests/workflows/*.fsc) settings-journey.mk $(SHARED_INPUTS) | build
 	$(COMPILE) -I tests -I tests/shortcuts --check $<

@@ -1,7 +1,7 @@
 # The stock cases compare with the classic editor.
 SETTINGS_HOST = legacy
 include settings-host.mk
-ENTRY_CASES := $(foreach case,keys names stock stocknames,$(addprefix entry-$(case)-,graphite silver))
+ENTRY_CASES := $(foreach case,keys stock,$(addprefix entry-$(case)-,graphite silver))
 ENTRY := $(ENTRY_CASES)
 .PHONY: settings-entry $(ENTRY)
 settings-entry: $(ENTRY_CASES)

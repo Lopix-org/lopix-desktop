@@ -1,40 +1,43 @@
-// Real graphical multi-monitor X11 screen locker with PAM authentication .
-// Covers every RandR monitor with an override-redirect window, acquires keyboard
-// and pointer grabs, renders a masked password prompt via lopix.theme/draw/xcb,
-// and authenticates directly via libpam.so.0 (zero shell strings, zero plaintext
-// logging or storage). Status pipe protocol (--ready-fd FD):
-//   'R' — emitted ONLY after every monitor is covered, grabbed, and painted.
-//   'U' — emitted ONLY after pam_authenticate and pam_acct_mgmt both return PAM_SUCCESS.
-// Any other exit or signal fails closed without emitting 'U'.
-import lopix.draw.canvas
-import lopix.draw.icons as icons
-import lopix.draw.text
-import lopix.draw.xcb as dxcb
-import lopix.theme.index
-import lopix.theme.roles
-import lopix.x11.core as x
-import lopix.x11.events as ev
-import lopix.x11.monitors as mon
-import lopix.x11.windows as win
+// The screen locker . One program in three parts:
+//   the keeper, which lopix-shell starts. It has no window and no password. It
+//     starts the lock screen again whenever that dies, so that only a right
+//     password ends the lock.
+//   --worker, the lock screen: session.lock_screen.
+//   --verify, one check of one password with libpam.so.0. The password comes
+//     through a pipe and is gone with the process.
+// Status pipe protocol (--ready-fd FD):
+//   'R' — every monitor is covered and painted, and both grabs are held.
+//   'U' — pam_authenticate and pam_acct_mgmt both returned PAM_SUCCESS.
+// Any other exit or signal fails closed without 'U'.
+import session.lock_screen
+import session.secret_input
 import std.env
 import std.io
 import std.mem
 import std.os
+import std.process
 
-const MAX_MON = 8
-const MAX_PW = 256
 const PAM_SUCCESS = 0i32
+const PAM_AUTH_ERR = 7i32
+const PAM_USER_UNKNOWN = 10i32
+const PAM_MAXTRIES = 11i32
 const PAM_PROMPT_ECHO_OFF = 1i32
 const PAM_PROMPT_ECHO_ON = 2i32
 const PAM_ERROR_MSG = 3i32
 const PAM_TEXT_INFO = 4i32
 const PAM_CONV_ERR = 19i32
+const SELF = "/proc/self/exe"
+// Between a death and the next start. A server that is gone for this many
+// tries is gone for good, and the session with it.
+const AGAIN_MS = 50
+const AGAIN_MAX_MS = 1000
+const SERVER_TRIES = 8
 
 struct PamMessage { msg_style: i32, _pad: i32, msg: *const u8 }
 struct PamResponse { resp: *u8, resp_retcode: i32, _pad: i32 }
 type PamConvFn = fn(i32, **const PamMessage, **PamResponse, *void) -> i32
 struct PamConv { conv: PamConvFn, appdata_ptr: *void }
-struct Passwd { pw_name: *const u8, pw_passwd: *const u8, pw_uid: u32, pw_gid: u32 }
+struct Passwd { pw_name: *const u8, pw_passwd: *const u8, pw_uid: u32, pw_gid: u32, pw_gecos: *const u8 }
 
 extern "libpam.so.0" fn pam_start(service: *const u8, user: *const u8, conv: *const PamConv, pamh: **void) -> i32
 extern "libpam.so.0" fn pam_authenticate(pamh: *void, flags: i32) -> i32
@@ -43,34 +46,21 @@ extern "libpam.so.0" fn pam_end(pamh: *void, status: i32) -> i32
 extern "libc.so.6" fn dlsym(handle: *void, symbol: *const u8) -> *void
 extern "libc.so.6" fn getuid() -> u32
 extern "libc.so.6" fn getpwuid(uid: u32) -> *const Passwd
-extern "libxcb.so.1" fn xcb_grab_keyboard(conn: *void, owner_events: u8, grab_window: u32, time: u32, pointer_mode: u8, keyboard_mode: u8) -> u32
-extern "libxcb.so.1" fn xcb_grab_keyboard_reply(conn: *void, seq: u32, err: **void) -> *u8
-extern "libxcb.so.1" fn xcb_ungrab_keyboard_checked(conn: *void, time: u32) -> u32
-extern "libxcb.so.1" fn xcb_grab_pointer(conn: *void, owner_events: u8, grab_window: u32, event_mask: u16, pointer_mode: u8, keyboard_mode: u8, confine_to: u32, cursor: u32, time: u32) -> u32
-extern "libxcb.so.1" fn xcb_grab_pointer_reply(conn: *void, seq: u32, err: **void) -> *u8
-extern "libxcb.so.1" fn xcb_ungrab_pointer_checked(conn: *void, time: u32) -> u32
-extern "libxcb.so.1" fn xcb_configure_window_checked(conn: *void, w: u32, mask: u16, vals: *const u32) -> u32
-extern "libxcb.so.1" fn xcb_unmap_window_checked(conn: *void, w: u32) -> u32
-extern "libxcb.so.1" fn xcb_flush(conn: *void) -> i32
+extern "libc.so.6" fn getpwnam(name: *const u8) -> *const Passwd
+extern "libc.so.6" fn getppid() -> i32
+extern "libc.so.6" fn getpid() -> i32
 
-var g_stopping: i32
-var g_pam_pw: [MAX_PW]u8
-var g_pam_pw_len: i64
-
-fn on_sig(sig: i32) { @atomic_store(&g_stopping, 1, relaxed) }
+// The answer to every hidden question of PAM.
+var g_pam: Secret
+var g_pam_len: i64
 
 extern "libc.so.6" fn signal(sig: i32, handler: fn(i32)) -> *void
-extern "libc.so.6" fn write(fd: i32, buf: *const u8, count: u64) -> i64
-
-fn wipe_bytes(buf: *u8, n: i64) {
-    if buf == null || n <= 0 { return }
-    for i in 0..n { buf[i] = 0 }
-}
+fn on_ignored(sig: i32) {}
 
 // PAM takes ownership of the C-allocated response array and strings and frees
 // them with libc free(). Bind calloc/free dynamically like lopix.x11.core.
 fn pam_conv_cb(n: i32, msgs: **const PamMessage, resp: **PamResponse, appdata: *void) -> i32 {
-    if n <= 0 || n > 32 || msgs == null || resp == null || g_pam_pw_len < 0 || g_pam_pw_len >= MAX_PW {
+    if n <= 0 || n > 32 || msgs == null || resp == null || g_pam_len < 0 || g_pam_len > PASSWORD_MAX {
         return PAM_CONV_ERR
     }
     let calloc_sym = dlsym(null, "calloc")
@@ -84,19 +74,19 @@ fn pam_conv_cb(n: i32, msgs: **const PamMessage, resp: **PamResponse, appdata: *
         let msg = msgs[i]
         if msg == null { continue }
         if msg.msg_style == PAM_PROMPT_ECHO_OFF {
-            let copy = c_calloc((g_pam_pw_len + 1) as u64, 1u64) as *u8
+            let copy = c_calloc((g_pam_len + 1) as u64, 1u64) as *u8
             if copy == null {
                 for j in 0..i {
                     if arr[j].resp != null {
-                        wipe_bytes(arr[j].resp, str_len(arr[j].resp))
+                        wipe_memory(arr[j].resp, str_len(arr[j].resp))
                         c_free(arr[j].resp as *void)
                     }
                 }
                 c_free(arr as *void)
                 return PAM_CONV_ERR
             }
-            if g_pam_pw_len > 0 { mem_copy_bytes(copy, &g_pam_pw[0], g_pam_pw_len) }
-            copy[g_pam_pw_len] = 0
+            if g_pam_len > 0 { mem_copy_bytes(copy, &g_pam.bytes[0], g_pam_len) }
+            copy[g_pam_len] = 0
             arr[i].resp = copy
             arr[i].resp_retcode = 0
         } else if msg.msg_style == PAM_PROMPT_ECHO_ON || msg.msg_style == PAM_ERROR_MSG || msg.msg_style == PAM_TEXT_INFO {
@@ -105,7 +95,7 @@ fn pam_conv_cb(n: i32, msgs: **const PamMessage, resp: **PamResponse, appdata: *
         } else {
             for j in 0..i {
                 if arr[j].resp != null {
-                    wipe_bytes(arr[j].resp, str_len(arr[j].resp))
+                    wipe_memory(arr[j].resp, str_len(arr[j].resp))
                     c_free(arr[j].resp as *void)
                 }
             }
@@ -117,30 +107,40 @@ fn pam_conv_cb(n: i32, msgs: **const PamMessage, resp: **PamResponse, appdata: *
     return PAM_SUCCESS
 }
 
-fn verify_pam(service: *const u8, user: *const u8, pw: *u8, pw_len: i64) -> bool {
-    if service == null || user == null || pw == null || pw_len < 0 || pw_len >= MAX_PW { return false }
-    wipe_bytes(&g_pam_pw[0], MAX_PW)
-    if pw_len > 0 { mem_copy_bytes(&g_pam_pw[0], pw, pw_len) }
-    g_pam_pw_len = pw_len
+// 'Y' right, 'N' wrong, 'E' when nobody could tell.
+fn verify_pam(service: *const u8, user: *const u8) -> u8 {
     let conv = PamConv { conv: pam_conv_cb, appdata_ptr: null }
     var pamh: *void
-    let s_rc = pam_start(service, user, &conv, &pamh)
-    if s_rc != PAM_SUCCESS || pamh == null {
-        wipe_bytes(&g_pam_pw[0], MAX_PW)
-        g_pam_pw_len = 0
-        return false
+    if pam_start(service, user, &conv, &pamh) != PAM_SUCCESS || pamh == null { return 'E' }
+    var rc = pam_authenticate(pamh, 0)
+    var answer = 'E' as u8
+    if rc == PAM_AUTH_ERR || rc == PAM_USER_UNKNOWN || rc == PAM_MAXTRIES { answer = 'N' }
+    if rc == PAM_SUCCESS {
+        rc = pam_acct_mgmt(pamh, 0)
+        if rc == PAM_SUCCESS { answer = 'Y' }
     }
-    let a_rc = pam_authenticate(pamh, 0)
-    var ok = false
-    if a_rc == PAM_SUCCESS {
-        let m_rc = pam_acct_mgmt(pamh, 0)
-        ok = m_rc == PAM_SUCCESS
+    let _ = pam_end(pamh, rc)
+    return answer
+}
+
+// The password ends with a mark. Without it the lock screen died while it
+// wrote, and half a password must not count as a wrong one.
+fn verify(service: *const u8, user: *const u8) -> i64 {
+    secret_open(&g_pam)
+    defer secret_wipe(&g_pam)
+    loop {
+        let n = os_read(0, &g_pam.bytes[g_pam.len], PASSWORD_MAX+1-g_pam.len)
+        if n <= 0 { return 2 }
+        g_pam.len += n
+        if g_pam.bytes[g_pam.len-1] == SUBMIT { break }
+        if g_pam.len > PASSWORD_MAX { return 2 }
     }
-    let end_rc = a_rc
-    let _ = pam_end(pamh, end_rc)
-    wipe_bytes(&g_pam_pw[0], MAX_PW)
-    g_pam_pw_len = 0
-    return ok
+    g_pam_len = g_pam.len-1
+    g_pam.bytes[g_pam_len] = 0
+    let answer: [1]u8 = [verify_pam(service, user)]
+    write(1, &answer[0], 1)
+    if answer[0] == 'Y' { return 0 }
+    return 1
 }
 
 fn valid_service_name(s: *const u8) -> bool {
@@ -170,307 +170,130 @@ fn parse_i32(s: *const u8, out: *i32) -> bool {
     return true
 }
 
-struct LockWin { id: u32, x: i64, y: i64, w: i64, h: i64, primary: bool }
 
-fn paint_lock_surface(d: *const Display, t: *const Theme, lw: LockWin, user: *const u8,
-                      pw_len: i64, failed: bool, caps: bool, checking: bool) {
-    var c: Canvas
-    if !dxcb.target(d, lw.id, lw.w as i32, lw.h as i32, 1.0, &c) { return }
-    defer finish(&c)
-    clear(&c, t.deep)
-    // Center prompt card on primary monitor (or every monitor when single/non-primary).
-    if lw.primary || (lw.w >= 400 && lw.h >= 240) {
-        let cw = 360i64
-        let ch = 220i64
-        var cx = (lw.w - cw) / 2
-        var cy = (lw.h - ch) / 2
-        if cx < 12 { cx = 12 }
-        if cy < 12 { cy = 12 }
-        let card = Box { x: cx, y: cy, w: cw, h: ch }
-        fill(&c, card, t.radius, t.frame)
-        fill(&c, inset(card, 1), t.radius - 1, t.face)
-        label(&c, Box { x: cx + 20, y: cy + 20, w: cw - 40, h: 28 },
-              "Session Locked", t.font, 18, 650, t.ink)
-        label(&c, Box { x: cx + 20, y: cy + 54, w: cw - 40, h: 22 },
-              user, t.font, 14, 500, t.sub)
-        // Masked password box (bullets only — never render plaintext!).
-        let box = Box { x: cx + 20, y: cy + 88, w: cw - 40, h: 38 }
-        var edge = t.field_edge
-        if failed { edge = t.error }
-        fill(&c, box, 4, indicator_ink(t.face, edge))
-        fill(&c, inset(box, 1), 3, t.deep)
-        if pw_len > 0 {
-            var bullets: [MAX_PW * 3 + 4]u8
-            let shown = pw_len
-            var lim = shown
-            if lim > 36 { lim = 36 }
-            for i in 0..lim {
-                bullets[i * 3] = 0xe2
-                bullets[i * 3 + 1] = 0x80
-                bullets[i * 3 + 2] = 0xa2
-            }
-            bullets[lim * 3] = 0
-            label(&c, Box { x: box.x + 12, y: box.y, w: box.w - 24, h: box.h },
-                  &bullets[0], t.font, 14, 500, t.ink)
-        } else {
-            label(&c, Box { x: box.x + 12, y: box.y, w: box.w - 24, h: box.h },
-                  "Enter password", t.font, 14, 400, t.sub)
-        }
-        var status: *const u8 = "Press Enter to unlock, Esc to clear"
-        var s_col = t.sub
-        if checking { status = "Verifying..."; s_col = t.action }
-        else if failed { status = "Authentication failed"; s_col = t.error }
-        else if caps { status = "Caps Lock is on"; s_col = t.warning }
-        label(&c, Box { x: cx + 20, y: cy + 140, w: cw - 40, h: 24 },
-              status, t.font, 13, 500, readable_ink(t.face, s_col))
-        // Small lock hint footer.
-        let slot = icons.measure_icon(cx + cw - 44, cy + 22, 24, 100)
-        icons.paint_icon(&c, icons.Icon.Warning, slot, readable_ink(t.face, t.sub), false)
+fn number(v: i64, out: []u8) -> *const u8 {
+    var at = out.len-1
+    var n = v
+    out[at] = 0
+    loop {
+        at -= 1
+        out[at] = ('0' as i64+n%10) as u8
+        n /= 10
+        if n == 0 { return &out[at] }
     }
-    let _ = dxcb.present(d, &c)
+    return null
 }
 
-fn destroy_windows(d: *const Display, wins: []LockWin, count: i64) {
-    for i in 0..count {
-        if wins[i].id != 0 {
-            let _ = x.check(d, xcb_unmap_window_checked(d.conn, wins[i].id))
-            let _ = x.destroy(d, wins[i].id)
-            wins[i].id = 0
-        }
-    }
+struct Options {
+    service: *const u8, user: *const u8, fd: *const u8, ready_fd: i32,
+    worker: bool, verify: bool, again: bool, keeper: i32, stamp: i32,
 }
 
-fn create_cover_windows(d: *const Display, layout: *const mon.Layout, wins: []LockWin) -> i64 {
-    let n = layout.count
-    if n <= 0 || n > MAX_MON { return -1 }
-    var count: i64
-    for i in 0..n {
-        let m = layout.items[i]
-        let wid = x.window(d, d.screen.root, m.x as i16, m.y as i16, m.width as u16, m.height as u16,
-                           0x141517u32, 32769u32, true)
-        if wid == 0 {
-            destroy_windows(d, wins, count)
-            return -1
-        }
-        if !x.map_window(d, wid) {
-            let _ = x.destroy(d, wid)
-            destroy_windows(d, wins, count)
-            return -1
-        }
-        let stack_top: [1]u32 = [0u32]
-        let _ = x.check(d, xcb_configure_window_checked(d.conn, wid, 64u16, &stack_top[0]))
-        wins[count] = LockWin { id: wid, x: m.x as i64, y: m.y as i64, w: m.width as i64, h: m.height as i64, primary: m.primary || n == 1 }
-        count += 1
+fn keep(o: *const Options) -> i64 {
+    var pid: [16]u8
+    var stamp: [16]u8
+    var argv: [13]*const u8
+    let me = number(getpid() as i64, pid[..])
+    // Tells this lock from another one on the same screen.
+    let mine = number((os_clock_ns()/1000 ^ (getpid() as i64 << 8)) & 0x1fffffff, stamp[..])
+    let words = [SELF as *const u8, "--worker" as *const u8, "--keeper" as *const u8, me, "--stamp" as *const u8, mine,
+        "--pam-service" as *const u8, o.service, "--user" as *const u8, o.user]
+    for i in 0..10 { argv[i] = words[i] }
+    var n = 10
+    if o.fd != null { argv[n] = "--ready-fd"; argv[n+1] = o.fd; n += 2 }
+    let how = ProcOpts { stdin_mode: PROC_STDIO_NULL, stdout_mode: PROC_STDIO_NULL, stderr_mode: PROC_STDIO_NULL }
+    var again = false
+    var delay = AGAIN_MS
+    var missing = 0
+    loop {
+        let p = proc_spawn(argv[..n], &how)
+        var st = ProcStatus { exit_code: -1 }
+        let begun = os_clock_ns()
+        if p != null { proc_wait(p, &st) } else if !again { return LockEnd.NoScreen }
+        if st.exited && st.exit_code == LockEnd.Unlocked { return LockEnd.Unlocked }
+        // The first one says why it could not lock. After that the screen may
+        // be covered, and the only way on is a new lock screen.
+        if !again && st.exited && st.exit_code <= LockEnd.NoGrab { return st.exit_code }
+        if st.exited && st.exit_code == LockEnd.Replaced { return LockEnd.Lost }
+        if st.exited && st.exit_code == LockEnd.NoServer { missing += 1 } else { missing = 0 }
+        if missing >= SERVER_TRIES { return LockEnd.Lost }
+        if !again { argv[n] = "--again"; n += 1; again = true }
+        if os_clock_ns()-begun > 10000000000 { delay = AGAIN_MS }
+        os_sleep_ms(delay)
+        delay = delay*2
+        if delay > AGAIN_MAX_MS { delay = AGAIN_MAX_MS }
     }
-    let _ = xcb_flush(d.conn)
-    return count
+    return LockEnd.Lost
 }
 
-fn acquire_grabs(d: *const Display, root: u32) -> bool {
-    var kbd_ok = false
-    for attempt in 0..20 {
-        let kr = xcb_grab_keyboard_reply(d.conn, xcb_grab_keyboard(d.conn, 0, root, 0, 1, 1), null)
-        if kr != null {
-            let st = kr[1]
-            d.release(kr as *void)
-            if st == 0 { kbd_ok = true; break }
-        }
-        os_sleep_ms(25)
-    }
-    if !kbd_ok { return false }
-    var ptr_ok = false
-    for attempt in 0..20 {
-        let pr = xcb_grab_pointer_reply(d.conn, xcb_grab_pointer(d.conn, 0, root, 0, 1, 1, 0, 0, 0), null)
-        if pr != null {
-            let st = pr[1]
-            d.release(pr as *void)
-            if st == 0 { ptr_ok = true; break }
-        }
-        os_sleep_ms(25)
-    }
-    if !ptr_ok {
-        let _ = x.check(d, xcb_ungrab_keyboard_checked(d.conn, 0))
-        return false
-    }
-    return true
-}
-
-fn sym_to_ascii(sym: u32) -> u8 {
-    if sym >= 0x20 && sym <= 0x7e { return sym as u8 }
-    return 0
-}
-
-struct KeyMap {
-    first: u8, count: u8, stride: u8,
-    symbols: [65536]u32,
-}
-fn load_keymap(d: *const x.Display, km: *KeyMap) -> bool {
-    var range: win.KeyRange
-    if win.key_range(d, &range) != 0 { return false }
-    km.first = range.first
-    km.count = range.count
-    return win.keyboard_mapping(d, range.first, range.count, km.symbols[..], &km.stride) == 0 && km.stride > 0
-}
-fn km_keysym(km: *const KeyMap, kc: u8, shift: bool) -> u32 {
-    if kc < km.first { return 0 }
-    let idx = (kc - km.first) as i64
-    if idx >= km.count as i64 { return 0 }
-    let base = idx * km.stride as i64
-    if shift && km.stride > 1 && km.symbols[base + 1] != 0 { return km.symbols[base + 1] }
-    return km.symbols[base]
+// The name people know: the full name of the account, else the login.
+fn full_name(user: *const u8, out: []u8) -> *const u8 {
+    let p = getpwnam(user)
+    if p == null || p.pw_gecos == null { return user }
+    var n: i64
+    while n < out.len-1 && p.pw_gecos[n] != 0 && p.pw_gecos[n] != ',' { out[n] = p.pw_gecos[n]; n += 1 }
+    out[n] = 0
+    if n == 0 { return user }
+    return &out[0]
 }
 
 fn main(argc: i64, argv: **u8) -> i64 {
-    var service: [64]u8
-    mem_copy_bytes(&service[0], "login", 6)
-    var user_buf: [128]u8
-    var has_user = false
-    var ready_fd: i32 = -1
+    var o = Options { service: "login", ready_fd: -1 }
     var i: i64 = 1
     while i < argc {
         let a = argv[i]
-        if str_equal(a, "--pam-service") && i + 1 < argc {
-            if !valid_service_name(argv[i + 1]) { return 1 }
-            let n = str_len(argv[i + 1])
-            mem_copy_bytes(&service[0], argv[i + 1], n)
-            service[n] = 0
-            i += 2
-        } else if str_equal(a, "--user") && i + 1 < argc {
-            let n = str_len(argv[i + 1])
-            if n <= 0 || n >= 127 { return 1 }
-            mem_copy_bytes(&user_buf[0], argv[i + 1], n)
-            user_buf[n] = 0
-            has_user = true
-            i += 2
-        } else if str_equal(a, "--ready-fd") && i + 1 < argc {
-            if !parse_i32(argv[i + 1], &ready_fd) || ready_fd < 0 { return 1 }
-            i += 2
-        } else if str_equal(a, "--help") || str_equal(a, "-h") {
+        let more = i+1 < argc
+        if str_equal(a, "--pam-service") && more {
+            if !valid_service_name(argv[i+1]) { return LockEnd.Bad }
+            o.service = argv[i+1]
+        } else if str_equal(a, "--user") && more {
+            let n = str_len(argv[i+1])
+            if n <= 0 || n >= 127 { return LockEnd.Bad }
+            o.user = argv[i+1]
+        } else if str_equal(a, "--ready-fd") && more {
+            if !parse_i32(argv[i+1], &o.ready_fd) { return LockEnd.Bad }
+            o.fd = argv[i+1]
+        } else if str_equal(a, "--keeper") && more {
+            if !parse_i32(argv[i+1], &o.keeper) { return LockEnd.Bad }
+        } else if str_equal(a, "--stamp") && more {
+            if !parse_i32(argv[i+1], &o.stamp) { return LockEnd.Bad }
+        } else {
+            i += 1
+            if str_equal(a, "--worker") { o.worker = true; continue }
+            if str_equal(a, "--verify") { o.verify = true; continue }
+            if str_equal(a, "--again") { o.again = true; continue }
+            if !str_equal(a, "--help") && !str_equal(a, "-h") { return LockEnd.Bad }
             io_println("usage: lopix-locker [--pam-service NAME] [--user USER] [--ready-fd FD]")
             return 0
-        } else {
-            return 1
         }
+        i += 2
     }
-    if !has_user {
+    // The other parts need our environment. std.process reads it from /proc,
+    // where a protected process may not look, unless std.env has changed it.
+    env_unset("LOPIX_LOCKER")
+    protect_process()
+    // The session knows its locker by this name, and /proc/self/exe has another.
+    prctl(15, "lopix-locker" as u64, 0, 0, 0)
+    if o.user == null {
         let pw = getpwuid(getuid())
-        if pw == null || pw.pw_name == null { return 2 }
-        let n = str_len(pw.pw_name)
-        if n <= 0 || n >= 127 { return 2 }
-        mem_copy_bytes(&user_buf[0], pw.pw_name, n)
-        user_buf[n] = 0
+        if pw == null || pw.pw_name == null || pw.pw_name[0] == 0 { return LockEnd.NoScreen }
+        o.user = pw.pw_name
     }
-    let _ = signal(15, on_sig)
-    let _ = signal(2, on_sig)
-
-    var d: x.Display
-    if !x.connect(null, &d) { return 2 }
-    defer x.disconnect(&d)
-    var t: Theme
-    if !resolve(Appearance { scale: 100 }, &t) { return 2 }
-    var watch: mon.Watch
-    if !mon.watch_monitors(&d, &watch) || watch.current.count <= 0 { return 2 }
-    var kmap: KeyMap
-    if !load_keymap(&d, &kmap) { return 2 }
-
-    var wins: [MAX_MON]LockWin
-    var win_count = create_cover_windows(&d, &watch.current, wins[..])
-    if win_count <= 0 { return 2 }
-    defer destroy_windows(&d, wins[..], win_count)
-    if !acquire_grabs(&d, d.screen.root) { return 3 }
-    defer {
-        let _ = x.check(&d, xcb_ungrab_pointer_checked(d.conn, 0))
-        let _ = x.check(&d, xcb_ungrab_keyboard_checked(d.conn, 0))
-        let _ = xcb_flush(d.conn)
-    }
-
-    var pw: [MAX_PW]u8
-    var pw_len: i64
-    var failed = false
-    var caps = false
-    defer wipe_bytes(&pw[0], MAX_PW)
-
-    for j in 0..win_count {
-        paint_lock_surface(&d, &t, wins[j], &user_buf[0], pw_len, failed, caps, false)
-    }
-    if ready_fd >= 0 {
-        let rb: [1]u8 = ['R']
-        let _ = write(ready_fd, &rb[0], 1u64)
-    }
-
-    var unlocked = false
-    loop {
-        if @atomic_load(&g_stopping, relaxed) != 0 { break }
-        var e: ev.Event
-        let er = ev.next(&d, false, &e)
-        if er < 0 { break }
-        if er == 0 {
-            os_sleep_ms(15)
-            continue
-        }
-        if e.kind == 12 { // Expose
-            for j in 0..win_count {
-                paint_lock_surface(&d, &t, wins[j], &user_buf[0], pw_len, failed, caps, false)
-            }
-            continue
-        }
-        if e.kind == 2 { // KeyPress
-            let keycode = e.detail
-            let state = e.state
-            caps = (state & 2u16) != 0
-            let shift = (state & 1u16) != 0
-            let sym = km_keysym(&kmap, keycode, shift)
-            if sym == 0xff1b { // Escape clears buffer
-                wipe_bytes(&pw[0], MAX_PW)
-                pw_len = 0
-                failed = false
-            } else if sym == 0xff08 { // BackSpace
-                if pw_len > 0 { pw_len -= 1; pw[pw_len] = 0 }
-                failed = false
-            } else if sym == 0xff0d || sym == 0xff8d { // Return / KP_Enter
-                for j in 0..win_count {
-                    paint_lock_surface(&d, &t, wins[j], &user_buf[0], pw_len, false, caps, true)
-                }
-                let ok = verify_pam(&service[0], &user_buf[0], &pw[0], pw_len)
-                wipe_bytes(&pw[0], MAX_PW)
-                pw_len = 0
-                if ok {
-                    unlocked = true
-                    break
-                }
-                failed = true
-            } else {
-                let ch = sym_to_ascii(sym)
-                if ch != 0 && pw_len < MAX_PW - 1 {
-                    pw[pw_len] = ch
-                    pw_len += 1
-                    failed = false
-                }
-            }
-            for j in 0..win_count {
-                paint_lock_surface(&d, &t, wins[j], &user_buf[0], pw_len, failed, caps, false)
-            }
-            continue
-        }
-        // Check monitor hotplug via RandR event wrapper.
-        let ur = mon.update_monitors(&d, &watch, &e)
-        if ur == 1 {
-            destroy_windows(&d, wins[..], win_count)
-            win_count = create_cover_windows(&d, &watch.current, wins[..])
-            if win_count <= 0 { break }
-            for j in 0..win_count {
-                paint_lock_surface(&d, &t, wins[j], &user_buf[0], pw_len, failed, caps, false)
-            }
-        }
-    }
-
-    wipe_bytes(&pw[0], MAX_PW)
-    if unlocked {
-        if ready_fd >= 0 {
-            let ub: [1]u8 = ['U']
-            let _ = write(ready_fd, &ub[0], 1u64)
-        }
-        return 0
-    }
-    return 4
+    // The first login name is in memory that the next call may use again.
+    var user: [128]u8
+    let n = str_len(o.user)
+    if n >= 127 { return LockEnd.NoScreen }
+    mem_copy_bytes(&user[0], o.user, n)
+    o.user = &user[0]
+    if !o.worker && !o.verify { return keep(&o) }
+    // Neither part lives on without the one that started it.
+    prctl(1, 9, 0, 0, 0)
+    if o.verify { return verify(o.service, o.user) }
+    if getppid() != o.keeper { return LockEnd.Bad }
+    // The one who reads the status pipe may be gone.
+    signal(13, on_ignored)
+    if o.ready_fd >= 0 { fcntl(o.ready_fd, 2, 1) }
+    var name: [256]u8
+    return run_lock(LockRequest { service: o.service, user: o.user, name: full_name(o.user, name[..]),
+        ready_fd: o.ready_fd, again: o.again, stamp: o.stamp as u32 })
 }

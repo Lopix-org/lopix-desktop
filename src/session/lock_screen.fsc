@@ -1,0 +1,792 @@
+// The lock screen itself: a program of its own below the one that lopix-shell
+// started. It covers every monitor, holds both grabs, and leaves them only
+// after a right password. When it dies its windows stay, and it is started
+// again.
+import lopix.access.bridge as at
+import lopix.access.dialogs
+import lopix.draw.canvas
+import lopix.draw.icons as icons
+import lopix.draw.xcb as render
+import lopix.i18n.locale
+import lopix.service.bus as sd
+import lopix.service.client as svc
+import lopix.theme.index as theme
+import lopix.ui.commands
+import lopix.ui.control
+import lopix.ui.cue
+import lopix.ui.dialog
+import lopix.ui.layout
+import lopix.ui.menu
+import lopix.ui.paint
+import lopix.ui.popup
+import lopix.ui.state
+import lopix.x11.core as x
+import lopix.x11.events as ev
+import lopix.x11.grabs
+import lopix.x11.keyboard as kb
+import lopix.x11.monitors as mon
+import lopix.x11.pixmap
+import lopix.x11.properties
+import lopix.x11.windows as win
+import session.desktop_look
+import session.lock_covers
+import session.lock_view
+import session.secret_input
+import shared.popup_menu
+import shared.power_actions as pa
+import std.env
+import std.math
+import std.mem
+import std.os
+import std.process
+
+extern "libc.so.6" fn poll(fds: *PollFd, n: u64, timeout: i32) -> i32
+extern "libc.so.6" fn fcntl(fd: i32, cmd: i32, arg: i32) -> i32
+extern "libc.so.6" fn write(fd: i32, buf: *const u8, count: u64) -> i64
+extern "libc.so.6" fn time(out: *i64) -> i64
+extern "libc.so.6" fn localtime_r(seconds: *const i64, tm: *i32) -> *i32
+extern "libc.so.6" fn strftime(out: *u8, size: u64, format: *const u8, tm: *const i32) -> u64
+extern "libxcb.so.1" fn xcb_get_file_descriptor(c: *void) -> i32
+extern "libxcb-xkb.so.1" fn xcb_xkb_latch_lock_state(c: *void, device: u16, affect: u8, mods: u8,
+    lock_group: u8, group: u8, affect_latch: u8, latch_group: u8, latch: u16) -> u32
+extern "libxkbcommon.so.0" fn xkb_state_get_keymap(state: *void) -> *void
+extern "libxkbcommon.so.0" fn xkb_keymap_num_layouts(map: *void) -> u32
+extern "libxkbcommon.so.0" fn xkb_keymap_layout_get_name(map: *void, i: u32) -> *const u8
+extern "libcairo.so.2" fn cairo_surface_set_device_offset(surface: *void, x: f64, y: f64)
+
+struct PollFd { fd: i32, events: i16, revents: i16 }
+
+// What the program ends with. The one that started it decides what is next.
+enum LockEnd { Unlocked = 0, Bad = 1, NoScreen = 2, NoGrab = 3, Lost = 4, Replaced = 5, NoServer = 6 }
+
+const LOCK_PROPERTY = "_LOPIX_LOCK"
+const GRAB_MS = 3000
+const GRAB_STEP_MS = 25
+// A check that hangs longer than any fingerprint reader waits.
+const CHECK_MS = 120000
+const POWER_MS = 10000
+const POWER_ACTIONS = 3
+const LOCK_SLOTS = 32
+const WRONG = "Wrong password. Try again."
+const UNCHECKED = "The password could not be checked. Try again."
+const CHECKING = "Checking…"
+
+struct LockRequest {
+    service: *const u8, user: *const u8, name: *const u8, ready_fd: i32,
+    again: bool, stamp: u32,
+}
+
+struct LockScreen {
+    r: LockRequest, d: x.Display, watch: mon.Watch, covers: CoverSet, grabs: ActiveGrabs,
+    mark: u32, lock: u32, focus: u32,
+    percent: i64, compact: bool, t: theme.Theme, wall: Wallpaper,
+    keys: kb.Keyboard, down: [256]bool, input: InputState, nodes: [LOCK_CONTROLS]InputNode,
+    secret: Secret, model: LockModel, view: LockLayout, dirty: bool, raise: bool,
+    clock: [32]u8, clock_said: [32]u8, date: [64]u8, layout: [64]u8, minute: i64, style: LocaleStyle,
+    check: *Process, check_due: i64, verdict: u8, open: bool,
+    power: pa.Adapter, can: [POWER_ACTIONS]bool, asked: i64, asking: bool,
+    menu: PopupMenu, ask: i64, asked_input: InputState, dialog: DialogView, dialog_at: Box,
+    bridge: at.Bridge, slots: [LOCK_SLOTS]at.Node, reading: bool, say: bool,
+}
+
+var g_lock: LockScreen
+
+fn lock_now() -> i64 { return os_clock_ns()/1000000 }
+
+fn power_member(i: i64) -> *const u8 {
+    match i { 0 => { return "Suspend" } 1 => { return "Reboot" } _ => { return "PowerOff" } }
+    return null
+}
+fn power_question(i: i64) -> *const u8 {
+    match i { 0 => { return "CanSuspend" } 1 => { return "CanReboot" } _ => { return "CanPowerOff" } }
+    return null
+}
+
+// --- appearance
+
+fn read_look(s: *LockScreen) -> bool {
+    let d = &s.d
+    var look: theme.Appearance
+    if !read_desktop_look(d,0,&s.t,&look) { return false }
+    s.percent = theme_percent(&s.t)
+    s.compact = look.compact
+    read_lock_wallpaper(d,look.light,&s.wall)
+    return true
+}
+
+fn read_clock(s: *LockScreen) -> bool {
+    var now: i64
+    var tm: [16]i32
+    time(&now)
+    if now/60 == s.minute || localtime_r(&now,&tm[0]) == null { return false }
+    s.minute = now/60
+    format_time(&s.style,tm[2] as i64,tm[1] as i64,s.clock_said[..])
+    // The large one has no room for AM and PM.
+    var n: i64
+    while s.clock_said[n] != 0 && s.clock_said[n] != ' ' { s.clock[n] = s.clock_said[n]; n += 1 }
+    s.clock[n] = 0
+    var form: *const u8 = "%A, %-d %B"
+    if s.style.date_order == DateOrder.MDY { form = "%A, %B %-d" }
+    strftime(&s.date[0],64,form,&tm[0])
+    s.dirty = true
+    return true
+}
+
+fn read_keys(s: *LockScreen) {
+    var caps = false
+    let r = xcb_query_pointer_reply(s.d.conn,xcb_query_pointer(s.d.conn,s.d.screen.root),null)
+    if r != null { caps = (r.shorts[12] & 2) != 0; s.d.release(r as *void) }
+    var name: *const u8
+    var layouts: i64
+    if s.keys.state != null {
+        let map = xkb_state_get_keymap(s.keys.state)
+        layouts = xkb_keymap_num_layouts(map) as i64
+        name = xkb_keymap_layout_get_name(map,max_i64(0,kb.group(&s.keys) as i64) as u32)
+    }
+    var text: [64]u8
+    if name != null { mem_copy_bytes(&text[0],name,min_i64(str_len(name),63)) }
+    if caps == s.model.caps && layouts == s.model.layouts && str_equal(&text[0],&s.layout[0]) { return }
+    s.layout = text
+    s.model.caps = caps
+    s.model.layouts = layouts
+    s.dirty = true
+}
+
+// --- the picture
+
+fn lock_nodes(s: *LockScreen) -> []const InputNode {
+    s.nodes[0] = InputNode { key:lock_key(LockPart.Password),scope:1 }
+    s.nodes[1] = InputNode { key:lock_key(LockPart.Unlock),scope:1,space:true,enter:true }
+    s.nodes[2] = InputNode { key:lock_key(LockPart.Layout),scope:1,space:true,enter:true,
+        hidden:s.layout[0] == 0,disabled:s.model.layouts < 2 }
+    s.nodes[3] = InputNode { key:lock_key(LockPart.Power),scope:1,space:true,enter:true,hidden:!s.model.power }
+    return s.nodes[..]
+}
+
+fn dialog_words(i: i64, out: *DialogSpec) -> *const u8 {
+    out.key = lock_key(LockPart.Question)
+    out.kind = DialogKind.Decision
+    out.token = 1
+    if i == 1 {
+        out.title = "Restart?"
+        out.body = "Close all applications and restart this device."
+        return "Restart"
+    }
+    out.title = "Shut down?"
+    out.body = "Close all applications and turn off this device."
+    return "Shut down"
+}
+
+fn arrange_question(s: *LockScreen, c: *const Canvas) -> bool {
+    var spec: DialogSpec
+    let name = dialog_words(s.ask,&spec)
+    let buttons = [DialogButton { key:lock_key(LockPart.Cancel),name:"Cancel",action:DialogAction.Cancel },
+        DialogButton { key:lock_key(LockPart.Confirm),name:name,action:DialogAction.Choose,primary:true }]
+    let room = Viewport { clip:Box { w:min_i64(DIALOG_WIDTH,s.view.width-48),h:s.view.height-48 },percent:s.percent }
+    if !preferred_dialog(c,&s.t,room,s.compact,spec,buttons[..],&s.dialog) { return false }
+    let k = &s.covers.items[s.covers.main]
+    let b = s.dialog.bounds
+    s.dialog_at = Box { x:(k.box.w-b.w)/2,y:(k.box.h-b.h)/2,w:b.w,h:b.h }
+    return true
+}
+
+fn paint_screen(s: *LockScreen) {
+    let k = &s.covers.items[s.covers.main]
+    var c: Canvas
+    xcb_copy_area(s.d.conn,k.base.id,k.scene.id,k.scene.gc,0,0,0,0,k.box.w as u16,k.box.h as u16)
+    if !render.target(&s.d,k.scene.id,k.box.w as i32,k.box.h as i32,s.percent as f64/100.0,&c) { return }
+    defer finish(&c)
+    let m = &s.model
+    m.clock = &s.clock[0]
+    m.date = &s.date[0]
+    m.user = s.r.name
+    m.marks = secret_marks(&s.secret)
+    m.busy = s.check != null
+    m.layout = null
+    if s.layout[0] != 0 { m.layout = &s.layout[0] }
+    m.power = s.can[0] || s.can[1] || s.can[2]
+    m.menu = popup_menu_shown(&s.menu)
+    let nodes = lock_nodes(s)
+    reconcile_input(&s.input,nodes)
+    if !valid_key(s.input.focus) { focus_input(&s.input,nodes,lock_key(LockPart.Password)) }
+    arrange_lock(&c,&s.t,(k.box.w*100)/s.percent,(k.box.h*100)/s.percent,m,&s.view)
+    paint_lock(&c,&s.t,&s.view,m,&s.input,nodes)
+    if s.ask > 0 && !arrange_question(s,&c) { s.ask = 0 }
+    if s.ask > 0 {
+        if !valid_key(s.asked_input.focus) { focus_input(&s.asked_input,s.dialog.strip.nodes[..s.dialog.strip.count],s.dialog.safe) }
+        paint_scrim(&c,&s.t,Box { w:s.view.width+1,h:s.view.height+1 })
+        cairo_surface_set_device_offset(c.surface,s.dialog_at.x as f64,s.dialog_at.y as f64)
+        paint_raised_dialog(&c,&s.t,&s.dialog,&s.asked_input)
+        cairo_surface_set_device_offset(c.surface,0.0,0.0)
+    }
+    if render.present(&s.d,&c) { show_cover(&s.d,k,&k.scene) }
+}
+
+// --- the screen reader
+
+fn lock_device(s: *const LockScreen, b: Box) -> Box {
+    let k = &s.covers.items[s.covers.main]
+    let r = snapped(b,s.percent)
+    return Box { x:r.x+k.box.x,y:r.y+k.box.y,w:r.w,h:r.h }
+}
+
+fn tell(s: *LockScreen, part: i64, role: at.NativeRole, name: *const u8, box: Box) -> bool {
+    let b = &s.bridge
+    let key = lock_key(part)
+    if name == null || name[0] == 0 || box.w <= 0 { return at.access_find_key(b,key) == null || at.remove_key(b,key) }
+    var state = InputSemantics { visible:true,enabled:true }
+    if part <= LOCK_CONTROLS { state = describe_input(&s.input,s.nodes[..],key) }
+    // Below a question or a menu nothing else has the focus.
+    if s.ask > 0 || popup_menu_shown(&s.menu) { state.focused = false }
+    // Never a value, and nothing that depends on what was typed.
+    var q = at.Publication { key:key,role:role,name:name,state:state,device:lock_device(s,box),has_popup:part == LockPart.Power }
+    if part == LockPart.Password && s.model.wrong { q.error = s.model.message }
+    if state.focused && at.access_find_key(b,key) == null {
+        q.state.focused = false
+        if !at.publish_key(b,q) { return false }
+        q.state.focused = true
+    }
+    return at.publish_key(b,q)
+}
+
+// Active only once somebody listens. A reader follows the change to it, and
+// knows nothing of a window that was active before.
+fn tell_frame(s: *LockScreen) -> bool {
+    var g: win.Geometry
+    return win.geometry(&s.d,s.d.screen.root,&g) == 0 && at.geometry(&s.bridge,0,0,s.percent as f64/100.0) &&
+        at.frame(&s.bridge,"Lock screen",g.width as i64,g.height as i64,s.bridge.ready,true)
+}
+
+fn tell_all(s: *LockScreen) -> bool {
+    let v = &s.view
+    let m = &s.model
+    if !tell_frame(s) { return false }
+    var caps: *const u8
+    if m.caps { caps = "Caps Lock is on" }
+    var power: *const u8
+    if m.power { power = "Power" }
+    if !tell(s,LockPart.Clock,at.NativeRole.Label,&s.clock_said[0],v.clock) ||
+       !tell(s,LockPart.Date,at.NativeRole.Label,&s.date[0],v.date) ||
+       !tell(s,LockPart.User,at.NativeRole.Label,m.user,v.user) ||
+       !tell(s,LockPart.Message,at.NativeRole.Status,m.message,v.message) ||
+       !tell(s,LockPart.Caps,at.NativeRole.Status,caps,v.caps) ||
+       !tell(s,LockPart.Password,at.NativeRole.PasswordText,"Password",v.field) ||
+       !tell(s,LockPart.Unlock,at.NativeRole.Command,"Unlock",v.unlock) ||
+       !tell(s,LockPart.Layout,at.NativeRole.Command,m.layout,v.layout) ||
+       !tell(s,LockPart.Power,at.NativeRole.Command,power,v.power) ||
+       !popup_menu_publish(&s.menu,&s.bridge,"Power") { return false }
+    let k = &s.covers.items[s.covers.main]
+    if s.ask > 0 {
+        if !publish_dialog(&s.bridge,&s.dialog,&s.asked_input,k.box.x+s.dialog_at.x,k.box.y+s.dialog_at.y) { return false }
+    } else {
+        for part in [LockPart.Cancel as i64,LockPart.Confirm as i64,LockPart.Question as i64] {
+            if at.access_find_key(&s.bridge,lock_key(part)) != null && !at.remove_key(&s.bridge,lock_key(part)) { return false }
+        }
+    }
+    if s.say && m.message != null {
+        s.say = false
+        let n = at.access_find_key(&s.bridge,lock_key(LockPart.Message))
+        if n != null && !at.access_signal(&s.bridge,n,at.EVENT,"Announcement","",1,0,null,m.message) { return false }
+    }
+    return true
+}
+
+fn asked_by_reader(context: *void, key: ControlKey, request: at.Request) -> bool {
+    let s = context as *LockScreen
+    if popup_menu_shown(&s.menu) { return popup_menu_request(&s.menu,key,request) }
+    s.dirty = true
+    if s.ask > 0 {
+        let nodes = s.dialog.strip.nodes[..s.dialog.strip.count]
+        if request == at.Request.Focus { return focus_input(&s.asked_input,nodes,key) }
+        if request != at.Request.Activate || input_target(&s.asked_input,nodes,key) < 0 { return false }
+        answer(s,key.name == LockPart.Confirm)
+        return true
+    }
+    if request == at.Request.Focus { return focus_input(&s.input,lock_nodes(s),key) }
+    if request != at.Request.Activate || input_target(&s.input,lock_nodes(s),key) < 0 { return false }
+    if key.name == LockPart.Password { return focus_input(&s.input,lock_nodes(s),key) }
+    act(s,key.name)
+    return true
+}
+
+// --- the password
+
+fn tell_message(s: *LockScreen, text: *const u8, wrong: bool) {
+    s.model.message = text
+    s.model.wrong = wrong
+    s.say = text != null && !str_equal(text,CHECKING)
+    s.dirty = true
+}
+
+// Hand the first submitted password to a new program and forget it here.
+fn start_check(s: *LockScreen) {
+    let n = secret_ready(&s.secret)
+    if n < 0 || s.check != null { return }
+    let argv = ["/proc/self/exe" as *const u8,"--verify" as *const u8,"--pam-service" as *const u8,s.r.service,"--user" as *const u8,s.r.user]
+    let how = ProcOpts { stdin_mode:PROC_STDIO_PIPE,stdout_mode:PROC_STDIO_PIPE,stderr_mode:PROC_STDIO_NULL }
+    s.verdict = 0
+    s.check = proc_spawn(argv[..],&how)
+    // The end mark goes along: without it nothing is checked.
+    let sent = s.check != null && proc_write_stdin(s.check,&s.secret.bytes[0],n+1) == n+1
+    secret_drop(&s.secret)
+    if s.check == null { tell_message(s,UNCHECKED,true); return }
+    proc_close_stdin(s.check)
+    fcntl(s.check.stdout_fd as i32,4,2048)
+    s.check_due = lock_now()+CHECK_MS
+    if !sent { proc_kill(s.check) }
+    tell_message(s,CHECKING,false)
+}
+
+fn end_check(s: *LockScreen) {
+    if s.check == null { return }
+    var b: [8]u8
+    loop {
+        let n = proc_read_stdout(s.check,&b[0],8)
+        if n <= 0 { break }
+        s.verdict = b[n-1]
+    }
+    var st = ProcStatus {}
+    let ended = proc_try_wait(s.check,&st)
+    if ended == 0 {
+        if lock_now() >= s.check_due { proc_kill(s.check) }
+        return
+    }
+    // It may have answered between the last read and its end.
+    loop {
+        let n = proc_read_stdout(s.check,&b[0],8)
+        if n <= 0 { break }
+        s.verdict = b[n-1]
+    }
+    proc_close(s.check)
+    s.check = null
+    let clean = ended > 0 && st.exited
+    if clean && st.exit_code == 0 && s.verdict == 'Y' {
+        secret_wipe(&s.secret)
+        s.open = true
+        return
+    }
+    if clean && s.verdict == 'N' { tell_message(s,WRONG,true) } else { tell_message(s,UNCHECKED,true) }
+    start_check(s)
+}
+
+fn submit(s: *LockScreen) {
+    focus_input(&s.input,lock_nodes(s),lock_key(LockPart.Password))
+    s.dirty = true
+    // A held Enter key must not use up the tries.
+    if s.check != null && secret_marks(&s.secret) == 0 { return }
+    if !secret_submit(&s.secret) { return }
+    start_check(s)
+}
+
+// --- power
+
+fn yes_or_no(s: *LockScreen) {
+    var text: *const u8
+    let a = &s.power.client
+    s.can[s.asked] = a.error == svc.Error.None && sd.sd_bus_message_read_basic(a.reply,'s',&text) > 0 && str_equal(text,"yes")
+    s.asked += 1
+    s.asking = false
+    s.dirty = true
+}
+
+fn power_turn(s: *LockScreen) {
+    if s.power.client.bus == null { return }
+    for _ in 0..32 { if svc.dispatch(&s.power.client) <= 0 { break } }
+    let a = &s.power.client
+    if a.state == svc.State.Failed {
+        pa.close(&s.power)
+        for i in 0..POWER_ACTIONS { s.can[i] = false }
+        s.dirty = true
+        return
+    }
+    if s.asking && a.state == svc.State.Complete { yes_or_no(s) }
+    if pa.complete(&s.power) && !pa.succeeded(&s.power) { tell_message(s,"That did not work. Try again.",true) }
+    if s.asked < POWER_ACTIONS && !s.asking && svc.available(a) {
+        let q = svc.Method { path:pa.PATH,interface:pa.INTERFACE,member:power_question(s.asked),signature:"s" }
+        if svc.request(a,q,POWER_MS) == svc.Error.None { s.asking = true } else { s.asked += 1 }
+    }
+}
+
+fn power_key(i: i64) -> ControlKey {
+    return ControlKey { surface:2,page:1,object:1,generation:1,name:i+1 }
+}
+fn power_rows(data: *void, level: i64, parent: ControlKey, out: []MenuItem) -> i64 {
+    let s = data as *LockScreen
+    var n: i64
+    for i in 0..POWER_ACTIONS {
+        if !s.can[i] { continue }
+        out[n] = MenuItem { target:power_key(i),name:"Sleep",icon:icons.Icon.Sleep }
+        if i == 1 { out[n].name = "Restart…"; out[n].icon = icons.Icon.Restart }
+        if i == 2 { out[n].name = "Shut down…"; out[n].icon = icons.Icon.Power }
+        n += 1
+    }
+    return n
+}
+fn power_chosen(data: *void, target: ControlKey, when_: u32) {
+    let s = data as *LockScreen
+    s.dirty = true
+    let i = target.name-1
+    if i == 0 { do_power(s,0); return }
+    s.ask = i
+    s.asked_input = InputState { scope:1 }
+}
+fn power_closed(data: *void) { let s = data as *LockScreen; s.dirty = true }
+
+fn do_power(s: *LockScreen, i: i64) {
+    if !pa.request(&s.power,power_member(i),false,POWER_MS) { tell_message(s,"That did not work. Try again.",true) }
+}
+
+fn answer(s: *LockScreen, yes: bool) {
+    let i = s.ask
+    s.ask = 0
+    s.dirty = true
+    if yes && i > 0 { do_power(s,i) }
+}
+
+fn open_power(s: *LockScreen, keyboard: bool, button: u8, when_: u32) {
+    let k = &s.covers.items[s.covers.main]
+    var b = lock_device(s,s.view.power)
+    let gap = snap_edge(MENU_GAP,s.percent)
+    // Its right edge is that of the button.
+    let work = Box { x:k.box.x,y:k.box.y,w:b.x+b.w-k.box.x,h:k.box.h }
+    b.y -= gap
+    b.h += gap
+    popup_menu_open(&s.menu,&s.d,PopupModel { data:s as *void,rows:power_rows,chosen:power_chosen,closed:power_closed },
+        PopupMenuRequest { owner:k.window,anchor:b,work:work,monitor:k.box,edge:PopupEdge.Above,theme:&s.t,
+            compact:s.compact,keyboard:keyboard,button:button,time:when_,held:true })
+    s.dirty = true
+}
+
+fn next_layout(s: *LockScreen) {
+    if s.model.layouts < 2 { return }
+    let group = (max_i64(0,kb.group(&s.keys) as i64)+1)%s.model.layouts
+    xcb_xkb_latch_lock_state(s.d.conn,0x100,0,0,1,group as u8,0,0,0)
+    xcb_flush(s.d.conn)
+}
+
+fn act(s: *LockScreen, part: i64) {
+    match part {
+        LockPart.Unlock => { submit(s) }
+        LockPart.Layout => { next_layout(s) }
+        LockPart.Power => { open_power(s,focus_shown(),0,0) }
+        _ => {}
+    }
+}
+
+// --- events
+
+fn lock_hit(s: *const LockScreen, px: i64, py: i64) -> ControlKey {
+    let v = &s.view
+    let boxes = [v.unlock,v.field,v.layout,v.power]
+    let parts = [LockPart.Unlock as i64,LockPart.Password as i64,LockPart.Layout as i64,LockPart.Power as i64]
+    for i in 0..4 { if boxes[i].w > 0 && contains(lock_device(s,boxes[i]),px,py) { return lock_key(parts[i]) } }
+    return ControlKey {}
+}
+
+fn same_input(a: *const InputState, b: *const InputState) -> bool {
+    return same_key(a.focus,b.focus) && same_key(a.hover,b.hover) && same_key(a.capture,b.capture) && a.held == b.held
+}
+
+fn question_event(s: *LockScreen, i: InputEvent, mods: u32) {
+    let before = s.asked_input
+    let r = dispatch_command(&s.dialog.strip,&s.asked_input,i,mods)
+    if !same_input(&before,&s.asked_input) { s.dirty = true }
+    if r.kind == IntentKind.Cancel { answer(s,false) }
+    if r.kind == IntentKind.Invoke { answer(s,r.target.name == LockPart.Confirm) }
+}
+
+fn screen_event(s: *LockScreen, i: InputEvent) {
+    let before = s.input
+    let r = dispatch_input(&s.input,lock_nodes(s),i)
+    if !same_input(&before,&s.input) { s.dirty = true }
+    if r.kind == IntentKind.Invoke { act(s,r.target.name) }
+}
+
+fn typed(s: *LockScreen, k: *const kb.Key, state: u16, again: bool) {
+    let at_field = same_key(s.input.focus,lock_key(LockPart.Password))
+    if k.sym == 0xff1b {
+        // What is being checked goes on: giving up early would allow faster guessing.
+        if again { return }
+        for _ in secret_start(&s.secret)..s.secret.len { if !secret_back(&s.secret) { break } }
+        if s.check == null { tell_message(s,null,false) }
+        focus_input(&s.input,lock_nodes(s),lock_key(LockPart.Password))
+        s.dirty = true
+        return
+    }
+    if at_field && (k.sym == 0xff0d || k.sym == 0xff8d) { if !again { submit(s) }; return }
+    if k.sym == 0xff08 {
+        secret_back(&s.secret)
+        s.dirty = true
+        return
+    }
+    let space = k.sym == 0x20 && !at_field
+    // Shortcuts are not text.
+    if k.len > 0 && !space && (state & 0x4c) == 0 && secret_add(&s.secret,&k.text[0],k.len) {
+        if s.check == null && s.model.message != null { tell_message(s,null,false) }
+        focus_input(&s.input,lock_nodes(s),lock_key(LockPart.Password))
+        s.dirty = true
+        return
+    }
+    screen_event(s,InputEvent { kind:InputKind.KeyDown,sym:k.sym,repeat:again,backwards:(state & 1) != 0 })
+}
+
+fn cover_again(s: *LockScreen) -> bool {
+    popup_menu_cancel(&s.menu)
+    var fresh: CoverSet
+    if !covers_make(&s.d,&s.watch.current,&s.t,&s.wall,s.mark,s.r.stamp,&fresh) { return false }
+    var old = s.covers
+    s.covers = fresh
+    paint_screen(s)
+    if !covers_show(&s.d,&s.covers) { return false }
+    win.set_input_focus(&s.d,s.covers.items[s.covers.main].window,1,0)
+    covers_remove(&s.d,&old)
+    s.dirty = true
+    return true
+}
+
+fn screen_changed(s: *LockScreen, e: *const ev.Event) {
+    let root = s.d.screen.root
+    if (e.kind == 19 || e.kind == 22) && e.window != root && !own_window(&s.d,e.window) { s.raise = true }
+    // A refused request keeps the old layout, and the next event asks again.
+    if mon.update_monitors(&s.d,&s.watch,e) == 1 { cover_again(s) }
+}
+
+fn lock_event(s: *LockScreen, raw: *const ev.Event) {
+    var e = *raw
+    kb.observe(&s.keys,&e)
+    if (s.keys.base != 0 && e.kind == s.keys.base) || e.kind == 34 || e.kind == 2 || e.kind == 3 { read_keys(s) }
+    let was_down = e.kind == 2 && s.down[e.detail]
+    if e.kind == 2 || e.kind == 3 { s.down[e.detail] = e.kind == 2 }
+    if popup_menu_shown(&s.menu) {
+        // The grab reports the root, and the menu belongs to the cover.
+        if e.kind >= 2 && e.kind <= 6 { e.window = s.covers.items[s.covers.main].window }
+        let r = popup_menu_event(&s.menu,&e,lock_now())
+        s.dirty = true
+        if e.kind >= 2 && e.kind <= 6 { return }
+    }
+    screen_changed(s,&e)
+    if e.kind < 2 || e.kind > 6 { return }
+    let px = e.root_x as i64
+    let py = e.root_y as i64
+    var i = InputEvent {}
+    match e.kind {
+        2 => {
+            var k: kb.Key
+            if kb.press(&s.keys,&e,&k) {
+                if s.ask > 0 {
+                    question_event(s,InputEvent { kind:InputKind.KeyDown,sym:k.sym,repeat:was_down,backwards:(e.state & 1) != 0 },e.state as u32 & 13)
+                } else { typed(s,&k,e.state,was_down) }
+            }
+            wipe_memory(&k as *u8,sizeof(kb.Key))
+            return
+        }
+        3 => {
+            var k: kb.Key
+            if !kb.resolve(&s.keys,&e,&k) { return }
+            i = InputEvent { kind:InputKind.KeyUp,sym:k.sym,backwards:(e.state & 1) != 0 }
+            wipe_memory(&k as *u8,sizeof(kb.Key))
+        }
+        4 => { if e.detail != 1 { return }; i.kind = InputKind.Down }
+        5 => { if e.detail != 1 { return }; i.kind = InputKind.Up }
+        _ => { i.kind = InputKind.Move }
+    }
+    if s.ask > 0 {
+        let k = &s.covers.items[s.covers.main]
+        if e.kind > 3 { i.target = command_hit(&s.dialog.strip,px-k.box.x-s.dialog_at.x,py-k.box.y-s.dialog_at.y) }
+        question_event(s,i,e.state as u32 & 13)
+        return
+    }
+    if e.kind > 3 { i.target = lock_hit(s,px,py) }
+    if e.kind == 4 && !valid_key(i.target) { return }
+    screen_event(s,i)
+}
+
+// --- start and end
+
+fn hold_input(s: *LockScreen) -> bool {
+    let until = lock_now()+GRAB_MS
+    loop {
+        if acquire_grabs(&s.d,&s.grabs,s.d.screen.root,0) { return true }
+        // An open menu closes when it sees the covers. One that has covered
+        // the screen before never gives it back.
+        if !s.r.again && lock_now() >= until { return false }
+        os_sleep_ms(GRAB_STEP_MS as i64)
+    }
+    return false
+}
+
+fn open_reader(s: *LockScreen) {
+    var address: [4096]u8
+    let n = env_get("AT_SPI_BUS_ADDRESS",address[..])
+    if n > 0 && n < address[..].len {
+        s.reading = at.open_keyed(&s.bridge,&address[0],"Lopix Lock Screen",s.slots[..],asked_by_reader,s as *void)
+    }
+    // The bridge takes its window only before it is connected, and on a busy
+    // machine the connection can be there before the first picture.
+    if s.reading && !tell_frame(s) { stop_reading(s) }
+}
+
+fn stop_reading(s: *LockScreen) { if s.reading { at.close(&s.bridge); s.reading = false } }
+
+fn read_locale(s: *LockScreen) {
+    var tag: [64]u8
+    for name in ["LC_ALL" as *const u8,"LC_TIME" as *const u8,"LANG" as *const u8] {
+        let n = env_get(name,tag[..])
+        if n > 0 && n < 64 { break }
+        tag[0] = 0
+    }
+    s.style = locale_style_for(&tag[0])
+}
+
+fn cover_all(s: *LockScreen) -> i64 {
+    let d = &s.d
+    s.mark = atom(d,COVER_MARK[..])
+    s.lock = atom(d,LOCK_PROPERTY[..])
+    var words: [2]u32
+    let known = get32(d,d.screen.root,s.lock,COVER_KIND,words[..]) == 2
+    // Somebody else has locked the screen since, and hides it already.
+    if s.r.again && known && words[0] != s.r.stamp { return LockEnd.Replaced }
+    // One that died before it had locked the screen starts from the beginning.
+    s.r.again = s.r.again && known
+    if !read_look(s) || !mon.watch_monitors(d,&s.watch) { return LockEnd.NoScreen }
+    var a: win.Attributes
+    if win.attributes(d,d.screen.root,&a) != 0 ||
+       x.select_events(d,d.screen.root,a.your_events | ev.SUBSTRUCTURE | ev.STRUCTURE) != 0 { return LockEnd.NoScreen }
+    kb.open(d,null,&s.keys)
+    read_locale(s)
+    read_clock(s)
+    read_keys(s)
+    s.input = InputState { scope:1 }
+    if !covers_make(d,&s.watch.current,&s.t,&s.wall,s.mark,s.r.stamp,&s.covers) { return LockEnd.NoScreen }
+    // The first thing anybody sees is complete.
+    paint_screen(s)
+    if !covers_show(d,&s.covers) { return LockEnd.NoScreen }
+    var focus: win.Focus
+    win.input_focus(d,&focus)
+    s.focus = focus.window
+    if known { s.focus = words[1] }
+    if s.r.again && !covers_keep(d,true) { return LockEnd.NoScreen }
+    win.set_input_focus(d,s.covers.items[s.covers.main].window,1,0)
+    if !hold_input(s) {
+        win.set_input_focus(d,s.focus,1,0)
+        return LockEnd.NoGrab
+    }
+    words[0] = s.r.stamp
+    words[1] = s.focus
+    if !put32(d,d.screen.root,s.lock,COVER_KIND,words[..]) || !covers_keep(d,true) { return LockEnd.NoScreen }
+    covers_clean(d,s.mark)
+    return LockEnd.Unlocked
+}
+
+fn uncover(s: *LockScreen) {
+    let d = &s.d
+    popup_menu_cancel(&s.menu)
+    stop_reading(s)
+    pa.close(&s.power)
+    covers_keep(d,false)
+    xcb_delete_property(d.conn,d.screen.root,s.lock)
+    covers_remove(d,&s.covers)
+    release_grabs(d,&s.grabs)
+    if win.set_input_focus(d,s.focus,1,0) != 0 { win.set_input_focus(d,1,1,0) }
+}
+
+fn sooner_ms(now_us: u64, due: u64, limit: i64) -> i64 {
+    if due == 0xffffffffffffffff { return limit }
+    if due <= now_us { return 0 }
+    return min_i64(limit,((due-now_us+999)/1000) as i64)
+}
+
+fn wait_turn(s: *LockScreen) {
+    var fds: [4]PollFd
+    var n = 1
+    fds[0] = PollFd { fd:xcb_get_file_descriptor(s.d.conn),events:1 }
+    var now: i64
+    time(&now)
+    var limit = (60-now%60)*1000
+    let us = (os_clock_ns()/1000) as u64
+    if s.reading {
+        var w: at.Interest
+        if at.interest(&s.bridge,&w) {
+            fds[n] = PollFd { fd:w.fd,events:w.events }
+            n += 1
+            limit = sooner_ms(us,w.deadline_us,limit)
+        } else { stop_reading(s) }
+    }
+    if s.power.client.bus != null {
+        var w: svc.Interest
+        if pa.interest(&s.power,&w) {
+            fds[n] = PollFd { fd:w.fd,events:w.events }
+            n += 1
+            limit = sooner_ms(us,w.deadline_us,limit)
+        }
+    }
+    if s.check != null {
+        fds[n] = PollFd { fd:s.check.stdout_fd as i32,events:1 }
+        n += 1
+        // Its end can come a moment after its answer.
+        if s.verdict != 0 { limit = min_i64(limit,2) }
+        limit = min_i64(limit,max_i64(0,s.check_due-lock_now()))
+    }
+    let menu = popup_menu_timeout(&s.menu,lock_now())
+    if menu >= 0 { limit = min_i64(limit,menu as i64) }
+    poll(&fds[0],n as u64,limit as i32)
+}
+
+fn run_lock(r: LockRequest) -> i64 {
+    let s = &g_lock
+    s.r = r
+    secret_open(&s.secret)
+    defer secret_wipe(&s.secret)
+    if !x.connect(null,&s.d) {
+        if r.again { return LockEnd.NoServer }
+        return LockEnd.NoScreen
+    }
+    let covered = cover_all(s)
+    // The server removes the windows with the connection, unless they stay on purpose.
+    if covered != LockEnd.Unlocked { x.disconnect(&s.d); return covered }
+    if r.ready_fd >= 0 { write(r.ready_fd,"R",1) }
+    open_reader(s)
+    pa.open(&s.power,true)
+    s.dirty = true
+    loop {
+        var e: ev.Event
+        loop {
+            let got = ev.next(&s.d,false,&e)
+            if got < 0 { return LockEnd.Lost }
+            if got == 0 { break }
+            lock_event(s,&e)
+        }
+        if s.raise {
+            s.raise = false
+            if covers_buried(&s.d,&s.covers) { popup_menu_cancel(&s.menu); covers_raise(&s.d,&s.covers) }
+        }
+        if s.reading {
+            var steps = at.pump(&s.bridge)
+            for _ in 0..32 { if steps <= 0 { break }; steps = at.pump(&s.bridge) }
+            if steps < 0 { stop_reading(s) }
+            else if s.bridge.ready != s.bridge.active { s.dirty = true }
+        }
+        power_turn(s)
+        end_check(s)
+        if s.open { break }
+        read_clock(s)
+        if popup_menu_tick(&s.menu,lock_now()) { s.dirty = true }
+        if s.dirty {
+            s.dirty = false
+            paint_screen(s)
+            if s.reading && !tell_all(s) { stop_reading(s) }
+            // Painting may have queued events.
+            continue
+        }
+        // Every question to the server above may have read events. The wait
+        // below looks only at what is still to be read.
+        let more = ev.next(&s.d,false,&e)
+        if more < 0 { return LockEnd.Lost }
+        if more > 0 { lock_event(s,&e); continue }
+        wait_turn(s)
+    }
+    uncover(s)
+    if r.ready_fd >= 0 { write(r.ready_fd,"U",1) }
+    x.disconnect(&s.d)
+    return LockEnd.Unlocked
+}

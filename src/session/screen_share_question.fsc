@@ -1,0 +1,580 @@
+// The question before a screen is shared: who asks, and which screen or window.
+// The answer is yes only when the user pressed Share with something chosen that
+// is still there. Everything else, also every error, is no.
+import session.screen_share as ss
+import settings.placement
+import shared.appearance
+import shared.focus_cue
+import shared.on_screen as screen
+import shared.shortcut_x11 as sx
+import shared.theme
+import shared.x_wait as sleep
+import std.env
+import std.math
+import std.mem
+import std.os
+import lopix.access.bridge as at
+import lopix.access.dialogs
+import lopix.draw.canvas as draw
+import lopix.draw.icons as icons
+import lopix.draw.text
+import lopix.draw.xcb
+import lopix.theme.index
+import lopix.theme.metrics
+import lopix.theme.roles
+import lopix.ui.commands
+import lopix.ui.control as controls
+import lopix.ui.cue
+import lopix.ui.dialog
+import lopix.ui.layout
+import lopix.ui.paint
+import lopix.ui.popup
+import lopix.ui.scroll
+import lopix.ui.state
+import lopix.x11.core
+import lopix.x11.events
+import lopix.x11.keyboard as kb
+import lopix.x11.properties
+import lopix.x11.windows
+
+extern "libxcb.so.1" fn xcb_translate_coordinates(c: *void,src: u32,dst: u32,x: i16,y: i16) -> u32
+extern "libxcb.so.1" fn xcb_translate_coordinates_reply(c: *void,seq: u32,err: **void) -> *i16
+
+// Every size, in logical pixels. Width and edges are those of the dialog.
+const ROW = 42
+const ROW_PAD = 10
+const ROW_RADIUS = 4
+const ICON = 18
+const ICON_GAP = 13
+const NOTE_GAP = 12
+const MOST_ROWS = 6
+const FEWEST_ROWS = 2
+const FOOT_GAP = 10
+const THUMB = 8
+const THUMB_GAP = 2
+const THUMB_MIN = 28
+
+const TITLE = "Share your screen?"
+const CHOOSE_FIRST = "Choose a screen or a window first."
+const ON_SCREEN = "Everything on this screen can be seen, messages too."
+const ON_SCREENS = "Everything on all your screens can be seen, messages too."
+const IN_WINDOW = "The place where this window is now can be seen, with anything that covers it."
+const GONE = "This window is not there any more. Choose again."
+
+enum Id { None, Dialog, List, Row, Foot, Cancel, Share }
+struct Ask { app: *const u8, seconds: i64, mode: i64, window: u32, display: i64 }
+struct Item { mode: i64, window: u32, display: i64, name: [256]u8, size: [32]u8 }
+const LIMIT = 300
+const NAME_ROOM = 80
+
+var items: [LIMIT]Item
+var count: i64
+// Of the list. A press or a reader's row belongs to the list that was shown.
+var revision: i64
+var chosen: i64
+var gone: bool
+var body: [640]u8
+var input: InputState
+var nodes: [LIMIT+8]InputNode
+var node_count: i64
+var view: DialogView
+var rail: ScrollView
+var wanted: i64
+var grip: bool
+var grip_from: draw.Box
+var grip_view: ScrollView
+var line: i64
+var row_height: i64
+var visible: i64
+// Cancel until the user says yes.
+var answered: bool
+var yes: bool
+var bridge: at.Bridge
+var online: bool
+var slots: [LIMIT+16]at.Node
+var published: i64
+var keys: kb.Keyboard
+
+fn key_of(id: Id) -> ControlKey { return ControlKey { surface:1,page:1,object:1,generation:1,name:id as i64 } }
+fn row_key(i: i64) -> ControlKey { return ControlKey { surface:1,page:1,object:i+1,generation:revision,name:Id.Row as i64 } }
+fn on(id: Id) -> bool { return valid_key(input.focus) && input.focus.name == id as i64 }
+
+struct Words { at: *u8, room: i64, n: i64 }
+fn add(w: *Words,s: *const u8) {
+    var n = min_i64(str_len(s),w.room-1-w.n)
+    // Never half a letter.
+    while n > 0 && s[n] != 0 && (s[n] & 0xc0) == 0x80 { n -= 1 }
+    mem_copy_bytes(w.at+w.n,s,n)
+    w.n += n
+    w.at[w.n] = 0
+}
+fn add_number(w: *Words,n: i64) {
+    var digits: [24]u8
+    if ss.fmt_i64(n,&digits,24) { add(w,&digits) }
+}
+
+fn item(mode: i64,window: u32,display: i64,b: draw.Box,name: *const u8,number: i64) {
+    if count >= LIMIT { return }
+    let q = &items[count]
+    *q = Item { mode:mode,window:window,display:display }
+    var w = Words { at:&q.name,room:256 }
+    add(&w,name)
+    if number > 0 { add_number(&w,number) }
+    var s = Words { at:&q.size,room:32 }
+    add_number(&s,b.w)
+    add(&s," × ")
+    add_number(&s,b.h)
+    count += 1
+}
+fn list_screens() {
+    let screen_mode = ss.ShareMode.Screen as i64
+    let n = screen.layout.count
+    if n == 1 { item(screen_mode,0,0,screen.monitor(0),"Whole screen",0); return }
+    for i in 0..n { item(screen_mode,0,i,screen.monitor(i),"Screen ",i+1) }
+    item(screen_mode,0,-1,screen.whole,"All screens",0)
+}
+fn same(a: *const Item,b: *const Item) -> bool { return a.mode == b.mode && a.window == b.window && a.display == b.display }
+
+// The windows of now. Those that were there keep their order, so that no row moves
+// away under the pointer. New ones come last.
+var before: [LIMIT]Item
+fn look_around(d: *const Display,own: u32) {
+    let old = count
+    var had: Item
+    if chosen >= 0 { had = items[chosen] }
+    for i in 0..old { before[i] = items[i] }
+    screen.look_around(d)
+    count = 0
+    list_screens()
+    let window_mode = ss.ShareMode.Window as i64
+    for i in 0..old {
+        for w in screen.shown[..screen.count] {
+            if before[i].window != 0 && before[i].window == w.id { item(window_mode,w.id,0,w.box,&w.name,0) }
+        }
+    }
+    for i in 0..screen.count rev {
+        let w = &screen.shown[i]
+        var known = w.id == own
+        for q in before[..old] { if q.window == w.id { known = true } }
+        if !known { item(window_mode,w.id,0,w.box,&w.name,0) }
+    }
+    var changed = old != count
+    if !changed { for i in 0..count { if !same(&before[i],&items[i]) { changed = true } } }
+    if !changed { return }
+    revision += 1
+    if input.capture.name == Id.Row as i64 { cancel_input(&input) }
+    grip = false
+    if chosen < 0 { return }
+    chosen = -1
+    for i in 0..count { if same(&had,&items[i]) { chosen = i } }
+    if chosen < 0 { gone = true }
+}
+
+fn say_who(a: *const Ask) {
+    var w = Words { at:&body,room:640 }
+    // The caller gives the name. It stays one short piece of this sentence.
+    var name: [NAME_ROOM]u8
+    var short = Words { at:&name,room:NAME_ROOM }
+    if a.app != null { add(&short,a.app) }
+    for &c in name[..short.n] { if *c < 32 || *c == 127 { *c = ' ' } }
+    if short.n > 0 { add(&w,&name) } else { add(&w,"An app") }
+    add(&w," wants to see your screen for up to ")
+    var n = a.seconds
+    var unit = " second"
+    if n >= 120 && n%60 == 0 { n /= 60; unit = " minute" }
+    add_number(&w,n)
+    add(&w,unit)
+    if n != 1 { add(&w,"s") }
+    add(&w,". Choose what to share.")
+}
+fn start(a: *const Ask) {
+    say_who(a)
+    chosen = -1
+    for i, q in items[..count] {
+        if q.mode == a.mode && ((a.mode == ss.ShareMode.Window as i64 && q.window == a.window) ||
+            (a.mode == ss.ShareMode.Screen as i64 && (q.display == a.display || (a.display == -1 && screen.layout.count == 1)))) {
+            chosen = i
+        }
+    }
+    input = InputState { scope:1 }
+    input.focus = key_of(Id.Cancel)
+}
+fn foot() -> *const u8 {
+    if gone { return GONE }
+    if chosen < 0 { return CHOOSE_FIRST }
+    if items[chosen].mode == ss.ShareMode.Window as i64 { return IN_WINDOW }
+    if items[chosen].display < 0 { return ON_SCREENS }
+    return ON_SCREEN
+}
+fn select(i: i64) {
+    if i < 0 || i >= count { return }
+    chosen = i
+    gone = false
+    let m = scroll_reveal(rail,i*row_height,row_height)
+    if m.consumed { wanted = m.preferred }
+}
+
+// Layout. Fewer rows are in view where the screen is low.
+fn foot_height() -> i64 { return 2*line }
+fn list_box() -> draw.Box {
+    let b = view.editor.logical
+    // Rows reach further out than the text.
+    return draw.Box { x:b.x-ROW_PAD,y:b.y,w:b.w+2*ROW_PAD,h:visible*row_height }
+}
+fn arrange(c: *const draw.Canvas,t: *const Theme,width: i64,most: i64) -> bool {
+    let style = text_style(t,TypeRole.Body)
+    line = measure_text(c,"Ag",style,TextOptions {}).logical.h
+    row_height = max_i64(ROW,line+16)
+    let limit = Viewport { clip:draw.Box { w:width,h:most },percent:theme_percent(t) }
+    var share = DialogButton { key:key_of(Id.Share),name:"Share",action:DialogAction.Stage,primary:true }
+    let buttons = [DialogButton { key:key_of(Id.Cancel),name:"Cancel",action:DialogAction.Cancel },share]
+    if visible == 0 { visible = max_i64(FEWEST_ROWS,min_i64(MOST_ROWS,count)) }
+    loop {
+        let spec = DialogSpec { key:key_of(Id.Dialog),token:1,kind:DialogKind.Editor,title:TITLE,body:&body,
+            editor_height:visible*row_height+FOOT_GAP+foot_height() }
+        if preferred_dialog(c,t,limit,false,spec,buttons[..],&view) { break }
+        if visible <= FEWEST_ROWS { return false }
+        visible -= 1
+    }
+    // The reason stands in the foot, not a second time under the text.
+    for &n in view.strip.nodes[..view.strip.count] { if n.key.name == Id.Share as i64 { n.disabled = chosen < 0 } }
+    let b = list_box()
+    rail = arrange_scroll(view.strip.view,draw.Box { x:b.x+b.w-THUMB,y:b.y,w:THUMB,h:b.h },count*row_height,wanted,THUMB_MIN,false)
+    wanted = rail.offset
+    nodes[0] = InputNode { key:key_of(Id.List),scope:1 }
+    node_count = 1
+    for i in 0..count {
+        nodes[node_count] = InputNode { key:row_key(i),scope:1,skip_tab:true,selected:i == chosen,
+            hidden:intersect_device(place(b),place(row_box(i))).h == 0 }
+        node_count += 1
+    }
+    for n in view.strip.nodes[..view.strip.count] { nodes[node_count] = n; node_count += 1 }
+    if !valid_key(input.capture) && on(Id.Row) { input.focus = key_of(Id.List) }
+    reconcile_input(&input,nodes[..node_count])
+    if !valid_key(input.focus) { input.focus = key_of(Id.Cancel) }
+    return true
+}
+fn place(b: draw.Box) -> draw.Box { return snapped(b,view.strip.view.percent) }
+fn row_box(i: i64) -> draw.Box {
+    let b = list_box()
+    var w = b.w
+    if rail.enabled { w -= THUMB+THUMB_GAP }
+    return draw.Box { x:b.x,y:b.y+i*row_height-rail.offset,w:w,h:row_height }
+}
+
+// Behaviour
+fn hit(x: i64,y: i64) -> ControlKey {
+    if controls.contains(place(list_box()),x,y) {
+        for i in 0..count { if controls.contains(place(row_box(i)),x,y) { return row_key(i) } }
+        return ControlKey {}
+    }
+    return command_hit(&view.strip,x,y)
+}
+fn act(k: ControlKey) {
+    if k.name == Id.Row as i64 && k.generation == revision { select(k.object-1); input.focus = key_of(Id.List) }
+    if k.name == Id.Cancel as i64 { answered = true; yes = false }
+    if k.name == Id.Share as i64 && chosen >= 0 { answered = true; yes = true }
+}
+fn wheel(up: bool) {
+    var step = row_height
+    if up { step = -step }
+    wanted = scroll_by(rail,step).preferred
+}
+fn pointer(kind: InputKind,x: i64,y: i64) {
+    if grip {
+        wanted = scroll_drag(grip_view,grip_from.x,grip_from.y,y,false)
+        if kind == InputKind.Up { grip = false }
+        return
+    }
+    if kind == InputKind.Down && rail.enabled && controls.contains(rail.track.device,x,y) {
+        if controls.contains(rail.thumb,x,y) { grip = true; grip_from = draw.Box { x:x,y:y }; grip_view = rail }
+        else if y < rail.thumb.y { wanted = scroll_key(rail,ScrollCommand.PageUp,0).preferred }
+        else { wanted = scroll_key(rail,ScrollCommand.PageDown,0).preferred }
+        return
+    }
+    let r = dispatch_input(&input,nodes[..node_count],InputEvent { kind:kind,target:hit(x,y) })
+    if r.kind == IntentKind.Invoke { act(r.target) }
+}
+fn step_to(sym: u32) -> bool {
+    var next = chosen
+    match sym {
+        0xff52 => { next = chosen-1; if chosen < 0 { next = count-1 } }
+        0xff54 => { next = chosen+1 }
+        0xff50 => { next = 0 }
+        0xff57 => { next = count-1 }
+        0xff55 => { next = chosen-visible+1 }
+        0xff56 => { next = chosen+visible-1 }
+        _ => { return false }
+    }
+    select(max_i64(0,min_i64(next,count-1)))
+    return true
+}
+fn press(sym: u32,down: bool,shift: bool,repeat: bool) {
+    if down && on(Id.List) && !valid_key(input.capture) {
+        if step_to(sym) { return }
+        // Enter moves on to Share. It never shares by itself from here.
+        if !repeat && (sym == 0xff0d || sym == 0xff8d) && chosen >= 0 { focus_input(&input,nodes[..node_count],key_of(Id.Share)); return }
+    }
+    var kind = InputKind.KeyUp
+    if down { kind = InputKind.KeyDown }
+    let r = dispatch_input(&input,nodes[..node_count],InputEvent { kind:kind,sym:sym,repeat:repeat,backwards:shift })
+    if r.kind == IntentKind.Invoke { act(r.target) }
+    if r.kind == IntentKind.Cancel { answered = true; yes = false }
+}
+
+fn render(c: *const draw.Canvas,t: *const Theme) {
+    let v = view.strip.view
+    draw.clear(c,t.base)
+    paint_dialog(c,t,&view,&input)
+    let whole = list_box()
+    let note = text_style(t,TypeRole.Auxiliary)
+    device_clip(c,place(whole),v.percent)
+    for i in 0..count {
+        let b = row_box(i)
+        if b.y+b.h <= whole.y || b.y >= whole.y+whole.h { continue }
+        let s = describe_input(&input,nodes[..node_count],row_key(i))
+        var bg = t.base
+        var style = text_style(t,TypeRole.Body)
+        if s.selected { bg = wash(t,t.base,Wash.Tint); style = text_style(t,TypeRole.Emphasis) }
+        else if s.hovered || s.pressed { bg = wash(t,t.base,Wash.Press) }
+        if bg != t.base { device_round(c,place(b),v.percent,ROW_RADIUS,bg) }
+        let ink = readable_ink(bg,t.ink)
+        var glyph = icons.Icon.Display as i64
+        if items[i].window != 0 { glyph = icons.Icon.Windows as i64 }
+        icons.paint_icon(c,glyph,icons.measure_icon(b.x+ROW_PAD,b.y+(b.h-ICON)/2,ICON,v.percent),indicator_ink(bg,t.sub),false)
+        let from = ROW_PAD+ICON+ICON_GAP
+        let w = measure_text(c,&items[i].size,note,TextOptions {}).logical.w
+        paint_row_text(c,v,note,b,b.w-ROW_PAD-w,w,&items[i].size,TextAlign.Trailing,readable_ink(bg,t.sub))
+        paint_row_text(c,v,style,b,from,b.w-from-ROW_PAD-w-NOTE_GAP,&items[i].name,TextAlign.Leading,ink)
+        if s.selected && on(Id.List) && focus_shown() { focus_outline(c,t,inset(b,t.ring+1),ROW_RADIUS,bg) }
+    }
+    if on(Id.List) && focus_shown() && chosen < 0 { focus_outline(c,t,inset(whole,t.ring+1),ROW_RADIUS,t.base) }
+    if rail.enabled { popup_thumb(c,t,rail.thumb,THUMB-2,grip,t.base) }
+    draw.restore(c)
+    let q = foot_box()
+    var ink = t.sub
+    if gone { ink = t.error }
+    let style = text_style(t,TypeRole.Body)
+    let m = measure_text(c,foot(),style,TextOptions { width:q.w,wrap:true })
+    paint_text(c,inset(q,-2),q.x,q.y+m.baseline,foot(),style,TextOptions { width:q.w,wrap:true },readable_ink(t.base,ink))
+}
+fn foot_box() -> draw.Box {
+    let b = view.editor.logical
+    return draw.Box { x:b.x,y:b.y+visible*row_height+FOOT_GAP,w:b.w,h:foot_height() }
+}
+
+// Screen readers
+fn publish() -> bool {
+    if !publish_dialog(&bridge,&view,&input,0,0) { return false }
+    if published != revision {
+        // Another list. The rows of the old one must not answer any more.
+        if at.access_find_key(&bridge,key_of(Id.List)) != null && !at.remove_key(&bridge,key_of(Id.List)) { return false }
+        published = revision
+    }
+    let whole = place(list_box())
+    var state = describe_input(&input,nodes[..node_count],key_of(Id.List))
+    let row_focus = state.focused && chosen >= 0
+    state.focused = state.focused && !row_focus
+    if !at.publish_key(&bridge,at.Publication { key:key_of(Id.List),parent:key_of(Id.Dialog),role:at.NativeRole.List,
+        name:"What to share",device:whole,state:state }) { return false }
+    for i in 0..count {
+        var s = describe_input(&input,nodes[..node_count],row_key(i))
+        s.visible = true
+        s.enabled = true
+        s.actionable = true
+        s.focused = row_focus && s.selected
+        if !at.publish_key(&bridge,at.Publication { key:row_key(i),parent:key_of(Id.List),role:at.NativeRole.Item,
+            name:&items[i].name,value:&items[i].size,state:s,device:intersect_device(whole,place(row_box(i))) }) { return false }
+    }
+    return at.publish_key(&bridge,at.Publication { key:key_of(Id.Foot),parent:key_of(Id.Dialog),role:at.NativeRole.Status,
+        name:foot(),state:InputSemantics { visible:true,enabled:true },device:place(foot_box()) })
+}
+fn request(ctx: *void,k: ControlKey,r: at.Request) -> bool {
+    if answered || valid_key(input.capture) { return false }
+    if k.name == Id.Row as i64 {
+        if k.generation != revision || k.object < 1 || k.object > count { return false }
+        select(k.object-1)
+        return true
+    }
+    if r == at.Request.Focus { return focus_input(&input,nodes[..node_count],k) }
+    if r != at.Request.Activate { return false }
+    let q = dispatch_input(&input,nodes[..node_count],InputEvent { kind:InputKind.Invoke,target:k })
+    if q.kind != IntentKind.Invoke { return false }
+    act(q.target)
+    return true
+}
+
+fn hint(d: *const Display,id: u32) -> bool {
+    let utf8 = atom(d,"UTF8_STRING"[..])
+    let close = [atom(d,"WM_DELETE_WINDOW"[..])]
+    let kind = [atom(d,"_NET_WM_WINDOW_TYPE_DIALOG"[..])]
+    let state = [atom(d,"_NET_WM_STATE_ABOVE"[..])]
+    let motif = atom(d,"_MOTIF_WM_HINTS"[..])
+    // The dialog has its own title and edge.
+    let bare = [2u32,0,0,0,0]
+    return put8(d,id,39,31,TITLE[0..str_len(TITLE)]) && put8(d,id,atom(d,"_NET_WM_NAME"[..]),utf8,TITLE[0..str_len(TITLE)]) &&
+        put8(d,id,67,31,"lopix-screen-share\0LopixScreenShare\0"[..]) &&
+        put32(d,id,atom(d,"WM_PROTOCOLS"[..]),4,close[..]) && put32(d,id,atom(d,"_NET_WM_WINDOW_TYPE"[..]),4,kind[..]) &&
+        put32(d,id,atom(d,"_NET_WM_STATE"[..]),4,state[..]) && put32(d,id,motif,motif,bare[..])
+}
+fn origin(d: *const Display,id: u32,x: *i64,y: *i64) {
+    let r = xcb_translate_coordinates_reply(d.conn,xcb_translate_coordinates(d.conn,id,d.screen.root,0,0),null)
+    if r == null { return }
+    defer d.release(r as *void)
+    *x = r[6] as i64
+    *y = r[7] as i64
+}
+
+// True with the target when the user shares. The window is gone when it returns.
+fn ask(d: *const Display,a: *const Ask,out: *ss.TargetRect) -> bool {
+    if !kb.open(d,null,&keys) { return false }
+    defer kb.close(&keys)
+    sx.detectable(&keys)
+    revision = 1
+    chosen = -1
+    look_around(d,0)
+    start(a)
+    if !show(d) || !yes { return false }
+    let q = &items[chosen]
+    // Whatever was behind the question paints itself again, before it is seen.
+    os_sleep_ms(150)
+    return ss.resolve_target(d,q.mode,q.window,q.display,out)
+}
+fn show(d: *const Display) -> bool {
+    var base = defaults()
+    var styles = ThemeSnapshot { revision:1 }
+    var theme: DesktopTheme
+    let appearance = atom(d,APPEARANCE_KEY[..])
+    let layers = atom(d,THEME_KEY[..])
+    let stacking = atom(d,"_NET_CLIENT_LIST_STACKING"[..])
+    if select_events(d,d.screen.root,PROPERTY) != 0 { return false }
+    defer select_events(d,d.screen.root,0)
+    read_appearance(d,appearance,&base)
+    read_theme(d,layers,&styles)
+    if !resolve_theme(&base,&styles,&theme) { return false }
+    let t = &theme.application
+    let work = available(d,to_appearance(&base))
+    // Smaller where the screen is too small for it.
+    var percent = theme_percent(t)
+    while percent > 75 && (work.w*100/percent < 340 || work.h*100/percent < 400) { percent -= 5 }
+    let scale = percent as f64/100.0
+    t.scale = scale
+    let id = window(d,d.screen.root,0,0,1,1,t.base,EXPOSURE|STRUCTURE|POINTER|KEYBOARD|0x200000,false)
+    if id == 0 { return false }
+    defer { destroy(d,id); xcb_flush(d.conn) }
+    let wide = min_i64(DIALOG_WIDTH,work.w*100/percent)
+    let most = work.h*100/percent
+    var c: draw.Canvas
+    if !hint(d,id) || !target(d,id,1,1,scale,&c) { return false }
+    defer draw.finish(&c)
+    if !arrange(&c,t,wide,most) { return false }
+    if chosen >= 0 { select(chosen) }
+    let b = view.bounds
+    var hints: [18]u32
+    hints[0] = 53
+    hints[5] = b.w as u32; hints[6] = b.h as u32
+    hints[7] = hints[5]; hints[8] = hints[6]
+    if !put32(d,id,40,41,hints[..]) || configure(d,id,POSITION|SIZE,Changes { x:(work.x+(work.w-b.w)/2) as i16,
+        y:(work.y+(work.h-b.h)/2) as i16,width:b.w as u16,height:b.h as u16 }) != 0 { return false }
+    cairo_xcb_surface_set_size(c.surface,b.w as i32,b.h as i32)
+    if !map_window(d,id) { return false }
+    var address: [4096]u8
+    let n = env_get("AT_SPI_BUS_ADDRESS",address[..])
+    // The window has to be known before the first answer arrives, see at.frame.
+    online = n > 0 && n < 4096 && at.open_keyed(&bridge,&address,TITLE,slots[..],request,null) &&
+        at.frame(&bridge,TITLE,b.w,b.h,false,true)
+    defer { if online { at.close(&bridge); online = false } }
+    let protocols = atom(d,"WM_PROTOCOLS"[..])
+    let close = atom(d,"WM_DELETE_WINDOW"[..])
+    var e: Event
+    var redraw = true
+    var active: bool
+    var held: u8
+    var resume = input.focus
+    while !answered && @atomic_load(&ss.g_stop,relaxed) == 0 {
+        while online {
+            let rc = at.pump(&bridge)
+            if rc < 0 { at.close(&bridge); online = false }
+            if rc <= 0 { break }
+            redraw = true
+        }
+        if answered { break }
+        if redraw {
+            if !arrange(&c,t,wide,most) { return false }
+            render(&c,t)
+            if !present(d,&c) { return false }
+            if online {
+                var x: i64
+                var y: i64
+                origin(d,id,&x,&y)
+                if !at.frame(&bridge,TITLE,b.w,b.h,active,true) || !at.geometry(&bridge,x,y,scale) || !publish() { at.close(&bridge); online = false }
+            }
+            redraw = false
+        }
+        let ready = next(d,false,&e)
+        if ready < 0 { return false }
+        if ready == 0 {
+            var reader: *at.Bridge
+            if online { reader = &bridge }
+            // A signal can come just before the sleep.
+            if !redraw { sleep.rest(d,reader,500) }
+            continue
+        }
+        kb.observe(&keys,&e)
+        if e.window == d.screen.root {
+            if e.kind == 28 && e.atom == stacking { look_around(d,id); redraw = true }
+            if e.kind == 28 && (e.atom == appearance || e.atom == layers) {
+                read_appearance(d,appearance,&base)
+                read_theme(d,layers,&styles)
+                if !resolve_theme(&base,&styles,&theme) { return false }
+                t.scale = scale
+                redraw = true
+            }
+            continue
+        }
+        if e.window != id { continue }
+        let repeat = e.kind == 2 && held == e.detail
+        if e.kind == 2 { held = e.detail }
+        if e.kind == 3 && held == e.detail { held = 0 }
+        if !e.synthetic && cue_event(&keys,&e) { redraw = true }
+        match e.kind {
+            2,3 => {
+                var key: kb.Key
+                if e.synthetic || !kb.resolve(&keys,&e,&key) || (e.kind == 2 && (e.state & 0x4c) != 0) { continue }
+                press(key.sym,e.kind == 2,(e.state & 1) != 0,repeat)
+                redraw = true
+            }
+            4,5,6 => {
+                if e.synthetic { continue }
+                redraw = true
+                if e.kind == 4 && (e.detail == 4 || e.detail == 5) { wheel(e.detail == 4); continue }
+                if e.kind != 6 && e.detail != 1 { continue }
+                var kind = InputKind.Move
+                if e.kind == 4 { kind = InputKind.Down }
+                if e.kind == 5 { kind = InputKind.Up }
+                pointer(kind,e.x as i64,e.y as i64)
+            }
+            8 => { if !valid_key(input.capture) { input.hover = ControlKey {} }; redraw = true }
+            9 => {
+                if e.state == 1 || e.state == 2 { continue }
+                active = true
+                if valid_key(resume) { input.focus = resume }
+                redraw = true
+            }
+            10 => {
+                if e.state != 0 && e.state != 3 { continue }
+                active = false
+                held = 0
+                grip = false
+                if valid_key(input.focus) { resume = input.focus }
+                dispatch_input(&input,nodes[..node_count],InputEvent { kind:InputKind.Blur })
+                redraw = true
+            }
+            12 => { redraw = true }
+            17 => { return false }
+            33 => { if e.atom == protocols && e.detail == 32 && e.raw.words[3] == close { return false } }
+            _ => {}
+        }
+    }
+    return answered
+}

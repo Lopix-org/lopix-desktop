@@ -6,7 +6,7 @@ SCALE ?= 100
 LOPIX_CONCEPT ?= build/references
 UX_OUT := build/ux
 UX_BIN := build/ux-bin
-UX_SCENES := $(patsubst tests/ux/%.fsc,%,$(filter-out tests/ux/app.fsc tests/ux/blue.fsc tests/ux/clock.fsc tests/ux/hardware.fsc tests/ux/hardware_check.fsc tests/ux/level.fsc tests/ux/moment.fsc tests/ux/named.fsc tests/ux/notes.fsc tests/ux/sounds.fsc tests/ux/stage.fsc tests/ux/stress.fsc,$(wildcard tests/ux/*.fsc)))
+UX_SCENES := $(patsubst tests/ux/%.fsc,%,$(filter-out tests/ux/app.fsc tests/ux/blue.fsc tests/ux/clock.fsc tests/ux/hardware.fsc tests/ux/hardware_check.fsc tests/ux/level.fsc tests/ux/moment.fsc tests/ux/named.fsc tests/ux/notes.fsc tests/ux/sounds.fsc tests/ux/stage.fsc tests/ux/stress.fsc tests/ux/zones_file.fsc,$(wildcard tests/ux/*.fsc)))
 # Stand-in hardware, see tests/ux/hardware.fsc.
 UX_SERVICES := $(addprefix $(UX_BIN)/,fake-network full-network fake-bluetooth fake-audio fake-battery fake-power-profiles fake-printers fake-drives)
 UX_SUFFIX := $(if $(filter silver,$(THEME)),-silver)$(if $(filter 200,$(SCALE)),-200)
@@ -81,7 +81,7 @@ $(UX_BIN)/clipboard-owner: tests/clipboard_panel/owner.fsc ux-review.mk $(LIB_IN
 	$(COMPILE) $< -o $@
 $(UX_BIN)/clipboard $(UX_BIN)/clipboard-off $(UX_BIN)/clipboard-empty: tests/clipboard_panel/desk.fsc | $(UX_BIN)/clipboard-owner
 
-$(UX_BIN)/%: tests/ux/%.fsc tests/window_menu/popups.fsc tests/ux/stage.fsc tests/ux/hardware.fsc tests/ux/blue.fsc tests/ux/level.fsc tests/ux/notes.fsc tests/live/harness.fsc $(wildcard tests/integration/*.fsc) src/shared/workspaces.fsc ux-review.mk $(LIB_INPUTS) $(LIVE_STAMP) | $(UX_BIN)
+$(UX_BIN)/%: tests/ux/%.fsc tests/window_menu/popups.fsc tests/ux/stage.fsc tests/ux/hardware.fsc tests/ux/blue.fsc tests/ux/level.fsc tests/ux/notes.fsc tests/ux/zones_file.fsc tests/live/harness.fsc $(wildcard tests/integration/*.fsc) src/shared/workspaces.fsc ux-review.mk $(LIB_INPUTS) $(LIVE_STAMP) | $(UX_BIN)
 	$(COMPILE) -I tests $< -o $@
 
 # One picture: build/ux/SCENE-real.png beside the concept in SCENE-compare.png.

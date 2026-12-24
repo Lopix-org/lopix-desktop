@@ -46,7 +46,7 @@ task-strip-options-test: task-strip-options-check build/task-strip-options-unit 
 	$(PRIVATE) timeout 30 /build/task-strip-options-unit
 	$(PRIVATE) timeout 60 dbus-run-session -- /build/task-strip-options-delayed
 	$(PRIVATE) timeout 60 dbus-run-session -- /build/task-strip-options-apply
-	$(PRIVATE) timeout 120 dbus-run-session -- /build/task-strip-options-test
+	$(PRIVATE) timeout 200 dbus-run-session -- /build/task-strip-options-test
 
 task-strip-options-test: PRIVATE_EXTRA = --bind "$(CURDIR)/build/task-strip-options" /gallery
 

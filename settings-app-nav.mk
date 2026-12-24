@@ -8,12 +8,15 @@ build/settings-app-nav: tests/settings_app_nav/run.fsc $(wildcard tests/integrat
 	$(COMPILE) -I tests --check $<
 	$(COMPILE) -I tests $< -o $@
 
-.PHONY: app-nav-close
-app-nav-close: private PRIVATE_EXTRA = --bind "$(CURDIR)/build/$@" /gallery \
+# A read that ends while Help is open or a button is held keeps both.
+.PHONY: app-nav-close app-nav-help app-nav-press
+app-nav-close app-nav-help app-nav-press: private PRIVATE_EXTRA = --bind "$(CURDIR)/build/$@" /gallery \
 	--setenv XDG_CONFIG_HOME /tmp/home/.config --setenv XDG_CONFIG_DIRS /tmp/etc \
 	--setenv XDG_DATA_HOME /tmp/data --setenv XDG_DATA_DIRS /tmp/share --setenv XDG_CACHE_HOME /tmp/cache \
 	--dir /tmp/share --ro-bind /usr/share/mime /tmp/share/mime --setenv GIO_USE_VFS local --setenv XDG_CURRENT_DESKTOP Lopix
-app-nav-close: build/lopix-wm build/lopix-settings build/app-depart build/app-nav-close-observer
+app-nav-help app-nav-press: PRIVATE_EXTRA += --setenv HOLD 1
+app-nav-press: PRIVATE_EXTRA += --setenv PRESS 1
+app-nav-close app-nav-help app-nav-press: build/lopix-wm build/lopix-settings build/app-depart build/app-nav-close-observer
 	mkdir -p build/$@
 	$(PRIVATE) timeout 20 dbus-run-session -- /build/app-nav-close-observer
 

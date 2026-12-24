@@ -2,7 +2,7 @@ include Makefile
 
 QA05_INPUTS = tests/qa05/run.fsc qa05.mk \
 	src/shell/quick_network.fsc src/shared/network.fsc \
-	src/shell/quick_audio.fsc src/shared/audio.fsc src/shared/mpris.fsc src/shell/quick_view.fsc \
+	src/shell/quick_audio.fsc src/shared/audio.fsc src/shared/mpris.fsc \
 	src/shell/bluetooth_ctl.fsc src/shared/bluetooth.fsc \
 	src/shell/removable_media_ctl.fsc src/shared/removable_media.fsc \
 	src/session/lifecycle_ctl.fsc src/session/session_lifecycle.fsc \

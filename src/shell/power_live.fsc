@@ -1,0 +1,225 @@
+// What the Power and screen panel needs beside status_live: the brightness of
+// the screen, what keeps the computer awake, and the change of the power mode.
+// Brightness and the list are read only while the panel is open, or until a
+// change that began has ended. The Shell's main loop drives it, so nothing here
+// waits.
+import lopix.service.client as svc
+import shared.backlight as bl
+import shared.brightness as br
+import shared.power_inhibitors as pi
+import shell.platform
+import shell.quick_power as qpw
+import shell.status_live as sl
+import std.fs
+import std.math
+import std.mem
+import std.os
+
+const RETRY_MS = 2000
+const NONE = 0x7fffffffffffffffi64
+
+struct Live {
+    wanted: bool, light_open: bool, locks_open: bool, retry_at: i64,
+    // The first screen that has a brightness, from 1 to 100.
+    has_light: bool, name: [128]u8, most: u32, now: i64,
+    // What the user wants, -1 for nothing, and the value on its way.
+    want: i64, sent: i64,
+    locks: pi.Holders, locks_of: u64, ask_at: i64,
+    // The power mode in the same way, by its name.
+    mode: [256]u8, mode_sent: [256]u8, again: bool,
+    // The last change failed, until the next one.
+    trouble: bool,
+    // Goes up when anything can look different.
+    revision: i64,
+    watches: [2]u32, timer: u32,
+}
+var live: Live
+// Large, and they must not move while they are open.
+var light: br.Controller
+var locks: pi.Adapter
+
+fn now() -> i64 { return os_clock_ns()/1000000 }
+fn readable(fd: i32, events: i32, data: *void) -> i32 { *(data as *u32) = 0; return 0 }
+fn due(data: *void) -> i32 { live.timer = 0; return 0 }
+fn disarm() {
+    for &w in live.watches { if *w != 0 { g_source_remove(*w); *w = 0 } }
+    if live.timer != 0 { g_source_remove(live.timer); live.timer = 0 }
+}
+fn shut_light() {
+    if live.light_open { br.close(&light) }
+    live.light_open = false
+    if live.has_light { live.has_light = false; live.revision += 1 }
+    live.want = -1; live.sent = -1
+}
+fn shut_locks() {
+    if live.locks_open { pi.close(&locks) }
+    live.locks_open = false
+    if live.locks.count > 0 { live.revision += 1 }
+    live.locks = pi.Holders {}
+    live.locks_of = 0
+}
+fn shut() { shut_light(); shut_locks() }
+
+fn start() {
+    live.wanted = true
+    live.retry_at = 0
+    live.trouble = false
+    live.revision += 1
+    step()
+}
+fn stop() { live.wanted = false; step() }
+fn shutdown() { live.wanted = false; disarm(); shut() }
+
+fn failed() { live.trouble = true; live.revision += 1 }
+
+// Once per turn of the Shell's loop, and after every request.
+fn step() {
+    disarm()
+    mode_step()
+    if !live.wanted && (!live.light_open || live.want < 0) { shut(); return }
+    if live.wanted && (!live.light_open || !live.locks_open) && now() >= live.retry_at { connect() }
+    if live.light_open { light_step() }
+    if live.locks_open { locks_step() }
+    arm()
+}
+
+fn connect() {
+    live.retry_at = now()+RETRY_MS
+    if !fs_exists("/run/dbus/system_bus_socket") { return }
+    if !live.light_open { live.light_open = br.open_default(&light); live.want = -1; live.sent = -1 }
+    if !live.locks_open { live.locks_open = pi.open(&locks,true); live.ask_at = 0 }
+}
+
+fn arm() {
+    var at = NONE
+    var want: svc.Interest
+    if live.light_open && br.interest(&light,&want) { at = min_i64(at,watch(0,&want)) }
+    if live.locks_open && pi.interest(&locks,&want) {
+        at = min_i64(at,watch(1,&want))
+        if locks.need_refresh { at = min_i64(at,live.ask_at) }
+    }
+    if live.wanted && (!live.light_open || !live.locks_open) { at = min_i64(at,live.retry_at) }
+    if at != NONE { live.timer = g_timeout_add(max_i64(0,at-now()) as u32,due,null) }
+}
+fn watch(i: i64, want: *const svc.Interest) -> i64 {
+    live.watches[i] = g_unix_fd_add(want.fd,want.events as i32 | 56,readable,&live.watches[i])
+    if want.deadline_us == bl.NO_DEADLINE { return NONE }
+    return (want.deadline_us/1000) as i64+1
+}
+
+// ---- Brightness -------------------------------------------------------------
+
+fn light_step() {
+    for i in 0..64 {
+        let rc = br.dispatch(&light)
+        if rc < 0 { if live.want >= 0 { failed() }; shut_light(); return }
+        if rc == 0 { break }
+    }
+    let status = br.status(&light)
+    if status == br.Status.Ready {
+        var all: bl.Snapshot
+        if !br.devices(&light,&all) { return }
+        let screen = &all.devices[0]
+        let there = all.count > 0 && screen.maximum > 0
+        if !there {
+            if live.has_light { live.has_light = false; live.revision += 1 }
+            live.want = -1; live.sent = -1
+            return
+        }
+        let level = max_i64(1,(screen.current as i64*100+screen.maximum as i64/2)/screen.maximum as i64)
+        if !live.has_light || level != live.now || !str_equal(&live.name,&screen.name) { live.revision += 1 }
+        live.has_light = true; live.now = level; live.name = screen.name; live.most = screen.maximum
+        if live.want < 0 { return }
+        let raw = max_i64(1,(live.most as i64*live.want+50)/100)
+        if screen.current as i64 == raw { live.want = -1; live.sent = -1; live.revision += 1; return }
+        // It answered, and yet the screen is not as asked.
+        if live.sent == raw { light_failed(); return }
+        if !br.select(&light,&live.name) || !br.request_selected(&light,raw as u32) { light_failed(); return }
+        live.sent = raw
+        return
+    }
+    if status == br.Status.Absent {
+        if live.has_light { live.has_light = false; live.revision += 1 }
+    } else if status == br.Status.Failed || status == br.Status.Uncertain {
+        if live.want >= 0 { light_failed() }
+        // There is no screen to change, or no session that may.
+        else if live.has_light { live.has_light = false; live.revision += 1 }
+    }
+}
+fn light_failed() {
+    live.want = -1; live.sent = -1
+    failed()
+    // The real value comes back.
+    let _ = br.refresh(&light)
+}
+
+fn level() -> i64 { if live.want >= 0 { return live.want } return live.now }
+// Never dark, as then nobody finds the way back.
+fn want_level(percent: i64) {
+    let next = max_i64(1,min_i64(100,percent))
+    if !live.has_light || next == level() { return }
+    live.want = next
+    live.trouble = false
+    live.revision += 1
+    step()
+}
+
+// ---- What keeps the computer awake ------------------------------------------
+
+fn locks_step() {
+    for i in 0..64 {
+        let generation = locks.client.generation
+        let rc = pi.dispatch(&locks)
+        if rc < 0 { shut_locks(); return }
+        if locks.client.generation != generation { live.ask_at = 0 }
+        if pi.pending(&locks) && locks.client.state == svc.State.Complete {
+            pi.complete(&locks)
+            if locks.error != pi.Err.None { live.ask_at = now()+RETRY_MS }
+        }
+        if locks.need_refresh && !pi.pending(&locks) && now() >= live.ask_at && !pi.refresh(&locks) { live.ask_at = now()+RETRY_MS }
+        if rc == 0 { break }
+    }
+    if locks.has_snapshot && locks.snapshot.authority != live.locks_of {
+        live.locks_of = locks.snapshot.authority
+        if mem_cmp_bytes(&live.locks as *const u8,&locks.holders as *const u8,sizeof(pi.Holders)) != 0 {
+            live.locks = locks.holders
+            live.revision += 1
+        }
+    } else if !locks.has_snapshot && live.locks.count > 0 {
+        live.locks = pi.Holders {}
+        live.revision += 1
+    }
+}
+
+// ---- Power mode -------------------------------------------------------------
+
+fn chosen_mode() -> *const u8 {
+    if live.mode[0] != 0 { return &live.mode }
+    return &sl.live.power_now.profiles.active
+}
+fn want_mode(name: *const u8) {
+    if str_equal(name,chosen_mode()) { return }
+    mem_copy_bytes(&live.mode,name,str_len(name)+1)
+    live.again = false
+    live.trouble = false
+    live.revision += 1
+    step()
+}
+// One request at a time. The newest choice counts.
+fn mode_step() {
+    if live.mode[0] == 0 { return }
+    let s = &sl.live.power_now
+    if s.pending || s.status == qpw.Status.Reading || s.status == qpw.Status.Idle { return }
+    if s.has_profile && str_equal(&s.profiles.active,&live.mode) { mode_end(); return }
+    if str_equal(&live.mode_sent,&live.mode) { mode_end(); failed(); return }
+    if s.status == qpw.Status.Ready && qpw.request_profile(&sl.live.power,&live.mode) {
+        live.mode_sent = live.mode
+        s.pending = true
+        return
+    }
+    // After a refusal the service is read again before the next request.
+    if !live.again && qpw.refresh(&sl.live.power) { live.again = true; s.status = qpw.Status.Reading; return }
+    mode_end()
+    failed()
+}
+fn mode_end() { live.mode[0] = 0; live.mode_sent[0] = 0; live.revision += 1 }

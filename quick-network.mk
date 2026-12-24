@@ -8,7 +8,7 @@ quick-network-check: $(LIB_INPUTS)
 
 build/qn-fixture: tests/network/fixture.fsc quick-network.mk $(SHARED_INPUTS) | build
 	$(COMPILE) -I tests $< -o $@
-build/quick-network-test: tests/quick_network/run.fsc src/shell/quick_network.fsc src/shared/network.fsc src/shell/quick_view.fsc $(SHARED_INPUTS) quick-network.mk | build
+build/quick-network-test: tests/quick_network/run.fsc src/shell/quick_network.fsc src/shared/network.fsc $(SHARED_INPUTS) quick-network.mk | build
 	$(COMPILE) -I tests --check $<
 	$(COMPILE) -I tests $< -o $@
 

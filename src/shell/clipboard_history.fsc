@@ -1,509 +1,197 @@
-import lopix.config.file as cfg
-import std.fs
+// What was copied, newest first, while the clipboard history is on. It is only
+// in the memory of the Shell and never in a file or a log. What goes out of the
+// list is wiped at once.
+//
+// Only text is kept, so a link is kept as well and a picture is not.
+import lopix.draw.boundaries as unicode
 import std.mem
-import std.os
 
-// Opt-in clipboard history store and policy controller .
-// History is OFF by default (enabled=false, persist=false) matching
-// src/session/clipboard.fsc. Ignored entries (disabled, paused, secret-hinted,
-// disallowed format, empty, or over byte limit) never enter memory or disk.
+const ENTRIES = 32
+const PINS = 24 // So there is always room for something new.
+const ENTRY_MAX = 65536 // The most that the Shell can hand on in one piece.
+const SHOWN = 190 // Bytes of the line in the list.
 
-const FMT_TEXT = 1
-const FMT_URI = 2
-const FMT_PNG = 4
-const FMT_ALL = 7
-
-const MAX_ENTRIES = 32
-const MAX_ENTRY_CAP = 4096
-const MAX_TOTAL_CAP = 131072
-
-const POLICY_MAGIC = 0x504C4348u32
-const POLICY_VERSION = 1u32
-const POLICY_ENCODED_LEN = 36
-
-const HIST_MAGIC = 0x54534843u32
-const HIST_VERSION = 1u32
-const HIST_HEADER_LEN = 12
-const HIST_ENTRY_HDR_LEN = 24
-
-struct Policy {
-    enabled: bool,
-    paused: bool,
-    persist: bool,
-    max_entries: i64,
-    max_entry_bytes: i64,
-    max_total_bytes: i64,
-    allowed_formats: i64,
-}
-
-struct Entry {
-    id: u64,
-    format: i64,
-    secret: bool,
-    pinned: bool,
-    len: i64,
-    data: [MAX_ENTRY_CAP]u8,
-}
-
+struct Entry { id: i64, pinned: bool, link: bool, len: i64, line: [SHOWN+1]u8, bytes: [ENTRY_MAX]u8 }
 struct Store {
-    policy: Policy,
-    entries: [MAX_ENTRIES]Entry,
-    count: i64,
-    total_bytes: i64,
-    next_id: u64,
-    policy_path: [4096]u8,
-    has_policy_path: bool,
-    history_path: [4096]u8,
-    has_history_path: bool,
+    // Order is the list, by slot. One more slot is for what is on its way.
+    slots: [ENTRIES+1]Entry, order: [ENTRIES]i64, count: i64,
+    next: i64, revision: i64,
+    // The last copy was longer than ENTRY_MAX.
+    long: bool,
 }
 
-fn default_policy() -> Policy {
-    return Policy {
-        enabled: false,
-        paused: false,
-        persist: false,
-        max_entries: 16,
-        max_entry_bytes: MAX_ENTRY_CAP,
-        max_total_bytes: 65536,
-        allowed_formats: FMT_TEXT | FMT_URI,
+// The compiler may drop plain writes to memory that nobody reads again.
+fn wipe(p: *u8, n: i64) { for i in 0..n { @atomic_store(&p[i],0u8,relaxed) } }
+fn wipe_entry(e: *Entry) {
+    wipe(&e.bytes,e.len)
+    wipe(&e.line,SHOWN+1)
+    e.id = 0; e.len = 0; e.pinned = false; e.link = false
+}
+
+fn at(s: *Store, i: i64) -> *Entry { return &s.slots[s.order[i]] }
+fn find(s: *Store, id: i64) -> i64 {
+    for i in 0..s.count { if id != 0 && at(s,i).id == id { return i } }
+    return -1
+}
+fn pinned(s: *Store) -> i64 {
+    var n = 0
+    for i in 0..s.count { if at(s,i).pinned { n += 1 } }
+    return n
+}
+fn words(e: *const Entry) -> []const u8 { return e.bytes[..e.len] }
+
+fn same(a: *const Entry, b: *const Entry) -> bool {
+    return a.len == b.len && mem_cmp_bytes(&a.bytes,&b.bytes,a.len) == 0
+}
+
+fn take_out(s: *Store, i: i64) {
+    for j in i+1..s.count { s.order[j-1] = s.order[j] }
+    s.count -= 1
+}
+fn put_first(s: *Store, slot: i64) {
+    for j in 0..s.count rev { s.order[j+1] = s.order[j] }
+    s.order[0] = slot
+    s.count += 1
+}
+
+// Where the next copy is received. It is wiped unless commit takes it.
+fn spare(s: *Store) -> *Entry {
+    for &e in s.slots { if e.id == 0 { return e } }
+    return null // There is one slot more than entries.
+}
+fn slot_of(s: *Store, e: *const Entry) -> i64 {
+    for i,&one in s.slots { if one == e { return i } }
+    return -1
+}
+
+// ---- The line in the list ---------------------------------------------------
+
+// The number of bytes of a sign that shows nothing or changes the order of the
+// others: controls, the ends of lines, and the marks for the direction.
+fn unseen(p: *const u8, left: i64) -> i64 {
+    let a = p[0]
+    if a < 0x20 || a == 0x7f { return 1 }
+    if left >= 2 && a == 0xc2 && p[1] >= 0x80 && p[1] < 0xa0 { return 2 }
+    if left >= 2 && a == 0xd8 && p[1] == 0x9c { return 2 } // U+061C
+    if left < 3 { return 0 }
+    // U+200B to U+200F without the two that join letters, U+2028 to U+202E, and
+    // U+2060 to U+206F.
+    if a == 0xe2 && p[1] == 0x80 {
+        let c = p[2]
+        if c == 0x8b || c == 0x8e || c == 0x8f || (c >= 0xa8 && c <= 0xae) { return 3 }
     }
-}
-
-fn valid_format(fmt: i64) -> bool {
-    return fmt == FMT_TEXT || fmt == FMT_URI || fmt == FMT_PNG
-}
-
-fn valid_policy(p: *const Policy) -> bool {
-    if p == null { return false }
-    if p.max_entries < 1 || p.max_entries > MAX_ENTRIES { return false }
-    if p.max_entry_bytes < 1 || p.max_entry_bytes > MAX_ENTRY_CAP { return false }
-    if p.max_total_bytes < p.max_entry_bytes || p.max_total_bytes > MAX_TOTAL_CAP { return false }
-    if p.allowed_formats < 0 || p.allowed_formats > FMT_ALL { return false }
-    return true
-}
-
-fn ch_copy(dst: *u8, cap: i64, src: *const u8) -> bool {
-    if dst == null || src == null || cap <= 0 { return false }
-    let n = str_len(src)
-    if n >= cap { return false }
-    mem_copy_bytes(dst, src, n)
-    dst[n] = 0
-    return true
-}
-
-fn put_u32_le(dst: *u8, off: i64, v: u32) {
-    dst[off] = (v & 255) as u8
-    dst[off + 1] = ((v >> 8) & 255) as u8
-    dst[off + 2] = ((v >> 16) & 255) as u8
-    dst[off + 3] = ((v >> 24) & 255) as u8
-}
-
-fn get_u32_le(src: *const u8, off: i64) -> u32 {
-    var v = src[off] as u32
-    v = v | ((src[off + 1] as u32) << 8)
-    v = v | ((src[off + 2] as u32) << 16)
-    v = v | ((src[off + 3] as u32) << 24)
-    return v
-}
-
-fn put_u64_le(dst: *u8, off: i64, v: u64) {
-    put_u32_le(dst, off, (v & 0xffffffffu64) as u32)
-    put_u32_le(dst, off + 4, ((v >> 32) & 0xffffffffu64) as u32)
-}
-
-fn get_u64_le(src: *const u8, off: i64) -> u64 {
-    return (get_u32_le(src, off) as u64) | ((get_u32_le(src, off + 4) as u64) << 32)
-}
-
-fn fnv1a(src: *const u8, len: i64) -> u32 {
-    var h: i64 = 2166136261
-    for i in 0..len {
-        h = ((h ^ (src[i] as i64)) * 16777619) & 4294967295
-    }
-    return h as u32
-}
-
-fn read_regular_exact(path: *const u8, buf: *u8, cap: i64, out_len: *i64) -> i64 {
-    if path == null || path[0] == 0 || buf == null || cap <= 0 || out_len == null { return -1 }
-    *out_len = 0
-    let fd = os_open(path, 0xa0800, 0)
-    if fd < 0 {
-        if fd == -2 { return 1 }
-        return -1
-    }
-    var st: FsStat
-    if fs_fstat(fd, &st) != 0 || st.kind != FS_KIND_FILE || st.size <= 0 || st.size > cap {
-        let _ = os_close(fd)
-        return -1
-    }
-    var total: i64 = 0
-    while total < cap {
-        let nr = os_read(fd, buf + total, cap - total)
-        if nr < 0 { let _ = os_close(fd); return -1 }
-        if nr == 0 { break }
-        total += nr
-    }
-    let _ = os_close(fd)
-    if total != st.size { return -1 }
-    *out_len = total
+    if a == 0xe2 && p[1] == 0x81 && p[2] >= 0xa0 && p[2] <= 0xaf { return 3 }
+    if a == 0xef && p[1] == 0xbb && p[2] == 0xbf { return 3 } // U+FEFF
     return 0
 }
-
-fn save_policy_file(path: *const u8, p: *const Policy) -> bool {
-    if path == null || path[0] == 0 || !valid_policy(p) { return false }
-    var buf: [POLICY_ENCODED_LEN]u8
-    var flags: u32 = 0
-    if p.enabled { flags = flags | 1 }
-    if p.paused { flags = flags | 2 }
-    if p.persist { flags = flags | 4 }
-    put_u32_le(&buf[0], 0, POLICY_MAGIC)
-    put_u32_le(&buf[0], 4, POLICY_VERSION)
-    put_u32_le(&buf[0], 8, flags)
-    put_u32_le(&buf[0], 12, p.max_entries as u32)
-    put_u32_le(&buf[0], 16, p.max_entry_bytes as u32)
-    put_u32_le(&buf[0], 20, p.max_total_bytes as u32)
-    put_u32_le(&buf[0], 24, p.allowed_formats as u32)
-    put_u32_le(&buf[0], 28, 0)
-    put_u32_le(&buf[0], 32, fnv1a(&buf[0], POLICY_ENCODED_LEN - 4))
-    return cfg.atomic_write(path, buf[..])
+// One line for the list. Such signs and spaces in a row become one space.
+fn describe(e: *Entry) {
+    var n = 0
+    var i = 0
+    var gap = false
+    while i < e.len {
+        let p = &e.bytes[i]
+        let skip = unseen(p,e.len-i)
+        if skip > 0 { i += skip; gap = true; continue }
+        if p[0] == ' ' { i += 1; gap = true; continue }
+        var size = 1
+        while i+size < e.len && (e.bytes[i+size] & 0xc0) == 0x80 { size += 1 }
+        let lead = (gap && n > 0) as i64
+        if n+lead+size > SHOWN-3 {
+            mem_copy_bytes(&e.line[n],"\xe2\x80\xa6",3)
+            n += 3
+            break
+        }
+        if lead > 0 { e.line[n] = ' '; n += 1 }
+        gap = false
+        for j in 0..size { e.line[n+j] = p[j] }
+        n += size
+        i += size
+    }
+    if n == 0 { let blank = "Only spaces"; n = str_len(blank); mem_copy_bytes(&e.line,blank,n) }
+    e.line[n] = 0
+    e.link = linked(e.bytes[..e.len])
+}
+// An address and nothing else, with or without its beginning. It only decides
+// about the icon.
+fn linked(t: []const u8) -> bool {
+    for b in t { if b <= 0x20 || b == 0x7f { return false } }
+    for scheme in ["https://","http://","ftp://","mailto:","www."] {
+        let n = str_len(scheme)
+        if t.len > n && mem_cmp_bytes(t.ptr,scheme,n) == 0 { return true }
+    }
+    // A name with a dot in it before the first stroke, like example.org/news.
+    var dot = false
+    for i,b in t {
+        if b == '/' { return dot && t[i-1] != '.' }
+        if b == '.' { if i == 0 || t[i-1] == '.' { return false } dot = true; continue }
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-') { return false }
+    }
+    return false
 }
 
-fn load_policy_file(path: *const u8, out: *Policy) -> i64 {
-    if out == null { return -1 }
-    var buf: [POLICY_ENCODED_LEN]u8
-    var n: i64 = 0
-    let rc = read_regular_exact(path, &buf[0], POLICY_ENCODED_LEN, &n)
-    if rc != 0 || n != POLICY_ENCODED_LEN {
-        *out = default_policy()
-        if rc == 1 { return 1 }
-        return -1
-    }
-    if get_u32_le(&buf[0], 0) != POLICY_MAGIC || get_u32_le(&buf[0], 4) != POLICY_VERSION ||
-       get_u32_le(&buf[0], 28) != 0 ||
-       get_u32_le(&buf[0], 32) != fnv1a(&buf[0], POLICY_ENCODED_LEN - 4) {
-        *out = default_policy()
-        return -1
-    }
-    let flags = get_u32_le(&buf[0], 8)
-    if (flags & 0xfffffff8u32) != 0 { *out = default_policy(); return -1 }
-    var p = Policy {
-        enabled: (flags & 1) != 0,
-        paused: (flags & 2) != 0,
-        persist: (flags & 4) != 0,
-        max_entries: get_u32_le(&buf[0], 12) as i64,
-        max_entry_bytes: get_u32_le(&buf[0], 16) as i64,
-        max_total_bytes: get_u32_le(&buf[0], 20) as i64,
-        allowed_formats: get_u32_le(&buf[0], 24) as i64,
-    }
-    if !valid_policy(&p) { *out = default_policy(); return -1 }
-    *out = p
-    return 0
-}
+// ---- Changes ----------------------------------------------------------------
 
-fn clear_memory(s: *Store) {
-    for i in 0..s.count { s.entries[i] = Entry {} }
-    s.count = 0
-    s.total_bytes = 0
-}
-
-fn save_history(s: *const Store) -> bool {
-    if s == null || !s.has_history_path || !s.policy.enabled || !s.policy.persist { return false }
-    let cap = HIST_HEADER_LEN + MAX_ENTRIES * HIST_ENTRY_HDR_LEN + MAX_TOTAL_CAP + 4
-    let buf = heap_alloc(cap)
-    if buf == null { return false }
-    defer heap_free(buf)
-    var pos: i64 = HIST_HEADER_LEN
-    var written: i64 = 0
+// What is in the spare entry is the newest copy now. The same text again only
+// moves up, and a pinned one stays where it is. False when it is not kept.
+fn commit(s: *Store, e: *Entry) -> bool {
+    let slot = slot_of(s,e)
+    if slot < 0 || e.id != 0 || e.len <= 0 || e.len > ENTRY_MAX ||
+       unicode.g_utf8_validate_len(&e.bytes,e.len as u64,null) == 0 { return false }
+    s.long = false
+    s.revision += 1
     for i in 0..s.count {
-        let e = &s.entries[i]
-        if e.secret || !valid_format(e.format) || (s.policy.allowed_formats & e.format) == 0 { continue }
-        if e.len <= 0 || e.len > s.policy.max_entry_bytes || pos + HIST_ENTRY_HDR_LEN + e.len + 4 > cap {
-            return false
+        let old = at(s,i)
+        if !same(old,e) { continue }
+        wipe_entry(e)
+        if !old.pinned {
+            let its = s.order[i]
+            take_out(s,i)
+            put_first(s,its)
         }
-        var eflags: u32 = 0
-        if e.pinned { eflags = eflags | 1 }
-        if e.secret { eflags = eflags | 2 }
-        put_u64_le(buf, pos, e.id)
-        put_u32_le(buf, pos + 8, e.format as u32)
-        put_u32_le(buf, pos + 12, eflags)
-        put_u32_le(buf, pos + 16, e.len as u32)
-        put_u32_le(buf, pos + 20, 0)
-        mem_copy_bytes(buf + pos + HIST_ENTRY_HDR_LEN, &e.data[0], e.len)
-        pos += HIST_ENTRY_HDR_LEN + e.len
-        written += 1
-    }
-    put_u32_le(buf, 0, HIST_MAGIC)
-    put_u32_le(buf, 4, HIST_VERSION)
-    put_u32_le(buf, 8, written as u32)
-    put_u32_le(buf, pos, fnv1a(buf, pos))
-    let total = pos + 4
-    return cfg.atomic_write(&s.history_path[0], buf[..total])
-}
-
-fn load_history(s: *Store) -> i64 {
-    if s == null || !s.has_history_path || !s.policy.enabled || !s.policy.persist {
-        if s != null { clear_memory(s) }
-        return 1
-    }
-    let cap = HIST_HEADER_LEN + MAX_ENTRIES * HIST_ENTRY_HDR_LEN + MAX_TOTAL_CAP + 4
-    let buf = heap_alloc(cap)
-    if buf == null { clear_memory(s); return -1 }
-    defer heap_free(buf)
-    var n: i64 = 0
-    let rc = read_regular_exact(&s.history_path[0], buf, cap, &n)
-    if rc != 0 || n < HIST_HEADER_LEN + 4 {
-        clear_memory(s)
-        if rc == 1 { return 1 }
-        return -1
-    }
-    if get_u32_le(buf, 0) != HIST_MAGIC || get_u32_le(buf, 4) != HIST_VERSION ||
-       get_u32_le(buf, n - 4) != fnv1a(buf, n - 4) {
-        clear_memory(s)
-        return -1
-    }
-    let cnt = get_u32_le(buf, 8) as i64
-    if cnt < 0 || cnt > s.policy.max_entries {
-        clear_memory(s)
-        return -1
-    }
-    var pos: i64 = HIST_HEADER_LEN
-    var bytes_sum: i64 = 0
-    var max_id: u64 = 0
-    var next_list_count: i64 = 0
-    clear_memory(s)
-    for i in 0..cnt {
-        if pos + HIST_ENTRY_HDR_LEN > n - 4 { clear_memory(s); return -1 }
-        let id = get_u64_le(buf, pos)
-        let fmt = get_u32_le(buf, pos + 8) as i64
-        let eflags = get_u32_le(buf, pos + 12)
-        let elen = get_u32_le(buf, pos + 16) as i64
-        let pad = get_u32_le(buf, pos + 20)
-        pos += HIST_ENTRY_HDR_LEN
-        if id == 0 || pad != 0 || (eflags & 0xfffffffcu32) != 0 || (eflags & 2) != 0 {
-            clear_memory(s); return -1
-        }
-        if !valid_format(fmt) || (s.policy.allowed_formats & fmt) == 0 ||
-           elen <= 0 || elen > s.policy.max_entry_bytes ||
-           pos + elen > n - 4 || bytes_sum + elen > s.policy.max_total_bytes {
-            clear_memory(s); return -1
-        }
-        var e = &s.entries[next_list_count]
-        e.id = id
-        e.format = fmt
-        e.secret = false
-        e.pinned = (eflags & 1) != 0
-        e.len = elen
-        mem_copy_bytes(&e.data[0], buf + pos, elen)
-        pos += elen
-        bytes_sum += elen
-        if id > max_id { max_id = id }
-        next_list_count += 1
-    }
-    if pos != n - 4 { clear_memory(s); return -1 }
-    s.count = next_list_count
-    s.total_bytes = bytes_sum
-    if max_id == 0xffffffffffffffffu64 {
-        clear_memory(s)
-        return -1
-    }
-    s.next_id = max_id + 1
-    return 0
-}
-
-fn init(s: *Store, policy_path: *const u8, history_path: *const u8) -> bool {
-    if s == null { return false }
-    clear_memory(s)
-    s.policy = default_policy()
-    s.next_id = 1
-    s.has_policy_path = false
-    s.has_history_path = false
-    if policy_path != null && policy_path[0] != 0 {
-        if !ch_copy(&s.policy_path[0], 4096, policy_path) { return false }
-        s.has_policy_path = true
-        let _ = load_policy_file(&s.policy_path[0], &s.policy)
-    }
-    if history_path != null && history_path[0] != 0 {
-        if !ch_copy(&s.history_path[0], 4096, history_path) { return false }
-        s.has_history_path = true
-        if s.policy.enabled && s.policy.persist {
-            let _ = load_history(s)
-        }
-    }
-    return true
-}
-
-fn enforce_limits(s: *Store, incoming_len: i64) -> bool {
-    while s.count >= s.policy.max_entries || s.total_bytes + incoming_len > s.policy.max_total_bytes {
-        var victim: i64 = -1
-        for i in 0..s.count rev {
-            if !s.entries[i].pinned { victim = i; break }
-        }
-        if victim < 0 { return false }
-        s.total_bytes -= s.entries[victim].len
-        for j in victim..(s.count - 1) { s.entries[j] = s.entries[j + 1] }
-        s.count -= 1
-        s.entries[s.count] = Entry {}
-    }
-    return true
-}
-
-fn set_policy(s: *Store, p: *const Policy, persist_cfg: bool) -> bool {
-    if s == null || !valid_policy(p) { return false }
-    if persist_cfg && s.has_policy_path && !save_policy_file(&s.policy_path[0], p) { return false }
-    s.policy = *p
-    if !s.policy.enabled {
-        clear_memory(s)
-        if s.has_history_path { fs_unlink(&s.history_path[0]) }
         return true
     }
-    if !s.policy.persist && s.has_history_path {
-        fs_unlink(&s.history_path[0])
+    if s.count == ENTRIES {
+        for i in 0..s.count rev { if !at(s,i).pinned { drop(s,i); break } }
     }
-    // Prune entries violating newly restricted formats or limits.
-    var w: i64 = 0
-    var total: i64 = 0
-    for i in 0..s.count {
-        let e = &s.entries[i]
-        let ok = !e.secret && (s.policy.allowed_formats & e.format) != 0 &&
-                 e.len <= s.policy.max_entry_bytes &&
-                 w < s.policy.max_entries &&
-                 total + e.len <= s.policy.max_total_bytes
-        if ok {
-            if w != i { s.entries[w] = *e }
-            total += e.len
-            w += 1
-        }
-    }
-    for i in w..s.count { s.entries[i] = Entry {} }
-    s.count = w
-    s.total_bytes = total
-    if s.policy.persist && s.has_history_path { let _ = save_history(s) }
+    s.next += 1
+    e.id = s.next
+    e.pinned = false
+    describe(e)
+    put_first(s,slot)
     return true
 }
-
-fn set_paused(s: *Store, paused: bool, persist_cfg: bool) -> bool {
-    if s == null { return false }
-    var next = s.policy
-    next.paused = paused
-    return set_policy(s, &next, persist_cfg)
+fn drop(s: *Store, i: i64) {
+    let e = at(s,i)
+    take_out(s,i)
+    wipe_entry(e)
+    s.revision += 1
 }
+fn too_long(s: *Store) { s.long = true; s.revision += 1 }
 
-fn find_duplicate(s: *const Store, fmt: i64, data: *const u8, len: i64) -> i64 {
-    for i in 0..s.count {
-        if s.entries[i].format == fmt && s.entries[i].len == len &&
-           mem_cmp_bytes(&s.entries[i].data[0], data, len) == 0 {
-            return i
-        }
-    }
-    return -1
-}
-
-// Returns 0 if recorded/promoted, 1 if ignored by policy/secret/limit, -1 on error.
-fn record(s: *Store, fmt: i64, data: *const u8, len: i64, secret_hint: bool, persist_now: bool) -> i64 {
-    if s == null || (len > 0 && data == null) || len < 0 || !valid_format(fmt) { return -1 }
-    if !s.policy.enabled || s.policy.paused || secret_hint { return 1 }
-    if (s.policy.allowed_formats & fmt) == 0 { return 1 }
-    if len == 0 || len > s.policy.max_entry_bytes { return 1 }
-
-    if s.next_id == 0 || s.next_id == 0xffffffffffffffffu64 { return -1 }
-    let need_persist = persist_now && s.policy.persist && s.has_history_path
-    let old_next_id = s.next_id
-
-    let dup = find_duplicate(s, fmt, data, len)
-    if dup >= 0 {
-        let kept = s.entries[dup]
-        for j in 0..dup rev { s.entries[j + 1] = s.entries[j] }
-        s.entries[0] = kept
-        s.entries[0].id = s.next_id
-        s.next_id += 1
-        if need_persist && !save_history(s) {
-            for j in 0..dup { s.entries[j] = s.entries[j + 1] }
-            s.entries[dup] = kept
-            s.next_id = old_next_id
-            return -1
-        }
-        return 0
-    }
-    let old_count = s.count
-    let old_total = s.total_bytes
-    var saved_entries: [MAX_ENTRIES]Entry
-    if need_persist {
-        for i in 0..old_count { saved_entries[i] = s.entries[i] }
-    }
-    if !enforce_limits(s, len) { return 1 }
-    for j in 0..s.count rev { s.entries[j + 1] = s.entries[j] }
-    s.entries[0] = Entry {
-        id: s.next_id,
-        format: fmt,
-        secret: false,
-        pinned: false,
-        len: len,
-    }
-    mem_copy_bytes(&s.entries[0].data[0], data, len)
-    s.next_id += 1
-    s.count += 1
-    s.total_bytes += len
-    if need_persist && !save_history(s) {
-        for i in 0..old_count { s.entries[i] = saved_entries[i] }
-        for i in old_count..s.count { s.entries[i] = Entry {} }
-        s.count = old_count
-        s.total_bytes = old_total
-        s.next_id = old_next_id
-        return -1
-    }
-    return 0
-}
-
-fn find_id(s: *const Store, id: u64) -> i64 {
-    if id == 0 { return -1 }
-    for i in 0..s.count {
-        if s.entries[i].id == id { return i }
-    }
-    return -1
-}
-
-fn set_pinned(s: *Store, id: u64, pinned: bool, persist_now: bool) -> bool {
-    if s == null { return false }
-    let idx = find_id(s, id)
-    if idx < 0 { return false }
-    s.entries[idx].pinned = pinned
-    if persist_now && s.policy.persist && s.has_history_path { return save_history(s) }
+fn remove(s: *Store, id: i64) -> bool {
+    let i = find(s,id)
+    if i < 0 { return false }
+    drop(s,i)
     return true
 }
-
-fn remove_entry(s: *Store, id: u64, persist_now: bool) -> bool {
-    if s == null { return false }
-    let idx = find_id(s, id)
-    if idx < 0 { return false }
-    s.total_bytes -= s.entries[idx].len
-    for j in idx..(s.count - 1) { s.entries[j] = s.entries[j + 1] }
-    s.count -= 1
-    s.entries[s.count] = Entry {}
-    if persist_now && s.policy.persist && s.has_history_path { return save_history(s) }
+// False when there is no room for another pinned one.
+fn pin(s: *Store, id: i64, on: bool) -> bool {
+    let i = find(s,id)
+    if i < 0 || (on && !at(s,i).pinned && pinned(s) >= PINS) { return false }
+    at(s,i).pinned = on
+    s.revision += 1
     return true
 }
-
-fn clear_unpinned(s: *Store, persist_now: bool) -> bool {
-    if s == null { return false }
-    var w: i64 = 0
-    var total: i64 = 0
-    for i in 0..s.count {
-        if s.entries[i].pinned {
-            if w != i { s.entries[w] = s.entries[i] }
-            total += s.entries[w].len
-            w += 1
-        }
-    }
-    for i in w..s.count { s.entries[i] = Entry {} }
-    s.count = w
-    s.total_bytes = total
-    if persist_now && s.policy.persist && s.has_history_path { return save_history(s) }
-    return true
+fn clear_recent(s: *Store) {
+    for i in 0..s.count rev { if !at(s,i).pinned { drop(s,i) } }
+    s.long = false
+    s.revision += 1
 }
-
-fn clear_all(s: *Store) -> bool {
-    if s == null { return false }
-    clear_memory(s)
-    if s.has_history_path { fs_unlink(&s.history_path[0]) }
-    return true
+// Everything, also what is on its way.
+fn clear(s: *Store) {
+    for &e in s.slots { wipe_entry(e) }
+    s.count = 0
+    s.long = false
+    s.revision += 1
 }

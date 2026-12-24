@@ -1,7 +1,7 @@
 include ux-review.mk
 
 # The icons of the desktop in the real desktop.
-DESKTOP_ICONS_CASES := desktop-icons-mouse desktop-icons-keys desktop-icons-places desktop-icons-drives desktop-icons-many
+DESKTOP_ICONS_CASES := desktop-icons-mouse desktop-icons-keys desktop-icons-places desktop-icons-drives desktop-icons-many desktop-icons-widget
 .PHONY: desktop-icons-test $(DESKTOP_ICONS_CASES)
 desktop-icons-test: $(DESKTOP_ICONS_CASES)
 

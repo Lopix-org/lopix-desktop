@@ -1,9 +1,9 @@
 include ux-review.mk
 
-# Start in the real desktop: what a user does in it, a long list, every edge
+# Start in the real desktop: what a user does in it, 200 apps, a long list, every edge
 # of the screen and a small screen. SCALE=200 and THEME=silver work too. The
 # pictures are in build/start-layout-CASE.
-START_LAYOUT_CASES := $(addprefix start-layout-,use long edges small)
+START_LAYOUT_CASES := $(addprefix start-layout-,use find long edges small)
 .PHONY: start-layout-test $(START_LAYOUT_CASES) start-layout-time
 start-layout-test: $(START_LAYOUT_CASES)
 
@@ -14,4 +14,4 @@ $(START_LAYOUT_CASES) start-layout-time: private PRIVATE_EXTRA = --bind "$(CURDI
 $(START_LAYOUT_CASES) start-layout-time: $(UX_DESKTOP) $(UX_BIN)/start-layout-run
 	mkdir -p build/$@
 	rm -f build/$@/failed.png
-	$(PRIVATE) timeout 150 dbus-run-session -- $(call UX_RUN,start-layout-run $(patsubst start-layout-%,%,$@))
+	$(PRIVATE) timeout 150 dbus-run-session -- $(call UX_RUN,start-layout-run $(patsubst start-layout-%,%,$@) $(if $(filter %-time,$@),$(APPS)))

@@ -19,6 +19,7 @@ from pathlib import Path
 
 RULE_RE = re.compile(r'^([a-z0-9][a-z0-9 -]*):(?![=:])', re.M)
 INCLUDE_RE = re.compile(r'^include\s', re.M)
+NESTED_RE = re.compile(r'\$\(MAKE\)')
 LEGACY_RE = re.compile(r'^\s*SETTINGS_HOST\s*:?=\s*legacy', re.M)
 TASK_RE = re.compile(r'^[A-Z]+-[0-9]+\b')
 TABLE = 'feature-suites.tsv'
@@ -33,7 +34,7 @@ TOOLS = {
 BESIDE = {'LOPIX_LIBS_REPO': '../lopix-libs', 'COMPOSITE_REPO': '../lopix-composite',
           'LOPIX_CONCEPT': 'build/references'}
 COMMON = ['all', 'build/lopix-shell']
-Suite = namedtuple('Suite', 'mk targets known legacy files')
+Suite = namedtuple('Suite', 'mk targets known legacy files nested')
 Result = namedtuple('Result', 'suite rc seconds log again')
 
 
@@ -68,6 +69,7 @@ def load(root):
     for file in sorted(root.glob('*.mk')):
         text = file.read_text()
         legacy = bool(LEGACY_RE.search(text))
+        nested = bool(NESTED_RE.search(text))
         files = ['-f', file.name]
         if not INCLUDE_RE.search(text):
             files = ['-f', 'Makefile', *files]
@@ -80,11 +82,11 @@ def load(root):
             if action == 'skip':
                 left.append((file.name, targets, note))
             elif action == 'known':
-                suites.append(Suite(file.name, targets, note, legacy, files))
+                suites.append(Suite(file.name, targets, note, legacy, files, nested))
             else:
                 run += targets
         if run:
-            suites.append(Suite(file.name, run, None, legacy, files))
+            suites.append(Suite(file.name, run, None, legacy, files, nested))
     return suites, left, errors
 
 
@@ -120,9 +122,9 @@ class Sweep:
         self.lock = threading.Lock()
         self.results = []
 
-    def make(self, tree, goal, log):
+    def make(self, tree, goal, log, mode='w'):
         cmd = ['make', f'-j{self.args.jobs}', *goal, f'FLAGS={self.args.flags}']
-        with log.open('w') as out:
+        with log.open(mode) as out:
             out.write(' '.join(cmd) + '\n')
             out.flush()
             return subprocess.call(cmd, cwd=tree, env=self.env, stdin=subprocess.DEVNULL,
@@ -134,7 +136,12 @@ class Sweep:
             name += '.known'
         log = Path(self.args.log_dir) / f'{name}.log'
         start = os.times().elapsed
-        rc = self.make(tree, ['-k', *suite.files, *suite.targets], log)
+        # Two targets that call Make again could both write the same program at once.
+        goals = [[t] for t in suite.targets] if suite.nested else [suite.targets]
+        rc = 0
+        log.unlink(missing_ok=True)
+        for goal in goals:
+            rc = self.make(tree, ['-k', *suite.files, *goal], log, 'a') or rc
         result = Result(suite, rc, os.times().elapsed - start, log, again)
         word = 'PASS' if rc == 0 else 'KNOWN' if suite.known else 'FAIL'
         with self.lock:

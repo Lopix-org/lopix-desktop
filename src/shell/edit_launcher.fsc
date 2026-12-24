@@ -1,0 +1,689 @@
+// "Edit launcher…" of an app in Start: a small window of the Shell that changes
+// the app's name, icon and command, whether it runs in a terminal and whether
+// All apps lists it. It is an ordinary window for the window manager. The file
+// is in edit_launcher_file, the picture in edit_launcher_view, the icon chooser
+// in edit_launcher_icon.
+import shell.catalog as catalog
+import shell.edit_launcher_file as file
+import shell.edit_launcher_icon as chooser
+import shell.edit_launcher_view as view
+import shell.start_app_menu as app_menu
+import lopix.access.bridge as at
+import lopix.access.text as tx
+import lopix.draw.canvas
+import lopix.draw.xcb as render
+import lopix.platform.editor as ed
+import lopix.platform.field_input as fi
+import lopix.platform.field_selection as field
+import lopix.theme.index
+import lopix.ui.edit
+import lopix.ui.edit_menu
+import lopix.ui.fields
+import lopix.ui.layout
+import lopix.ui.paint
+import lopix.ui.popup
+import lopix.ui.state
+import lopix.x11.core as x
+import lopix.x11.events as ev
+import lopix.x11.keyboard as kb
+import lopix.x11.popups
+import lopix.x11.properties as prop
+import lopix.x11.selection as clip
+import lopix.x11.windows as win
+import std.mem
+import std.os
+
+extern "libcairo.so.2" fn cairo_surface_create_similar(surface: *void, content: i32, w: i32, h: i32) -> *void
+extern "libcairo.so.2" fn cairo_set_source_surface(cr: *void, surface: *void, x: f64, y: f64)
+extern "libcairo.so.2" fn cairo_identity_matrix(cr: *void)
+extern "libcairo.so.2" fn cairo_set_operator(cr: *void, op: i32)
+extern "libxcb.so.1" fn xcb_ungrab_pointer_checked(c: *void, stamp: u32) -> u32
+extern "libxcb-shape.so.0" fn xcb_shape_rectangles_checked(c: *void, op: u8, kind: u8, order: u8, id: u32,
+    x: i16, y: i16, count: u32, boxes: *const u16) -> u32
+
+const TITLE = "Edit launcher"
+const EVENTS = ev.EXPOSURE | ev.STRUCTURE | ev.KEYBOARD | ev.POINTER | ev.PROPERTY | 0x200000u32
+
+// In the order of Tab. Name and Command are fields 0 and 1.
+enum Part { Nothing, Icon, Name, Command, Terminal, Show, Restore, Cancel, Save, Close, Dialog }
+const SURFACE = 12
+const NODES = 11
+
+struct Editor {
+    display: *const x.Display, ready: bool, visual: PopupVisual,
+    exchange: clip.Exchange, exchange_ready: bool,
+    open: bool, window: u32, composited: bool, active: bool, dirty: bool,
+    // The panel without its shadow, in root pixels, and the shadow's width.
+    at: Box, margin: i64,
+    theme: Theme, percent: i64, room: Box,
+    keys: kb.Keyboard, held: [256]bool,
+    fields: [2]FieldFrame, states: [2]FieldState, current: i64,
+    input: InputState, last: ControlKey,
+    nodes: [48]InputNode, count: i64,
+    editor: ed.Editor, serial: i64, epoch: i64,
+    entry: file.Entry, terminal: bool, shown: bool,
+    icon: [4096]u8, picture: *void, // Chosen here and not saved yet.
+    note: *const u8, error: [512]u8, wrong: i64, announce: bool,
+    bridge: *at.Bridge, published: i64,
+}
+var E: Editor
+var told: [208]u8 // The name in the message, after the window is gone.
+
+fn shown() -> bool { return E.open }
+fn window_id() -> u32 { return E.window }
+fn now() -> i64 { return os_clock_ns()/1000000 }
+fn key_of(part: i64) -> ControlKey {
+    return ControlKey { surface:SURFACE,page:1,object:part,generation:E.epoch,name:1 }
+}
+fn site_of(i: i64) -> fi.Site {
+    return ed.site(&E.editor,E.window,field.Target { frame:&E.fields[i],state:&E.states[i],input:&E.input,
+        nodes:E.nodes[..E.count],generation:E.epoch })
+}
+// The field that has, or last had, the keyboard.
+fn site() -> fi.Site { return site_of(E.current) }
+fn look(part: i64) -> InputSemantics { return describe_input(&E.input,E.nodes[..E.count],key_of(part)) }
+fn is_field(part: i64) -> bool { return part == Part.Name || part == Part.Command }
+
+// ---- What has changed -------------------------------------------------------
+
+fn text_of(i: i64) -> *const u8 { return &E.states[i].edit.line.text.bytes }
+fn new_name() -> bool { return E.entry.name_ok && !str_equal(text_of(0),&E.entry.name) }
+fn new_command() -> bool { return E.entry.command_ok && !str_equal(text_of(1),&E.entry.command) }
+fn changed() -> bool {
+    return new_name() || new_command() || E.icon[0] != 0 || E.terminal != E.entry.terminal || E.shown == E.entry.hidden
+}
+
+fn wrong(part: i64) {
+    E.wrong = part
+    E.announce = E.error[0] != 0
+}
+fn right() { E.wrong = Part.Nothing; E.error[0] = 0 }
+
+// ---- Layout -----------------------------------------------------------------
+
+// Everything that depends on the text, the size or the focus. Call it after
+// every change and before the next event.
+fn refresh() -> bool {
+    var c: Canvas
+    if !image(1,1,E.theme.scale,&c) { return false }
+    defer canvas.finish(&c)
+    E.note = file.note(text_of(1))
+    view.arrange(&c)
+    let v = view.view()
+    for i in 0..2 {
+        let part = Part.Name+i
+        var spec = FieldSpec { key:key_of(part),name:view.name_of(part) }
+        if i == 0 && !E.entry.name_ok { spec.reason = "This name cannot be changed here" }
+        if i == 1 && !E.entry.command_ok { spec.reason = "This command cannot be changed here" }
+        close_field(&E.fields[i])
+        if !arrange_field(&c,&E.theme,v,view.frame.boxes[part],spec,&E.states[i],&E.fields[i]) { return false }
+        E.fields[i].geo.outer = place_box(v,view.frame.boxes[part])
+    }
+    let first = field_nodes(&E.fields[0],1)
+    let second = field_nodes(&E.fields[1],1)
+    var n: i64
+    for part in Part.Icon..Part.Dialog {
+        var node = InputNode { key:key_of(part),scope:1,space:true,enter:true }
+        if part == Part.Name { node = first[0] }
+        if part == Part.Command { node = second[0] }
+        if part == Part.Icon { node.disabled = chooser.asking() }
+        if part == Part.Restore { node.disabled = !E.entry.restorable }
+        if part == Part.Save { node.disabled = !changed() }
+        if part == Part.Terminal { node.enter = false; node.checked = E.terminal }
+        if part == Part.Show { node.enter = false; node.checked = E.shown }
+        E.nodes[n] = node
+        n += 1
+    }
+    E.nodes[n] = first[1]
+    E.nodes[n+1] = second[1]
+    E.count = NODES
+    for node in ed.menu_nodes(&E.editor) { E.nodes[E.count] = node; E.count += 1 }
+    ed.reconcile(&E.editor,site(),1,1)
+    if E.editor.popup == 0 { E.count = NODES }
+    reconcile_input(&E.input,E.nodes[..E.count])
+    E.dirty = true
+    return true
+}
+
+fn draw() -> bool {
+    let d = E.display
+    var visual = d.screen.visual
+    if E.composited { visual = E.visual.visual }
+    let w = (E.at.w+2*E.margin) as i32
+    let h = (E.at.h+2*E.margin) as i32
+    var c: Canvas
+    if !render.visual_target(d,E.window,visual,w,h,E.theme.scale,&c) { return false }
+    defer canvas.finish(&c)
+    // One copy at the end: a compositor would show a half drawn window.
+    var whole: Canvas
+    if !begin(cairo_surface_create_similar(c.surface,0x3000,w,h),E.theme.scale,&whole) { return false }
+    defer canvas.finish(&whole)
+    view.paint_window(&whole)
+    cairo_identity_matrix(c.cr)
+    cairo_set_source_surface(c.cr,whole.surface,0.0,0.0)
+    cairo_set_operator(c.cr,1)
+    cairo_paint(c.cr)
+    if !render.present(d,&c) { return false }
+    return E.editor.popup == 0 || ed.paint(&E.editor,&E.theme,&E.input)
+}
+
+// ---- Window -----------------------------------------------------------------
+
+fn named(name: *const u8) -> u32 { return prop.atom(E.display,name[0..str_len(name)]) }
+
+// The window's size is fixed. Its shadow is outside its frame and lets clicks
+// through to what is below.
+fn describe_window() {
+    let d = E.display
+    let id = E.window
+    let w = (E.at.w+2*E.margin) as u32
+    let h = (E.at.h+2*E.margin) as u32
+    var hints: [18]u32
+    hints[0] = 0x30
+    hints[5] = w; hints[6] = h; hints[7] = w; hints[8] = h
+    prop.put32(d,id,40,41,hints[..])
+    let m = E.margin as u32
+    let around = [m,m,m,m]
+    prop.put32(d,id,named("_GTK_FRAME_EXTENTS"),6,around[..])
+    let solid: [4]u16 = [E.margin as u16,E.margin as u16,E.at.w as u16,E.at.h as u16]
+    x.check(d,xcb_shape_rectangles_checked(d.conn,0,2,0,id,0,0,1,&solid))
+}
+
+fn size_window(moved: bool) {
+    let before = E.at
+    let whole = view.device(view.frame.boxes[Part.Dialog])
+    E.at.w = whole.w
+    E.at.h = whole.h
+    if !moved || (before.w == whole.w && before.h == whole.h) { return }
+    // Grow around the middle, where the window manager put it.
+    E.at.x += (before.w-whole.w)/2
+    E.at.y += (before.h-whole.h)/2
+    describe_window()
+    win.configure(E.display,E.window,15,win.Changes { x:(E.at.x-E.margin) as i16,y:(E.at.y-E.margin) as i16,
+        width:(whole.w+2*E.margin) as u16,height:(whole.h+2*E.margin) as u16 })
+}
+
+fn start(d: *const x.Display) -> bool {
+    if E.ready { return true }
+    E.display = d
+    popup_visual(d,&E.visual)
+    E.exchange_ready = clip.open_exchange(&E.exchange,d)
+    E.ready = E.exchange_ready
+    return E.ready
+}
+
+// Shell's end. The clipboard text goes with it.
+fn shutdown() {
+    close()
+    if E.exchange_ready { clip.close_exchange(&E.exchange); E.exchange_ready = false }
+    if E.visual.owned { close_popup_visual(E.display,&E.visual) }
+    E.ready = false
+}
+
+// Opens the editor for the app with this desktop ID. One app at a time: an
+// editor with unsaved changes only comes to the front. Stamp is the time of
+// the key or click.
+fn open(d: *const x.Display, theme: *const Theme, room: Box, id: *const u8, path: *const u8, stamp: u32) -> bool {
+    if E.open && (changed() || str_equal(id,&E.entry.id)) {
+        var m = ev.Message { window:E.window,atom:named("_NET_ACTIVE_WINDOW") }
+        m.data[0] = 2; m.data[1] = stamp
+        return ev.send_message(d,d.screen.root,ev.SUBSTRUCTURE | ev.REDIRECT,&m) == 0
+    }
+    close()
+    if !start(d) || room.w <= 0 || room.h <= 0 { return false }
+    if !file.open(id,path,&E.entry,E.error[..]) { app_menu.say(&E.error,"",null); return false }
+    E.theme = *theme
+    E.percent = theme_percent(theme)
+    E.room = room
+    E.epoch += 1
+    E.terminal = E.entry.terminal
+    E.shown = !E.entry.hidden
+    E.icon[0] = 0
+    right()
+    E.announce = false
+    for i in 0..2 { E.states[i] = FieldState {} }
+    fill(0,&E.entry.name)
+    fill(1,&E.entry.command)
+    E.current = 0
+    E.input = InputState { scope:1 }
+    E.input.focus = key_of(Part.Name)
+    E.last = E.input.focus
+    E.editor = ed.Editor {}
+    E.editor.stream = fi.Stream { keys:&E.keys,exchange:&E.exchange }
+    E.active = false
+    for i in 0..256 { E.held[i] = false }
+    if !kb.open(d,null,&E.keys) { return false }
+    if !refresh() || !map(stamp) {
+        if E.window != 0 { x.destroy(d,E.window); E.window = 0 }
+        gone()
+        return false
+    }
+    E.open = true
+    return true
+}
+
+fn fill(i: i64, text: *const u8) {
+    let m = &E.states[i].edit
+    let size = str_len(text)
+    if size > 0 { edit_paste(m,text[0..size]) }
+    // Undo in the field goes back to this, not to nothing.
+    m.past = 0
+    m.future = 0
+}
+
+fn map(stamp: u32) -> bool {
+    let d = E.display
+    size_window(false)
+    E.margin = snap_edge(POPUP_MARGIN,E.percent)
+    // A window larger than the work area would be cut, so do without shadow.
+    E.composited = popup_composited(d,&E.visual) && E.at.w+2*E.margin <= E.room.w && E.at.h+2*E.margin <= E.room.h
+    if !E.composited { E.margin = 0 }
+    let w = (E.at.w+2*E.margin) as u16
+    let h = (E.at.h+2*E.margin) as u16
+    if E.composited {
+        E.window = win.visual_window(d,d.screen.root,win.Attributes { visual:E.visual.visual,colormap:E.visual.colormap },
+            win.Geometry { width:w,height:h,depth:32 },EVENTS,false)
+    } else { E.window = x.window(d,d.screen.root,0,0,w,h,E.theme.base,EVENTS,false) }
+    if E.window == 0 { return false }
+    let id = E.window
+    prop.put8(d,id,39,31,TITLE[..])
+    prop.put8(d,id,named("_NET_WM_NAME"),named("UTF8_STRING"),TITLE[..])
+    prop.put8(d,id,67,31,"lopix-edit-launcher\0LopixEditLauncher\0"[..])
+    let input: [9]u32 = [1,1,0,0,0,0,0,0,0]
+    prop.put32(d,id,35,35,input[..])
+    let motif = named("_MOTIF_WM_HINTS")
+    let bare: [5]u32 = [2,0,0,0,0]
+    prop.put32(d,id,motif,motif,bare[..])
+    let kind = [named("_NET_WM_WINDOW_TYPE_DIALOG")]
+    prop.put32(d,id,named("_NET_WM_WINDOW_TYPE"),4,kind[..])
+    let skip = [named("_NET_WM_STATE_SKIP_TASKBAR"),named("_NET_WM_STATE_SKIP_PAGER")]
+    prop.put32(d,id,named("_NET_WM_STATE"),4,skip[..])
+    let delete = [named("WM_DELETE_WINDOW")]
+    prop.put32(d,id,named("WM_PROTOCOLS"),4,delete[..])
+    if stamp != 0 {
+        let time = [stamp]
+        prop.put32(d,id,named("_NET_WM_USER_TIME"),6,time[..])
+    }
+    describe_window()
+    return x.map_window(d,id)
+}
+
+// Ask again when no window manager has taken the window, as run_dialog does.
+fn show_missing() {
+    if !E.open { return }
+    let key = named("WM_STATE")
+    var a: win.Attributes
+    var state: [2]u32
+    if win.attributes(E.display,E.window,&a) == 0 && a.map_state == 0 &&
+       prop.get32(E.display,E.window,key,key,state[..]) <= 0 { x.map_window(E.display,E.window) }
+}
+
+fn close() {
+    if !E.open { return }
+    ed.retire(&E.editor,site())
+    x.destroy(E.display,E.window)
+    gone()
+}
+// The window is not there any more.
+fn gone() {
+    E.open = false
+    E.window = 0
+    chooser.stop()
+    if E.picture != null { cairo_surface_destroy(E.picture); E.picture = null }
+    for i in 0..2 { close_field(&E.fields[i]) }
+    kb.close(&E.keys)
+    E.dirty = true
+}
+
+// A new theme or size while the window is open.
+fn restyle(theme: *const Theme, room: Box) {
+    if !E.open { return }
+    ed.dismiss(&E.editor,site().target)
+    let shadow = E.composited
+    E.theme = *theme
+    E.percent = theme_percent(theme)
+    E.room = room
+    if !refresh() { close(); return }
+    let old = E.margin
+    if shadow { E.margin = snap_edge(POPUP_MARGIN,E.percent) }
+    if old != E.margin { E.at.w = 0 }
+    size_window(true)
+}
+
+// ---- Actions ----------------------------------------------------------------
+
+// Gives the keyboard to this field. What is being composed in the other one
+// ends first.
+fn enter(i: i64) {
+    if E.current != i {
+        if E.states[E.current].edit.composing { fi.cancel(&E.editor.stream,site()) }
+        E.current = i
+    }
+    E.input.focus = key_of(Part.Name+i)
+    E.last = E.input.focus
+    if E.active { fi.bind(&E.editor.stream,site()) }
+}
+
+// The text without the blanks around it.
+fn trimmed(i: i64, out: *EditText) -> *const u8 {
+    let line = &E.states[i].edit.line.text
+    var from = 0
+    var end = line.len
+    while from < end && file.space(line.bytes[from]) { from += 1 }
+    while end > from && file.space(line.bytes[end-1]) { end -= 1 }
+    *out = EditText { len:end-from }
+    if end > from { mem_copy_bytes(&out.bytes,&line.bytes[from],end-from) }
+    return &out.bytes
+}
+
+// For the message: whole characters, and room for the words behind them.
+fn tell(rest: *const u8) {
+    app_menu.say(&told,rest,undo)
+}
+fn remember(name: *const u8) {
+    var n = str_len(name)
+    if n > 200 { n = 200; while n > 0 && (name[n] & 192) == 128 { n -= 1 } }
+    mem_copy_bytes(&told,name,n)
+    told[n] = 0
+}
+fn undo(data: *void, token: i64) {
+    var why: [400]u8
+    if !file.undo(why[..]) { app_menu.say(&why,"",null) }
+}
+
+fn save() {
+    if !changed() { return }
+    var name: EditText
+    var command: EditText
+    var c = file.Change { terminal:E.terminal,hidden:!E.shown }
+    trimmed(0,&name)
+    trimmed(1,&command)
+    if new_name() {
+        c.name = &name.bytes
+        if !file.check_name(c.name,E.error[..]) { refuse(Part.Name); return }
+    }
+    if new_command() {
+        c.command = &command.bytes
+        if !file.check_command(c.command,E.error[..]) { refuse(Part.Command); return }
+    }
+    if E.icon[0] != 0 { c.icon = &E.icon }
+    if !file.save(&E.entry,&c,E.error[..]) { refuse(Part.Dialog); return }
+    if E.entry.name_ok { remember(&name.bytes) } else { remember("The launcher") }
+    let hides = !E.shown && !E.entry.hidden
+    close()
+    if hides { tell(" hidden from All apps. Search still finds it.") } else { tell(" saved") }
+}
+
+fn put_back() {
+    if !E.entry.restorable { return }
+    if !file.restore(&E.entry,E.error[..]) { refuse(Part.Dialog); return }
+    if E.entry.name_ok { remember(&E.entry.name) } else { remember("The launcher") }
+    close()
+    tell(": original restored")
+}
+
+// The error says why, the window and all that was typed stay.
+fn refuse(part: i64) {
+    wrong(part)
+    if is_field(part) { enter(part-Part.Name) }
+    refit()
+}
+fn refit() {
+    if !refresh() { close(); return }
+    size_window(true)
+}
+
+fn say_error(part: i64, text: *const u8) {
+    mem_copy_bytes(&E.error,text,str_len(text)+1)
+    wrong(part)
+    refit()
+}
+
+fn picked(a: chooser.Answer) {
+    if !E.open { return }
+    if a == chooser.Answer.Missing { say_error(Part.Icon,"The file chooser could not be opened."); return }
+    if a == chooser.Answer.Picked {
+        let pix = catalog.decode_icon(&chooser.path)
+        if pix == null { say_error(Part.Icon,"This file cannot be used. Choose a PNG or SVG picture."); return }
+        if E.picture != null { cairo_surface_destroy(E.picture) }
+        E.picture = pix
+        mem_copy_bytes(&E.icon,&chooser.path,str_len(&chooser.path)+1)
+        if E.wrong == Part.Icon { right() }
+    }
+    refit()
+}
+
+fn act(part: i64) {
+    match part {
+        Part.Icon => { if !chooser.ask(E.window) { say_error(Part.Icon,"The file chooser could not be opened.") } }
+        Part.Terminal => { E.terminal = !E.terminal }
+        Part.Show => { E.shown = !E.shown }
+        Part.Restore => { put_back() }
+        Part.Save => { save() }
+        Part.Cancel, Part.Close => { close() }
+    }
+}
+
+// ---- Events -----------------------------------------------------------------
+
+fn drag(e: *const ev.Event) {
+    let d = E.display
+    // The window manager takes the pointer over, so let go of it first.
+    x.check(d,xcb_ungrab_pointer_checked(d.conn,e.time))
+    var m = ev.Message { window:E.window,atom:named("_NET_WM_MOVERESIZE") }
+    m.data[0] = e.root_x as i32 as u32; m.data[1] = e.root_y as i32 as u32
+    m.data[2] = 8; m.data[3] = 1; m.data[4] = 1
+    ev.send_message(d,d.screen.root,ev.SUBSTRUCTURE | ev.REDIRECT,&m)
+}
+
+fn labels() -> EditLabels {
+    return EditLabels { names:["Undo","Redo","Cut","Copy","Paste","Select all","Clear"],
+        shortcuts:["Ctrl+Z","Ctrl+Y","Ctrl+X","Ctrl+C","Ctrl+V","Ctrl+A",""],
+        no_history:"No history",no_selection:"No selection",no_text:"No text",no_clipboard:"Clipboard empty" }
+}
+
+fn show_menu(anchor: Box, keyboard: bool) {
+    var c: Canvas
+    if !image(1,1,E.theme.scale,&c) { return }
+    defer canvas.finish(&c)
+    E.serial += 1
+    var from = anchor
+    from.x += E.at.x
+    from.y += E.at.y
+    let words = labels()
+    let measure = PopupMeasure { monitor:1,topology:1,work:E.room,anchor:from }
+    ed.open(&E.editor,site(),&c,&E.theme,&words,measure,12884901888+E.serial,keyboard,E.nodes[..])
+}
+
+// True when the event was only for this window. Selections are watched all the
+// time: text copied here stays on the clipboard after the window is gone.
+fn event(e: *const ev.Event) -> bool {
+    if !E.ready { return false }
+    if !E.open { clip.dispatch(&E.exchange,e,now()); return false }
+    let popup = E.editor.popup
+    let mine = e.window == E.window
+    var inner = *e
+    if mine && e.kind >= 4 && e.kind <= 6 {
+        inner.x = (e.x as i64-E.margin) as i16
+        inner.y = (e.y as i64-E.margin) as i16
+        // A press in the other field makes it the one that gets the events.
+        if e.kind == 4 && popup == 0 && !valid_key(E.input.capture) {
+            let part = view.part_at(inner.x as i64,inner.y as i64)
+            if is_field(part) && part != Part.Name+E.current && look(part).enabled { enter(part-Part.Name) }
+        }
+    }
+    if mine && e.kind == 10 && E.input.scope == 1 && valid_key(E.input.focus) { E.last = E.input.focus }
+    var repeat = false
+    if mine && (e.kind == 2 || e.kind == 3) {
+        repeat = e.kind == 2 && E.held[e.detail]
+        E.held[e.detail] = e.kind == 2
+    }
+    let turn = ed.dispatch(&E.editor,site(),&inner,false,repeat,now())
+    if !mine {
+        if popup != 0 && e.window == popup { refresh(); return true }
+        if ed.complete(&E.editor,site(),now()).handled && !refresh() { close() }
+        return false
+    }
+    match e.kind {
+        // Somebody else destroyed the window.
+        17 => { ed.retire(&E.editor,site()); gone(); return true }
+        2,3 => { typed(&inner,&turn,repeat) }
+        4,5,6,8 => { pointed(&inner,&turn,popup != 0) }
+        9 => {
+            if e.state == 0 || e.state == 3 {
+                E.active = true
+                if !valid_key(E.input.focus) { E.input.focus = E.last }
+                if is_field(E.input.focus.object) { enter(E.input.focus.object-Part.Name) }
+            }
+        }
+        10 => {
+            if e.state == 0 || e.state == 3 {
+                E.active = false
+                for i in 0..256 { E.held[i] = false }
+                dispatch_input(&E.input,E.nodes[..E.count],InputEvent { kind:InputKind.Blur })
+            }
+        }
+        22 => {
+            E.at.x = e.x as i64+E.margin
+            E.at.y = e.y as i64+E.margin
+        }
+        33 => {
+            var m: ev.Message
+            if ev.message32(e,&m) && m.atom == named("WM_PROTOCOLS") && m.data[0] == named("WM_DELETE_WINDOW") { close() }
+        }
+    }
+    if E.open && ed.complete(&E.editor,site(),now()).handled { E.dirty = true }
+    if E.open && !refresh() { close() }
+    return true
+}
+
+fn typed(e: *const ev.Event, turn: *const fi.Turn, repeat: bool) {
+    let r = &turn.result
+    if r.action == FieldAction.Submit { save(); return }
+    if r.action == FieldAction.Context { show_menu(r.anchor,true); return }
+    if r.handled || !turn.resolved || E.editor.popup != 0 { return }
+    let sym = turn.key.sym
+    var step = InputEvent { kind:InputKind.KeyDown,sym:sym,repeat:repeat,backwards:(turn.key.mods & 1) != 0 }
+    if e.kind == 3 { step.kind = InputKind.KeyUp }
+    let before = E.input.focus
+    let intent = dispatch_input(&E.input,E.nodes[..E.count],step)
+    if intent.kind == IntentKind.Cancel { close(); return }
+    if intent.kind == IntentKind.Invoke { act(intent.target.object); return }
+    if !same_key(before,E.input.focus) && is_field(E.input.focus.object) {
+        enter(E.input.focus.object-Part.Name)
+        edit_select_all(&E.states[E.current].edit)
+    }
+    // Enter means Save wherever no button takes it.
+    if !intent.handled && e.kind == 2 && !repeat && (sym == 0xff0d || sym == 0xff8d) { save() }
+}
+
+fn pointed(e: *const ev.Event, turn: *const fi.Turn, menu: bool) {
+    if turn.result.action == FieldAction.Context {
+        enter(E.current)
+        show_menu(turn.result.anchor,false)
+        return
+    }
+    if menu || E.editor.popup != 0 { return }
+    let part = view.part_at(e.x as i64,e.y as i64)
+    var step = InputEvent { kind:InputKind.Move,target:key_of(part) }
+    if part == Part.Nothing || e.kind == 8 { step.target = ControlKey {} }
+    if e.kind == 4 && e.detail == 1 {
+        if e.y >= 0 && (e.y as i64) < view.device(Box { h:view.EDGE+view.frame.bar }).h && part == Part.Nothing { drag(e); return }
+        step.kind = InputKind.Down
+    }
+    if e.kind == 5 && e.detail == 1 { step.kind = InputKind.Up }
+    let mine = Part.Name+E.current
+    if part == mine || E.input.capture.object == mine || turn.result.handled { return }
+    let intent = dispatch_input(&E.input,E.nodes[..E.count],step)
+    if intent.kind == IntentKind.Invoke { act(intent.target.object) }
+}
+
+// Once per turn of the Shell's loop. True when something changed.
+fn service() -> bool {
+    if E.ready { clip.expire(&E.exchange,now()) }
+    let answer = chooser.service()
+    if answer != chooser.Answer.None { picked(answer) }
+    if E.open && ed.complete(&E.editor,site(),now()).handled && !refresh() { close() }
+    if !E.dirty { return false }
+    E.dirty = false
+    if E.open && !draw() { close(); E.dirty = false }
+    return true
+}
+
+// ---- Screen reader ----------------------------------------------------------
+
+fn on_root(b: Box) -> Box { return Box { x:b.x+E.at.x,y:b.y+E.at.y,w:b.w,h:b.h } }
+fn field_index(key: ControlKey) -> i64 { if key.object == Part.Command { return 1 } return 0 }
+
+fn character(context: *void, key: ControlKey, offset: i64, out: *Box) -> bool {
+    if !E.open || !ed.character(site_of(field_index(key)).target,key,offset,out) { return false }
+    *out = on_root(*out)
+    return true
+}
+fn mutate(context: *void, key: ControlKey, r: *const tx.TextRequest) -> bool {
+    return E.open && ed.mutate(&E.editor,site_of(field_index(key)),key,r) && refresh()
+}
+
+// Run dialog's handler asks here while that dialog is closed.
+fn clipboard(phase: tx.ClipboardPhase, r: *const tx.ClipboardRequest, out: *EditText) -> tx.ClipboardResult {
+    if !E.open { return tx.ClipboardResult.Failed }
+    return ed.clipboard(&E.editor,site(),phase,r,out)
+}
+
+fn access_key(context: *void, key: ControlKey, request: at.Request) -> bool {
+    if !E.open || key.generation != E.epoch { return false }
+    if E.editor.popup != 0 {
+        return ed.menu_request(&E.editor,ed.standalone(&E.editor),site(),key,request,now()) && refresh()
+    }
+    if key.surface != SURFACE || input_target(&E.input,E.nodes[..E.count],key) < 0 { return false }
+    if request == at.Request.Focus {
+        if !E.active || !focus_input(&E.input,E.nodes[..E.count],key) { return false }
+        if is_field(key.object) { enter(key.object-Part.Name) }
+        return refresh()
+    }
+    if request != at.Request.Activate || is_field(key.object) { return false }
+    act(key.object)
+    return !E.open || refresh()
+}
+
+fn access_sync(b: *at.Bridge) -> bool {
+    if b == null || b.bus == null || b.failed { return true }
+    if E.bridge != b { E.bridge = b; E.published = 0 }
+    if E.published != 0 && (!E.open || E.published != E.epoch) {
+        // The window's node takes its controls along.
+        at.remove_key(b,ControlKey { surface:SURFACE,page:1,object:Part.Dialog,generation:E.published,name:1 })
+        E.published = 0
+    }
+    if !E.open { return true }
+    E.published = E.epoch
+    let root = key_of(Part.Dialog)
+    var box = at.Publication { key:root,role:at.NativeRole.Dialog,name:TITLE,
+        device:on_root(view.device(view.frame.boxes[Part.Dialog])),state:InputSemantics { visible:true,enabled:true } }
+    if E.wrong == Part.Dialog && E.error[0] != 0 { box.error = &E.error }
+    if !at.publish_key(b,box) { return false }
+    for part in Part.Icon..Part.Dialog {
+        var p = at.Publication { key:key_of(part),parent:root,role:at.NativeRole.Command,name:view.name_of(part),
+            device:on_root(view.device(view.frame.boxes[part])),primary:part == Part.Save,state:look(part) }
+        if E.wrong == part { p.error = &E.error }
+        if is_field(part) {
+            let i = part-Part.Name
+            p.role = at.NativeRole.Entry
+            p.reason = E.fields[i].spec.reason
+            p.character = character
+            if !at.publish_entry(b,p,&E.states[i].edit,mutate) { return false }
+            continue
+        }
+        if part == Part.Icon { p.name = "Change icon…" }
+        if part == Part.Restore && !E.entry.restorable { p.reason = "This launcher has not been changed" }
+        if part == Part.Save && !changed() { p.reason = "Nothing has been changed" }
+        if part == Part.Terminal || part == Part.Show { p.role = at.NativeRole.Switch }
+        if !at.publish_key(b,p) { return false }
+    }
+    ed.publish_menu(&E.editor,b,site().target,"Edit")
+    if E.announce {
+        E.announce = false
+        let node = at.access_find_key(b,key_of(Part.Name))
+        if node != null { at.access_signal(b,node,at.EVENT,"Announcement","",2,0,null,&E.error) }
+    }
+    return true
+}

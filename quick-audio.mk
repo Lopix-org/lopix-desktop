@@ -8,7 +8,7 @@ quick-audio-check: $(LIB_INPUTS)
 
 build/qa-audio-fixture: tests/audio/fixture.fsc quick-audio.mk $(SHARED_INPUTS) | build
 	$(COMPILE) -I tests $< -o $@
-build/qa-mpris-fixture: tests/mpris/fixture.fsc quick-audio.mk $(SHARED_INPUTS) | build
+build/qa-mpris-fixture: tests/mpris/player.fsc quick-audio.mk $(SHARED_INPUTS) | build
 	$(COMPILE) -I tests $< -o $@
 build/quick-audio-test: tests/quick_audio/run.fsc src/shell/quick_audio.fsc src/shared/audio.fsc src/shared/mpris.fsc src/shell/quick_view.fsc $(SHARED_INPUTS) quick-audio.mk | build
 	$(COMPILE) -I tests --check $<

@@ -26,7 +26,7 @@ $(MEDIA_STAGE)/.ready: $(KEYS_STAGE)/.ready $(addprefix $(MEDIA_STAGE)/,lopix-ke
 	cp $(KEYS_STAGE)/lopix-* $(MEDIA_STAGE)/
 	touch $@
 
-$(UX_BIN)/fake-player: tests/mpris/fixture.fsc media-keys.mk $(LIB_INPUTS) $(LIVE_STAMP) | $(UX_BIN)
+$(UX_BIN)/fake-player: tests/mpris/player.fsc media-keys.mk $(LIB_INPUTS) $(LIVE_STAMP) | $(UX_BIN)
 	$(COMPILE) -I tests $< -o $@
 $(UX_BIN)/media-keys: tests/media_keys/run.fsc tests/ux/stage.fsc tests/ux/hardware.fsc tests/live/harness.fsc $(wildcard tests/integration/*.fsc) $(SETTINGS_INPUTS) media-keys.mk $(LIVE_STAMP) | $(UX_BIN)
 	$(COMPILE) -I tests $< -o $@

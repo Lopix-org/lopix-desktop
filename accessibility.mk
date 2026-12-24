@@ -9,13 +9,13 @@ build/accessibility-picture: tests/accessibility/picture.fsc
 build/accessibility-orca: tests/accessibility/orca.fsc
 build/accessibility-run build/accessibility-keys build/accessibility-picture build/accessibility-orca: $(ACCESS_INPUTS) | build
 	$(COMPILE) -I tests $(filter tests/accessibility/$(@F:accessibility-%=%).fsc,$^) -o $@
-build/reader-tools/orca: tests/accessibility/fake_reader.fsc accessibility.mk | build
+build/reader-tools/orca build/reader-tools/onboard: tests/accessibility/fake_reader.fsc accessibility.mk | build
 	mkdir -p $(@D)
 	$(COMPILE) $< -o $@
 
-# The settings, the screen reader (a stand-in) and the pointer.
+# The settings, the screen reader and the on-screen keyboard (stand-ins) and the pointer.
 accessibility: private PRIVATE_EXTRA = --ro-bind "$(CURDIR)/build/reader-tools" /tools
-accessibility: build/accessibility-run build/reader-tools/orca build/lopix-session build/lopix-wm
+accessibility: build/accessibility-run build/reader-tools/orca build/reader-tools/onboard build/lopix-session build/lopix-wm
 	$(PRIVATE) timeout 120 dbus-run-session -- /build/accessibility-run
 
 # Sticky, slow and bounce keys, on the Lopix server and on Xvfb.

@@ -1,6 +1,6 @@
 include Makefile
 # The pages of Settings that show a service, each on its stand-in.
-LIVE_PAGES := sound power network bluetooth effects date-region about
+LIVE_PAGES := sound power network bluetooth effects date-region about access
 .PHONY: settings-live $(LIVE_PAGES:%=settings-live-%)
 settings-live: $(LIVE_PAGES:%=settings-live-%)
 build/settings-live-%: tests/settings_live/%.fsc tests/settings_live/stage.fsc $(wildcard tests/displays/page.fsc tests/integration/*.fsc tests/response/*.fsc tests/settings_flows/native.fsc tests/settings_frame_access/reader.fsc tests/settings_collection_parity/ui.fsc tests/shortcuts/product.fsc) $(SHARED_INPUTS) settings-live.mk | build
@@ -74,3 +74,10 @@ settings-live-about: private PRIVATE_EXTRA += --hostname marisol-machine-0451 --
 	--ro-bind "$(LIVE_COMPUTER)/orchard-wifi.nmconnection" /etc/NetworkManager/system-connections/orchard-wifi.nmconnection \
 	$(foreach file,$(wildcard /usr/share/dbus-1/services/org.freedesktop.portal.Desktop.service),--ro-bind /dev/null $(file)) \
 	--setenv USER marisol --setenv LOGNAME marisol --setenv LANG en_US.UTF-8
+# Accessibility and Privacy, with stand-ins for Orca and an on-screen keyboard.
+LIVE_ACCESS := $(addprefix build/live-page-access/,orca onboard)
+$(LIVE_ACCESS): tests/accessibility/fake_reader.fsc settings-live.mk $(LIB_INPUTS) | build
+	mkdir -p $(@D)
+	$(COMPILE) $< -o $@
+settings-live-access: $(LIVE_ACCESS)
+settings-live-access: private PRIVATE_EXTRA += --ro-bind "$(CURDIR)/build/live-page-access" /tools

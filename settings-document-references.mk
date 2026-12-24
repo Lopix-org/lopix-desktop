@@ -7,7 +7,6 @@ MEASURE := -f $(DOCUMENTS)/measure.mk
 settings-document-references: document-replay
 
 document-replay:
-	$(MAKE) -f settings-workspace-host.mk $(MEASURE) workspace-host-graphite-48-100-plain workspace-host-silver-36-125-cm
 	$(MAKE) -f settings-bindings-host.mk $(MEASURE) bindings-host-graphite-48-100-plain bindings-host-silver-36-125-cm
 	$(MAKE) -f settings-native-access.mk $(MEASURE) native-access-graphite native-access-silver-cm
 

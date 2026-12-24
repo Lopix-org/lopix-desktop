@@ -1,6 +1,6 @@
 include Makefile
 
-POWER_DAEMON_INPUTS = src/session/power_daemon.fsc src/session/power_coordinator.fsc src/session/idle_source.fsc src/session/power_idle.fsc src/session/idle_settings.fsc src/session/idle_sleep.fsc src/session/idle_preferences.fsc src/session/notice.fsc src/session/lock_ctl.fsc src/session/lock_coordinator.fsc src/shared/idle_preferences.fsc src/shared/power_inhibitors.fsc src/shared/brightness.fsc src/shared/backlight.fsc src/session/autostart.fsc src/session/children.fsc power-daemon.mk $(SHARED_INPUTS)
+POWER_DAEMON_INPUTS = src/session/power_daemon.fsc src/session/power_coordinator.fsc src/session/idle_source.fsc src/session/power_idle.fsc src/session/idle_settings.fsc src/session/idle_sleep.fsc src/session/sleep_hold.fsc src/session/idle_preferences.fsc src/session/notice.fsc src/session/lock_ctl.fsc src/session/lock_coordinator.fsc src/shared/idle_preferences.fsc src/shared/power_inhibitors.fsc src/shared/brightness.fsc src/shared/backlight.fsc src/session/autostart.fsc src/session/children.fsc power-daemon.mk $(SHARED_INPUTS)
 
 POWER_STAGE = build/power-daemon-stage
 .PHONY: power-daemon-check power-daemon-test

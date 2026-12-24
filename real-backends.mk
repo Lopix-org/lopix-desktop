@@ -1,6 +1,6 @@
 include Makefile
 
-RB_INPUTS = src/shared/real_backends.fsc src/session/idle_sleep.fsc src/session/idle_settings.fsc src/session/notice.fsc src/shared/audio.fsc src/shared/input_preferences.fsc src/settings/input_controller.fsc src/session/power_daemon.fsc tests/real_backends/run.fsc tests/real_backends/pw_meta_fixture.fsc tests/real_backends/dbus_mock.fsc real-backends.mk $(SHARED_INPUTS)
+RB_INPUTS = src/shared/real_backends.fsc src/session/idle_sleep.fsc src/session/sleep_hold.fsc src/session/idle_settings.fsc src/session/notice.fsc src/shared/audio.fsc src/shared/input_preferences.fsc src/settings/input_controller.fsc src/session/power_daemon.fsc tests/real_backends/run.fsc tests/real_backends/pw_meta_fixture.fsc tests/real_backends/dbus_mock.fsc real-backends.mk $(SHARED_INPUTS)
 
 .PHONY: real-backends-check real-backends-test
 real-backends-check: $(LIB_INPUTS)

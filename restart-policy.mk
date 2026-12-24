@@ -21,7 +21,7 @@ restart-policy-check: $(LIB_INPUTS)
 restart-policy-test: restart-policy-check build/restart-policy-test
 	build/restart-policy-test
 
-restart-real-test: restart-policy-check build/lopix-session-short build/lopix-wm build/lopix-shell build/lopix-notifications build/lopix-powerd build/session-restart-real-test
+restart-real-test: restart-policy-check build/lopix-session-short build/lopix-session build/lopix-wm build/lopix-shell build/lopix-notifications build/lopix-powerd build/session-restart-real-test
 	@if test -f build/ss-fake-daemon && cmp -s build/lopix-powerd build/ss-fake-daemon; then \
 		echo "restart-real-test refuses fake build/lopix-powerd" >&2; exit 1; fi
 	cp -f "$(COMPOSITE)" build/lopix-composite

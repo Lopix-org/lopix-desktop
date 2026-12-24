@@ -103,7 +103,7 @@ build/lock-check: tests/lock_screen/check.fsc $(LIVE_STAMP) | build
 	$(COMPILE) $< -o $@
 build/live-lock: tests/live/lock.fsc $(wildcard tests/live/*.fsc tests/integration/*.fsc tests/lock_screen/*.fsc) live-session.mk $(SHARED_INPUTS) $(LIVE_STAMP) $(LIB_INPUTS) | build
 	$(COMPILE) -I tests $< -o $@
-LIVE_LOCK_PARTS = orders-a orders-b owners missing effects
+LIVE_LOCK_PARTS = orders-a orders-b owners missing effects above above-plain
 .PHONY: $(addprefix live-lock-,$(LIVE_LOCK_PARTS))
 live-lock-test: $(addprefix live-lock-,$(LIVE_LOCK_PARTS))
 # The programs are copied, because one part takes the locker away.

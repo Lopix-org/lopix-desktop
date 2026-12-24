@@ -10,7 +10,7 @@ session-launcher-check: $(LIB_INPUTS)
 	$(COMPILE) -I tests --check tests/session_launcher/crash_app.fsc
 	$(COMPILE) -I tests --check tests/session_launcher/crash.fsc
 
-build/lopix-session-launcher: src/session/launcher.fsc src/session/autostart.fsc src/session/children.fsc src/session/process_tree.fsc src/shared/bus.fsc $(SHARED_INPUTS) | build
+build/lopix-session-launcher: src/session/launcher.fsc src/session/autostart.fsc src/session/children.fsc src/session/restart.fsc src/session/process_tree.fsc src/shared/bus.fsc $(SHARED_INPUTS) | build
 	$(COMPILE) $< -o $@
 
 build/sl-fake-session: tests/session_launcher/fake_session.fsc src/shared/bus.fsc $(SHARED_INPUTS) | build

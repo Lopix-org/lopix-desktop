@@ -12,8 +12,8 @@ build/session-restart-real-test: tests/session_restart/real.fsc $(wildcard src/s
 
 .PHONY: restart-policy-check restart-policy-test restart-real-test
 restart-policy-check: $(LIB_INPUTS)
-	@test "$$(grep -v '^const STABLE_NS = ' src/session/restart.fsc)" = "$$(grep -v '^const STABLE_NS = ' tests/session_restart/restart_short.fsc)" || { \
-		echo "restart_short.fsc differs from restart.fsc beyond STABLE_NS" >&2; exit 1; }
+	@test "$$(grep -v '^const ST[A-Z]*_NS = ' src/session/restart.fsc)" = "$$(grep -v '^const ST[A-Z]*_NS = ' tests/session_restart/restart_short.fsc)" || { \
+		echo "restart_short.fsc differs from restart.fsc beyond STABLE_NS and START_NS" >&2; exit 1; }
 	$(COMPILE) --check src/session/restart.fsc
 	$(COMPILE) --check tests/session_restart/run.fsc
 	$(COMPILE) -I tests --check tests/session_restart/real.fsc

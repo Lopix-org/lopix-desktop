@@ -1,0 +1,296 @@
+// What the status icons on the taskbar say: network, Bluetooth, sound and
+// power, and what matters only for a while. Each source has its own worker, so
+// the Shell never waits.
+import lopix.draw.icons as icons
+import shared.layout
+import shared.audio as au
+import shared.notification_bus
+import shared.network as nm
+import shell.notice_live as notices
+import shell.platform
+import shell.quick_audio as qau
+import shell.quick_bluetooth as qbt
+import shell.quick_bluetooth_panel as qbp
+import shell.quick_network as qnet
+import shell.quick_power as qpw
+import std.math
+import std.mem
+import std.os
+
+// In the order on the taskbar.
+enum Kind { Mic, Quiet, Net, Bt, Sound, Power }
+const KINDS = 6
+enum Tone { Plain, Dim, Warn }
+
+struct Item { shown: bool, icon: i64, tone: i64, name: LayoutDocument }
+var items: [KINDS]Item
+
+struct Live {
+    started: bool,
+    net: qnet.Controller, sound: qau.Controller, power: qpw.Controller,
+    net_now: qnet.Snapshot, sound_now: qau.Snapshot, power_now: qpw.Snapshot,
+    sources: [3]u32, heard: bool, retry: i64,
+    // The volume that scrolling asked for, and the one on its way. -1 for none.
+    want: i64, sent: i64, scrolled: i64,
+    // The newest notification that the user has seen in the list.
+    seen: u64, unread: i64, owner: BusName,
+}
+var live: Live
+
+const VOLUME_STEP = 50
+const VOLUME_FULL = 1000
+// Reading sound starts a program each time, so not more often than needed.
+const PACE_IDLE = 3000
+const PACE_OPEN = 1000
+const RETRY_MS = 10000
+
+fn now() -> i64 { return os_clock_ns()/1000000 }
+fn heard(fd: i32, events: i32, data: *void) -> i32 { live.heard = true; return 1 }
+
+fn start() {
+    if live.started { return }
+    live = Live { started:true,want:-1,sent:-1,heard:true }
+    qnet.open(&live.net)
+    qau.open_with_config(&live.sound,null,false)
+    qau.set_pace(&live.sound,PACE_IDLE)
+    qpw.open(&live.power)
+    let fds = [qnet.event_fd(&live.net),qau.event_fd(&live.sound),qpw.event_fd(&live.power)]
+    for i,fd in fds { if fd >= 0 { live.sources[i] = g_unix_fd_add(fd,1,heard,null) } }
+}
+
+fn stop() {
+    if !live.started { return }
+    for source in live.sources { if source != 0 { g_source_remove(source) } }
+    // Ask all of them first, so that they end at the same time.
+    qnet.request_stop(&live.net); qau.request_stop(&live.sound); qpw.request_stop(&live.power)
+    qnet.close(&live.net); qau.close(&live.sound); qpw.close(&live.power)
+    live = Live {}
+    for &item in items { *item = Item {} }
+}
+
+// Quick Settings can change the volume, and the icon follows sooner then.
+fn panel_shown(open: bool) {
+    if !live.started { return }
+    var pace = PACE_IDLE
+    if open { pace = PACE_OPEN }
+    qau.set_pace(&live.sound,pace)
+}
+
+fn read_sources() {
+    live.heard = false
+    qnet.take_event(&live.net); qau.take_event(&live.sound); qpw.take_event(&live.power)
+    // While a source reads again, and after a failure that passes, the last
+    // known state stays. Else the icons would jump.
+    var net: qnet.Snapshot
+    if qnet.snapshot(&live.net,&net) && (net.has_network || net.status == qnet.Status.Absent) { live.net_now = net }
+    var sound: qau.Snapshot
+    if qau.snapshot(&live.sound,&sound) {
+        if sound.has_audio || sound.status == qau.Status.Absent { live.sound_now = sound }
+        else { live.sound_now.status = sound.status; live.sound_now.pending = sound.pending }
+        live.sound_now.recoverable = sound.recoverable
+    }
+    var power: qpw.Snapshot
+    if qpw.snapshot(&live.power,&power) && !power.reading { live.power_now = power }
+}
+
+struct Change { layout: bool, paint: bool }
+
+// Once per turn of the main loop.
+fn service() -> Change {
+    var change: Change
+    if !live.started { return change }
+    if live.heard { read_sources() }
+    if live.sound_now.recoverable && now() >= live.retry {
+        live.retry = now()+RETRY_MS
+        if live.want < 0 { qau.refresh(&live.sound) }
+    }
+    push_volume()
+    var next: [KINDS]Item
+    mic_item(&next[Kind.Mic]); quiet_item(&next[Kind.Quiet]); net_item(&next[Kind.Net])
+    bt_item(&next[Kind.Bt]); sound_item(&next[Kind.Sound]); power_item(&next[Kind.Power])
+    for i,&item in items {
+        let new = &next[i]
+        if new.shown != item.shown { change.layout = true }
+        if new.icon != item.icon || new.tone != item.tone || !str_equal(&new.name.data,&item.name.data) { change.paint = true }
+        *item = *new
+    }
+    let unread = count_unread()
+    if unread != live.unread { live.unread = unread; change.paint = true }
+    return change
+}
+
+fn shown() -> i64 {
+    var n = 0
+    for &item in items { if item.shown { n += 1 } }
+    return n
+}
+
+fn say(item: *Item, icon: i64, words: []const *const u8) {
+    item.shown = true
+    item.icon = icon
+    for word in words { layout_text(&item.name,word) }
+}
+
+// ---- What each icon says ----
+
+fn mic_item(item: *Item) {
+    if !live.sound_now.has_audio { return }
+    let a = &live.sound_now.audio
+    for &node in a.nodes[..a.count] {
+        if node.kind == au.DeviceKind.StreamInput { say(item,icons.Icon.Mic,["Microphone in use"][..]); return }
+    }
+}
+
+fn quiet_item(item: *Item) {
+    if notices.host.bus.available && notices.host.bus.quiet { say(item,icons.Icon.Moon,["Do not disturb"][..]) }
+}
+
+fn net_item(item: *Item) {
+    let n = &live.net_now
+    if !n.has_network || (!n.has_wifi && !n.has_cable && !n.link.on) { return }
+    let link = &n.link
+    let wifi = (link.on && link.kind == nm.DeviceKind.Wifi) || (!link.on && n.has_wifi)
+    var title = "Network: "
+    if wifi { title = "Wi-Fi: " }
+    else if !link.on || link.kind == nm.DeviceKind.Ethernet { title = "Cable: " }
+    var icon: i64 = icons.Icon.Cable
+    if link.on && !wifi && link.kind != nm.DeviceKind.Ethernet { icon = icons.Icon.Network }
+    if wifi { icon = icons.Icon.WifiNone }
+    if !link.on {
+        item.tone = Tone.Dim
+        say(item,icon,[title,"not connected"][..])
+        return
+    }
+    if link.joining {
+        item.tone = Tone.Dim
+        say(item,icon,[title,"connecting to ",&link.label][..])
+        return
+    }
+    var words: *const u8 = "connected"
+    if wifi {
+        icon = icons.Icon.Wifi
+        if link.bars >= 0 {
+            icon = icons.wifi_icon(link.bars)
+            let strength = ["no signal","weak","fair","good","strong"]
+            words = strength[link.bars]
+        }
+    }
+    if n.captive_portal { words = "sign-in needed"; item.tone = Tone.Warn }
+    else if n.network.connectivity == nm.Connectivity.None || n.network.connectivity == nm.Connectivity.Limited {
+        words = "no internet"; item.tone = Tone.Warn
+    }
+    if wifi && link.label[0] != 0 { say(item,icon,[title,&link.label,", ",words][..]) }
+    else { say(item,icon,[title,words][..]) }
+}
+
+fn bt_item(item: *Item) {
+    let s = &qbp.P.snap
+    if s.status != qbt.PanelStatus.Ready || s.adapter_count <= 0 { return }
+    if !s.adapter_powered { item.tone = Tone.Dim; say(item,icons.Icon.Bluetooth,["Bluetooth: off"][..]); return }
+    var name: *const u8 = "on"
+    var n = 0
+    for &dev in s.devices[..s.device_count] { if dev.connected { n += 1; name = &dev.name } }
+    say(item,icons.Icon.Bluetooth,["Bluetooth: "][..])
+    if n > 1 { layout_number(&item.name,n); name = " devices connected" }
+    layout_text(&item.name,name)
+}
+
+fn sink() -> *const au.Node {
+    if !live.sound_now.has_audio { return null }
+    let a = &live.sound_now.audio
+    for &node in a.nodes[..a.count] {
+        if node.kind == au.DeviceKind.Sink && node.id == a.default_sink_id { return node }
+    }
+    return null
+}
+
+fn sound_item(item: *Item) {
+    let node = sink()
+    if node == null { return }
+    var permille = node.volume_permille as i64
+    var muted = node.muted
+    if live.want >= 0 { permille = live.want; muted = false }
+    let percent = (permille+5)/10
+    say(item,icons.volume_icon(percent,muted),["Volume "][..])
+    layout_number(&item.name,percent)
+    layout_text(&item.name,"%")
+    if muted { layout_text(&item.name,", muted") }
+}
+
+fn add_time(d: *LayoutDocument, seconds: i64, tail: *const u8) {
+    let minutes = seconds/60
+    if minutes <= 0 { return }
+    layout_text(d,", ")
+    if minutes >= 60 { layout_number(d,minutes/60); layout_text(d," h ") }
+    if minutes < 60 || minutes%60 > 0 { layout_number(d,minutes%60); layout_text(d," min ") }
+    layout_text(d,tail)
+}
+
+fn power_item(item: *Item) {
+    let s = &live.power_now
+    if !s.has_battery || !s.battery.present {
+        // Without a battery the same button is there for power and the screen.
+        say(item,icons.Icon.Display,["Power and screen"][..])
+        return
+    }
+    let b = &s.battery
+    let percent = max_i64(0,min_i64(100,(b.percentage+0.5) as i64))
+    // UPower: 1 charging, 4 full, 5 waiting to charge.
+    let charging = b.state == 1 || (!b.on_battery && (b.state == 4 || b.state == 5))
+    say(item,icons.battery_icon(percent,charging),["Battery "][..])
+    layout_number(&item.name,percent)
+    layout_text(&item.name,"%")
+    if b.state == 4 { layout_text(&item.name,", full"); return }
+    if b.state == 1 { layout_text(&item.name,", charging"); add_time(&item.name,b.time_to_full_s,"until full"); return }
+    if !b.on_battery { layout_text(&item.name,", plugged in"); return }
+    if percent <= 20 { item.tone = Tone.Warn; layout_text(&item.name,", low") }
+    add_time(&item.name,b.time_to_empty_s,"left")
+}
+
+// ---- Volume by scrolling ----
+
+// True when there is a volume to change.
+fn scroll(up: bool) -> bool {
+    let node = sink()
+    if node == null { return false }
+    var from = node.volume_permille as i64
+    if live.want >= 0 { from = live.want }
+    var to = max_i64(0,from-VOLUME_STEP)
+    // Louder than full is only for Quick Settings, and it is not taken away here.
+    if up { to = max_i64(from,min_i64(VOLUME_FULL,from+VOLUME_STEP)) }
+    live.scrolled = now()
+    if to == from && !(up && node.muted) { return true }
+    live.want = to
+    push_volume()
+    return true
+}
+fn scrolled_now() -> bool { return live.scrolled != 0 && now()-live.scrolled < 1500 }
+
+// One request at a time. What was scrolled meanwhile goes out as one step.
+fn push_volume() {
+    if live.want < 0 { return }
+    let node = sink()
+    if node == null || live.sound_now.recoverable { live.want = -1; live.sent = -1; return }
+    if live.heard || live.sound_now.pending || live.sound_now.status != qau.Status.Ready { return }
+    if node.muted && live.want > 0 {
+        if qau.request_set_mute(&live.sound,node.id,false) { live.sound_now.pending = true }
+        return
+    }
+    if live.sent == live.want || node.volume_permille as i64 == live.want { live.want = -1; live.sent = -1; return }
+    if qau.request_set_volume(&live.sound,node.id,live.want as u32) { live.sent = live.want; live.sound_now.pending = true }
+}
+
+// ---- Unread notifications ----
+
+fn count_unread() -> i64 {
+    let bus = &notices.host.bus
+    if !bus.available { return 0 }
+    // A new service counts from the beginning again.
+    if !str_equal(&bus.owner.value,&live.owner.value) { live.owner = bus.owner; live.seen = 0 }
+    var newest: u64
+    for &row in bus.rows[..bus.count] { if row.generation > newest { newest = row.generation } }
+    if notices.host.grabbed { live.seen = newest }
+    var n = 0
+    for &row in bus.rows[..bus.count] { if row.generation > live.seen { n += 1 } }
+    return n
+}

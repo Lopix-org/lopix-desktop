@@ -1,0 +1,453 @@
+// The event loop: X events, the session, workers and the wait between them.
+import settings.host as h
+import settings.host_commands as flow
+import settings.host_input as keyed
+import settings.host_place as place
+import settings.host_publish as publisher
+import settings.host_sheets as sheets
+import settings.host_workspaces as desk
+import settings.host_outputs as displays
+import settings.host_bindings as shortcuts
+import settings.host_handlers as handlers_view
+import settings.panel_sources as panels
+import lopix.draw.canvas
+import std.mem
+import shared.preferences
+import shared.appearance
+import shared.theme
+import shared.bus as bus
+import shared.catalog as cat
+import settings.controller as ctl
+import settings.navigation as nav
+import settings.registry as r
+import settings.apps as apps
+import settings.secondary as entry
+import settings.host_access as access
+import settings.host_changes as changes
+import lopix.access.bridge as at
+import settings.host_display as safety
+import settings.host_small as small
+import settings.module_commands as cmd
+import settings.module_commands_popup as pop
+import settings.window as win
+import settings.popup_surface as popups
+import lopix.ui.state
+import lopix.x11.core as x
+import lopix.x11.events as ev
+import settings.pane as pane
+import lopix.ui.popup
+import lopix.x11.selection as clip
+import std.math
+import settings.decision as leave
+import shared.session_owner as watch
+import settings.background as bg
+import shared.theme_bus
+import lopix.service.client as svc
+import shared.focus_cue
+
+extern "libglib-2.0.so.0" fn g_timeout_add(ms: u32, cb: fn(*void) -> i32, data: *void) -> u32
+fn wake(data: *void) -> i32 { return 1 }
+
+// GLib owns the worker callback and application monitor. Attach the
+// current interests only for the blocking iteration; XCB can also have
+// events buffered in userspace after a synchronous request.
+fn wait(mapped: bool) -> bool {
+    var interest: svc.Interest
+    if !watch.interest(&h.endpoint,&interest) { return false }
+    var ms = watch.timeout_ms(interest.deadline_us,h.now() as u64) as i64
+    if mapped {
+        if shortcuts.due != 0 {
+            let delay = max_i64(0,(shortcuts.due-h.now()+999)/1000)
+            if ms < 0 || delay < ms { ms = delay }
+        }
+        if desk.watching() {
+            let delay = max_i64(0,(desk.due-h.now()+999)/1000)
+            if ms < 0 || delay < ms { ms = delay }
+        }
+        if sheets.deadline() > 0 {
+            let delay = max_i64(0,(sheets.deadline()-h.now()+999)/1000)
+            if ms < 0 || delay < ms { ms = delay }
+        }
+        let due = clip.deadline(&h.exchange)
+        if due > 0 && (ms < 0 || due-h.now()/1000 < ms) { ms = max_i64(0,due-h.now()/1000) }
+        if str_equal(h.w.host.descriptor.id,cat.DISPLAYS) {
+            let delay = max_i64(0,(h.tick-h.now()+999)/1000)
+            if ms < 0 || delay < ms { ms = delay }
+        }
+        if h.confirmation.live { ms = min_i64(ms,safety.wait(&h.confirmation,h.now()/1000)) }
+    }
+    if ms == 0 { return true }
+    var reader: at.Interest
+    var source: u32
+    if mapped && access.current() != null {
+        if !at.interest(access.current(),&reader) { access.stop() }
+        else {
+            source = apps.g_unix_fd_add(reader.fd,reader.events as i32,apps.wake,null)
+            let delay = watch.timeout_ms(reader.deadline_us,h.now() as u64) as i64
+            if delay >= 0 && (ms < 0 || delay < ms) { ms = delay }
+        }
+    }
+    defer { if source != 0 { apps.g_source_remove(source) } }
+    if ms == 0 { return true }
+    var layout_source: u32
+    if mapped && sheets.origin.generation != 0 {
+        var layout_interest: svc.Interest
+        if !watch.interest(&sheets.layout_bus,&layout_interest) { return true }
+        let delay = watch.timeout_ms(layout_interest.deadline_us,h.now() as u64) as i64
+        if delay == 0 { return true }
+        if delay > 0 && (ms < 0 || delay < ms) { ms = delay }
+        layout_source = apps.g_unix_fd_add(layout_interest.fd,layout_interest.events as i32,apps.wake,null)
+    }
+    defer { if layout_source != 0 { apps.g_source_remove(layout_source) } }
+    var background_source: u32
+    if mapped && bg.reader.connection != null {
+        let delay = bg.timeout(h.now())
+        if delay == 0 { return true }
+        if delay > 0 && (ms < 0 || delay < ms) { ms = delay }
+        background_source = apps.g_unix_fd_add(bg.reader.fd,bg.events(),apps.wake,null)
+    }
+    defer { if background_source != 0 { apps.g_source_remove(background_source) } }
+    var timer: u32
+    if ms > 0 { timer = g_timeout_add(ms as u32,wake,null) }
+    defer { if timer != 0 { apps.g_source_remove(timer) } }
+    let bus_source = apps.g_unix_fd_add(interest.fd,interest.events as i32,apps.wake,null)
+    defer apps.g_source_remove(bus_source)
+    var x_source: u32
+    if mapped { x_source = apps.g_unix_fd_add(x.xcb_get_file_descriptor(h.d.conn),1,apps.wake,null) }
+    defer { if x_source != 0 { apps.g_source_remove(x_source) } }
+    // Attaching these temporary sources wakes the default context. Let
+    // GLib consume that wake with the sources still installed. If it ran
+    // any callback, return to the host before blocking (a worker may have
+    // finished). Otherwise keep the same descriptors and armed deadline.
+    if apps.g_main_context_iteration(null,0) == 0 { apps.g_main_context_iteration(null,1) }
+    return true
+}
+
+fn end() -> bool {
+    h.status = ctl.status(&h.w)
+    let ok = ctl.end_turn(&h.w)
+    ctl.dispatch(&h.w)
+    return ok
+}
+
+// Updating unrelated navigation evidence must not re-observe the current
+// editor, invalidate its gestures or disturb a live preview.
+fn background() -> bool {
+    bg.repaint = false
+    let apps_changed = h.services.associations != bg.cache.associations
+    let health_changed = h.services.supervised != bg.cache.supervised
+    h.services.associations = bg.cache.associations
+    h.services.supervised = bg.cache.supervised
+    if h.pending_arrival && ((str_equal(h.w.host.descriptor.id,cat.DEFAULT_APPS) && h.services.associations) ||
+       (h.w.host.descriptor.capability == cat.Capability.Supervised && h.services.supervised)) {
+        h.arrival = true
+        h.pending_arrival = false
+    }
+    if apps_changed && str_equal(h.w.host.descriptor.id,cat.DEFAULT_APPS) {
+        // A direct link mounted without a capability has no initial
+        // association input yet. Use the ordinary mount to seed it once.
+        if h.services.associations && h.w.host.editor.apps.length == 0 && !ctl.status(&h.w).busy && !h.w.host.conflict {
+            entry.retire()
+            if !r.enter(&h.w.host,h.w.host.link.id,h.services) { return false }
+            handlers_view.enter(nav.Move.Push)
+            return publisher.follow()
+        }
+        return flow.changed()
+    }
+    h.w.host.services = h.services
+    if !apps_changed && !health_changed {
+        let previous = changes.projection
+        changes.publish(&h.w,&h.m,&h.s.requested,&h.s.styles)
+        for i,&row in previous.rows {
+            let next = &changes.projection.rows[i]
+            if row.requested.changed != next.requested.changed || row.requested.source != next.requested.source { return publisher.follow() }
+        }
+        return true
+    }
+    return publisher.follow()
+}
+
+fn watch_owner() -> bool {
+    loop {
+        let rc = watch.dispatch(&h.endpoint)
+        if h.endpoint.owner.generation != h.services.generation {
+            if !ctl.begin_turn(&h.w,&h.endpoint) { return false }
+            if h.cold_start && h.endpoint.owner.generation != 0 {
+                h.cold_start = false
+                var base: Snapshot
+                var style: ThemeSnapshot
+                if bus.request(h.w.host.editor.bus,"Get",null,&base) && theme_request(h.w.host.editor.bus,"GetTheme",null,&style) {
+                    win.request_fit(&h.s,&h.d,h.id,base,style,false)
+                }
+            }
+            publisher.capabilities()
+            sheets.queue(panels.Event.Replacement)
+            let ok = flow.changed()
+            if !end() || !ok { return false }
+        }
+        if rc <= 0 { return rc == 0 }
+    }
+}
+
+fn event(e: *const ev.Event) -> bool {
+    if popups.changed(e) {
+        // The question looks again whether there is a compositor.
+        h.confirmation.dirty = h.confirmation.live
+        return sheets.composited() && (h.overflow.surface.window == 0 || pop.paint(&h.overflow,h.owner()))
+    }
+    // While the question is open the root also reports the other windows.
+    if e.kind >= 16 && e.kind <= 26 && e.parent == h.d.screen.root && e.window != h.id && !e.synthetic {
+        if !h.confirmation.live || safety.restacked(&h.confirmation,&h.d,e) == r.Op.None { return true }
+        return flow.command_result(cmd.safety(&h.w,ctl.gesture(&h.w),r.Op.Revert,h.now()))
+    }
+    if h.confirmation.live && e.kind == 12 && safety.own(&h.confirmation,e.window) >= 0 {
+        h.confirmation.dirty = true
+        return true
+    }
+    desk.notice(e)
+    if desk.interrupted() && sheets.kind != sheets.Kind.Name && !h.refresh() { return false }
+    access.dirty = true
+    if e.window == h.id && e.kind == 9 && !e.synthetic && e.state != 1 && e.state != 2 { access.activated = true }
+    if e.window == h.id && e.kind == 17 {
+        h.gone = true
+        leave.lost(&h.prompt,h.owner())
+        return true
+    }
+    if e.window == h.d.screen.root && e.kind == 28 {
+        if e.atom == h.custom_atom {
+            if h.w.host.mounted && h.w.host.descriptor.scope.unit == cat.EditUnit.Customization && r.custom_changed(&h.w.host) {
+                r.following = true
+                defer { r.following = false }
+                return flow.changed()
+            }
+            return true
+        }
+        if e.atom == h.appearance_atom || e.atom == h.theme_atom {
+            var base: Snapshot
+            var style: ThemeSnapshot
+            if !read_appearance(&h.d,h.appearance_atom,&base) || !read_theme(&h.d,h.theme_atom,&style) { return true }
+            let scale = h.s.requested.words[Word.Scale] != base.words[Word.Scale]
+            h.s.requested = base
+            h.s.styles = style
+            if h.confirmation.live && !safety.restyle(&h.confirmation,&h.s,&h.d) {
+                return flow.command_result(cmd.safety(&h.w,ctl.gesture(&h.w),r.Op.Revert,h.now()))
+            }
+            if scale && h.a.pages != 0 { h.moved = true }
+            if scale && !h.confirmation.live { win.request_fit(&h.s,&h.d,h.id,base,style,false); place.placement() }
+            let unit = h.w.host.descriptor.scope.unit
+            // A queued echo of a completed edit must not cancel a later
+            // navigation ticket. Compare the entire observed request.
+            if unit == cat.EditUnit.AppearancePatch && e.atom == h.appearance_atom {
+                let current = &h.w.host.editor.value
+                if !h.w.host.observed || current.words[Word.Revision] != base.words[Word.Revision] ||
+                   !r.same_base(current,&base) { return flow.changed() }
+            }
+            if unit == cat.EditUnit.ThemeDocument && e.atom == h.theme_atom {
+                let current = &h.w.host.editor.styles.current
+                if !h.w.host.observed || current.revision != style.revision ||
+                   !r.same_styles(current,&style) { return flow.changed() }
+            }
+            return publisher.follow()
+        }
+        if e.atom == h.plan_atom {
+            bg.clear(bg.Read.Spaces)
+            bg.queue(bg.Read.Spaces,&h.d)
+            if str_equal(h.w.host.descriptor.id,cat.WORKSPACES) { return flow.changed() }
+            return publisher.follow()
+        }
+        if e.atom == h.work_atom {
+            let topology = h.a.placement.topology
+            let before = h.caption
+            place.placement()
+            // The WM also publishes unchanged work areas, after a window
+            // reassignment and after a theme change. Keep an open decision
+            // so confirmation can check the impact, and keep the Pages popup
+            // so the text that is being typed stays whole.
+            if ((desk.mounted() && h.overflow.child.window != 0) || h.a.pages != 0) &&
+               topology == h.a.placement.topology && before == h.caption { return true }
+            h.moved = h.a.pages != 0
+            return publisher.follow()
+        }
+    }
+    if e.window == h.id {
+        if e.kind == 19 && !e.synthetic && h.caption == 0 { place.claim_focus() }
+        if e.kind == 28 && e.atom == h.extents { place.placement(); h.moved = h.a.pages != 0; return publisher.follow() }
+        if e.kind == 22 || e.kind == 21 {
+            let prior = h.box
+            if !place.locate() { return false }
+            let resized = prior.w != h.box.w || prior.h != h.box.h
+            if !resized && prior.x == h.box.x && prior.y == h.box.y { return true }
+            h.dragging = false
+            place.placement()
+            if !resized && h.prompt.window == 0 && h.stack.count == 0 { return true }
+            h.moved = h.a.pages != 0
+            return publisher.follow()
+        }
+        if e.kind == 12 {
+            if !h.s.ready || h.damage { return true }
+            return win.repair(&h.s,Box { x:e.x as i64,y:e.y as i64,w:e.width as i64,h:e.height as i64 })
+        }
+        if h.prompt.window == 0 && !h.prompt.draining {
+            if e.kind == 33 && e.detail == 32 && e.atom == h.protocols && e.raw.words[3] == h.delete {
+                entry.stop()
+                if h.confirmation.live {
+                    if !flow.command_result(cmd.safety(&h.w,ctl.gesture(&h.w),r.Op.Revert,h.now())) { return false }
+                    if h.confirmation.live || h.status.conflict { return true }
+                }
+                if h.compact.live { return flow.compact_action(small.Action.Close,0) }
+                if !sheets.dismiss() { return false }
+                if pop.active(&h.overflow,h.site()) && !pop.dismiss(&h.overflow,h.site()) { return false }
+                return flow.move(ctl.gesture(&h.w),nav.Move.Close)
+            }
+            if e.kind == 9 && e.state != 1 && e.state != 2 && h.w.phase == ctl.Phase.Idle && !h.closing {
+                if bg.reader.connection == null { bg.attach(watch.prepare(&h.endpoint,&h.w.watch.ticket)) }
+                sheets.queue(panels.Event.Activation)
+                bg.observe(&h.d)
+                if !flow.changed() || !publisher.follow() { return false }
+            }
+        }
+    }
+    if !h.s.ready || (e.kind == 12 && sheets.exposed(e.window)) { return true }
+    if !h.confirmation.live && e.window == h.id && e.kind >= 4 && e.kind <= 6 &&
+       (h.box.w != h.s.pixels.width || h.box.h != h.s.pixels.height) {
+        var mapped = *e
+        mapped.x = (e.x as i64*h.s.pixels.width/h.box.w) as i16
+        mapped.y = (e.y as i64*h.s.pixels.height/h.box.h) as i16
+        return keyed.input(&mapped)
+    }
+    return keyed.input(e)
+}
+
+fn pump() -> bool {
+    var mapped = false
+    var e: ev.Event
+    var batch = 0
+    while !h.gone && h.w.phase != ctl.Phase.Closed {
+        if batch >= 32 {
+            if !publisher.present() { return false }
+            batch = 0
+        }
+        apps.g_main_context_iteration(null,0)
+        if !watch_owner() { return false }
+        bg.pump(&h.endpoint,&h.d)
+        let lost = (h.services.supervised && !bg.cache.supervised) || (h.services.associations && !bg.cache.associations)
+        // Table grips and the horizontal thumb have their own captures.
+        // Drain replies now, but keep the pressed geometry through release.
+        let quiet = !valid_key(h.s.input.capture) && !h.dragging && h.stack.count == 0
+        if bg.repaint && !h.gone && !h.closing && ((lost && !(sheets.kind == sheets.Kind.Outputs && displays.dragging())) ||
+           (quiet && h.prompt.window == 0)) {
+            if !ctl.begin_turn(&h.w,&h.endpoint) { return false }
+            let ok = background()
+            if !end() || !ok { return false }
+        }
+        // Before the next key. A held button keeps the popup where it is.
+        if h.moved && h.a.pages != 0 && !valid_key(h.s.input.capture) && !popup_buttons(&h.stack) &&
+           h.prompt.window == 0 && !h.closing {
+            if !ctl.begin_turn(&h.w,&h.endpoint) { return false }
+            let ok = publisher.reflow()
+            if !end() || !ok { return false }
+        }
+        if h.late && quiet && h.prompt.window == 0 && !h.closing {
+            if !ctl.begin_turn(&h.w,&h.endpoint) { return false }
+            let ok = h.refresh()
+            if !end() || !ok { return false }
+        }
+        sheets.observe()
+        if sheets.repaint && quiet {
+            sheets.repaint = false
+            if sheets.kind == sheets.Kind.Styles && h.w.host.link.surface == Surface.Panel {
+                if !ctl.begin_turn(&h.w,&h.endpoint) { return false }
+                let ok = publisher.publish(sheets.pending_position)
+                if !end() || !ok { return false }
+            }
+        }
+        if !mapped {
+            if !publisher.present() || !x.map_window(&h.d,h.id) { return false }
+            mapped = true
+            if h.cold_start { place.claim_focus() }
+            access.start()
+        }
+        if !sheets.tick() { return false }
+        // A finished read redraws the page. That would close an open Help or
+        // More, or drop a held key or button, so it waits for them. A removal
+        // question does not wait: it must see the change.
+        let held = h.w.phase == ctl.Phase.Idle && !h.closing && h.prompt.window == 0 &&
+            (valid_key(h.s.input.capture) || pop.informs(&h.overflow))
+        if (apps.finished || h.w.watch.flight.rejected) && !held {
+            if !ctl.begin_turn(&h.w,&h.endpoint) { return false }
+            let ok = flow.complete()
+            if !end() || !ok { return false }
+            continue
+        }
+        if h.confirmation.live {
+            safety.tick(&h.confirmation,&h.d,h.now()/1000)
+            if h.confirmation.say { access.dirty = true }
+        }
+        if (apps.changed && !held) || (str_equal(h.w.host.descriptor.id,cat.DISPLAYS) && h.now() >= h.tick) {
+            let observe = (apps.changed && str_equal(h.w.host.descriptor.id,cat.DEFAULT_APPS)) || str_equal(h.w.host.descriptor.id,cat.DISPLAYS)
+            apps.changed = false
+            h.tick = h.now()+200000
+            if observe && !h.closing {
+                if !ctl.begin_turn(&h.w,&h.endpoint) { return false }
+                let ok = flow.changed()
+                if !end() || !ok { return false }
+            }
+        }
+        let rc = ev.next(&h.d,false,&e)
+        if rc < 0 { return false }
+        if rc == 0 {
+            if shortcuts.due != 0 && h.now() >= shortcuts.due {
+                shortcuts.due = 0
+                if shortcuts.mounted() && h.w.phase == ctl.Phase.Idle && !h.closing {
+                    if !ctl.begin_turn(&h.w,&h.endpoint) { return false }
+                    let ok = flow.changed()
+                    if !end() || !ok { return false }
+                }
+                continue
+            }
+            if desk.watching() && h.now() >= desk.due {
+                if !ctl.begin_turn(&h.w,&h.endpoint) { return false }
+                let ok = desk.observe()
+                if !end() || !ok { return false }
+                continue
+            }
+            var result: pane.Response
+            if h.confirmation.live || h.compact.live { clip.expire(&h.exchange,h.now()/1000) }
+            else { result = pane.complete(&h.a,h.now()/1000) }
+            if result.failed { return false }
+            if sheets.transfer.serial != 0 {
+                if !ctl.begin_turn(&h.w,&h.endpoint) { return false }
+                let ok = sheets.complete()
+                if !end() || !ok { return false }
+            }
+            if entry.adapter.transfer.serial != 0 {
+                if !ctl.begin_turn(&h.w,&h.endpoint) { return false }
+                let ok = entry.complete()
+                if !end() || !ok { return false }
+            }
+            if result.paint && !h.paint() { return false }
+            if h.damage || h.confirmation.dirty {
+                if !publisher.present() { return false }
+                batch = 0
+                continue
+            }
+            if access.current() != null && h.s.ready {
+                if !ctl.begin_turn(&h.w,&h.endpoint) { return false }
+                let previous = h.s.input.focus
+                let rc = access.pump()
+                if valid_key(h.s.input.focus) && !same_key(previous,h.s.input.focus) { h.pending_arrival = false }
+                if !end() { return false }
+                if rc != 0 { continue }
+            }
+            if !wait(true) { return false }
+            continue
+        }
+        if !ctl.begin_turn(&h.w,&h.endpoint) { return false }
+        batch += 1
+        let cue = !e.synthetic && cue_event(&h.keys,&e)
+        let ok = event(&e)
+        if cue && h.confirmation.live { h.confirmation.dirty = true }
+        if !end() || !ok || (cue && h.s.ready && !h.paint()) { return false }
+    }
+    return true
+}

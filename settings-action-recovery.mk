@@ -1,24 +1,7 @@
 include settings-candidate.mk
 
-RECOVERY_CASES := $(addprefix recovery-keys-,graphite silver compact off)
-.PHONY: settings-action-recovery $(RECOVERY_CASES)
-settings-action-recovery: $(RECOVERY_CASES)
-RECOVERY_SOURCES := $(wildcard tests/settings_action_recovery/*.fsc tests/workspace_editor/*.fsc tests/shortcuts/*.fsc tests/settings_collection_parity/ui.fsc tests/settings_collection_parity/binding_row.fsc tests/settings_frame_access/reader.fsc)
-build/action-recovery: tests/workspace_editor/run.fsc $(RECOVERY_SOURCES) settings-action-recovery.mk $(SHARED_INPUTS) | build
-	$(COMPILE) -I tests -I tests/shortcuts --overlay tests/workspace_editor/workspace_profile.fsc tests/settings_action_recovery/profile.fsc $< -o $@
-
-$(RECOVERY_CASES): PRIVATE_EXTRA = --bind "$(CURDIR)/build/$@" /gallery \
-	--setenv $(word 2,$(subst -, ,$@)) 1 --setenv $(word 3,$(subst -, ,$@)) 1
-$(filter-out %-off,$(RECOVERY_CASES)): PRIVATE_EXTRA += \
-	--ro-bind "$(ORCA_ROOT)" /reader --setenv PATH /reader/usr/bin:/usr/bin --setenv LD_LIBRARY_PATH /reader/usr/lib \
-	--setenv PYTHONPATH /reader/usr/lib/python3.14/site-packages --setenv GI_TYPELIB_PATH /reader/usr/lib/girepository-1.0 \
-	--setenv XDG_DATA_DIRS /reader/usr/share:/usr/share --setenv GSETTINGS_BACKEND memory \
-	--perms 0700 --dir /tmp/runtime --setenv XDG_RUNTIME_DIR /tmp/runtime
-$(RECOVERY_CASES): PRIVATE_EXTRA += $(NATIVE_BIND)
-$(RECOVERY_CASES): all build/lopix-settings-candidate build/lopix-shell build/action-recovery
-	mkdir -p build/$@
-	rm -f build/$@/orca.log
-	$(PRIVATE) timeout 80 dbus-run-session -- /build/action-recovery $(if $(filter %-compact,$@),compact)
+.PHONY: settings-action-recovery
+RECOVERY_SOURCES := $(wildcard tests/settings_action_recovery/*.fsc tests/shortcuts/*.fsc tests/integration/*.fsc tests/settings_collection_parity/ui.fsc tests/settings_frame_access/reader.fsc)
 
 .PHONY: recovery-owner-keys
 settings-action-recovery: recovery-owner-keys

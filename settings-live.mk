@@ -1,6 +1,6 @@
 include Makefile
 # The pages of Settings that show a service, each on its stand-in.
-LIVE_PAGES := sound power
+LIVE_PAGES := sound power network
 .PHONY: settings-live $(LIVE_PAGES:%=settings-live-%)
 settings-live: $(LIVE_PAGES:%=settings-live-%)
 build/settings-live-%: tests/settings_live/%.fsc tests/settings_live/stage.fsc $(wildcard tests/displays/page.fsc tests/integration/*.fsc tests/response/*.fsc tests/settings_flows/native.fsc tests/settings_frame_access/reader.fsc tests/settings_collection_parity/ui.fsc tests/shortcuts/product.fsc) $(SHARED_INPUTS) settings-live.mk | build
@@ -26,3 +26,12 @@ $(LIVE_POWER): settings-live.mk $(SHARED_INPUTS) | build
 	mkdir -p $(@D)
 	$(COMPILE) -I tests $(firstword $(filter tests/% %/power_daemon.fsc,$^)) -o $@
 settings-live-power: $(LIVE_POWER)
+LIVE_NETWORK := $(addprefix build/live-page-network/,service chooser nmcli)
+build/live-page-network/service: tests/network_ops/fixture.fsc
+build/live-page-network/chooser: tests/portal_client/fixture.fsc
+build/live-page-network/nmcli: tests/settings_live/nmcli.fsc
+$(LIVE_NETWORK): settings-live.mk $(LIB_INPUTS) | build
+	mkdir -p $(@D)
+	$(COMPILE) -I tests $(firstword $(filter tests/%,$^)) -o $@
+settings-live-network: $(LIVE_NETWORK)
+settings-live-network: private PRIVATE_EXTRA += --ro-bind "$(CURDIR)/build/live-page-network/nmcli" /usr/bin/nmcli

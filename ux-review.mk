@@ -50,6 +50,18 @@ ifeq ($(SCENE),settings-power)
 ux-shot: $(UX_BIN)/fake-locker
 ux-shot: private PRIVATE_EXTRA += --overlay-src "$(CURDIR)/$(LIVE_STAGE)" --tmp-overlay /opt/lopix/bin --ro-bind "$(CURDIR)/$(UX_BIN)/fake-locker" /opt/lopix/bin/lopix-locker
 endif
+# The system's time service, and two languages that are installed.
+ifeq ($(SCENE),settings-date-region)
+UX_LOCALES := $(addprefix $(UX_BIN)/locale/,en_US.utf8 en_GB.utf8)
+ux-shot: $(UX_BIN)/fake-timedate $(UX_LOCALES:%=%/LC_TIME)
+ux-shot: private PRIVATE_EXTRA += --setenv LOCPATH /opt/ux/locale
+endif
+$(UX_BIN)/fake-timedate: tests/settings_live/clock_service.fsc ux-review.mk $(LIB_INPUTS) $(LIVE_STAMP) | $(UX_BIN)
+	$(COMPILE) -I tests $< -o $@
+$(UX_BIN)/locale/%.utf8/LC_TIME: ux-review.mk | $(UX_BIN)
+	mkdir -p $(UX_BIN)/locale
+	localedef -i $* -f UTF-8 $(CURDIR)/$(@D)
+
 $(UX_BIN)/fake-locker: tests/power_daemon/locker.fsc ux-review.mk $(LIB_INPUTS) $(LIVE_STAMP) | $(UX_BIN)
 	$(COMPILE) $< -o $@
 

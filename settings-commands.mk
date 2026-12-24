@@ -2,7 +2,7 @@ include Makefile
 
 .PHONY: settings-commands
 COMMANDS_SCENES ?= graphite-48-100-opaque graphite-48-125-cm graphite-36-100-cm graphite-36-125-opaque \
-               silver-48-100-cm silver-48-125-opaque silver-36-100-opaque silver-36-125-cm
+               silver-48-100-cm silver-48-125-opaque silver-36-100-opaque silver-36-125-cm graphite-48-200-cm silver-48-200-opaque
 COMMANDS_TARGETS := $(addprefix commands-,$(COMMANDS_SCENES))
 .PHONY: $(COMMANDS_TARGETS)
 settings-commands: $(COMMANDS_TARGETS)

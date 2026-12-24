@@ -547,3 +547,542 @@ fn cancel(a: *Adapter) -> bool {
     invalidate(a)
     return true
 }
+
+// ---- All players ----
+// The players on the user bus, what each one plays and can do, and the one to
+// show. Everything arrives by signals: no polling and no timer. After
+// players_stop there is no connection, so nothing can wake the caller. While
+// it listens, only players wake it: the bus sends the other names to nobody.
+// The Players value must stay where it is between start and stop.
+const PLAYERS_MOST = 32
+const PLAYERS_NEVER = 0xffffffffffffffffu64
+const ROOT_INTERFACE = "org.mpris.MediaPlayer2"
+const BUS = "org.freedesktop.DBus"
+const BUS_PATH = "/org/freedesktop/DBus"
+const OWNERS_RULE = "type='signal',sender='org.freedesktop.DBus',path='/org/freedesktop/DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0namespace='org.mpris.MediaPlayer2'"
+const SEEKED_RULE = "type='signal',path='/org/mpris/MediaPlayer2',interface='org.mpris.MediaPlayer2.Player',member='Seeked'"
+// A player that owes an answer this long is asked again when it next speaks.
+const ANSWER_NS = 2000000000
+
+extern "libsystemd.so.0" fn sd_bus_message_peek_type(m: *void, kind: *u8, contents: **u8) -> i32
+
+struct Track {
+    status: PlaybackStatus, can: Capabilities, can_seek: bool,
+    // Empty when the player does not say. Long texts end at a whole character.
+    title: [256]u8, artist: [256]u8,
+    // An address such as file:///…; empty when there is none or it is too long.
+    cover: [1024]u8,
+    has_length: bool, length_us: i64,
+    has_volume: bool, volume: f64,
+    has_position: bool, position_us: i64, rate: f64,
+}
+
+struct Player {
+    home: *Players, used: bool, ready: bool,
+    name: [256]u8, owner: [256]u8,
+    // What the player calls itself, or the end of its bus name.
+    identity: [256]u8, desktop_entry: [256]u8,
+    track: Track, position_at: i64,
+    order: i64, arrived: bool,
+    asking: *void, asked_at: i64, again: bool, naming: *void, about: *void,
+}
+
+struct Players {
+    bus: *void, owners: *void, changes: *void, seeks: *void, names: *void,
+    failed: bool, list: [PLAYERS_MOST]Player,
+    // Grows with every change worth drawing. The passing of time is none.
+    revision: u64, order: i64,
+    // Kept while stopped, so that the same player is shown afterwards.
+    last: [256]u8, chosen: [256]u8,
+}
+
+fn players_start(p: *Players) -> bool {
+    if p.bus != null { return true }
+    p.failed = false
+    if sd.sd_bus_open_user(&p.bus) < 0 { p.bus = null; return false }
+    if sd.sd_bus_set_method_call_timeout(p.bus,PLAYERS_NEVER) < 0 ||
+       sd.sd_bus_add_match_async(p.bus,&p.owners,OWNERS_RULE,players_owner,players_installed,p) < 0 ||
+       sd.sd_bus_add_match_async(p.bus,&p.changes,CHANGED_RULE,players_changed,players_installed,p) < 0 ||
+       sd.sd_bus_add_match_async(p.bus,&p.seeks,SEEKED_RULE,players_seeked,players_installed,p) < 0 ||
+       !players_ask(p,&p.names,BUS,BUS_PATH,BUS,"ListNames",null,players_named,p) {
+        players_stop(p)
+        return false
+    }
+    return true
+}
+
+fn players_stop(p: *Players) {
+    let shown = players_shown(p)
+    if shown != null { p.last = shown.name }
+    for i in 0..PLAYERS_MOST { players_drop(&p.list[i]) }
+    p.names = sd.sd_bus_slot_unref(p.names)
+    p.owners = sd.sd_bus_slot_unref(p.owners)
+    p.changes = sd.sd_bus_slot_unref(p.changes)
+    p.seeks = sd.sd_bus_slot_unref(p.seeks)
+    if p.bus != null { sd.sd_bus_close_unref(p.bus); p.bus = null; p.revision += 1 }
+}
+
+// Like svc: one step at a time, wait only after zero. Below zero the
+// connection is gone and the list is empty; players_start begins again.
+fn players_step(p: *Players) -> i32 {
+    if p.bus == null { return -1 }
+    let rc = sd.sd_bus_process(p.bus,null)
+    if rc < 0 || p.failed { players_stop(p); return -1 }
+    return rc
+}
+fn players_interest(p: *Players, out: *svc.Interest) -> bool {
+    if p.bus == null { return false }
+    let fd = sd.sd_bus_get_fd(p.bus)
+    let events = sd.sd_bus_get_events(p.bus)
+    var deadline: u64
+    if fd < 0 || events < 0 || sd.sd_bus_get_timeout(p.bus,&deadline) < 0 { players_stop(p); return false }
+    *out = svc.Interest { fd: fd, events: events as i16, deadline_us: deadline }
+    return true
+}
+
+// The player to show, or null. What the user chose or used here comes first,
+// until it goes away or another one starts to play. Then the one that plays,
+// then a paused one, then a stopped one; among equals the last active.
+fn players_shown(p: *Players) -> *Player {
+    var best: *Player
+    var best_rank: i64
+    for i in 0..PLAYERS_MOST {
+        let x = &p.list[i]
+        if !x.used || !x.ready { continue }
+        var rank: i64 = 1
+        if str_equal(&x.name,&p.chosen) { rank = 4 }
+        else if x.track.status == PlaybackStatus.Playing { rank = 3 }
+        else if x.track.status == PlaybackStatus.Paused { rank = 2 }
+        if best == null || rank > best_rank || (rank == best_rank && x.order > best.order) {
+            best = x
+            best_rank = rank
+        }
+    }
+    return best
+}
+fn players_count(p: *const Players) -> i64 {
+    var count: i64
+    for i in 0..PLAYERS_MOST { if p.list[i].used && p.list[i].ready { count += 1 } }
+    return count
+}
+// For the list in the box. The order stays while no player comes or goes.
+fn players_at(p: *Players, index: i64) -> *Player {
+    var left = index
+    for i in 0..PLAYERS_MOST {
+        if !p.list[i].used || !p.list[i].ready { continue }
+        if left == 0 { return &p.list[i] }
+        left -= 1
+    }
+    return null
+}
+// By bus name, because the list may have changed since it was drawn.
+fn players_find(p: *Players, name: *const u8) -> *Player {
+    for i in 0..PLAYERS_MOST {
+        if p.list[i].used && str_equal(&p.list[i].name,name) { return &p.list[i] }
+    }
+    return null
+}
+fn players_choose(p: *Players, name: *const u8) -> bool {
+    let x = players_find(p,name)
+    if x == null || !x.ready { return false }
+    if str_equal(&p.chosen,name) { return true }
+    p.chosen = x.name
+    p.revision += 1
+    return true
+}
+
+// Where the track is now, without asking the player. Nothing runs for this:
+// a box that shows it moving needs its own clock while it is open.
+fn player_position(x: *const Player, now_ns: i64) -> i64 {
+    let t = &x.track
+    var at = t.position_us
+    if t.status == PlaybackStatus.Playing && now_ns > x.position_at {
+        at += (((now_ns-x.position_at)/1000) as f64*t.rate) as i64
+    }
+    if t.has_length && at > t.length_us { at = t.length_us }
+    if at < 0 { at = 0 }
+    return at
+}
+
+fn player_can(x: *const Player, action: Action) -> bool {
+    let c = x.track.can
+    if !x.used || !x.ready || !c.can_control { return false }
+    if action == Action.PlayPause {
+        if x.track.status == PlaybackStatus.Playing { return c.can_pause }
+        return c.can_play
+    }
+    if action == Action.Next { return c.can_go_next }
+    if action == Action.Previous { return c.can_go_previous }
+    return false
+}
+fn player_can_volume(x: *const Player) -> bool {
+    return x.used && x.ready && x.track.can.can_control && x.track.has_volume
+}
+// True when the command left. The change itself comes back from the player.
+fn player_do(x: *Player, action: Action) -> bool {
+    if !player_can(x,action) { return false }
+    var member = "PlayPause"
+    if action == Action.Next { member = "Next" }
+    if action == Action.Previous { member = "Previous" }
+    if !players_ask(x.home,null,&x.owner,PATH,INTERFACE,member,null,player_did,x) { return false }
+    players_choose(x.home,&x.name)
+    return true
+}
+// 0 to 1.
+fn player_set_volume(x: *Player, volume: f64) -> bool {
+    if !player_can_volume(x) || !(volume >= 0.0) { return false }
+    var value = volume
+    if value > 1.0 { value = 1.0 }
+    var m: *void
+    if sd.sd_bus_message_new_method_call(x.home.bus,&m,&x.owner,PATH,PROPS_IFACE,"Set") < 0 { return false }
+    defer sd.sd_bus_message_unref(m)
+    return sd.sd_bus_message_append_basic(m,'s',INTERFACE) >= 0 &&
+        sd.sd_bus_message_append_basic(m,'s',"Volume") >= 0 &&
+        sd.sd_bus_message_open_container(m,'v',"d") >= 0 &&
+        sd.sd_bus_message_append_basic(m,'d',&value) >= 0 &&
+        sd.sd_bus_message_close_container(m) >= 0 &&
+        sd.sd_bus_call_async(x.home.bus,null,m,player_did,x,PLAYERS_NEVER) >= 0
+}
+
+fn players_ask(p: *Players, slot: **void, to: *const u8, path: *const u8, iface: *const u8,
+    member: *const u8, text: *const u8, then: sd.Handler, data: *void) -> bool {
+    var m: *void
+    if sd.sd_bus_message_new_method_call(p.bus,&m,to,path,iface,member) < 0 { return false }
+    defer sd.sd_bus_message_unref(m)
+    if text != null && sd.sd_bus_message_append_basic(m,'s',text) < 0 { return false }
+    return sd.sd_bus_call_async(p.bus,slot,m,then,data,PLAYERS_NEVER) >= 0
+}
+
+fn players_installed(m: *void, data: *void, err: *void) -> i32 {
+    if sd.sd_bus_message_get_error(m) != null { (data as *Players).failed = true }
+    return 1
+}
+
+fn players_named(m: *void, data: *void, err: *void) -> i32 {
+    let p = data as *Players
+    p.names = sd.sd_bus_slot_unref(p.names)
+    if sd.sd_bus_message_get_error(m) != null || sd.sd_bus_message_enter_container(m,'a',"s") <= 0 {
+        p.failed = true
+        return 1
+    }
+    var name: *const u8
+    while sd.sd_bus_message_read_basic(m,'s',&name) > 0 {
+        if !players_wanted(name) || players_find(p,name) != null { continue }
+        let x = players_add(p,name)
+        if x == null { break }
+        if !players_ask(p,&x.naming,BUS,BUS_PATH,BUS,"GetNameOwner",name,player_named,x) { players_drop(x) }
+    }
+    // It went away while nobody listened.
+    if p.chosen[0] != 0 && players_find(p,&p.chosen) == null { p.chosen[0] = 0 }
+    return 1
+}
+fn player_named(m: *void, data: *void, err: *void) -> i32 {
+    let x = data as *Player
+    x.naming = sd.sd_bus_slot_unref(x.naming)
+    var owner: *const u8
+    if sd.sd_bus_message_get_error(m) != null || sd.sd_bus_message_read_basic(m,'s',&owner) <= 0 { players_drop(x) }
+    else { player_owned(x,owner) }
+    return 1
+}
+
+// playerctld repeats the players that are already here.
+fn players_wanted(name: *const u8) -> bool {
+    return valid_player_name(name) && !str_equal(name,"org.mpris.MediaPlayer2.playerctld")
+}
+fn players_add(p: *Players, name: *const u8) -> *Player {
+    for i in 0..PLAYERS_MOST {
+        let x = &p.list[i]
+        if x.used { continue }
+        *x = Player { home: p, used: true }
+        copy_name(&x.name[0],name)
+        copy_text(&x.identity,256,name+str_len(PREFIX))
+        return x
+    }
+    return null
+}
+fn players_drop(x: *Player) {
+    sd.sd_bus_slot_unref(x.asking)
+    sd.sd_bus_slot_unref(x.naming)
+    sd.sd_bus_slot_unref(x.about)
+    *x = Player {}
+}
+
+fn players_owner(m: *void, data: *void, err: *void) -> i32 {
+    let p = data as *Players
+    var name: *const u8
+    var old: *const u8
+    var owner: *const u8
+    if sd.sd_bus_message_read_basic(m,'s',&name) <= 0 || sd.sd_bus_message_read_basic(m,'s',&old) <= 0 ||
+       sd.sd_bus_message_read_basic(m,'s',&owner) <= 0 || !players_wanted(name) { return 0 }
+    var x = players_find(p,name)
+    if x != null {
+        let shown = x.ready
+        players_drop(x)
+        if shown { p.revision += 1 }
+    }
+    if owner[0] == 0 {
+        if str_equal(&p.chosen,name) { p.chosen[0] = 0 }
+        return 0
+    }
+    x = players_add(p,name)
+    if x == null { return 0 }
+    x.arrived = true
+    player_owned(x,owner)
+    return 0
+}
+fn player_owned(x: *Player, owner: *const u8) {
+    if !copy_name(&x.owner[0],owner) { players_drop(x); return }
+    player_read(x)
+    players_ask(x.home,&x.about,&x.owner,PATH,PROPS_IFACE,"GetAll",ROOT_INTERFACE,player_about,x)
+}
+
+// One question at a time for each player; what changes meanwhile asks again.
+fn player_read(x: *Player) {
+    let now = os.os_clock_ns()
+    if x.asking != null {
+        if now-x.asked_at < ANSWER_NS { x.again = true; return }
+        x.asking = sd.sd_bus_slot_unref(x.asking)
+    }
+    x.again = false
+    x.asked_at = now
+    players_ask(x.home,&x.asking,&x.owner,PATH,PROPS_IFACE,"GetAll",INTERFACE,player_told,x)
+}
+// Some players change without a signal, so look after each command.
+fn player_did(m: *void, data: *void, err: *void) -> i32 {
+    let x = data as *Player
+    let from = sd.sd_bus_message_get_sender(m)
+    if x.used && x.owner[0] != 0 && from != null && str_equal(from,&x.owner) { player_read(x) }
+    return 1
+}
+
+// Several names can belong to one program, so every match counts.
+fn players_changed(m: *void, data: *void, err: *void) -> i32 {
+    let p = data as *Players
+    let from = sd.sd_bus_message_get_sender(m)
+    var iface: *const u8
+    if from == null || sd.sd_bus_message_read_basic(m,'s',&iface) <= 0 || !str_equal(iface,INTERFACE) { return 0 }
+    for i in 0..PLAYERS_MOST {
+        if p.list[i].used && str_equal(&p.list[i].owner,from) { player_read(&p.list[i]) }
+    }
+    return 0
+}
+fn players_seeked(m: *void, data: *void, err: *void) -> i32 {
+    let p = data as *Players
+    let from = sd.sd_bus_message_get_sender(m)
+    var at: i64
+    if from == null || sd.sd_bus_message_read_basic(m,'x',&at) <= 0 { return 0 }
+    for i in 0..PLAYERS_MOST {
+        let x = &p.list[i]
+        if !x.used || !x.ready || !str_equal(&x.owner,from) { continue }
+        x.track.has_position = true
+        x.track.position_us = at
+        x.position_at = os.os_clock_ns()
+        p.revision += 1
+    }
+    return 0
+}
+
+fn player_about(m: *void, data: *void, err: *void) -> i32 {
+    let x = data as *Player
+    x.about = sd.sd_bus_slot_unref(x.about)
+    if sd.sd_bus_message_get_error(m) != null || sd.sd_bus_message_enter_container(m,'a',"{sv}") <= 0 { return 1 }
+    var key: *const u8
+    while entry(m,&key) {
+        if str_equal(key,"Identity") { take_text(m,&x.identity,256) }
+        else if str_equal(key,"DesktopEntry") { take_text(m,&x.desktop_entry,256) }
+        else { take_nothing(m) }
+        if sd.sd_bus_message_exit_container(m) < 0 { break }
+    }
+    if x.ready { x.home.revision += 1 }
+    return 1
+}
+
+fn player_told(m: *void, data: *void, err: *void) -> i32 {
+    let x = data as *Player
+    x.asking = sd.sd_bus_slot_unref(x.asking)
+    let p = x.home
+    var next: Track
+    if sd.sd_bus_message_get_error(m) == null && read_track(m,&next) {
+        let old = x.track.status
+        let same = x.ready && same_track(&x.track,&next)
+        if next.status == PlaybackStatus.Playing && (!x.ready || old != PlaybackStatus.Playing) {
+            // Players that were there before us count as older than all news.
+            if x.ready || x.arrived {
+                p.order += 1
+                x.order = p.order+1
+                if !str_equal(&p.chosen,&x.name) { p.chosen[0] = 0 }
+            }
+        }
+        if !x.ready && x.order == 0 && str_equal(&x.name,&p.last) { x.order = 1 }
+        x.track = next
+        x.position_at = os.os_clock_ns()
+        x.ready = true
+        if !same { p.revision += 1 }
+    }
+    if x.again { player_read(x) }
+    return 1
+}
+// The position moves by itself and is not compared.
+fn same_track(a: *const Track, b: *const Track) -> bool {
+    return a.status == b.status && a.can.can_control == b.can.can_control && a.can.can_play == b.can.can_play &&
+        a.can.can_pause == b.can.can_pause && a.can.can_go_next == b.can.can_go_next &&
+        a.can.can_go_previous == b.can.can_go_previous && a.can_seek == b.can_seek &&
+        str_equal(&a.title,&b.title) && str_equal(&a.artist,&b.artist) && str_equal(&a.cover,&b.cover) &&
+        a.has_length == b.has_length && a.length_us == b.length_us && a.has_volume == b.has_volume &&
+        a.volume == b.volume && a.has_position == b.has_position && a.rate == b.rate
+}
+
+// Real players leave things out and send odd types. Whatever is missing or
+// odd counts as not offered; only a reply that is no list at all is refused.
+fn read_track(m: *void, out: *Track) -> bool {
+    *out = Track { rate: 1.0 }
+    if sd.sd_bus_message_enter_container(m,'a',"{sv}") <= 0 { return false }
+    var key: *const u8
+    while entry(m,&key) {
+        if str_equal(key,"PlaybackStatus") {
+            var word: [16]u8
+            take_text(m,&word,16)
+            if str_equal(&word,"Playing") { out.status = PlaybackStatus.Playing }
+            else if str_equal(&word,"Paused") { out.status = PlaybackStatus.Paused }
+            else { out.status = PlaybackStatus.Stopped }
+        }
+        else if str_equal(key,"CanControl") { out.can.can_control = take_bool(m) }
+        else if str_equal(key,"CanPlay") { out.can.can_play = take_bool(m) }
+        else if str_equal(key,"CanPause") { out.can.can_pause = take_bool(m) }
+        else if str_equal(key,"CanGoNext") { out.can.can_go_next = take_bool(m) }
+        else if str_equal(key,"CanGoPrevious") { out.can.can_go_previous = take_bool(m) }
+        else if str_equal(key,"CanSeek") { out.can_seek = take_bool(m) }
+        else if str_equal(key,"Position") { out.has_position = take_whole(m,&out.position_us) }
+        else if str_equal(key,"Volume") { out.has_volume = take_real(m,&out.volume) }
+        else if str_equal(key,"Rate") { if !take_real(m,&out.rate) { out.rate = 1.0 } }
+        else if str_equal(key,"Metadata") { read_metadata(m,out) }
+        else { take_nothing(m) }
+        if sd.sd_bus_message_exit_container(m) < 0 { return false }
+    }
+    // Also false for a number that is none.
+    if !(out.rate > 0.0 && out.rate < 100.0) { out.rate = 1.0 }
+    if !(out.volume >= 0.0 && out.volume < 100.0) { out.has_volume = false; out.volume = 0.0 }
+    return true
+}
+fn read_metadata(m: *void, out: *Track) {
+    if !holds(m,"a{sv}") { take_nothing(m); return }
+    if sd.sd_bus_message_enter_container(m,'v',"a{sv}") <= 0 { return }
+    if sd.sd_bus_message_enter_container(m,'a',"{sv}") > 0 {
+        var key: *const u8
+        while entry(m,&key) {
+            if str_equal(key,"xesam:title") { take_text(m,&out.title,256) }
+            else if str_equal(key,"xesam:artist") { take_text(m,&out.artist,256) }
+            else if str_equal(key,"mpris:artUrl") { take_address(m,&out.cover,1024) }
+            else if str_equal(key,"mpris:length") {
+                out.has_length = take_whole(m,&out.length_us) && out.length_us > 0
+                if !out.has_length { out.length_us = 0 }
+            }
+            else { take_nothing(m) }
+            if sd.sd_bus_message_exit_container(m) < 0 { break }
+        }
+        sd.sd_bus_message_exit_container(m)
+    }
+    sd.sd_bus_message_exit_container(m)
+}
+
+// Goes into the next pair of a{sv} and reads its name.
+fn entry(m: *void, key: **const u8) -> bool {
+    return sd.sd_bus_message_enter_container(m,'e',"sv") > 0 && sd.sd_bus_message_read_basic(m,'s',key) > 0
+}
+fn holds(m: *void, what: *const u8) -> bool {
+    var kind: u8
+    var contents: *u8
+    return sd_bus_message_peek_type(m,&kind,&contents) > 0 && kind == 'v' && contents != null && str_equal(contents,what)
+}
+fn take_nothing(m: *void) { sd_bus_message_skip(m,"v") }
+fn take_bool(m: *void) -> bool {
+    var value: bool
+    if !holds(m,"b") { take_nothing(m); return false }
+    return read_variant_bool(m,&value) && value
+}
+// Some players send a length as another kind of number.
+fn take_whole(m: *void, out: *i64) -> bool {
+    var ok = false
+    if holds(m,"x") || holds(m,"t") {
+        var kind: u8 = 'x'
+        var what = "x"
+        if holds(m,"t") { kind = 't'; what = "t" }
+        var value: i64
+        sd.sd_bus_message_enter_container(m,'v',what)
+        ok = sd.sd_bus_message_read_basic(m,kind,&value) > 0 && value >= 0
+        sd.sd_bus_message_exit_container(m)
+        if ok { *out = value }
+        return ok
+    }
+    if holds(m,"i") || holds(m,"u") {
+        var kind: u8 = 'i'
+        var what = "i"
+        if holds(m,"u") { kind = 'u'; what = "u" }
+        var value: u32
+        sd.sd_bus_message_enter_container(m,'v',what)
+        ok = sd.sd_bus_message_read_basic(m,kind,&value) > 0 && (kind == 'u' || value < 0x80000000)
+        sd.sd_bus_message_exit_container(m)
+        if ok { *out = value as i64 }
+        return ok
+    }
+    var real: f64
+    if !take_real(m,&real) || !(real >= 0.0 && real < 1000000000000000.0) { return false }
+    *out = real as i64
+    return true
+}
+fn take_real(m: *void, out: *f64) -> bool {
+    if !holds(m,"d") { take_nothing(m); return false }
+    var value: f64
+    sd.sd_bus_message_enter_container(m,'v',"d")
+    let ok = sd.sd_bus_message_read_basic(m,'d',&value) > 0
+    sd.sd_bus_message_exit_container(m)
+    if ok { *out = value }
+    return ok
+}
+// A text, or a list of texts with commas between them.
+fn take_text(m: *void, out: *u8, size: i64) {
+    out[0] = 0
+    var value: *const u8
+    if holds(m,"s") {
+        sd.sd_bus_message_enter_container(m,'v',"s")
+        if sd.sd_bus_message_read_basic(m,'s',&value) > 0 { copy_text(out,size,value) }
+        sd.sd_bus_message_exit_container(m)
+    } else if holds(m,"as") {
+        sd.sd_bus_message_enter_container(m,'v',"as")
+        if sd.sd_bus_message_enter_container(m,'a',"s") > 0 {
+            while sd.sd_bus_message_read_basic(m,'s',&value) > 0 {
+                if value[0] == 0 { continue }
+                if out[0] != 0 { let used = str_len(out); copy_text(out+used,size-used,", ") }
+                let used = str_len(out)
+                copy_text(out+used,size-used,value)
+            }
+            sd.sd_bus_message_exit_container(m)
+        }
+        sd.sd_bus_message_exit_container(m)
+    } else { take_nothing(m) }
+}
+// Half an address leads nowhere, so a long one is none.
+fn take_address(m: *void, out: *u8, size: i64) {
+    if !holds(m,"s") { take_nothing(m); return }
+    var value: *const u8
+    sd.sd_bus_message_enter_container(m,'v',"s")
+    if sd.sd_bus_message_read_basic(m,'s',&value) > 0 && str_len(value) < size {
+        mem_copy_bytes(out,value,str_len(value)+1)
+    }
+    sd.sd_bus_message_exit_container(m)
+}
+// Cuts between characters. A line break or a tab would break the one line.
+fn copy_text(out: *u8, size: i64, text: *const u8) {
+    out[0] = 0
+    if size < 1 || !valid_utf8(text) { return }
+    var n = str_len(text)
+    if n > size-1 {
+        n = size-1
+        while n > 0 && (text[n] & 0xc0) == 0x80 { n -= 1 }
+    }
+    for i in 0..n {
+        out[i] = text[i]
+        if text[i] < 32 || text[i] == 127 { out[i] = ' ' }
+    }
+    out[n] = 0
+}

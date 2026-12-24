@@ -7,7 +7,7 @@ build/narrow-observer: tests/settings_narrow/run.fsc $(NARROW_INPUTS) $(SHARED_I
 	$(COMPILE) -I tests -I tests/shortcuts --check $<
 	$(COMPILE) -I tests -I tests/shortcuts $< -o $@
 
-NARROW_SCENES := narrow-graphite-309-plain narrow-graphite-319-cm narrow-graphite-320-plain narrow-graphite-324-cm narrow-silver-320-cm
+NARROW_SCENES := narrow-graphite-311-plain narrow-graphite-319-cm narrow-graphite-320-plain narrow-graphite-324-cm narrow-silver-320-cm
 .PHONY: settings-narrow $(NARROW_SCENES)
 settings-narrow: $(NARROW_SCENES)
 $(NARROW_SCENES): PRIVATE_EXTRA = --ro-bind "$(abspath $(COMPOSITE))" /composite --bind "$(CURDIR)/build/$@" /gallery

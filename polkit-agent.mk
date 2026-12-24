@@ -2,7 +2,7 @@ include Makefile
 
 POLKIT_DIR = tests/polkit_agent
 POLKIT_INPUTS = $(wildcard $(POLKIT_DIR)/*.fsc) $(SHARED_INPUTS)
-POLKIT_AGENT_INPUTS = src/session/polkit_agent.fsc $(POLKIT_INPUTS) polkit-agent.mk
+POLKIT_AGENT_INPUTS = $(wildcard src/session/*.fsc src/shell/*.fsc) $(POLKIT_INPUTS) polkit-agent.mk
 LOCKER_INPUTS = src/session/locker.fsc src/session/*.fsc $(SHARED_INPUTS) ses05.mk
 
 .PHONY: polkit-agent-check polkit-agent-test polkit-agent-shots

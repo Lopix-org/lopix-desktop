@@ -2,7 +2,7 @@ include ux-review.mk
 
 # The pop-ups of notifications and the volume and brightness bar in the real
 # desktop, with real keys, clicks and a screen reader.
-POPUP_CASES := $(addprefix notice-popups-,stack reply hold away restart level edges-2 edges-3 edges-4)
+POPUP_CASES := $(addprefix notice-popups-,stack reply hold away private restart level edges-2 edges-3 edges-4)
 .PHONY: notice-popups-check notice-popups-test $(POPUP_CASES)
 notice-popups-test: notice-popups-check $(POPUP_CASES)
 notice-popups-check: $(LIB_INPUTS)

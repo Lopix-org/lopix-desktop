@@ -1,0 +1,522 @@
+// Which application opens what, for the Default apps page. A worker reads every
+// row at once: the applications that can open it, their pictures, the one that
+// opens it now and the one it would be without a choice of the person.
+//
+// The rows and what was read belong to the window. A Draft is only what the
+// person picked and has not applied. Session writes, one type at a time.
+import shared.app_icons as pictures
+import shared.choice_lists as lists
+import shared.handler_bus as api
+import shared.handlers as h
+import shared.terminal_app as terminal
+import lopix.ui.phrase
+import std.mem
+import std.sync
+
+// The order of the page.
+enum Kind { Web, Email, Folders, Terminal, Text, Pictures, Music, Videos, Count }
+// File types the person looked up get rows of their own below.
+const EXTRAS = 8
+const ROWS = Kind.Count+EXTRAS
+const APPS = 64
+const SHELF = 512
+const TYPES = 11
+
+// An empty ID is no change.
+struct Draft { chosen: [ROWS][256]u8, report: [320]u8 }
+// Once read an application stays where it is, so the page can point at it.
+struct App { id: [256]u8, name: [128]u8, look: [512]u8, picture: *void, icon: i64 }
+// Offered are places on the shelf. The others are places in offered, or -1.
+struct Row {
+    key: [256]u8, offered: [APPS]i64, count: i64, now: i64, initial: i64,
+    // Some types of this row open with another application.
+    mixed: bool,
+}
+struct Reading { rows: [ROWS]Row }
+
+var shelf: [SHELF]App
+var shelved: i64
+var reading: Reading
+var loaded: bool
+var extra: [EXTRAS][256]u8
+var extra_names: [EXTRAS][128]u8
+var extras: i64
+
+extern "libglib-2.0.so.0" fn g_idle_add(cb: fn(*void) -> i32,data: *void) -> u32
+extern "libglib-2.0.so.0" fn g_key_file_new() -> *void
+extern "libglib-2.0.so.0" fn g_key_file_unref(keys: *void)
+extern "libglib-2.0.so.0" fn g_key_file_load_from_file(keys: *void,path: *const u8,flags: i32,error: **void) -> i32
+extern "libglib-2.0.so.0" fn g_key_file_get_string_list(keys: *void,group: *const u8,key: *const u8,count: *u64,error: **void) -> **u8
+extern "libglib-2.0.so.0" fn g_strfreev(values: **u8)
+extern "libgio-2.0.so.0" fn g_app_info_get_supported_types(app: *void) -> **u8
+extern "libgio-2.0.so.0" fn g_app_info_get_icon(app: *void) -> *void
+extern "libgio-2.0.so.0" fn g_icon_to_string(icon: *void) -> *u8
+extern "libgio-2.0.so.0" fn g_content_type_get_description(kind: *const u8) -> *u8
+
+fn name(row: i64) -> *const u8 {
+    if row < Kind.Count {
+        let names = ["Web links","Email links","Folders","Terminal","Text files","Pictures","Music","Videos"]
+        return names[row]
+    }
+    return &extra_names[row-Kind.Count]
+}
+fn count() -> i64 { return Kind.Count+extras }
+
+// ---- What belongs to a row ----
+
+// The first type decides what is offered and shown.
+struct Types { keys: [TYPES]h.Association, count: i64 }
+fn types(row: i64,own: *const u8) -> Types {
+    var t: Types
+    var some: [TYPES]*const u8
+    match row {
+        Kind.Web => { some[0] = "x-scheme-handler/https"; some[1] = "x-scheme-handler/http" }
+        Kind.Email => { some[0] = "x-scheme-handler/mailto" }
+        Kind.Folders => { some[0] = "inode/directory" }
+        Kind.Terminal => { some[0] = terminal.KEY }
+        Kind.Text => { some[0] = "text/plain" }
+        Kind.Pictures => {
+            some = ["image/jpeg","image/png","image/gif","image/webp","image/bmp","image/tiff","image/avif",
+                "image/heif","image/jxl",null,null]
+        }
+        Kind.Music => {
+            some = ["audio/mpeg","audio/flac","audio/mp4","audio/ogg","audio/x-vorbis+ogg","audio/x-opus+ogg",
+                "audio/x-wav","audio/vnd.wave","audio/aac","audio/x-flac+ogg","audio/x-ms-wma"]
+        }
+        Kind.Videos => {
+            some = ["video/mp4","video/x-matroska","video/webm","video/quicktime","video/x-msvideo","video/mpeg",
+                "video/ogg","video/vnd.avi","video/3gpp","video/x-flv","video/x-ms-wmv"]
+        }
+        _ => { some[0] = own }
+    }
+    for s in some { if s != null { t.keys[t.count] = h.mime(s); t.count += 1 } }
+    return t
+}
+// The row that already has this type first, or -1.
+fn row_of(key: *const u8) -> i64 {
+    for i in 0..count() {
+        var own: *const u8
+        if i >= Kind.Count { own = &extra[i-Kind.Count] }
+        let t = types(i,own)
+        if str_equal(&t.keys[0].key,key) { return i }
+    }
+    return -1
+}
+
+fn describe(key: *const u8,out: *[128]u8) {
+    let text = g_content_type_get_description(key)
+    out[0] = 0
+    if text != null {
+        clip(out[..],text)
+        h.g_free(text)
+    }
+    if out[0] == 0 { clip(out[..],key) }
+    if out[0] >= 'a' && out[0] <= 'z' { out[0] -= 32 }
+}
+fn clip(out: []u8,text: *const u8) {
+    var n = str_len(text)
+    if n >= out.len {
+        n = out.len-1
+        while n > 0 && (text[n] & 0xc0) == 0x80 { n -= 1 }
+    }
+    mem_copy_bytes(&out[0],text,n)
+    out[n] = 0
+}
+
+// Give a file type a row. The oldest one without a change makes room. -1 when
+// there is none.
+fn add_type(d: *Draft,key: *const u8) -> i64 {
+    let a = h.mime(key)
+    if !api.target_ok(&a) { return -1 }
+    let there = row_of(&a.key)
+    if there >= 0 { return there }
+    if extras == EXTRAS {
+        var old = -1
+        for i in 0..EXTRAS { if d.chosen[Kind.Count+i][0] == 0 { old = i; break } }
+        if old < 0 { return -1 }
+        for i in old..EXTRAS-1 {
+            extra[i] = extra[i+1]
+            extra_names[i] = extra_names[i+1]
+            d.chosen[Kind.Count+i] = d.chosen[Kind.Count+i+1]
+            reading.rows[Kind.Count+i] = reading.rows[Kind.Count+i+1]
+        }
+        extras -= 1
+        d.chosen[Kind.Count+extras][0] = 0
+    }
+    let i = extras
+    extra[i] = a.key
+    describe(&a.key,&extra_names[i])
+    reading.rows[Kind.Count+i] = Row {}
+    extras += 1
+    begin()
+    return Kind.Count+i
+}
+
+// ---- The worker ----
+
+struct Job { extra: [EXTRAS][256]u8, extras: i64, stop: i32, result: Reading }
+var job: Job
+var worker: Thread
+var finished: bool
+var again: bool
+
+fn done(data: *void) -> i32 { finished = true; return 0 }
+fn begin() {
+    if thread_valid(worker) { again = true; return }
+    again = false
+    job.extra = extra
+    job.extras = extras
+    @atomic_store(&job.stop,0,seq_cst)
+    worker = thread_spawn(run,&job)
+}
+fn collect() {
+    if !finished { return }
+    finished = false
+    if thread_valid(worker) { let _ = thread_join(&worker) }
+    // A type that got its row meanwhile has to be read first.
+    for i in 0..Kind.Count { reading.rows[i] = job.result.rows[i] }
+    for i in 0..extras {
+        for j in 0..job.extras {
+            if str_equal(&job.extra[j],&extra[i]) { reading.rows[Kind.Count+i] = job.result.rows[Kind.Count+j] }
+        }
+    }
+    loaded = true
+    if again { begin() }
+}
+// The window is gone. What is being read ends at the next application.
+fn close() {
+    @atomic_store(&job.stop,1,seq_cst)
+    if thread_valid(worker) { let _ = thread_join(&worker) }
+}
+fn stopped(j: *Job) -> bool { return @atomic_load(&j.stop,seq_cst) != 0 }
+
+fn run(j: *Job) {
+    var files: Files
+    open_files(&files)
+    for i in 0..Kind.Count+j.extras {
+        if stopped(j) { break }
+        var own: *const u8
+        if i >= Kind.Count { own = &j.extra[i-Kind.Count] }
+        j.result.rows[i] = Row { now:-1,initial:-1 }
+        read_row(j,&files,i,own,&j.result.rows[i])
+    }
+    close_files(&files)
+    g_idle_add(done,null)
+}
+
+struct Files { keys: [lists.FILES]*void, count: i64, own: i64 }
+fn open_files(f: *Files) {
+    var p: lists.Paths
+    lists.paths("mimeapps.list","/applications",&p)
+    f.count = 0
+    f.own = 0
+    for i in 0..p.count {
+        let keys = g_key_file_new()
+        if g_key_file_load_from_file(keys,&p.text[i],0,null) == 0 { g_key_file_unref(keys); continue }
+        f.keys[f.count] = keys
+        f.count += 1
+        if i < p.own { f.own = f.count }
+    }
+}
+fn close_files(f: *Files) { for keys in f.keys[..f.count] { g_key_file_unref(keys) } f.count = 0 }
+// The first installed application that these files name for a type.
+fn named(files: []const *void,a: *const h.Association,out: *[256]u8) -> bool {
+    for keys in files {
+        var n: u64
+        let ids = g_key_file_get_string_list(keys,"Default Applications",&a.key,&n,null)
+        if ids == null { continue }
+        defer g_strfreev(ids)
+        for i in 0..n as i64 {
+            if !api.desktop_id(ids[i]) { continue }
+            let app = h.installed(a,ids[i])
+            if app == null { continue }
+            h.g_object_unref(app)
+            mem_copy_bytes(&out[0],ids[i],str_len(ids[i])+1)
+            return true
+        }
+    }
+    return false
+}
+fn declares(app: *void,key: *const u8) -> bool {
+    let some = g_app_info_get_supported_types(app)
+    var i: i64
+    while some != null && some[i] != null { if str_equal(some[i],key) { return true } i += 1 }
+    return false
+}
+// The application that opens a type now.
+fn opens(f: *const Files,a: *const h.Association,out: *[256]u8) -> bool {
+    if named(f.keys[..f.count],a,out) { return true }
+    let app = h.g_app_info_get_default_for_type(&a.key,(h.g_str_has_prefix(&a.key,h.SCHEME) != 0) as i32)
+    if app == null { return false }
+    defer h.g_object_unref(app)
+    let id = h.g_app_info_get_id(app)
+    if !api.desktop_id(id) { return false }
+    mem_copy_bytes(&out[0],id,str_len(id)+1)
+    return true
+}
+// The application that opens a type when the person has chosen none.
+fn initially(f: *const Files,a: *const h.Association,out: *[256]u8) -> bool {
+    if named(f.keys[f.own..f.count],a,out) { return true }
+    var mine: [256]u8
+    if !named(f.keys[..f.own],a,&mine) { return opens(f,a,out) }
+    var items = h.discover(a)
+    defer h.release(&items)
+    var c: h.Candidate
+    var found = false
+    while h.next_candidate(&items,&c) {
+        if !api.desktop_id(c.id) { continue }
+        let app = h.g_desktop_app_info_new(c.id)
+        let exact = app != null && declares(app,&a.key)
+        if app != null { h.g_object_unref(app) }
+        if found && !exact { continue }
+        mem_copy_bytes(&out[0],c.id,str_len(c.id)+1)
+        found = true
+        if exact { break }
+    }
+    return found
+}
+
+// Its place on the shelf, or -1. Only the worker calls this.
+fn put(app: *void) -> i64 {
+    let id = h.g_app_info_get_id(app)
+    var a = App {}
+    if !api.desktop_id(id) { return -1 }
+    clip(a.id[..],id)
+    clip(a.name[..],h.g_app_info_get_display_name(app))
+    let icon = g_app_info_get_icon(app)
+    if icon != null {
+        let look = g_icon_to_string(icon)
+        if look != null { clip(a.look[..],look); h.g_free(look) }
+    }
+    if a.name[0] == 0 { return -1 }
+    for i in 0..shelved {
+        let s = &shelf[i]
+        if str_equal(&s.id,&a.id) && str_equal(&s.name,&a.name) && str_equal(&s.look,&a.look) { return i }
+    }
+    if shelved == SHELF { return -1 }
+    var mask: bool
+    a.icon = pictures.kind_of(app)
+    a.picture = pictures.picture_of(app,&mask)
+    // A one-colored picture is only a mask. The Lopix icon looks better.
+    if mask && a.picture != null { icons_free(a.picture); a.picture = null }
+    shelf[shelved] = a
+    shelved += 1
+    return shelved-1
+}
+extern "libcairo.so.2" fn cairo_surface_destroy(s: *void)
+fn icons_free(p: *void) { cairo_surface_destroy(p) }
+
+fn place(r: *const Row,id: *const u8) -> i64 {
+    for i in 0..r.count { if str_equal(&shelf[r.offered[i]].id,id) { return i } }
+    return -1
+}
+fn offer(r: *Row,app: *void) -> i64 {
+    let id = h.g_app_info_get_id(app)
+    if id == null { return -1 }
+    let there = place(r,id)
+    if there >= 0 || r.count == APPS { return there }
+    let at = put(app)
+    if at < 0 { return -1 }
+    r.offered[r.count] = at
+    r.count += 1
+    return r.count-1
+}
+fn offer_id(r: *Row,id: *const u8) -> i64 {
+    let app = h.g_desktop_app_info_new(id)
+    if app == null { return -1 }
+    defer h.g_object_unref(app)
+    return offer(r,app)
+}
+fn read_row(j: *Job,f: *const Files,i: i64,own: *const u8,r: *Row) {
+    let t = types(i,own)
+    let first = &t.keys[0]
+    r.key = first.key
+    var id: [256]u8
+    if i == Kind.Terminal {
+        if terminal.find(true,&id) { r.now = offer_id(r,&id) }
+        if terminal.find(false,&id) { r.initial = offer_id(r,&id) }
+        let all = terminal.g_app_info_get_all()
+        var node = all
+        while node != null {
+            if !stopped(j) && terminal.is_terminal(node.data) { offer(r,node.data) }
+            h.g_object_unref(node.data)
+            node = node.next
+        }
+        h.g_list_free(all)
+    } else {
+        // These two are always there, however long the list is.
+        if opens(f,first,&id) { r.now = offer_id(r,&id) }
+        if initially(f,first,&id) { r.initial = offer_id(r,&id) }
+        var items = h.discover(first)
+        while items.cursor != null && !stopped(j) {
+            let app = items.cursor.data
+            items.cursor = items.cursor.next
+            if h.suitable(app,items.link) { offer(r,app) }
+        }
+        h.release(&items)
+        if r.now >= 0 {
+            let app = h.g_desktop_app_info_new(&shelf[r.offered[r.now]].id)
+            for k in 1..t.count {
+                if app != null && declares(app,&t.keys[k].key) && opens(f,&t.keys[k],&id) &&
+                   !str_equal(&id,&shelf[r.offered[r.now]].id) { r.mixed = true }
+            }
+            if app != null { h.g_object_unref(app) }
+        }
+    }
+    sort(r)
+}
+// By name, as people read a list.
+fn sort(r: *Row) {
+    var now = -1; var initial = -1
+    if r.now >= 0 { now = r.offered[r.now] }
+    if r.initial >= 0 { initial = r.offered[r.initial] }
+    for i in 1..r.count {
+        let x = r.offered[i]
+        var k = i
+        while k > 0 && terminal.g_ascii_strcasecmp(&shelf[x].name,&shelf[r.offered[k-1]].name) < 0 {
+            r.offered[k] = r.offered[k-1]
+            k -= 1
+        }
+        r.offered[k] = x
+    }
+    for i in 0..r.count {
+        if r.offered[i] == now { r.now = i }
+        if r.offered[i] == initial { r.initial = i }
+    }
+}
+
+// ---- The changes ----
+
+fn ready(row: i64) -> bool {
+    let r = &reading.rows[row]
+    return loaded && r.key[0] != 0 && (row < Kind.Count || str_equal(&r.key,&extra[row-Kind.Count]))
+}
+// The place of the picked application in its row, else of the one that is saved.
+fn current(d: *const Draft,row: i64) -> i64 {
+    let r = &reading.rows[row]
+    if d.chosen[row][0] != 0 {
+        let i = place(r,&d.chosen[row])
+        if i >= 0 { return i }
+    }
+    return r.now
+}
+fn changed(d: *const Draft,row: i64) -> bool { return d.chosen[row][0] != 0 }
+fn changes(d: *const Draft) -> i64 {
+    var n: i64
+    for i in 0..ROWS { if changed(d,i) { n += 1 } }
+    return n
+}
+fn choose(d: *Draft,row: i64,id: *const u8) -> bool {
+    if row < 0 || row >= count() || !ready(row) { return false }
+    let r = &reading.rows[row]
+    let i = place(r,id)
+    if i < 0 { return false }
+    d.report[0] = 0
+    d.chosen[row][0] = 0
+    if i != r.now { d.chosen[row] = shelf[r.offered[i]].id }
+    return true
+}
+// What was read again: a change that is saved by now is none, and one whose
+// application is gone goes too.
+fn follow(d: *Draft) {
+    for i in 0..count() {
+        if !changed(d,i) || !ready(i) { continue }
+        let at = place(&reading.rows[i],&d.chosen[i])
+        if at < 0 { clip(d.report[..],"An application that you picked is no longer installed.") }
+        if at < 0 || at == reading.rows[i].now { d.chosen[i][0] = 0 }
+    }
+}
+fn discard(d: *Draft) { *d = Draft {} }
+fn restore(d: *Draft) -> bool {
+    var any = false
+    for i in 0..count() {
+        let r = &reading.rows[i]
+        if !ready(i) || r.initial < 0 || current(d,i) == r.initial { continue }
+        any = choose(d,i,&shelf[r.offered[r.initial]].id) || any
+    }
+    return any
+}
+fn at_defaults(d: *const Draft) -> bool {
+    for i in 0..count() {
+        let r = &reading.rows[i]
+        if ready(i) && r.initial >= 0 && current(d,i) != r.initial { return false }
+    }
+    return true
+}
+
+// The saved list begins with this application.
+fn begins(s: *const api.Saved,id: *const u8) -> bool {
+    let n = str_len(id)
+    return s.present && str_len(&s.value) >= n && mem_cmp_bytes(&s.value,id,n) == 0 && (s.value[n] == 0 || s.value[n] == ';')
+}
+// Without a choice of the person this application is the one already, so only
+// their choice goes away. Another program can write in between, then again.
+fn write(bus: *void,a: *const h.Association,id: *const u8,plain: bool) -> bool {
+    for attempt in 0..3 {
+        var saved: api.Saved
+        if api.get(bus,a,&saved) != api.Status.Ok { return false }
+        if begins(&saved,id) && !plain { return true }
+        var status = api.Status.Ok
+        if plain && saved.present { status = api.reset(bus,&saved) }
+        if status == api.Status.Ok && !begins(&saved,id) && (saved.present || !plain) { status = api.choose(bus,&saved,id) }
+        if status == api.Status.Ok { return true }
+        if status != api.Status.Stale { return false }
+    }
+    return false
+}
+fn save_row(d: *Draft,f: *const Files,bus: *void,row: i64) -> bool {
+    let id = &d.chosen[row]
+    var own: *const u8
+    if row >= Kind.Count { own = &extra[row-Kind.Count] }
+    let t = types(row,own)
+    var initial: [256]u8
+    if row == Kind.Terminal {
+        let plain = terminal.find(false,&initial) && str_equal(&initial,id)
+        return write(bus,&t.keys[0],id,plain)
+    }
+    let app = h.g_desktop_app_info_new(id)
+    if app == null { return false }
+    defer h.g_object_unref(app)
+    for i in 0..t.count {
+        // An application gets the other types of a row only when it knows them.
+        if i > 0 && !declares(app,&t.keys[i].key) { continue }
+        let plain = initially(f,&t.keys[i],&initial) && str_equal(&initial,id)
+        if !write(bus,&t.keys[i],id,plain) { return false }
+    }
+    return true
+}
+// One row that cannot be saved keeps its change and does not hold up the others.
+fn apply(d: *Draft,bus: *void) -> bool {
+    var files: Files
+    var failed: [ROWS]bool
+    var bad: i64
+    var good: i64
+    d.report[0] = 0
+    if bus == null { return false }
+    open_files(&files)
+    defer close_files(&files)
+    for i in 0..count() {
+        if !changed(d,i) { continue }
+        if !save_row(d,&files,bus,i) { failed[i] = true; bad += 1; continue }
+        good += 1
+        let r = &reading.rows[i]
+        r.now = place(r,&d.chosen[i])
+        r.mixed = false
+        d.chosen[i][0] = 0
+    }
+    // The files change now, and the monitor of the applications asks for a new read.
+    if bad == 0 { return true }
+    let out = d.report[..]
+    var n = phrase_append(out,0,"Could not save ")
+    var k: i64
+    for i in 0..count() {
+        if !failed[i] { continue }
+        if k > 0 && k+1 == bad { n = phrase_append(out,n," and ") }
+        else if k > 0 { n = phrase_append(out,n,", ") }
+        n = phrase_append(out,n,name(i))
+        k += 1
+    }
+    n = phrase_append(out,n,".")
+    if good > 0 { phrase_append(out,n," The rest is saved.") }
+    return false
+}

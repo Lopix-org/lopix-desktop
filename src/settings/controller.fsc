@@ -4,6 +4,7 @@ import settings.registry as r
 import settings.navigation as n
 import settings.editor as ed
 import settings.apps as apps
+import settings.drafts as drafts
 import shared.session_owner as owner
 import shared.catalog as c
 import shared.search as search
@@ -21,6 +22,12 @@ struct Controller {
     watch: Watch,
     // A mounted field can be invalid before any valid proposal reaches Session.
     local_invalid: bool,
+    // The other pages with changes. Without this only one page has any, and
+    // leaving it asks.
+    drafts: *drafts.Drafts,
+    // Displays try their changes with a question. The host starts it once
+    // nothing else runs, and closes the window after it when leaving is set.
+    trial: bool, leaving: bool,
 }
 struct Gesture { window: i64, serial: u64, navigation: i64 }
 
@@ -71,12 +78,81 @@ fn intent(w: *Controller,g: Gesture,a: r.Intent,now: i64) -> bool {
     if !current(w,g) || a.op == r.Op.Association || (a.op == r.Op.Candidate && a.text == null) { return false }
     return r.intent(&w.host,g.serial,a,now)
 }
-fn can_apply(w: *Controller) -> bool {
+fn page_applies(w: *Controller) -> bool {
     let s = status(w)
     // A display trial ends with its own question, not with Apply.
-    return !w.local_invalid && w.host.editor.monitors.seconds == 0 && s.dirty && !s.busy && !s.conflict && (s.descriptor.commands & c.ModuleCommand.Apply) != 0 &&
+    return !w.local_invalid && w.host.editor.monitors.seconds == 0 && w.host.editor.spaces.mode == 0 && s.dirty && !s.busy && !s.conflict && (s.descriptor.commands & c.ModuleCommand.Apply) != 0 &&
         r.validate(&w.host)
 }
+fn waiting(w: *const Controller) -> bool { return w.drafts != null && drafts.waiting(w.drafts) }
+// Text that cannot be used yet is a change too: closing the window loses it.
+fn page_changes(w: *Controller) -> i64 {
+    let n = drafts.count(&w.host)
+    if n == 0 && (w.local_invalid || status(w).dirty) { return 1 }
+    return n
+}
+fn changes(w: *Controller) -> i64 {
+    var n = page_changes(w)
+    if w.drafts != null { n += drafts.total(w.drafts) }
+    return n
+}
+// Apply is about every page. One that cannot save does not hold up the others.
+fn can_apply(w: *Controller) -> bool {
+    if page_applies(w) { return true }
+    return waiting(w) && !status(w).busy && r.online(&w.host) && w.host.editor.monitors.seconds == 0
+}
+fn report(w: *const Controller) -> *const u8 {
+    if w.drafts == null || w.drafts.report[0] == 0 { return null }
+    // The open page may know the reason itself, which says more.
+    let reason = r.key_report(&w.host)
+    if reason != null && w.drafts.only == drafts.position(&w.host) { return reason }
+    return &w.drafts.report
+}
+fn displays(h: *const r.Host) -> bool { return h.descriptor.scope.unit == c.EditUnit.OutputPreview }
+
+// Save every page. What fails keeps its changes and is named in the report.
+fn save_all(w: *Controller) -> bool {
+    let d = w.drafts
+    if !can_apply(w) { return false }
+    let here = drafts.position(&w.host)
+    var failed: [c.MODULE_COUNT]bool
+    var saved: i64
+    w.trial = false
+    for i in 0..c.MODULE_COUNT {
+        var ok: bool
+        if i == here {
+            if !status(w).dirty && !w.local_invalid { continue }
+            if displays(&w.host) && page_applies(w) { w.trial = true; continue }
+            ok = page_applies(w) && leave(w,r.Decision.Apply)
+        } else if d.waits[i] {
+            if displays(&d.hosts[i]) { w.trial = true; continue }
+            ok = drafts.save(d,i,w.host.editor.bus,w.host.services)
+        } else { continue }
+        failed[i] = !ok
+        if ok { saved += 1 }
+    }
+    drafts.report(d,failed,saved)
+    return d.report[0] == 0
+}
+fn discard_all(w: *Controller) -> bool {
+    // A name in progress goes first, then the page.
+    for i in 0..2 {
+        let s = status(w)
+        if (s.dirty || s.conflict || w.local_invalid) && !leave(w,r.Decision.Discard) { return false }
+    }
+    for &wait in w.drafts.waits { *wait = false }
+    drafts.clear(w.drafts)
+    w.trial = false
+    return true
+}
+// Apply and Discard of the bar, and the answers when the window closes.
+fn settle(w: *Controller,d: r.Decision) -> bool {
+    if w.drafts == null { return leave(w,d) }
+    if d == r.Decision.Apply { return save_all(w) }
+    return discard_all(w)
+}
+fn finish_all(w: *Controller,g: Gesture,d: r.Decision) -> bool { return current(w,g) && settle(w,d) }
+
 // Command strip Apply or Reset in place. A pending write finishes in complete.
 fn leave(w: *Controller,d: r.Decision) -> bool {
     if d == r.Decision.Apply && !can_apply(w) { return false }
@@ -146,10 +222,15 @@ fn cancel(w: *Controller,t: n.Ticket) -> bool {
 fn guard(w: *Controller) {
     let p = &w.history.pending
     let s = status(w)
-    w.phase = Phase.Ready
-    if s.conflict || ((s.dirty || w.local_invalid) && (p.move == n.Move.Close || !same_scope(w,&p.target))) {
-        w.phase = Phase.Prompt
+    let changed = s.dirty || w.local_invalid
+    var asks = s.conflict
+    if p.move == n.Move.Close { asks = asks || changed || waiting(w) }
+    else if changed && !same_scope(w,&p.target) {
+        // The changes wait for Apply. Only text that is no value yet is dropped.
+        asks = asks || w.drafts == null || (s.dirty && !drafts.keeps(&w.host))
     }
+    w.phase = Phase.Ready
+    if asks { w.phase = Phase.Prompt }
 }
 
 fn clean_read(w: *Controller) -> bool {
@@ -254,7 +335,18 @@ fn arrive(w: *Controller,t: n.Ticket,live: []const ui.InputNode) -> n.Arrival {
             w.prepared = h.editor.apps
             h.editor.apps = apps.State {}
         }
-        if !r.enter(h,link_id(v),next) {
+        let stays = str_equal(before.descriptor.id,v.intent.module)
+        let parks = w.drafts != null && !stays && drafts.keeps(h)
+        if parks {
+            *h = r.Host { watched:before.watched,serial:before.serial+1,key_attempt:before.key_attempt }
+            h.editor.bus = before.editor.bus
+        }
+        let target = drafts.number(v.intent.module)
+        var entered: bool
+        if w.drafts != null && !stays && target >= 0 && w.drafts.waits[target] {
+            entered = drafts.resume(w.drafts,h,link_id(v),next)
+        } else { entered = r.enter(h,link_id(v),next) }
+        if !entered {
             *h = before
             cancel(w,t)
             return n.Arrival {}
@@ -267,10 +359,13 @@ fn arrive(w: *Controller,t: n.Ticket,live: []const ui.InputNode) -> n.Arrival {
             h.observed = true
         }
         if !r.ready(h) {
+            // A page that waited goes on waiting.
+            if w.drafts != null && !stays && drafts.keeps(h) { drafts.park(w.drafts,h) }
             *h = before
             cancel(w,t)
             return n.Arrival {}
         }
+        if parks { drafts.park(w.drafts,&before) }
         if departing && !before.editor.apps.queued { w.watch.flight.detached = true }
         w.phase = Phase.Idle
     }
@@ -282,7 +377,14 @@ fn arrive(w: *Controller,t: n.Ticket,live: []const ui.InputNode) -> n.Arrival {
 fn decide(w: *Controller,t: n.Ticket,d: r.Decision) -> bool {
     if !connected_turn(w) || !n.matches(&w.history,t) || w.phase != Phase.Prompt { return false }
     if d == r.Decision.Cancel { cancel(w,t); return false }
-    if !leave(w,d) { cancel(w,t); return false }
+    if w.history.pending.move != n.Move.Close || w.drafts == null {
+        if !leave(w,d) { cancel(w,t); return false }
+    } else {
+        let ok = settle(w,d)
+        // The window closes after the question about the displays.
+        w.leaving = ok && w.trial
+        if !ok || w.trial { cancel(w,t); return false }
+    }
     w.phase = Phase.Ready
     if w.host.editor.apps.writing { w.phase = Phase.Saving }
     return true
@@ -367,6 +469,7 @@ fn change(w: *Controller,bus: *void,services: r.Services,now: i64) -> bool {
     } else if replaced && h.editor.apps.pending { h.conflict = true }
     h.editor.bus = bus
     let ok = r.observe(h,services,now,h.watched && w.prepared.pending)
+    if w.drafts != null { drafts.observe(w.drafts,bus,services) }
     if old != h.serial && w.phase != Phase.Idle {
         // Never navigate on a completion from the previous observation.
         w.phase = Phase.Idle

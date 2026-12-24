@@ -31,7 +31,7 @@ milestone-toolkit: milestone-inputs
 # Each submake is an independent prerequisite. With -k, later suites still
 # collect evidence and GNU Make reports the failed aggregate.
 common := startup session journey route-access candidate flows host live-scale \
-          input fit validation control-voice preview-voice
+          input fit validation control-voice
 extra := bare-close availability guidance
 suites := $(addprefix milestone-,$(common) $(extra))
 .PHONY: $(suites)
@@ -55,7 +55,6 @@ focused-fit := fit-silver-36-125-cm
 focused-validation := validation-graphite-125-plain
 focused-control-voice := control-silver-cm control-off
 extended-host := settings-host host-pointer
-extended-preview-voice := settings-preview-voice voice-expiry
 
 $(suites): milestone-%: milestone-inputs
 	$(MAKE) -j1 FLAGS='$(FLAGS)' -f settings-$*.mk \

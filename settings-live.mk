@@ -1,6 +1,6 @@
 include Makefile
 # The pages of Settings that show a service, each on its stand-in.
-LIVE_PAGES := sound power network
+LIVE_PAGES := sound power network bluetooth
 .PHONY: settings-live $(LIVE_PAGES:%=settings-live-%)
 settings-live: $(LIVE_PAGES:%=settings-live-%)
 build/settings-live-%: tests/settings_live/%.fsc tests/settings_live/stage.fsc $(wildcard tests/displays/page.fsc tests/integration/*.fsc tests/response/*.fsc tests/settings_flows/native.fsc tests/settings_frame_access/reader.fsc tests/settings_collection_parity/ui.fsc tests/shortcuts/product.fsc) $(SHARED_INPUTS) settings-live.mk | build
@@ -12,7 +12,7 @@ $(LIVE_PAGES:%=settings-live-%): PRIVATE_EXTRA = --bind "$(CURDIR)/build/gallery
 	--perms 0700 --dir /tmp/runtime --setenv XDG_RUNTIME_DIR /tmp/runtime --setenv GSETTINGS_BACKEND memory
 $(LIVE_PAGES:%=settings-live-%): settings-live-%: build/settings-live-% build/lopix-settings build/lopix-session build/lopix-wm build/lopix-shell
 	mkdir -p build/gallery-live-$*
-	@$(PRIVATE) timeout 90 dbus-run-session -- /build/settings-live-$*
+	@$(PRIVATE) timeout 90 dbus-run-session -- /build/settings-live-$* $(LIVE_CASE)
 settings-live-sound: build/live-audio
 settings-live-sound: private PRIVATE_EXTRA += $(foreach tool,pw-dump wpctl pw-cat,--ro-bind "$(CURDIR)/build/live-audio" /usr/bin/$(tool))
 # powerd itself, with a stand-in for the lock screen beside it.
@@ -35,3 +35,16 @@ $(LIVE_NETWORK): settings-live.mk $(LIB_INPUTS) | build
 	$(COMPILE) -I tests $(firstword $(filter tests/%,$^)) -o $@
 settings-live-network: $(LIVE_NETWORK)
 settings-live-network: private PRIVATE_EXTRA += --ro-bind "$(CURDIR)/build/live-page-network/nmcli" /usr/bin/nmcli
+build/live-page-bluetooth/service: tests/bluetooth/fixture.fsc settings-live.mk $(LIB_INPUTS) | build
+	mkdir -p $(@D)
+	$(COMPILE) -I tests $< -o $@
+build/settings-live-bluetooth: tests/live/harness.fsc tests/ux/hardware.fsc
+settings-live-bluetooth: build/live-page-bluetooth/service
+settings-live-bluetooth: private LIVE_CASE = shown
+# The same page beside a taskbar without its status icons.
+.PHONY: settings-live-bluetooth-hidden
+settings-live: settings-live-bluetooth-hidden
+settings-live-bluetooth-hidden: private PRIVATE_EXTRA = --bind "$(CURDIR)/build/gallery-live-bluetooth" /gallery \
+	--perms 0700 --dir /tmp/runtime --setenv XDG_RUNTIME_DIR /tmp/runtime --setenv GSETTINGS_BACKEND memory
+settings-live-bluetooth-hidden: settings-live-bluetooth
+	@$(PRIVATE) timeout 90 dbus-run-session -- /build/settings-live-bluetooth hidden

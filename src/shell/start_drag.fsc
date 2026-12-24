@@ -1,0 +1,182 @@
+// An app that is dragged out of its row in Start. Along the pinned apps they
+// make room, and the free place is where it lands. On the desktop it becomes a
+// launcher there. The taskbar as a target, the picture beside the pointer and
+// the input are in shell.task_drag. Every drop has Undo.
+import lopix.ui.control as ui
+import lopix.x11.core
+import lopix.x11.events
+import shared.icon_places as cells
+import shared.pins as contract
+import shared.popup_menu as pm
+import shared.task_pins as places
+import shell.catalog as catalog
+import shell.desktop_files as files
+import shell.desktop_icons as icons
+import shell.edit_launcher_file as file
+import shell.pins as pins
+import shell.platform
+import shell.shell_state as st
+import shell.start_app_menu as app_menu
+import shell.start_host as shost
+import shell.start_layout as sl
+import shell.start_model as sm
+import shell.start_view as sv
+import std.fs
+import std.math
+import std.mem
+
+extern "libgio-2.0.so.0" fn g_desktop_app_info_get_filename(app: *void) -> *const u8
+
+var held: i64 = -1 // The app.
+var pull: i64      // Units to scroll with each tick while the pointer is at an end of the list.
+var timer: u32
+
+const EDGE = 24
+const TICK_MS = 30
+
+// ---- Along the pins ----------------------------------------------------------
+
+// The row of the app in the list of pins, or -1 when that list is not shown.
+fn row_of(app: i64) -> i64 {
+    let h = &shost.h
+    if app < 0 || app >= catalog.installed || h.mode != shost.Mode.Main || h.state.show_all || h.state.query_len > 0 { return -1 }
+    for i, &r in sm.rows(&h.model).slots[..sm.rows(&h.model).count] {
+        if r.pin >= 0 && !r.missing && sm.entry_app(&h.model,r.entry) == app { return i }
+    }
+    return -1
+}
+
+// The place among the pins at this point of Start, or else the own one.
+fn place_at(from: i64, x: i64, y: i64) -> i64 {
+    let h = &shost.h
+    let c = shost.counts()
+    let g = &h.geo
+    if !ui.contains(g.left,x,y) || g.pitch <= 0 || g.cell <= 0 { return from }
+    let line = max_i64(0,y-g.left.y+h.state.scroll-sl.row_top(g,&c,0))/g.pitch
+    let col = min_i64((x-g.left.x)/g.cell,g.columns-1)
+    return min_i64(line*g.columns+col,sl.group_end(&c,0)-1)
+}
+
+fn show() {
+    let s = &shost.h.state
+    let from = row_of(held)
+    if from < 0 { s.lifted = 0; return }
+    s.lifted = from+1
+    s.gap = place_at(from,s.x,s.y)
+}
+
+fn begin(app: i64) { held = app }
+
+// The pointer is here, in root pixels.
+fn over(x: i64, y: i64) {
+    let h = &shost.h
+    h.state.x = menu_units(x-st.popup.x)
+    h.state.y = menu_units(y-st.popup.y)
+    h.state.over = false
+    show()
+    let g = &h.geo
+    pull = 0
+    if h.state.lifted > 0 && ui.contains(g.left,h.state.x,h.state.y) {
+        if h.state.y < g.left.y+EDGE { pull = -8 }
+        else if h.state.y >= g.left.y+g.left.h-EDGE { pull = 8 }
+    }
+    if pull != 0 && timer == 0 { timer = g_timeout_add(TICK_MS,tick,null) }
+}
+
+fn scroll(by: i64) {
+    let h = &shost.h
+    let c = shost.counts()
+    let to = max_i64(0,min_i64(h.state.scroll+by,sl.max_scroll(&h.geo,&c)))
+    if to == h.state.scroll { return }
+    h.state.scroll = to
+    show()
+    st.dirty = true
+}
+fn tick(data: *void) -> i32 {
+    if held < 0 || pull == 0 || !st.open_menu { timer = 0; return 0 }
+    scroll(pull)
+    return 1
+}
+fn wheel(down: bool) {
+    if down { scroll(shost.h.geo.pitch) } else { scroll(-shost.h.geo.pitch) }
+}
+
+fn end() {
+    held = -1
+    pull = 0
+    shost.h.state.lifted = 0
+}
+
+// ---- The drop ----------------------------------------------------------------
+
+// Not on a taskbar. True asks to close Start.
+fn drop(e: *const Event) -> bool {
+    let app = held
+    let x = e.root_x as i64; let y = e.root_y as i64
+    if app < 0 || app >= catalog.installed { return false }
+    over(x,y)
+    if ui.contains(st.popup,x,y) {
+        let s = &shost.h.state
+        if s.lifted == 0 || s.gap == s.lifted-1 { return false }
+        // In front of the pin that is after the free place.
+        var after = s.gap
+        if s.gap >= s.lifted { after += 1 }
+        var follower: *const u8
+        let rows = sm.rows(&shost.h.model)
+        let c = shost.counts()
+        if after < sl.group_end(&c,0) { follower = sm.pin_id(&shost.h.model,rows.slots[after].pin) }
+        s.lifted = 0
+        let _ = shost.move_pin(catalog.apps[app].id,follower)
+        app_menu.tell_start()
+        return false
+    }
+    // A window that lies over the desktop takes no apps.
+    if pm.pm_below(&st.d,*e).window != st.desktop { return false }
+    return to_desktop(app,x,y)
+}
+
+// ---- A launcher on the desktop -----------------------------------------------
+
+var bytes: file.Bytes
+var now: file.Bytes
+var path: [file.PATH]u8
+var fault: [512]u8
+
+fn to_desktop(app: i64, x: i64, y: i64) -> bool {
+    let known = icons.known
+    let from = g_desktop_app_info_get_filename(catalog.apps[app].info)
+    let area = icons.area_at(x,y)
+    if from == null || known == null || known.state == files.State.Off || area < 0 { return false }
+    var base = 0
+    for i in 0..str_len(from) { if from[i] == '/' { base = i+1 } }
+    let name = from+base
+    let n = str_len(&known.path)
+    if n+str_len(name)+2 > file.PATH || str_len(name) >= files.NAME_BYTES { return false }
+    mem_copy_bytes(&path,&known.path,n)
+    path[n] = '/'
+    mem_copy_bytes(&path[n+1],name,str_len(name)+1)
+    if file.exists(&path) { app_menu.say(catalog.apps[app].name," is already on the desktop",null); return false }
+    if !file.read(from,&bytes) { app_menu.say(catalog.apps[app].name," could not be added to the desktop",null); return false }
+    // Only a launcher that may run is one, see desktop_files.trusted().
+    bytes.mode = 493
+    if !file.write(&path,&bytes,true,fault[..]) { app_menu.say(&fault,"",null); return false }
+    // The icon comes when the folder has been read again, and then stands here.
+    var key: [cells.KEY_BYTES]u8
+    key[0] = 'f'; key[1] = ':'
+    if str_len(name)+3 <= cells.KEY_BYTES {
+        mem_copy_bytes(&key[2],name,str_len(name)+1)
+        let cell = cells.cell_box(&icons.grid,cells.Spot { area:area })
+        let spot = cells.nearest(&icons.grid,area,x-cell.w/2,y-cell.h/2)
+        if spot.area >= 0 && cells.claim(&icons.store,&key,&icons.grid.areas[spot.area].name,spot.col,spot.row) { icons.unsaved = true }
+    }
+    app_menu.say(catalog.apps[app].name," added to the desktop",undo_desktop)
+    return true
+}
+
+// Only while the file is as it was put there.
+fn undo_desktop(data: *void, token: i64) {
+    if !file.exists(&path) { return }
+    if !file.read(&path,&now) || !file.alike(&now,&bytes) { app_menu.say("The launcher has changed since then, so it stays","",null); return }
+    if fs_unlink(&path) != 0 { app_menu.say("The launcher could not be removed","",null) }
+    st.dirty = true
+}

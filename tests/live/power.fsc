@@ -1,0 +1,182 @@
+// The saved idle times on the real session: server, Session with all its
+// programs, and the real lock screen. Only logind is a stand-in, on a private
+// bus that takes the place of the system bus.
+import live.harness as h
+import integration.xlib
+import integration.process
+import lopix.service.bus as sd
+import shared.idle_preferences as ip
+import std.env
+import std.fs
+import std.io
+import std.mem
+import std.os
+import std.process as sp
+
+extern "libsystemd.so.0" fn sd_bus_call(bus: *void, m: *void, us: u64, err: *void, reply: **void) -> i32
+extern "libXss.so.1" fn XScreenSaverQueryInfo(d: *void, w: u64, info: *SaverInfo) -> i32
+struct SaverInfo { window: u64, state: i32, kind: i32, duration: u64, idle: u64, mask: u64 }
+
+const CALLS = "/tmp/power-calls"
+const DISPLAY_MS = 700u32
+const SYSTEM_MS = 1400u32
+const QUIET_MS = 2500
+
+fn fail(code: i64, name: *const u8) -> i64 {
+    io_print("live-power: FAIL "); io_print(name); io_print(" code="); io_print_i64(code); io_println("")
+    h.capture_png("/captures/power-fail.png")
+    return code
+}
+
+fn suspends() -> i64 {
+    var text: [1024]u8
+    let n = h.read_file_bytes(CALLS, &text[0], 1023)
+    var found: i64
+    for i in 0..n { if i+9 <= n && mem_cmp_bytes(&text[i], "Suspend 0", 9) == 0 { found += 1 } }
+    return found
+}
+
+var wanted: i64
+fn suspended() -> bool { return suspends() >= wanted }
+fn suspends_again(ms: i64) -> bool { wanted = suspends()+1; return h.wait_for_ms(ms, suspended) }
+
+fn screen_is_off() -> bool {
+    var info: SaverInfo
+    return XScreenSaverQueryInfo(display, root as u64, &info) != 0 && info.state == 1
+}
+fn locked() -> bool {
+    var words: [2]i64
+    return read32(root, atom("_LOPIX_LOCK"), CARDINAL, words[..]) == 2
+}
+fn unlocked() -> bool { return !locked() }
+fn notified() -> bool { return h.mapped(h.find_window_by_name("Lopix Notification")) }
+fn powerd_runs() -> bool { return h.find_process("lopix-powerd") > 0 }
+
+fn private_bus() -> bool {
+    var address: [512]u8
+    let args = ["/usr/bin/dbus-daemon", "--config-file=/tmp/power-bus.conf", "--nofork", "--print-address=1"]
+    let how = ProcOpts { stdout_mode: PROC_STDIO_PIPE, stderr_mode: PROC_STDIO_NULL, stdin_mode: PROC_STDIO_NULL }
+    let p = proc_spawn(args[..], &how)
+    if p == null { return false }
+    defer proc_close(p)
+    var n: i64
+    while n < 511 && proc_read_stdout(p, &address[n], 1) == 1 { if address[n] == 10 { break }; n += 1 }
+    address[n] = 0
+    return n > 0 && env_set("DBUS_SYSTEM_BUS_ADDRESS", &address[0]) == 0
+}
+
+// Tells the stand-in for logind what to answer from now on.
+fn logind_control(member: *const u8, mode: *const u8, what: *const u8) -> bool {
+    var bus: *void
+    if sd.sd_bus_open_system(&bus) < 0 { return false }
+    defer sd.sd_bus_close_unref(bus)
+    var m: *void
+    if sd.sd_bus_message_new_method_call(bus, &m, "org.freedesktop.login1", "/org/freedesktop/login1",
+        "org.lopix.PowerInhibitorsFixture", member) < 0 { return false }
+    defer sd.sd_bus_message_unref(m)
+    if mode != null {
+        if sd.sd_bus_message_append_basic(m, 's', mode) < 0 { return false }
+    } else {
+        if sd.sd_bus_message_open_container(m, 'a', "(ssssuu)") < 0 { return false }
+        if what != null {
+            var id = 1000u32
+            if sd.sd_bus_message_open_container(m, 'r', "ssssuu") < 0 { return false }
+            for s in [what, "test" as *const u8, "busy" as *const u8, "block" as *const u8] {
+                if sd.sd_bus_message_append_basic(m, 's', s) < 0 { return false }
+            }
+            if sd.sd_bus_message_append_basic(m, 'u', &id) < 0 || sd.sd_bus_message_append_basic(m, 'u', &id) < 0 ||
+               sd.sd_bus_message_close_container(m) < 0 { return false }
+        }
+        if sd.sd_bus_message_close_container(m) < 0 { return false }
+    }
+    var reply: *void
+    if sd_bus_call(bus, m, 2000000, null, &reply) < 0 { return false }
+    sd.sd_bus_message_unref(reply)
+    return true
+}
+fn holds_sleep(what: *const u8) -> bool { return logind_control("SetEntries", null, what) }
+fn answers(mode: *const u8) -> bool { return logind_control("SetPowerMode", mode, null) }
+
+fn save_times(display_ms: u32, system_ms: u32) -> bool {
+    var c: ip.Client
+    var p: ip.IdlePreferences
+    if !ip.open_client(&c) { return false }
+    defer ip.close_client(&c)
+    if ip.fetch(&c, &p) != ip.Status.Ok { return false }
+    p.display_ms = display_ms
+    p.system_ms = system_ms
+    return ip.save(&c, &p, &p) == ip.Status.Ok
+}
+
+fn unlock() -> bool {
+    h.type_text("right"[..])
+    h.press_key(0xff0d)
+    return h.wait_for_ms(8000, unlocked)
+}
+
+fn main() -> i64 {
+    if !h.preseed_config() { return fail(1, "preseed") }
+    if !private_bus() { return fail(2, "private system bus") }
+    let logind = start(["/build/live-power-logind"][..])
+    if logind == 0 { return fail(3, "logind start") }
+    var ready = false
+    for _ in 0..100 { if holds_sleep(null) { ready = true; break }; os_sleep_ms(20) }
+    if !ready { return fail(4, "logind answers") }
+    let server = start(["/server", ":91", "--headless", "--width", "1280", "--height", "720", "--auth-out", "/tmp/auth"][..])
+    for _ in 0..200 { if fs_exists("/tmp/auth") && connect() { break }; os_sleep_ms(10) }
+    if display == null { return fail(5, "connect") }
+    init_atoms()
+    let session = start(["/opt/lopix/bin/lopix-session"][..])
+    if session == 0 || !h.wait_painted_name("Lopix Panel", 10000) { return fail(6, "panel") }
+    if !h.wait_for_ms(5000, powerd_runs) || !h.verify_real_binary("lopix-powerd") { return fail(7, "powerd") }
+
+    os_sleep_ms(QUIET_MS)
+    if screen_is_off() || locked() || fs_exists(CALLS) { return fail(10, "slept although nothing is saved") }
+
+    if !save_times(DISPLAY_MS, SYSTEM_MS) { return fail(11, "save the times") }
+    if !h.wait_for_ms(8000, screen_is_off) { return fail(12, "the screen stays on") }
+    if !suspends_again(10000) { return fail(13, "no Suspend on the system bus") }
+    if !locked() { return fail(14, "asleep without a lock") }
+
+    // Something plays or copies. The screen may go off, the computer stays awake.
+    if !holds_sleep("sleep") { return fail(20, "hold sleep") }
+    if !unlock() { return fail(21, "unlock") }
+    if screen_is_off() { return fail(22, "a key does not turn the screen on") }
+    var before = suspends()
+    if !h.wait_for_ms(8000, screen_is_off) { return fail(23, "the screen stays on while sleep is held") }
+    os_sleep_ms(QUIET_MS)
+    if suspends() != before || locked() { return fail(24, "slept although an app holds it") }
+    if !holds_sleep(null) || !suspends_again(10000) { return fail(25, "no sleep after the app has let go") }
+
+    // A new powerd has the same times, and the lock outlives the old one.
+    let old = h.find_process("lopix-powerd")
+    if !h.kill_pid(old, 9) || !suspends_again(15000) { return fail(30, "no sleep after a restart of powerd") }
+    if h.find_process("lopix-powerd") == old { return fail(31, "not the new powerd") }
+    if !locked() { return fail(32, "the lock went with powerd") }
+    if !unlock() || !suspends_again(10000) || !locked() { return fail(33, "the new powerd does not lock") }
+
+    // logind says no.
+    if !answers("deny") || !unlock() { return fail(40, "unlock before the refusal") }
+    // The notice about the restart is gone by then.
+    if !suspends_again(10000) { return fail(41, "logind not asked") }
+    os_sleep_ms(7000)
+    if !unlock() { return fail(42, "unlock after the refusal") }
+    if !h.wait_for_ms(4000, notified) || !h.wait_painted_name("Lopix Notification", 4000) { return fail(43, "nobody says why") }
+    if !holds_sleep("idle:sleep") { return fail(44, "hold everything") }
+    os_sleep_ms(400)
+    if !h.capture_png("/captures/power-refused.png") { return fail(45, "capture") }
+    for name in ["lopix-wm", "lopix-shell", "lopix-powerd", "lopix-notifications", "lopix-composite"] {
+        if h.find_process(name) == 0 { return fail(46, name) }
+    }
+
+    // Back to never.
+    if !save_times(0, 0) || !holds_sleep(null) { return fail(50, "save never") }
+    before = suspends()
+    h.move(30, 30)
+    os_sleep_ms(QUIET_MS)
+    if screen_is_off() || locked() || suspends() != before { return fail(51, "slept although it is off again") }
+    if !stop(session, 15) { return fail(60, "session stop") }
+    if !stop(logind, 9) || !stop(server, 9) { return fail(61, "stop") }
+    io_println("live-power passed")
+    return 0
+}

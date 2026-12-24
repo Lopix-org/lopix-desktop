@@ -1,56 +1,417 @@
-// The confirmation replaces the document on the same window and backing.
+// The question after Apply on the Displays page. It lies above everything on
+// every monitor and keeps the keyboard until it is answered. Session owns the
+// time and puts the old setup back, also when this process is gone.
 import std.math
+import std.mem
+import std.env
+import session.lock_mark as lock
 import settings.editor as ed
-import settings.layout as rows
-import settings.view as view
 import settings.placement as fit
 import settings.window as win
 import settings.registry as r
 import settings.monitors as mon
-import lopix.x11.setups as set
+import settings.preview as pv
+import settings.modules.outputs as page
 import settings.display_edit as edit
 import shared.appearance
 import shared.theme
-import lopix.theme.layers
-import lopix.draw.canvas
-import lopix.draw.backing
-import lopix.ui.state
+import shared.focus_cue
+import lopix.access.bridge as at
+import lopix.access.dialogs as voice
+import lopix.draw.canvas as draw
+import lopix.draw.xcb as render
+import lopix.theme.index
+import lopix.ui.commands
 import lopix.ui.control
+import lopix.ui.countdown
+import lopix.ui.cue
+import lopix.ui.dialog
 import lopix.ui.layout
+import lopix.ui.paint as ink
+import lopix.ui.state
 import lopix.x11.core as x
-import lopix.x11.windows as windows
+import lopix.x11.events as ev
+import lopix.x11.grabs
+import lopix.x11.outputs as rr
+import lopix.x11.popups
 import lopix.x11.properties as prop
+import lopix.x11.setups as set
+import lopix.x11.windows as windows
 
+extern "libcairo.so.2" fn cairo_surface_set_device_scale(surface: *void,x: f64,y: f64)
+extern "libcairo.so.2" fn cairo_surface_set_device_offset(surface: *void,x: f64,y: f64)
+extern "libcairo.so.2" fn cairo_surface_create_similar(surface: *void,content: i32,w: i32,h: i32) -> *void
+extern "libcairo.so.2" fn cairo_set_source_surface(cr: *void,surface: *void,x: f64,y: f64)
+extern "libcairo.so.2" fn cairo_identity_matrix(cr: *void)
+extern "libcairo.so.2" fn cairo_set_operator(cr: *void,op: i32)
+extern "libcairo.so.2" fn cairo_paint(cr: *void)
+
+const SECONDS = 15
+const PAGE = 8
+const TOKEN = 1
+const GO_BACK = 2
+const KEEP = 3
+// Another program that also insists on being on top must not keep both busy.
+const RAISES = 40
+
+// The dialog on one monitor. Keep it at one address: the view borrows the clock.
+struct Face {
+    monitor: Box, box: Box, frame: Box, window: u32,
+    percent: i64, theme: Theme, clock: Countdown, view: DialogView, room: bool,
+}
 struct Confirmation {
-    live: bool, layout: rows.Layout, nodes: [2]InputNode,
+    live: bool, dirty: bool, count: i64, main: i64, faces: [16]Face,
+    input: InputState, words: [256]u8, many: [320]u8, one: [320]u8,
+    started: i64, visual: PopupVisual, composited: bool, keyboard: bool, raises: i64, cover: u32,
+    // The reader has to hear the time that is left.
+    say: bool,
     area: fit.Space, percent: i64,
 }
+fn key(name: i64) -> ControlKey {
+    return ControlKey { surface:1,page:PAGE,object:TOKEN,generation:1,name:name }
+}
+fn nodes(q: *const Confirmation) -> []const InputNode {
+    let v = &q.faces[q.main].view.strip
+    return v.nodes[..v.count]
+}
 
-// Keep room for the stock 320×120 presentation at the backing's
-// minimum scale. Session still compares the actual snapshot on dispatch.
-fn reachable(s: *win.Client,d: *const x.Display,id: u32,extents: u32,m: *mon.Draft) -> bool {
-    let before = set.of(&m.all)
-    let main = edit.chief(&m.goal)
-    var frame: [4]u32
-    if prop.get32(d,id,extents,6,frame[..]) != 4 { return false }
+// ---- Words ----
+
+// The display the change is about: the chosen one if it changed.
+fn subject(m: *const mon.Draft) -> i64 {
+    var best = -1
+    var rank = 0
+    for i,&p in m.goal.items[..m.goal.count] {
+        let k = set.find(&m.old,p.id)
+        var weight = 1
+        if k < 0 || !set.same_place(p,&m.old.items[k]) { weight = 3 }
+        if k < 0 || p.mode != m.old.items[k].mode { weight = 5 }
+        if p.id == m.pick { weight += 1 }
+        if weight > rank { rank = weight; best = i }
+    }
+    return best
+}
+fn sentence(m: *const mon.Draft,out: []u8) {
+    out[0] = 0
+    let i = subject(m)
+    if i < 0 { return }
+    let o = &m.all.outputs[i]
+    let p = &m.goal.items[i]
+    if p.mode == 0 {
+        page.display_name(m,i,out)
+        pv.append(out," is off. ")
+        return
+    }
+    let k = rr.mode_index(o,p.mode)
+    if k < 0 { return }
+    page.size_text(&o.modes[k],out)
+    if o.modes[k].millihz != 0 {
+        var list: [edit.MODES]i64
+        var rate: [32]u8
+        let n = edit.rates(&m.all,&m.goal,o.id,list[..])
+        for j in 0..n {
+            if o.modes[list[j]].millihz != o.modes[k].millihz { continue }
+            page.rate_text(o,list[..n],j,rate[..])
+            pv.append(out," at ")
+            pv.append(out,&rate)
+            break
+        }
+    }
+    pv.append(out,". ")
+}
+
+// ---- Layout ----
+
+fn measure(f: *Face,w: i64,h: i64,compact: bool) -> bool {
+    var c: draw.Canvas
+    if !draw.image(1,1,f.theme.scale,&c) { return false }
+    defer draw.finish(&c)
+    let spec = DialogSpec { key:key(1),token:TOKEN,title:"Keep these display settings?",countdown:&f.clock }
+    let buttons = [DialogButton { key:key(GO_BACK),name:"Go back",action:DialogAction.Cancel },
+        DialogButton { key:key(KEEP),name:"Keep",action:DialogAction.Choose,primary:true }]
+    let limit = Viewport { percent:f.percent,clip:Box { w:min_i64(DIALOG_WIDTH,w*100/f.percent),h:h*100/f.percent } }
+    return preferred_dialog(&c,&f.theme,limit,compact,spec,buttons[..],&f.view)
+}
+// Rather small than not at all on a small monitor.
+fn compose(f: *Face,t: *const Theme,compact: bool) -> bool {
+    let b = f.monitor
+    let wanted = theme_percent(t)
+    for p in [wanted,100,75,50] {
+        if p > wanted || (p < 75 && wanted >= 75 && b.w >= 640) { continue }
+        f.percent = p
+        f.theme = *t
+        f.theme.scale = p as f64/100.0
+        if measure(f,b.w,b.h,compact) {
+            let v = f.view.bounds
+            f.box = Box { x:b.x+(b.w-v.w)/2,y:b.y+(b.h-v.h)/2,w:v.w,h:v.h }
+            return true
+        }
+    }
+    return false
+}
+
+// Before Apply: whether the question will fit on the main display and on every
+// one that changes.
+fn reachable(s: *win.Client,m: *mon.Draft) -> bool {
     var theme: DesktopTheme
     if !resolve_theme(&s.requested,&s.styles,&theme) { return false }
-    let t = &theme.application
-    let panel = (t.panel_height as f64*t.scale) as i64
-    // The main display and every one that changes.
+    let before = set.of(&m.all)
+    let main = edit.chief(&m.goal)
+    var f: Face
+    if !open_countdown(&f.clock,0,SECONDS,"1920 × 1080 at 59.94 Hz. If you do nothing, the previous settings come back in {n} seconds.",null,null) { return false }
     for i,&p in m.goal.items[..m.goal.count] {
         if p.mode == 0 || (p.id != main && set.same_place(p,&before.items[i])) { continue }
         let a = set.area(&m.all,p)
-        if a.w < 240+frame[0] as i64+frame[1] as i64 ||
-           a.h < 90+panel+frame[2] as i64+frame[3] as i64 { return false }
+        f.monitor = Box { w:a.w,h:a.h }
+        if !compose(&f,&theme.application,false) { return false }
     }
     return true
 }
 
+// ---- Windows ----
+
+fn frame_of(q: *const Confirmation,f: *const Face) -> Box {
+    if q.composited { return f.monitor }
+    return f.box
+}
+fn create(q: *Confirmation,d: *const x.Display) -> bool {
+    q.composited = popup_composited(d,&q.visual)
+    for &f in q.faces[..q.count] {
+        // Without a compositor there is nothing to darken.
+        if !f.room && !q.composited { continue }
+        f.frame = frame_of(q,f)
+        let b = f.frame
+        f.window = create_popup(d,&q.visual,q.composited,b.x,b.y,b.w,b.h,f.theme.base,
+            ev.EXPOSURE|ev.STRUCTURE|ev.POINTER)
+        if f.window == 0 || !prop.put8(d,f.window,67,31,"lopix-settings\0LopixDisplayQuestion\0"[..]) ||
+           !prop.put8(d,f.window,39,31,"Keep these display settings?"[..]) || !x.map_window(d,f.window) { return false }
+    }
+    q.dirty = true
+    return true
+}
+fn withdraw(q: *Confirmation,d: *const x.Display) {
+    for &f in q.faces[..q.count] {
+        if f.window != 0 { x.destroy(d,f.window) }
+        f.window = 0
+    }
+}
+// The keyboard belongs to the question. Another program can still hold it.
+fn grab(q: *Confirmation,d: *const x.Display) {
+    if q.keyboard { return }
+    let a = xcb_grab_keyboard_reply(d.conn,xcb_grab_keyboard(d.conn,0,d.screen.root,0,1,1),null)
+    if a == null { return }
+    q.keyboard = a[1] == 0
+    d.release(a as *void)
+}
+// The windows of a lock screen, or one that is about to open.
+fn locked(q: *const Confirmation,d: *const x.Display) -> bool {
+    var ids: [lock.TREE_MAX]u32
+    var tree: windows.Tree
+    if windows.query_tree(d,d.screen.root,ids[..],&tree) != 0 { return false }
+    for id in ids[..tree.count] { if lock.cover_mark(d,id,q.cover) { return true } }
+    return false
+}
+
+// left_ms is what the session says. False when nobody could answer.
+fn open(q: *Confirmation,s: *win.Client,d: *const x.Display,m: *const mon.Draft,window: Box,now_ms: i64,left_ms: i64) -> bool {
+    var theme: DesktopTheme
+    if left_ms <= 0 || !resolve_theme(&s.requested,&s.styles,&theme) { return false }
+    let app = to_appearance(&s.requested)
+    q.live = true
+    q.count = 0
+    q.main = -1
+    q.input = InputState { scope:TOKEN }
+    q.raises = 0
+    q.cover = prop.atom(d,lock.COVER_MARK[..])
+    // The bar starts where the time of the session is.
+    q.started = now_ms-(SECONDS*1000-min_i64(left_ms,SECONDS*1000))
+    sentence(m,q.words[..])
+    mem_copy_bytes(&q.many,&q.words,str_len(&q.words)+1)
+    pv.append(q.many[..],"If you do nothing, the previous settings come back in {n} seconds.")
+    mem_copy_bytes(&q.one,&q.words,str_len(&q.words)+1)
+    pv.append(q.one[..],"If you do nothing, the previous settings come back in {n} second.")
+    let main = edit.chief(&m.goal)
+    var rank = 0
+    for i in 0..m.goal.count {
+        let a = set.area(&m.all,&m.goal.items[i])
+        if a.w == 0 { continue }
+        let b = Box { x:a.x,y:a.y,w:a.w,h:a.h }
+        var twin = false
+        for &f in q.faces[..q.count] { if f.monitor.x == b.x && f.monitor.y == b.y { twin = true } }
+        if twin { continue }
+        let f = &q.faces[q.count]
+        *f = Face { monitor:b }
+        if !open_countdown(&f.clock,q.started,SECONDS,&q.many,&q.one,null) { return false }
+        countdown_tick(&f.clock,now_ms)
+        f.room = f.clock.left > 0 && compose(f,&theme.application,app.compact)
+        // The reader hears about the dialog where Settings is.
+        var weight = 1
+        if m.goal.items[i].id == main { weight = 2 }
+        if contains(b,window.x+window.w/2,window.y+window.h/2) { weight = 3 }
+        if f.room && weight > rank { rank = weight; q.main = q.count }
+        q.count += 1
+    }
+    if q.main < 0 || locked(q,d) { return false }
+    popup_visual(d,&q.visual)
+    if !create(q,d) || x.select_events(d,d.screen.root,ev.PROPERTY|ev.SUBSTRUCTURE) != 0 { return false }
+    reconcile_input(&q.input,nodes(q))
+    focus_input(&q.input,nodes(q),key(GO_BACK))
+    grab(q,d)
+    return true
+}
+// After another theme or size of the interface.
+fn restyle(q: *Confirmation,s: *win.Client,d: *const x.Display) -> bool {
+    var theme: DesktopTheme
+    if !resolve_theme(&s.requested,&s.styles,&theme) { return false }
+    let app = to_appearance(&s.requested)
+    for &f in q.faces[..q.count] {
+        if f.room && !compose(f,&theme.application,app.compact) { return false }
+        let b = frame_of(q,f)
+        let a = f.frame
+        if f.window == 0 || (a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h) { continue }
+        f.frame = b
+        if windows.configure(d,f.window,windows.POSITION|windows.SIZE,windows.Changes {
+            x:b.x as i16,y:b.y as i16,width:b.w as u16,height:b.h as u16 }) != 0 { return false }
+    }
+    q.dirty = true
+    return true
+}
+fn close(q: *Confirmation,d: *const x.Display) {
+    withdraw(q,d)
+    if q.visual.owned { close_popup_visual(d,&q.visual) }
+    if q.live { x.select_events(d,d.screen.root,ev.PROPERTY) }
+    if q.keyboard { x.check(d,xcb_ungrab_keyboard_checked(d.conn,0)); q.keyboard = false }
+    q.count = 0
+    q.live = false
+    q.dirty = false
+}
+
+fn show_face(q: *const Confirmation,d: *const x.Display,f: *const Face) -> bool {
+    let b = f.frame
+    var visual = d.screen.visual
+    if q.composited { visual = q.visual.visual }
+    var c: draw.Canvas
+    if !render.visual_target(d,f.window,visual,b.w as i32,b.h as i32,f.theme.scale,&c) { return false }
+    defer draw.finish(&c)
+    // Complete before it shows. A compositor would show a half drawn picture.
+    var whole: draw.Canvas
+    if !draw.begin(cairo_surface_create_similar(c.surface,0x3000,b.w as i32,b.h as i32),f.theme.scale,&whole) { return false }
+    defer draw.finish(&whole)
+    if q.composited { paint_scrim(&whole,&f.theme,Box { w:b.w*100/f.percent+1,h:b.h*100/f.percent+1 }) }
+    if f.room {
+        cairo_surface_set_device_offset(whole.surface,(f.box.x-b.x) as f64,(f.box.y-b.y) as f64)
+        if q.composited { paint_raised_dialog(&whole,&f.theme,&f.view,&q.input) }
+        else { paint_dialog(&whole,&f.theme,&f.view,&q.input) }
+        cairo_surface_set_device_offset(whole.surface,0.0,0.0)
+    }
+    cairo_identity_matrix(c.cr)
+    cairo_set_source_surface(c.cr,whole.surface,0.0,0.0)
+    cairo_set_operator(c.cr,1)
+    cairo_paint(c.cr)
+    return render.present(d,&c)
+}
+fn paint(q: *Confirmation,d: *const x.Display) -> bool {
+    if !q.live || !q.dirty { return true }
+    q.dirty = false
+    // The compositor came or went.
+    if popup_composited(d,&q.visual) != q.composited {
+        withdraw(q,d)
+        if !create(q,d) { return false }
+        q.dirty = false
+    }
+    for &f in q.faces[..q.count] { if f.window != 0 && !show_face(q,d,f) { return false } }
+    return true
+}
+
+// ---- Time ----
+
+// Milliseconds until the picture changes.
+fn wait(q: *const Confirmation,now_ms: i64) -> i64 {
+    return max_i64(0,1000-(now_ms-q.started)%1000)
+}
+// The session decides when the time is up. The last second stays until then.
+fn tick(q: *Confirmation,d: *const x.Display,now_ms: i64) {
+    grab(q,d)
+    for i in 0..q.count {
+        let f = &q.faces[i]
+        let t = countdown_tick(&f.clock,now_ms)
+        if t.changed && f.clock.left > 0 { q.dirty = true }
+        if t.say && i == q.main { q.say = true }
+    }
+}
+
+// ---- Input ----
+
+fn own(q: *const Confirmation,id: u32) -> i64 {
+    for i in 0..q.count { if q.faces[i].window != 0 && q.faces[i].window == id { return i } }
+    return -1
+}
+// Another window went above the question. Not a word from it under a lock screen.
+fn restacked(q: *Confirmation,d: *const x.Display,e: *const ev.Event) -> r.Op {
+    if own(q,e.window) >= 0 { return r.Op.None }
+    if e.kind == 19 && lock.cover_mark(d,e.window,q.cover) { return r.Op.Revert }
+    if e.kind != 19 && (e.kind != 22 || own(q,e.sibling) < 0) { return r.Op.None }
+    if e.kind == 19 && !e.override_redirect { return r.Op.None }
+    if q.raises >= RAISES { return r.Op.None }
+    q.raises += 1
+    for &f in q.faces[..q.count] { if f.window != 0 { windows.configure(d,f.window,windows.STACK,windows.Changes {}) } }
+    return r.Op.None
+}
+fn answer(q: *Confirmation,i: InputEvent,mods: u32) -> r.Op {
+    let before = q.input
+    let strip = &q.faces[q.main].view.strip
+    let a = dispatch_surface_command(strip,&q.input,nodes(q),i,mods)
+    let s = &q.input
+    if !same_key(before.focus,s.focus) || !same_key(before.hover,s.hover) || !same_key(before.capture,s.capture) ||
+       before.held != s.held { q.dirty = true }
+    if a.kind == IntentKind.Cancel { return r.Op.Revert }
+    if !current_input(s,nodes(q),a) { return r.Op.None }
+    if a.target.name == KEEP { return r.Op.Keep }
+    return r.Op.Revert
+}
+fn event(q: *Confirmation,e: *const ev.Event,sym: u32,repeat: bool) -> r.Op {
+    if e.synthetic { return r.Op.None }
+    let mods = e.state as u32 & 77
+    if e.kind == 2 || e.kind == 3 {
+        if e.kind == 2 && !repeat && !valid_key(q.input.capture) &&
+           ((sym == 0xff1b && mods == 0) || (sym == 'w' && mods == 4)) { return r.Op.Revert }
+        var i = InputEvent { kind:InputKind.KeyUp,sym:sym,repeat:repeat,backwards:(mods & 1) != 0 }
+        if e.kind == 2 { i.kind = InputKind.KeyDown }
+        return answer(q,i,mods)
+    }
+    let k = own(q,e.window)
+    if k < 0 || e.kind < 4 || e.kind > 8 || e.kind == 7 { return r.Op.None }
+    let f = &q.faces[k]
+    var i = InputEvent { kind:InputKind.Move }
+    if e.kind != 8 && f.room { i.target = command_hit(&f.view.strip,e.root_x as i64-f.box.x,e.root_y as i64-f.box.y) }
+    if e.kind == 4 || e.kind == 5 {
+        if e.detail != 1 { return r.Op.None }
+        i.kind = InputKind.Up
+        if e.kind == 4 { i.kind = InputKind.Down }
+        // Next to the buttons a press changes nothing.
+        if e.kind == 4 && !valid_key(i.target) { return r.Op.None }
+    }
+    return answer(q,i,mods)
+}
+
+// ---- Screen reader ----
+
+fn publish(q: *Confirmation,b: *at.Bridge,window: Box) -> bool {
+    let f = &q.faces[q.main]
+    if !voice.publish_dialog(b,&f.view,&q.input,f.box.x-window.x,f.box.y-window.y) { return false }
+    if !q.say { return true }
+    q.say = false
+    return voice.announce_countdown(b,&f.view)
+}
+fn silence(b: *at.Bridge) -> bool {
+    return at.access_find_key(b,key(1)) == null || at.remove_key(b,key(1))
+}
+
+// ---- The window of Settings ----
+
 // Retain the ordinary document mapping for transient undersized clients.
 // Supported short frames keep physical coordinates for paint, input and
 // accessibility. Displays can still take over with its resolution sheet.
-extern "libcairo.so.2" fn cairo_surface_set_device_scale(surface: *void,x: f64,y: f64)
 fn document(box: Box) -> Box {
     if box.w >= 300 && box.h >= win.SHORT_HEIGHT { return box }
     let p = max_i64(1,min_i64(box.w*100/300,box.h*100/240))
@@ -60,12 +421,25 @@ fn scale(s: *win.Client,box: Box) {
     let b = &s.pixels
     cairo_surface_set_device_scale(b.canvas.surface,box.w as f64/b.width as f64,box.h as f64/b.height as f64)
 }
-
+// After Keep the window can be larger than its monitor.
+fn oversized(m: *const mon.Draft,window: Box) -> bool {
+    var best: i64
+    var room = true
+    for &p in m.goal.items[..m.goal.count] {
+        let a = set.area(&m.all,p)
+        let w = min_i64(window.x+window.w,a.x+a.w)-max_i64(window.x,a.x)
+        let h = min_i64(window.y+window.h,a.y+a.h)-max_i64(window.y,a.y)
+        if a.w == 0 || w <= 0 || h <= 0 || w*h <= best { continue }
+        best = w*h
+        room = window.w <= a.w && window.h <= a.h
+    }
+    return !room
+}
 fn refit(q: *Confirmation,s: *win.Client,d: *const x.Display,id: u32,extents: u32,e: *ed.Editor) -> bool {
     if !resolve_theme(&s.requested,&s.styles,&e.styles.effective) { return false }
     let t = &e.styles.effective.application
     let area = fit.monitor_space(d,&e.monitors,id,extents,(t.panel_height as f64*t.scale) as i64)
-    if area.w <= 0 || area.h <= 0 || (q.live && (area.w < 240 || area.h < 90)) { return false }
+    if area.w <= 0 || area.h <= 0 { return false }
     if area.x == q.area.x && area.y == q.area.y && area.w == q.area.w && area.h == q.area.h &&
        q.percent == to_appearance(&s.requested).scale { return true }
     q.area = area
@@ -73,7 +447,7 @@ fn refit(q: *Confirmation,s: *win.Client,d: *const x.Display,id: u32,extents: u3
     var rect = fit.candidate(area,t.scale,s.normal).client
     var hints: [18]u32
     hints[0] = 20
-    if q.live || area.w < 300 || area.h < 240 {
+    if area.w < 300 || area.h < 240 {
         rect = fit.fit(area,t.scale).client
         if area.w < 400 || area.h < 300 { rect = area }
         hints[5] = min_i64(320,area.w) as u32
@@ -86,55 +460,4 @@ fn refit(q: *Confirmation,s: *win.Client,d: *const x.Display,id: u32,extents: u3
     return prop.put32(d,id,40,41,hints[..]) &&
         windows.configure(d,id,windows.POSITION|windows.SIZE,windows.Changes {
             x:rect.x as i16,y:rect.y as i16,width:rect.w as u16,height:rect.h as u16 }) == 0
-}
-
-fn arrange(q: *Confirmation,s: *win.Client,d: *const x.Display,id: u32,e: *ed.Editor,box: Box) -> bool {
-    var p = min_i64(q.percent,min_i64(box.w*100/400,box.h*100/320))
-    if box.w < 400 || box.h < 300 { p = min_i64(100,min_i64(box.w*100/320,box.h*100/120)) }
-    if p != s.pixels.percent || box.w != s.pixels.width || box.h != s.pixels.height {
-        cancel_input(&s.input)
-        s.input.focus = ControlKey {}
-        s.input.hover = ControlKey {}
-    }
-    if backing_configure(&s.pixels,d,id,box.w,box.h,p) != 0 { return false }
-    scale(s,box)
-    s.theme = e.styles.effective.application
-    rows.arrange_confirmation(&s.pixels.canvas,&s.theme,e,&q.layout,box.w*100/p,box.h*100/p)
-    let ids = [ed.Id.Revert,ed.Id.Keep]
-    for i,name in ids {
-        q.nodes[i] = InputNode { key:ControlKey { surface:1,page:2,object:1,generation:1,name:name },
-            enter:true,space:true }
-    }
-    reconcile_input(&s.input,q.nodes[..])
-    if !valid_key(s.input.focus) { focus_input(&s.input,q.nodes[..],q.nodes[0].key) }
-    s.ready = true
-    return true
-}
-fn paint(q: *Confirmation,s: *win.Client,e: *ed.Editor) -> bool {
-    let b = &s.pixels
-    if !backing_damage(b,Box {},Box { w:b.width,h:b.height }) { return false }
-    let c = backing_begin(b)
-    if c == null { return false }
-    for n in q.nodes {
-        let item = &e.items[n.key.name]
-        item.focused = same_key(n.key,s.input.focus)
-        item.hovered = same_key(n.key,s.input.hover)
-        item.armed = same_key(n.key,s.input.capture) && s.input.held == 0
-        item.key = 0
-        if same_key(n.key,s.input.capture) { item.key = s.input.held }
-    }
-    view.paint_confirmation_editor(c,e,&s.theme,&q.layout)
-    return backing_submit(b) == Submission.Copied
-}
-fn dispatch(q: *Confirmation,s: *win.Client,e: *ed.Editor,event: InputEvent,x: i64,y: i64) -> r.Op {
-    var input = event
-    for n in q.nodes {
-        if contains(snapped(e.items[n.key.name].bounds,s.pixels.percent),x,y) { input.target = n.key }
-    }
-    let result = dispatch_input(&s.input,q.nodes[..],input)
-    if current_input(&s.input,q.nodes[..],result) {
-        if result.target.name == ed.Id.Keep { return r.Op.Keep }
-        return r.Op.Revert
-    }
-    return r.Op.None
 }

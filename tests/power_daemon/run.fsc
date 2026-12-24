@@ -7,6 +7,7 @@ import std.mem
 import std.os
 import std.process
 import std.testing
+import integration.xlib as xlib
 
 extern "libc.so.6" fn kill(pid: i32, sig: i32) -> i32
 extern "libsystemd.so.0" fn sd_bus_call(bus: *void, m: *void, us: u64, err: *void, reply: **void) -> i32
@@ -20,6 +21,14 @@ const LOCK = "/tmp/pd.lock"
 const EVLOG = "/tmp/pd-events.log"
 const BAD_CFG = "/tmp/pd-bad.conf"
 const CFG = "/tmp/pd-idle.conf"
+const ACTING = "/build/power-daemon-stage/lopix-powerd"
+const POWER_CALLS = "/tmp/power-calls"
+const LOCKER_LOG = "/tmp/pd-locker.log"
+const COVER = "/tmp/pd-cover"
+const NO_COVER = "/tmp/pd-no-cover"
+
+extern "libXss.so.1" fn XScreenSaverQueryInfo(d: *void, w: u64, info: *SaverInfo) -> i32
+struct SaverInfo { window: u64, state: i32, kind: i32, duration: u64, idle: u64, mask: u64 }
 
 fn write_text(path: *const u8, body: *const u8) -> bool {
     let fd = os_open(path, OS_O_WRONLY_CREAT_TRUNC, 420)
@@ -79,6 +88,128 @@ fn clear_inhibitors(bus: *void) -> bool {
     return true
 }
 
+fn count(path: *const u8, needle: *const u8) -> i64 {
+    var text: [4096]u8
+    if read_text(path, &text[0], 4096) <= 0 { return 0 }
+    var found: i64
+    let n = str_len(needle)
+    for i in 0..str_len(&text[0]) { if mem_cmp_bytes(&text[i], needle, n) == 0 { found += 1 } }
+    return found
+}
+
+fn comes(path: *const u8, needle: *const u8, times: i64) -> bool {
+    for _ in 0..400 {
+        if count(path, needle) >= times { return true }
+        os_sleep_ms(10)
+    }
+    return false
+}
+
+fn power_mode(bus: *void, mode: *const u8) -> bool {
+    var m: *void
+    if sd_bus_message_new_method_call(bus, &m, "org.freedesktop.login1", "/org/freedesktop/login1",
+        "org.lopix.PowerInhibitorsFixture", "SetPowerMode") < 0 { return false }
+    defer sd_bus_message_unref(m)
+    if sd_bus_message_append_basic(m, 's', mode) < 0 { return false }
+    var reply: *void
+    if sd_bus_call(bus, m, 2000000, null, &reply) < 0 || reply == null { return false }
+    sd_bus_message_unref(reply)
+    return true
+}
+
+fn save_times(display_ms: u32, system_ms: u32) -> bool {
+    var prefs = ip.defaults()
+    prefs.display_ms = display_ms; prefs.system_ms = system_ms
+    var text: [256]u8
+    let n = ip.encode_document(&prefs, text[..255])
+    if n <= 0 { return false }
+    text[n] = 0
+    return write_text(CFG, &text[0])
+}
+
+fn screen_is_off() -> bool {
+    var info: SaverInfo
+    return XScreenSaverQueryInfo(xlib.display, xlib.root as u64, &info) != 0 && info.state == 1
+}
+
+fn move_pointer(x: i32) {
+    xlib.XTestFakeMotionEvent(xlib.display, 0, x, 50, 0)
+    xlib.XSync(xlib.display, 0)
+}
+
+// The real thing, with a stand-in for the lock screen and for logind.
+fn test_act(bus: *void) {
+    env_set("DISPLAY", DISP); env_set("XAUTHORITY", XAUTH)
+    test_expect(xlib.connect(), "connect")
+    fs_unlink(EVLOG); fs_unlink(CFG); fs_unlink(POWER_CALLS); fs_unlink(LOCKER_LOG); fs_unlink(COVER)
+    let argv: [8]*const u8 = [
+        ACTING, "--act", "--idle-config", CFG, "--lock-path", LOCK, "--event-log", EVLOG,
+    ]
+    var quiet = ProcOpts { stdout_mode: PROC_STDIO_NULL, stderr_mode: PROC_STDIO_NULL }
+    let p = proc_spawn(argv[..], &quiet)
+    test_expect(p != null, "spawn acting powerd")
+    test_expect(comes(EVLOG, "POWERD_READY", 1), "acting powerd ready")
+
+    os_sleep_ms(700)
+    test_expect(count(EVLOG, "SLEEP") == 0 && !screen_is_off() && !fs_exists(LOCKER_LOG) && !fs_exists(POWER_CALLS),
+        "nothing saved, nothing sleeps")
+
+    // Saved while powerd runs.
+    test_expect(save_times(300, 600), "save times")
+    test_expect(comes(EVLOG, "IDLE_TIMES changed", 1), "powerd notices the new times")
+    test_expect(comes(EVLOG, "SCREEN black", 1) && screen_is_off(), "the screen goes off")
+    test_expect(comes(LOCKER_LOG, "start", 1), "the lock screen is started before sleep")
+    os_sleep_ms(700)
+    test_expect(!fs_exists(POWER_CALLS), "no sleep before the screen is covered")
+    test_expect(write_text(COVER, ""), "cover the screen")
+    test_expect(comes(POWER_CALLS, "Suspend 0", 1), "Suspend reaches logind on the system bus")
+    test_expect(comes(EVLOG, "SUSPEND done", 1), "logind said yes")
+
+    // Coming back to a screen that is still locked. The next sleep needs no second locker.
+    move_pointer(10)
+    test_expect(!screen_is_off(), "the pointer turns the screen on")
+    test_expect(power_mode(bus, "deny"), "logind says no")
+    test_expect(comes(EVLOG, "SUSPEND refused", 1), "a refusal is noticed")
+    test_expect(count(LOCKER_LOG, "start") == 1, "one lock screen for both")
+    var st = ProcStatus {}
+    test_expect(proc_try_wait(p, &st) == 0, "powerd goes on after a refusal")
+
+    // Unlocked, and somebody comes back while the screen is being locked.
+    test_expect(power_mode(bus, "accept"), "logind says yes")
+    fs_unlink(COVER)
+    test_expect(write_text("/tmp/pd-unlock", ""), "unlock")
+    test_expect(comes(LOCKER_LOG, "unlocked", 1), "the lock screen ends")
+    fs_unlink("/tmp/pd-unlock")
+    fs_unlink(POWER_CALLS)
+    move_pointer(20)
+    test_expect(comes(LOCKER_LOG, "start", 2), "locked again for the next sleep")
+    move_pointer(30)
+    test_expect(write_text(COVER, ""), "cover the screen again")
+    test_expect(comes(EVLOG, "SUSPEND withdrawn", 1), "no sleep when somebody is there")
+    test_expect(!fs_exists(POWER_CALLS), "logind is not asked then")
+
+    // The screen cannot be locked.
+    fs_unlink(COVER)
+    test_expect(write_text(NO_COVER, "") && write_text("/tmp/pd-unlock", ""), "the next lock fails")
+    test_expect(comes(LOCKER_LOG, "unlocked", 2), "the lock screen ends again")
+    fs_unlink("/tmp/pd-unlock")
+    fs_unlink(POWER_CALLS)
+    move_pointer(40)
+    test_expect(comes(EVLOG, "SUSPEND not locked", 1), "a failed lock is noticed")
+    test_expect(!fs_exists(POWER_CALLS), "no sleep without a lock")
+
+    // Back to never.
+    fs_unlink(CFG)
+    test_expect(comes(EVLOG, "IDLE_TIMES changed", 2), "powerd notices that the times are gone")
+    move_pointer(50)
+    let before = count(EVLOG, "SLEEP")
+    os_sleep_ms(900)
+    test_expect(count(EVLOG, "SLEEP") == before && !screen_is_off(), "nothing sleeps after that")
+    let _ = kill(proc_pid(p) as i32, 15)
+    test_expect(proc_wait(p, &st) == 0 && st.exited && st.exit_code == 0, "acting powerd exits 0")
+    xlib.XCloseDisplay(xlib.display)
+}
+
 // powerd itself must find logind on the system bus and act on the timers.
 fn test_system_bus() {
     var addr: [512]u8
@@ -127,6 +258,7 @@ fn test_system_bus() {
     let _ = kill(proc_pid(p) as i32, 15)
     var st = ProcStatus {}
     test_expect(proc_wait(p, &st) == 0 && st.exited && st.exit_code == 0, "powerd with timers exits 0")
+    test_act(bus)
 }
 
 fn main() -> i64 {

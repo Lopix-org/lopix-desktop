@@ -1,5 +1,9 @@
-include arch-scenes.mk
+include Makefile
 include gallery-sheet.mk
+
+# Even parity over scheme, thickness, scale and compositor.
+SCENES := graphite-48-100-opaque graphite-48-125-cm graphite-36-100-cm graphite-36-125-opaque \
+          silver-48-100-cm silver-48-125-opaque silver-36-100-opaque silver-36-125-cm
 
 GALLERY_TARGETS := $(addprefix gallery-,$(SCENES))
 .PHONY: gallery-scenes $(GALLERY_TARGETS)

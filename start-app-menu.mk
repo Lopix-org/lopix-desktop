@@ -5,7 +5,7 @@ START_APP_MENU_CASES := start-app-menu-pins start-app-menu-kinds start-app-menu-
 .PHONY: start-app-menu-test $(START_APP_MENU_CASES)
 start-app-menu-test: $(START_APP_MENU_CASES)
 
-$(UX_BIN)/start-app-menu-test: tests/start_app_menu/run.fsc tests/settings_frame_access/reader.fsc tests/ux/stage.fsc tests/ux/hardware.fsc tests/live/harness.fsc $(wildcard tests/integration/*.fsc) $(SHARED_INPUTS) start-app-menu.mk $(LIVE_STAMP) | $(UX_BIN)
+$(UX_BIN)/start-app-menu-test: tests/start_app_menu/run.fsc tests/settings_frame_access/reader.fsc tests/ux/stage.fsc tests/ux/named.fsc tests/ux/hardware.fsc tests/live/harness.fsc $(wildcard tests/integration/*.fsc) $(SHARED_INPUTS) start-app-menu.mk $(LIVE_STAMP) | $(UX_BIN)
 	$(COMPILE) -I tests $< -o $@
 
 $(START_APP_MENU_CASES): private PRIVATE_EXTRA = --bind "$(CURDIR)/$(LIVE_STAGE)" /opt/lopix/bin --ro-bind "$(CURDIR)/$(UX_BIN)" /opt/ux --bind "$(CURDIR)/build/$@" /out --setenv UX_THEME $(THEME) --setenv UX_SCALE $(SCALE)

@@ -1,6 +1,6 @@
 include Makefile
 
-build/start-input: tests/start_input/run.fsc tests/start_input/grab.fsc tests/integration/xlib.fsc tests/integration/process.fsc $(SHARED_INPUTS) start-input.mk | build
+build/start-input: tests/start_input/run.fsc tests/start_input/grab.fsc tests/integration/start_spots.fsc tests/integration/xlib.fsc tests/integration/process.fsc $(SHARED_INPUTS) start-input.mk | build
 	$(COMPILE) -I tests $< -o $@
 
 # Each case has its own bus, display and cold Shell. Use -k to collect all failures.

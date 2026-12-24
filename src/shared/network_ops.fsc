@@ -1,0 +1,1288 @@
+import lopix.service.bus as sd
+import lopix.service.client as svc
+import shared.network as nm
+import std.mem
+
+// What the network panel needs below its drawing: the networks, cables and VPNs
+// that NetworkManager knows, and the changes a person can ask for. One client,
+// one event thread, one call at a time, and no call that waits. The list is
+// read whole and replaces the old one in one step, so it never flickers.
+const SERVICE = "org.freedesktop.NetworkManager"
+const ROOT_PATH = "/org/freedesktop/NetworkManager"
+const OBJECTS_PATH = "/org/freedesktop"
+const OBJECTS_IFACE = "org.freedesktop.DBus.ObjectManager"
+const PROPS_IFACE = "org.freedesktop.DBus.Properties"
+const DEVICE_IFACE = "org.freedesktop.NetworkManager.Device"
+const WIRELESS_IFACE = "org.freedesktop.NetworkManager.Device.Wireless"
+const WIRED_IFACE = "org.freedesktop.NetworkManager.Device.Wired"
+const STATISTICS_IFACE = "org.freedesktop.NetworkManager.Device.Statistics"
+const POINT_IFACE = "org.freedesktop.NetworkManager.AccessPoint"
+const ACTIVE_IFACE = "org.freedesktop.NetworkManager.Connection.Active"
+const SETTINGS_IFACE = "org.freedesktop.NetworkManager.Settings"
+const PROFILE_IFACE = "org.freedesktop.NetworkManager.Settings.Connection"
+const SIGNALS = "type='signal',sender='org.freedesktop.NetworkManager',path_namespace='/org/freedesktop/NetworkManager'"
+
+const MAX_NETWORKS = 64
+const MAX_POINTS = 256
+const MAX_PROFILES = 256
+const MAX_DEVICES = 32
+const MAX_ACTIVES = 32
+const MAX_CABLES = 8
+const MAX_VPNS = 32
+const PATH = 128
+const SSID_MAX = 32
+const SECRET_MAX = 128
+const READ_MS = 3000
+// A change may wait for a person at a permission question.
+const WRITE_MS = 60000
+// Signal strength changes all the time. Read for it once a second at most.
+const QUIET_US = 1000000u64
+const SCAN_US = 15000000u64
+const CONNECT_US = 90000000u64
+const SETTLE_US = 15000000u64
+const NEVER = 0xffffffffffffffffu64
+
+extern "libsystemd.so.0" fn sd_bus_message_skip(m: *void, types: *const u8) -> i32
+extern "libsystemd.so.0" fn sd_bus_message_rewind(m: *void, complete: i32) -> i32
+extern "libsystemd.so.0" fn sd_bus_message_copy(m: *void, source: *void, all: i32) -> i32
+extern "libsystemd.so.0" fn sd_bus_message_sensitive(m: *void) -> i32
+extern "libsystemd.so.0" fn sd_bus_message_set_allow_interactive_authorization(m: *void, allow: i32) -> i32
+extern "libsystemd.so.0" fn sd_bus_message_append_array(m: *void, code: u8, p: *const void, n: u64) -> i32
+extern "libsystemd.so.0" fn sd_bus_message_read_array(m: *void, code: u8, p: **const void, n: *u64) -> i32
+extern "libsystemd.so.0" fn sd_bus_message_get_path(m: *void) -> *const u8
+extern "libsystemd.so.0" fn sd_bus_message_get_interface(m: *void) -> *const u8
+extern "libsystemd.so.0" fn sd_bus_message_get_member(m: *void) -> *const u8
+
+enum Status { Closed, Reading, Absent, Ready, Failed }
+// Blocked is a switch or key on the computer. Off is the setting.
+enum Wifi { Unknown, NoHardware, Unmanaged, Blocked, Off, On }
+// Password also stands for networks that take WPA2 and WPA3 passwords.
+enum Security { Open, Enhanced, Password, Sae, Wep, Enterprise }
+enum Link { Down, Connecting, Up, Leaving }
+enum Kind { None, Connect, Disconnect, Forget, Switch }
+enum Result {
+    None, Working, Done, WrongPassword, PasswordNeeded, BadPassword, Denied, NotFound,
+    Removed, Unsupported, TimedOut, Restarted, Cancelled, Unavailable, Busy, Failed,
+}
+
+struct Network {
+    ssid: [33]u8, ssid_len: i64, name: [100]u8, strength: i64, bars: i64,
+    security: Security, link: Link, saved: bool,
+    point: [PATH]u8, profile: [PATH]u8, active: [PATH]u8,
+}
+struct Cable { device: [PATH]u8, name: [64]u8, plugged: bool, link: Link, active: [PATH]u8 }
+struct Vpn { profile: [PATH]u8, name: [100]u8, link: Link, active: [PATH]u8 }
+struct View {
+    serial: u64, wifi: Wifi, scanning: bool,
+    network_count: i64, networks: [MAX_NETWORKS]Network,
+    cable_count: i64, cables: [MAX_CABLES]Cable,
+    vpn_count: i64, vpns: [MAX_VPNS]Vpn,
+}
+// kept is false when the network works but could not be saved for next time.
+struct Operation { id: u64, kind: Kind, result: Result, ssid: [33]u8, ssid_len: i64, kept: bool }
+
+// As read, before it becomes a view.
+struct Device {
+    path: [PATH]u8, name: [64]u8, kind: u32, state: u32, managed: bool, carrier: bool,
+    active: [PATH]u8, last_scan: i64, point: [PATH]u8,
+}
+struct Point { path: [PATH]u8, ssid: [33]u8, ssid_len: i64, strength: i64, security: Security }
+struct Active { path: [PATH]u8, profile: [PATH]u8, state: u32 }
+enum ProfileKind { Other, Wifi, Vpn }
+struct Profile {
+    path: [PATH]u8, name: [100]u8, ssid: [33]u8, ssid_len: i64, kind: ProfileKind,
+    security: Security, stamp: u64, fetched: bool, seen: bool,
+}
+
+enum Call { None, Objects, Profile, Scan, Step }
+enum Step { None, Fetch, Add, Activate, Waiting, Save, DropOld, DropNew, Deactivate, Delete, Switch }
+
+struct Job {
+    step: Step, device: [PATH]u8, point: [PATH]u8, active: [PATH]u8, profile: [PATH]u8,
+    old: [PATH]u8, ssid: [33]u8, ssid_len: i64, security: Security, hidden: bool,
+    // We made this profile. It is only in the memory of the service until it works.
+    fresh: bool, with_password: bool, want: bool, cancelled: bool, up: bool,
+    reason: u32, active_reason: u32, outcome: Result, deadline_us: u64, after: u64,
+    source: *void,
+}
+
+struct Panel {
+    client: svc.Client, match_slot: *void, match_failed: bool,
+    generation: u64, status: Status, error: Result,
+    view: View, next: View, operation: Operation, job: Job,
+    call: Call, call_path: [PATH]u8,
+    reading: bool, read_id: u64, urgent: bool, quiet: bool, quiet_at_us: u64,
+    held: bool, resort: bool, want_scan: bool, scan_mark: i64, scan_until_us: u64,
+    wifi_enabled: bool, wifi_allowed: bool, wifi_device: i64,
+    device_count: i64, devices: [MAX_DEVICES]Device,
+    point_count: i64, points: [MAX_POINTS]Point,
+    member_count: i64, members: [MAX_POINTS][PATH]u8,
+    active_count: i64, actives: [MAX_ACTIVES]Active,
+    profile_count: i64, profiles: [MAX_PROFILES]Profile,
+    // Only from connect() until the call that carries it. See wipe().
+    secret: [SECRET_MAX + 1]u8, secret_len: i64,
+}
+
+// The compiler may drop plain writes to memory that nobody reads again.
+fn wipe(p: *Panel) {
+    for i in 0..(SECRET_MAX + 1) { @atomic_store(&p.secret[i], 0u8, relaxed) }
+    p.secret_len = 0
+}
+
+fn starts(s: *const u8, prefix: *const u8) -> bool {
+    let n = str_len(prefix)
+    return str_len(s) >= n && mem_cmp_bytes(s, prefix, n) == 0
+}
+fn ends(s: *const u8, tail: *const u8) -> bool {
+    let n = str_len(s)
+    let t = str_len(tail)
+    return n >= t && str_equal(s + (n - t), tail)
+}
+
+fn set_path(dst: *u8, src: *const u8) -> bool {
+    mem_set_bytes(dst, 0, PATH)
+    if src == null || str_len(src) >= PATH { return false }
+    if !str_equal(src, "/") && !nm.valid_nm_path(src) { return false }
+    mem_copy_bytes(dst, src, str_len(src))
+    return true
+}
+// "/" is how the service says none.
+fn real(path: *const u8) -> bool { return path[0] != 0 && path[1] != 0 }
+
+// Bytes of one valid character, 0 when there is none.
+fn character(s: *const u8, n: i64) -> i64 {
+    let a = s[0]
+    if a < 0x20 || a == 0x7f { return 0 }
+    if a < 0x80 { return 1 }
+    var size = 0
+    if a >= 0xc2 && a <= 0xdf { size = 2 }
+    else if a >= 0xe0 && a <= 0xef { size = 3 }
+    else if a >= 0xf0 && a <= 0xf4 { size = 4 }
+    if size == 0 || size > n { return 0 }
+    for i in 1..size { if (s[i] & 0xc0) != 0x80 { return 0 } }
+    let b = s[1]
+    if (a == 0xe0 && b < 0xa0) || (a == 0xed && b > 0x9f) || (a == 0xf0 && b < 0x90) || (a == 0xf4 && b > 0x8f) ||
+        (a == 0xc2 && b < 0xa0) { return 0 }
+    return size
+}
+// A name to show. A network name is any 32 bytes, so the rest becomes '?'.
+fn readable(dst: *u8, cap: i64, src: *const u8, n: i64) {
+    mem_set_bytes(dst, 0, cap)
+    var i = 0
+    var at = 0
+    while i < n {
+        let size = character(src + i, n - i)
+        if at + size >= cap - 1 { return }
+        if size == 0 { dst[at] = '?'; at += 1; i += 1; continue }
+        mem_copy_bytes(dst + at, src + i, size)
+        at += size
+        i += size
+    }
+}
+
+fn same_name(a: *const u8, an: i64, b: *const u8, bn: i64) -> bool {
+    return an == bn && mem_cmp_bytes(a, b, an) == 0
+}
+fn takes_password(s: Security) -> bool { return s == Security.Password || s == Security.Sae }
+// One password opens a network before and after its move to WPA3.
+fn compatible(a: Security, b: Security) -> bool { return a == b || takes_password(a) && takes_password(b) }
+fn bars_for(strength: i64) -> i64 {
+    if strength >= 80 { return 4 }
+    if strength >= 55 { return 3 }
+    if strength >= 30 { return 2 }
+    if strength >= 5 { return 1 }
+    return 0
+}
+fn point_security(flags: u32, wpa: u32, rsn: u32) -> Security {
+    let all = wpa | rsn
+    if (all & 0x100) != 0 { return Security.Password }
+    if (all & 0x400) != 0 { return Security.Sae }
+    if (all & 0x2200) != 0 { return Security.Enterprise }
+    if (all & 0x800) != 0 { return Security.Enhanced }
+    if (flags & 1) != 0 && all == 0 { return Security.Wep }
+    return Security.Open
+}
+fn key_security(key: *const u8) -> Security {
+    if str_equal(key, "wpa-psk") { return Security.Password }
+    if str_equal(key, "sae") { return Security.Sae }
+    if str_equal(key, "owe") { return Security.Enhanced }
+    if starts(key, "wpa-eap") { return Security.Enterprise }
+    return Security.Wep
+}
+fn link_for(state: u32) -> Link {
+    if state == 1 { return Link.Connecting }
+    if state == 2 { return Link.Up }
+    if state == 3 { return Link.Leaving }
+    return Link.Down
+}
+
+// What the service would refuse anyway, told before anything is sent.
+fn valid_password(security: Security, s: *const u8, n: i64) -> bool {
+    if s == null || n < 1 || n > SECRET_MAX { return false }
+    for i in 0..n { if s[i] < 0x20 || s[i] == 0x7f { return false } }
+    if security != Security.Password { return true }
+    if n == 64 {
+        for i in 0..n {
+            let c = s[i] | 0x20
+            if !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f') { return false }
+        }
+        return true
+    }
+    return n >= 8 && n <= 63
+}
+
+// ---- Reading
+
+// The next entry of an a{sv}: 1 with its key, 0 at the end, less on a fault.
+fn property(m: *void, key: **const u8) -> i32 {
+    let rc = sd.sd_bus_message_enter_container(m, 'e', "sv")
+    if rc <= 0 { return rc }
+    if sd.sd_bus_message_read_basic(m, 's', key) <= 0 { return -1 }
+    return 1
+}
+fn leave(m: *void) -> bool { return sd.sd_bus_message_exit_container(m) >= 0 }
+fn value(m: *void, code: u8, kind: *const u8, out: *void) -> bool {
+    return sd.sd_bus_message_enter_container(m, 'v', kind) > 0 &&
+        sd.sd_bus_message_read_basic(m, code, out) > 0 && leave(m)
+}
+fn value_bool(m: *void, out: *bool) -> bool {
+    var v: i32
+    if !value(m, 'b', "b", &v) { return false }
+    *out = v != 0
+    return true
+}
+fn value_path(m: *void, dst: *u8) -> bool {
+    var v: *const u8
+    return sd.sd_bus_message_enter_container(m, 'v', "o") > 0 &&
+        sd.sd_bus_message_read_basic(m, 'o', &v) > 0 && set_path(dst, v) && leave(m)
+}
+fn value_text(m: *void, dst: *u8, cap: i64) -> bool {
+    var v: *const u8
+    if sd.sd_bus_message_enter_container(m, 'v', "s") <= 0 || sd.sd_bus_message_read_basic(m, 's', &v) <= 0 { return false }
+    readable(dst, cap, v, str_len(v))
+    return leave(m)
+}
+fn value_ssid(m: *void, dst: *u8, len: *i64) -> bool {
+    var v: *const void
+    var n: u64
+    if sd.sd_bus_message_enter_container(m, 'v', "ay") <= 0 || sd_bus_message_read_array(m, 'y', &v, &n) < 0 || n > 32 { return false }
+    mem_set_bytes(dst, 0, 33)
+    if n > 0 { mem_copy_bytes(dst, v as *const u8, n as i64) }
+    *len = n as i64
+    return leave(m)
+}
+fn skip_value(m: *void) -> bool { return sd_bus_message_skip(m, "v") >= 0 }
+
+fn profile_at(p: *const Panel, path: *const u8) -> i64 {
+    for i in 0..p.profile_count { if str_equal(&p.profiles[i].path[0], path) { return i } }
+    return -1
+}
+fn active_at(p: *const Panel, path: *const u8) -> i64 {
+    for i in 0..p.active_count { if str_equal(&p.actives[i].path[0], path) { return i } }
+    return -1
+}
+fn device_at(p: *const Panel, path: *const u8) -> i64 {
+    for i in 0..p.device_count { if str_equal(&p.devices[i].path[0], path) { return i } }
+    return -1
+}
+
+fn read_root(p: *Panel, m: *void) -> bool {
+    var key: *const u8
+    loop {
+        let rc = property(m, &key)
+        if rc <= 0 { return rc == 0 }
+        var ok = true
+        if str_equal(key, "WirelessEnabled") { ok = value_bool(m, &p.wifi_enabled) }
+        else if str_equal(key, "WirelessHardwareEnabled") { ok = value_bool(m, &p.wifi_allowed) }
+        else { ok = skip_value(m) }
+        if !ok || !leave(m) { return false }
+    }
+}
+fn read_device(m: *void, d: *Device) -> bool {
+    var key: *const u8
+    loop {
+        let rc = property(m, &key)
+        if rc <= 0 { return rc == 0 }
+        var ok = true
+        if str_equal(key, "DeviceType") { ok = value(m, 'u', "u", &d.kind) }
+        else if str_equal(key, "State") { ok = value(m, 'u', "u", &d.state) }
+        else if str_equal(key, "Managed") { ok = value_bool(m, &d.managed) }
+        else if str_equal(key, "Interface") { ok = value_text(m, &d.name[0], 64) }
+        else if str_equal(key, "ActiveConnection") { ok = value_path(m, &d.active[0]) }
+        else if str_equal(key, "Carrier") { ok = value_bool(m, &d.carrier) }
+        else if str_equal(key, "LastScan") { ok = value(m, 'x', "x", &d.last_scan) }
+        else if str_equal(key, "ActiveAccessPoint") { ok = value_path(m, &d.point[0]) }
+        else { ok = skip_value(m) }
+        if !ok || !leave(m) { return false }
+    }
+}
+fn read_active(m: *void, a: *Active) -> bool {
+    var key: *const u8
+    loop {
+        let rc = property(m, &key)
+        if rc <= 0 { return rc == 0 }
+        var ok = true
+        if str_equal(key, "Connection") { ok = value_path(m, &a.profile[0]) }
+        else if str_equal(key, "State") { ok = value(m, 'u', "u", &a.state) }
+        else { ok = skip_value(m) }
+        if !ok || !leave(m) { return false }
+    }
+}
+fn read_point(m: *void, out: *Point) -> bool {
+    var key: *const u8
+    var flags: u32
+    var wpa: u32
+    var rsn: u32
+    loop {
+        let rc = property(m, &key)
+        if rc < 0 { return false }
+        if rc == 0 { break }
+        var ok = true
+        if str_equal(key, "Ssid") { ok = value_ssid(m, &out.ssid[0], &out.ssid_len) }
+        else if str_equal(key, "Flags") { ok = value(m, 'u', "u", &flags) }
+        else if str_equal(key, "WpaFlags") { ok = value(m, 'u', "u", &wpa) }
+        else if str_equal(key, "RsnFlags") { ok = value(m, 'u', "u", &rsn) }
+        else if str_equal(key, "Strength") {
+            var v: u8
+            ok = value(m, 'y', "y", &v)
+            out.strength = v as i64
+            if v > 100 { out.strength = 100 }
+        } else { ok = skip_value(m) }
+        if !ok || !leave(m) { return false }
+    }
+    out.security = point_security(flags, wpa, rsn)
+    return true
+}
+// Saved profiles are read again only when the service says they changed.
+fn read_profiles(p: *Panel, m: *void) -> bool {
+    var key: *const u8
+    loop {
+        let rc = property(m, &key)
+        if rc <= 0 { return rc == 0 }
+        if !str_equal(key, "Connections") { if !skip_value(m) || !leave(m) { return false }; continue }
+        if sd.sd_bus_message_enter_container(m, 'v', "ao") <= 0 || sd.sd_bus_message_enter_container(m, 'a', "o") <= 0 { return false }
+        for i in 0..p.profile_count { p.profiles[i].seen = false }
+        loop {
+            var path: *const u8
+            let more = sd.sd_bus_message_read_basic(m, 'o', &path)
+            if more < 0 { return false }
+            if more == 0 { break }
+            let i = profile_at(p, path)
+            if i >= 0 { p.profiles[i].seen = true; continue }
+            if p.profile_count >= MAX_PROFILES { continue }
+            let q = &p.profiles[p.profile_count]
+            *q = Profile { seen: true }
+            if !set_path(&q.path[0], path) { return false }
+            p.profile_count += 1
+        }
+        if !leave(m) || !leave(m) || !leave(m) { return false }
+        var kept = 0
+        for i in 0..p.profile_count {
+            if !p.profiles[i].seen { continue }
+            if kept != i { p.profiles[kept] = p.profiles[i] }
+            kept += 1
+        }
+        p.profile_count = kept
+    }
+}
+fn read_members(p: *Panel, m: *void) -> bool {
+    var key: *const u8
+    p.member_count = 0
+    loop {
+        let rc = property(m, &key)
+        if rc <= 0 { return rc == 0 }
+        if !str_equal(key, "AccessPoints") { if !skip_value(m) || !leave(m) { return false }; continue }
+        if sd.sd_bus_message_enter_container(m, 'v', "ao") <= 0 || sd.sd_bus_message_enter_container(m, 'a', "o") <= 0 { return false }
+        loop {
+            var path: *const u8
+            let more = sd.sd_bus_message_read_basic(m, 'o', &path)
+            if more < 0 { return false }
+            if more == 0 { break }
+            if p.member_count >= MAX_POINTS { continue }
+            if !set_path(&p.members[p.member_count][0], path) { return false }
+            p.member_count += 1
+        }
+        if !leave(m) || !leave(m) || !leave(m) { return false }
+    }
+}
+fn is_member(p: *const Panel, path: *const u8) -> bool {
+    for i in 0..p.member_count { if str_equal(&p.members[i][0], path) { return true } }
+    return false
+}
+
+// Everything the service has, in one answer. The order of its objects is free,
+// so the adapter comes first, then what it lists, then those access points.
+enum Pass { Things, Members, Points }
+fn walk(p: *Panel, m: *void, pass: Pass) -> bool {
+    if sd_bus_message_rewind(m, 1) < 0 || sd.sd_bus_message_enter_container(m, 'a', "{oa{sa{sv}}}") <= 0 { return false }
+    loop {
+        let rc = sd.sd_bus_message_enter_container(m, 'e', "oa{sa{sv}}")
+        if rc < 0 { return false }
+        if rc == 0 { break }
+        var path: *const u8
+        if sd.sd_bus_message_read_basic(m, 'o', &path) <= 0 || sd.sd_bus_message_enter_container(m, 'a', "{sa{sv}}") <= 0 { return false }
+        var device = Device {}
+        var active = Active {}
+        var is_active = false
+        loop {
+            let more = sd.sd_bus_message_enter_container(m, 'e', "sa{sv}")
+            if more < 0 { return false }
+            if more == 0 { break }
+            var iface: *const u8
+            if sd.sd_bus_message_read_basic(m, 's', &iface) <= 0 { return false }
+            var use = false
+            if pass == Pass.Things {
+                use = str_equal(iface, SERVICE) || str_equal(iface, DEVICE_IFACE) || str_equal(iface, WIRELESS_IFACE) ||
+                    str_equal(iface, WIRED_IFACE) || str_equal(iface, ACTIVE_IFACE) || str_equal(iface, SETTINGS_IFACE)
+            } else if pass == Pass.Members {
+                use = str_equal(iface, WIRELESS_IFACE) && str_equal(path, &p.devices[p.wifi_device].path[0])
+            } else { use = p.point_count < MAX_POINTS && str_equal(iface, POINT_IFACE) && is_member(p, path) }
+            if !use {
+                if sd_bus_message_skip(m, "a{sv}") < 0 || !leave(m) { return false }
+                continue
+            }
+            if sd.sd_bus_message_enter_container(m, 'a', "{sv}") <= 0 { return false }
+            var ok = true
+            if pass == Pass.Members { ok = read_members(p, m) }
+            else if pass == Pass.Points {
+                let q = &p.points[p.point_count]
+                *q = Point {}
+                ok = set_path(&q.path[0], path) && read_point(m, q)
+                p.point_count += 1
+            } else if str_equal(iface, SERVICE) { ok = read_root(p, m) }
+            else if str_equal(iface, SETTINGS_IFACE) { ok = read_profiles(p, m) }
+            else if str_equal(iface, ACTIVE_IFACE) { is_active = true; ok = read_active(m, &active) }
+            else { ok = read_device(m, &device) }
+            if !ok || !leave(m) || !leave(m) { return false }
+        }
+        if !leave(m) || !leave(m) { return false }
+        if is_active && p.active_count < MAX_ACTIVES {
+            if !set_path(&active.path[0], path) { return false }
+            p.actives[p.active_count] = active
+            p.active_count += 1
+        }
+        if (device.kind == 1 || device.kind == 2) && p.device_count < MAX_DEVICES {
+            if !set_path(&device.path[0], path) { return false }
+            p.devices[p.device_count] = device
+            p.device_count += 1
+        }
+    }
+    return leave(m)
+}
+fn read_objects(p: *Panel, m: *void) -> bool {
+    p.device_count = 0
+    p.active_count = 0
+    p.point_count = 0
+    p.member_count = 0
+    p.wifi_enabled = false
+    p.wifi_allowed = true
+    p.wifi_device = -1
+    if !walk(p, m, Pass.Things) { return false }
+    var best = 0
+    for i in 0..p.device_count {
+        let d = &p.devices[i]
+        if d.kind != 2 { continue }
+        var score = 1
+        if d.managed { score = 2 }
+        if d.managed && real(&d.active[0]) { score = 3 }
+        if score > best { best = score; p.wifi_device = i }
+    }
+    if p.wifi_device < 0 { return true }
+    return walk(p, m, Pass.Members) && walk(p, m, Pass.Points)
+}
+
+fn read_profile_group(m: *void, group: *const u8, q: *Profile, vpn: *bool, wifi: *bool) -> bool {
+    var key: *const u8
+    if sd.sd_bus_message_enter_container(m, 'a', "{sv}") <= 0 { return false }
+    let about = str_equal(group, "connection")
+    let radio = str_equal(group, "802-11-wireless")
+    let lock = str_equal(group, "802-11-wireless-security")
+    if lock { q.security = Security.Wep }
+    loop {
+        let rc = property(m, &key)
+        if rc < 0 { return false }
+        if rc == 0 { break }
+        var ok = true
+        if about && str_equal(key, "id") { ok = value_text(m, &q.name[0], 100) }
+        else if about && str_equal(key, "timestamp") { ok = value(m, 't', "t", &q.stamp) }
+        else if about && str_equal(key, "type") {
+            var kind: [64]u8
+            ok = value_text(m, &kind[0], 64)
+            *wifi = str_equal(&kind[0], "802-11-wireless")
+            *vpn = str_equal(&kind[0], "vpn") || str_equal(&kind[0], "wireguard")
+        } else if radio && str_equal(key, "ssid") { ok = value_ssid(m, &q.ssid[0], &q.ssid_len) }
+        else if lock && str_equal(key, "key-mgmt") {
+            var kind: [64]u8
+            ok = value_text(m, &kind[0], 64)
+            q.security = key_security(&kind[0])
+        } else { ok = skip_value(m) }
+        if !ok || !leave(m) { return false }
+    }
+    return leave(m)
+}
+fn read_profile(m: *void, q: *Profile) -> bool {
+    var next = Profile { path: q.path, seen: q.seen, fetched: true }
+    var vpn = false
+    var wifi = false
+    if sd.sd_bus_message_enter_container(m, 'a', "{sa{sv}}") <= 0 { return false }
+    loop {
+        let rc = sd.sd_bus_message_enter_container(m, 'e', "sa{sv}")
+        if rc < 0 { return false }
+        if rc == 0 { break }
+        var group: *const u8
+        if sd.sd_bus_message_read_basic(m, 's', &group) <= 0 || !read_profile_group(m, group, &next, &vpn, &wifi) || !leave(m) { return false }
+    }
+    if wifi { next.kind = ProfileKind.Wifi } else if vpn { next.kind = ProfileKind.Vpn }
+    *q = next
+    return true
+}
+
+// ---- The view
+
+fn network_at(v: *const View, ssid: *const u8, n: i64, security: Security) -> i64 {
+    for i in 0..v.network_count {
+        let e = &v.networks[i]
+        if e.security == security && same_name(&e.ssid[0], e.ssid_len, ssid, n) { return i }
+    }
+    return -1
+}
+fn saved_for(p: *const Panel, ssid: *const u8, n: i64, security: Security) -> i64 {
+    var best = -1
+    for i in 0..p.profile_count {
+        let q = &p.profiles[i]
+        if q.kind != ProfileKind.Wifi || !compatible(q.security, security) || !same_name(&q.ssid[0], q.ssid_len, ssid, n) { continue }
+        if best < 0 || q.stamp > p.profiles[best].stamp { best = i }
+    }
+    return best
+}
+fn add_network(v: *View, ssid: *const u8, n: i64, security: Security, strength: i64, point: *const u8) -> i64 {
+    var i = network_at(v, ssid, n, security)
+    if i >= 0 && v.networks[i].strength >= strength { return i }
+    if i < 0 {
+        if v.network_count < MAX_NETWORKS { i = v.network_count; v.network_count += 1 }
+        else {
+            i = 0
+            for j in 1..MAX_NETWORKS { if v.networks[j].strength < v.networks[i].strength { i = j } }
+            if v.networks[i].strength >= strength { return -1 }
+        }
+        v.networks[i] = Network { ssid_len: n, security: security }
+        mem_copy_bytes(&v.networks[i].ssid[0], ssid, n)
+        readable(&v.networks[i].name[0], 100, ssid, n)
+    }
+    v.networks[i].strength = strength
+    v.networks[i].bars = bars_for(strength)
+    let _ = set_path(&v.networks[i].point[0], point)
+    return i
+}
+
+struct Rank { current: bool, bars: i64, before: i64, strength: i64 }
+fn comes_first(a: *const Network, x: Rank, b: *const Network, y: Rank, still: bool, held: bool) -> bool {
+    if !held && x.current != y.current { return x.current }
+    if !still && x.bars != y.bars { return x.bars > y.bars }
+    if x.before != y.before { return x.before < y.before }
+    if x.strength != y.strength { return x.strength > y.strength }
+    return mem_cmp_bytes(&a.name[0], &b.name[0], 100) < 0
+}
+// The current network first, then by strength. A scan that ends and a panel that
+// lets go sort everything anew. In between a network moves only when its bars
+// change. While a scan runs only the current one may move, and while the panel
+// holds the order nothing does; new ones go to the end.
+fn arrange(p: *Panel, v: *View, old: *const View) {
+    let still = p.held || v.scanning
+    let anew = p.resort && !still
+    if anew { p.resort = false }
+    var ranks: [MAX_NETWORKS]Rank
+    for i in 0..v.network_count {
+        let e = &v.networks[i]
+        var before = network_at(old, &e.ssid[0], e.ssid_len, e.security)
+        if before < 0 || anew { before = MAX_NETWORKS }
+        ranks[i] = Rank { current: e.link != Link.Down, bars: e.bars, before: before, strength: e.strength }
+    }
+    for i in 1..v.network_count {
+        let e = v.networks[i]
+        let r = ranks[i]
+        var at = i
+        while at > 0 && comes_first(&e, r, &v.networks[at - 1], ranks[at - 1], still, p.held) {
+            v.networks[at] = v.networks[at - 1]
+            ranks[at] = ranks[at - 1]
+            at -= 1
+        }
+        v.networks[at] = e
+        ranks[at] = r
+    }
+}
+
+fn build_networks(p: *Panel, v: *View) {
+    let d = &p.devices[p.wifi_device]
+    var in_use = -1
+    if real(&d.active[0]) { in_use = active_at(p, &d.active[0]) }
+    for i in 0..p.point_count {
+        let q = &p.points[i]
+        if q.ssid_len < 1 { continue }
+        let _ = add_network(v, &q.ssid[0], q.ssid_len, q.security, q.strength, &q.path[0])
+    }
+    if in_use >= 0 && link_for(p.actives[in_use].state) != Link.Down {
+        // The profile says which network it is even before there is an access
+        // point, and for a hidden one that no scan shows.
+        let a = &p.actives[in_use]
+        let q = profile_at(p, &a.profile[0])
+        var at = -1
+        for i in 0..p.point_count {
+            let e = &p.points[i]
+            if e.ssid_len > 0 && str_equal(&e.path[0], &d.point[0]) {
+                at = network_at(v, &e.ssid[0], e.ssid_len, e.security)
+                if at < 0 { at = add_network(v, &e.ssid[0], e.ssid_len, e.security, 101, &e.path[0]) }
+                if at >= 0 { v.networks[at].strength = e.strength; v.networks[at].bars = bars_for(e.strength) }
+            }
+        }
+        if at < 0 && q >= 0 && p.profiles[q].ssid_len > 0 {
+            let s = &p.profiles[q]
+            for i in 0..v.network_count {
+                let e = &v.networks[i]
+                if compatible(e.security, s.security) && same_name(&e.ssid[0], e.ssid_len, &s.ssid[0], s.ssid_len) { at = i }
+            }
+            if at < 0 {
+                at = add_network(v, &s.ssid[0], s.ssid_len, s.security, 101, "/")
+                if at >= 0 { v.networks[at].strength = 0; v.networks[at].bars = 0 }
+            }
+        }
+        if at >= 0 {
+            v.networks[at].link = link_for(a.state)
+            v.networks[at].active = a.path
+            v.networks[at].saved = q >= 0
+            v.networks[at].profile = a.profile
+        }
+    }
+    for i in 0..v.network_count {
+        let e = &v.networks[i]
+        if e.saved { continue }
+        let q = saved_for(p, &e.ssid[0], e.ssid_len, e.security)
+        if q >= 0 { e.saved = true; e.profile = p.profiles[q].path }
+    }
+}
+
+fn build_view(p: *Panel) {
+    let v = &p.next
+    *v = View { serial: p.view.serial + 1 }
+    if p.wifi_device < 0 { v.wifi = Wifi.NoHardware }
+    else if !p.wifi_allowed { v.wifi = Wifi.Blocked }
+    else if !p.wifi_enabled { v.wifi = Wifi.Off }
+    else if !p.devices[p.wifi_device].managed { v.wifi = Wifi.Unmanaged }
+    else { v.wifi = Wifi.On }
+    if p.scan_until_us != 0 && (v.wifi != Wifi.On || p.devices[p.wifi_device].last_scan != p.scan_mark) { p.scan_until_us = 0; p.resort = true }
+    v.scanning = p.scan_until_us != 0
+    if v.wifi == Wifi.On { build_networks(p, v) }
+    for i in 0..p.device_count {
+        let d = &p.devices[i]
+        if d.kind != 1 || !d.managed || v.cable_count >= MAX_CABLES { continue }
+        let c = &v.cables[v.cable_count]
+        *c = Cable { device: d.path, name: d.name, plugged: d.carrier }
+        let a = active_at(p, &d.active[0])
+        if a >= 0 { c.link = link_for(p.actives[a].state); c.active = d.active }
+        v.cable_count += 1
+    }
+    for i in 0..p.profile_count {
+        let q = &p.profiles[i]
+        if q.kind != ProfileKind.Vpn || v.vpn_count >= MAX_VPNS { continue }
+        let e = &v.vpns[v.vpn_count]
+        *e = Vpn { profile: q.path, name: q.name }
+        for a in 0..p.active_count {
+            if str_equal(&p.actives[a].profile[0], &q.path[0]) && link_for(p.actives[a].state) != Link.Down {
+                e.link = link_for(p.actives[a].state)
+                e.active = p.actives[a].path
+            }
+        }
+        v.vpn_count += 1
+    }
+    arrange(p, v, &p.view)
+    p.view = p.next
+    p.status = Status.Ready
+    p.error = Result.None
+}
+fn rearrange(p: *Panel) {
+    p.next = p.view
+    p.next.scanning = p.scan_until_us != 0
+    p.next.serial += 1
+    arrange(p, &p.next, &p.view)
+    p.view = p.next
+}
+
+// ---- Changes
+
+fn drop_source(p: *Panel) { p.job.source = sd.sd_bus_message_unref(p.job.source) }
+
+fn finish(p: *Panel, result: Result) {
+    wipe(p)
+    drop_source(p)
+    p.job = Job {}
+    p.operation.result = result
+    p.urgent = true
+}
+// Give up on a connection, and take back the profile that was made for it.
+fn abandon(p: *Panel, result: Result) {
+    wipe(p)
+    p.job.outcome = result
+    if p.job.fresh { p.job.step = Step.DropNew }
+    else if result != Result.Cancelled && result != Result.TimedOut || !real(&p.job.active[0]) { finish(p, result) }
+    else { p.job.step = Step.Deactivate }
+}
+fn wait_for(p: *Panel, us: u64) {
+    p.job.step = Step.Waiting
+    p.job.deadline_us = nm.now_us() + us
+    // Only a read that starts now can show what the call did.
+    p.job.after = p.read_id + 1
+    p.urgent = true
+}
+
+fn secret_result(p: *const Panel) -> Result {
+    if p.job.with_password { return Result.WrongPassword }
+    return Result.PasswordNeeded
+}
+fn failure(p: *const Panel) -> Result {
+    let r = p.job.reason
+    let a = p.job.active_reason
+    if r == 36 || a == 14 || real(&p.job.device[0]) && device_at(p, &p.job.device[0]) < 0 { return Result.Removed }
+    if r == 7 || a == 9 { return secret_result(p) }
+    if a == 10 { return Result.WrongPassword }
+    if r == 53 { return Result.NotFound }
+    return Result.Failed
+}
+
+fn match_for_forget(p: *const Panel) -> i64 {
+    if p.job.ssid_len == 0 { return profile_at(p, &p.job.profile[0]) }
+    return saved_for(p, &p.job.ssid[0], p.job.ssid_len, p.job.security)
+}
+
+// Compare what was asked for with a fresh read.
+fn settle(p: *Panel) {
+    if p.job.step != Step.Waiting || p.read_id < p.job.after { return }
+    let kind = p.operation.kind
+    if kind == Kind.Switch {
+        if p.wifi_device < 0 { finish(p, Result.Removed) }
+        else if p.wifi_enabled == p.job.want { finish(p, Result.Done) }
+        return
+    }
+    if kind == Kind.Forget {
+        if match_for_forget(p) < 0 { finish(p, Result.Done) }
+        return
+    }
+    let a = active_at(p, &p.job.active[0])
+    var state = 4u32
+    if a >= 0 { state = p.actives[a].state }
+    if kind == Kind.Disconnect {
+        if state == 4 { finish(p, Result.Done) }
+        return
+    }
+    // Once up, the password was right, also when it went down again since.
+    if state == 2 || p.job.up {
+        if p.job.fresh { p.job.step = Step.Save } else { finish(p, Result.Done) }
+    } else if state == 4 || real(&p.job.device[0]) && device_at(p, &p.job.device[0]) < 0 { abandon(p, failure(p)) }
+}
+
+fn remote_error(p: *Panel) -> Result {
+    let e = p.client.error
+    if e == svc.Error.Denied { return Result.Denied }
+    if e == svc.Error.Timeout { return Result.TimedOut }
+    if e == svc.Error.Unavailable || e == svc.Error.Transport { return Result.Restarted }
+    if e != svc.Error.Remote || p.client.reply == null { return Result.Failed }
+    // Only the name. The text of an error can quote what was sent.
+    let detail = sd.sd_bus_message_get_error(p.client.reply)
+    if detail == null || detail.name == null { return Result.Failed }
+    if ends(detail.name, ".PermissionDenied") { return Result.Denied }
+    if ends(detail.name, ".NoSecrets") { return secret_result(p) }
+    if ends(detail.name, ".UnknownConnection") || ends(detail.name, ".UnknownDevice") || ends(detail.name, ".UnknownObject") ||
+        ends(detail.name, ".UnknownMethod") || ends(detail.name, ".SpecificObjectNotFound") { return Result.NotFound }
+    return Result.Failed
+}
+
+fn put_text(m: *void, key: *const u8, text: *const u8) -> bool {
+    return sd.sd_bus_message_open_container(m, 'e', "sv") >= 0 && sd.sd_bus_message_append_basic(m, 's', key) >= 0 &&
+        sd.sd_bus_message_open_container(m, 'v', "s") >= 0 && sd.sd_bus_message_append_basic(m, 's', text) >= 0 && leave_out(m) && leave_out(m)
+}
+fn leave_out(m: *void) -> bool { return sd.sd_bus_message_close_container(m) >= 0 }
+fn open_group(m: *void, name: *const u8) -> bool {
+    return sd.sd_bus_message_open_container(m, 'e', "sa{sv}") >= 0 && sd.sd_bus_message_append_basic(m, 's', name) >= 0 &&
+        sd.sd_bus_message_open_container(m, 'a', "{sv}") >= 0
+}
+fn close_group(m: *void) -> bool { return leave_out(m) && leave_out(m) }
+
+// The saved profile without its lock and identity, so that addresses, DNS and
+// the like survive a new password.
+fn put_copy(m: *void, source: *void) -> bool {
+    if sd_bus_message_rewind(source, 1) < 0 || sd.sd_bus_message_enter_container(source, 'a', "{sa{sv}}") <= 0 { return false }
+    loop {
+        let rc = sd.sd_bus_message_enter_container(source, 'e', "sa{sv}")
+        if rc <= 0 { return rc == 0 }
+        var group: *const u8
+        if sd.sd_bus_message_read_basic(source, 's', &group) <= 0 { return false }
+        if str_equal(group, "802-11-wireless-security") {
+            if sd_bus_message_skip(source, "a{sv}") < 0 || !leave(source) { return false }
+            continue
+        }
+        let about = str_equal(group, "connection")
+        if !open_group(m, group) || sd.sd_bus_message_enter_container(source, 'a', "{sv}") <= 0 { return false }
+        loop {
+            var key: *const u8
+            let more = property(source, &key)
+            if more < 0 { return false }
+            if more == 0 { break }
+            if about && (str_equal(key, "uuid") || str_equal(key, "timestamp")) {
+                if !skip_value(source) { return false }
+            } else if sd.sd_bus_message_open_container(m, 'e', "sv") < 0 || sd.sd_bus_message_append_basic(m, 's', key) < 0 ||
+                sd_bus_message_copy(m, source, 0) < 0 || !leave_out(m) { return false }
+            if !leave(source) { return false }
+        }
+        if !leave(source) || !leave(source) || !close_group(m) { return false }
+    }
+}
+fn put_new(m: *void, p: *Panel) -> bool {
+    var name: [100]u8
+    readable(&name[0], 100, &p.job.ssid[0], p.job.ssid_len)
+    if !open_group(m, "connection") || !put_text(m, "id", &name[0]) || !put_text(m, "type", "802-11-wireless") || !close_group(m) { return false }
+    if !open_group(m, "802-11-wireless") || !put_text(m, "mode", "infrastructure") ||
+        sd.sd_bus_message_open_container(m, 'e', "sv") < 0 || sd.sd_bus_message_append_basic(m, 's', "ssid") < 0 ||
+        sd.sd_bus_message_open_container(m, 'v', "ay") < 0 ||
+        sd_bus_message_append_array(m, 'y', &p.job.ssid[0], p.job.ssid_len as u64) < 0 || !leave_out(m) || !leave_out(m) { return false }
+    if p.job.hidden {
+        var yes: i32 = 1
+        if sd.sd_bus_message_open_container(m, 'e', "sv") < 0 || sd.sd_bus_message_append_basic(m, 's', "hidden") < 0 ||
+            sd.sd_bus_message_open_container(m, 'v', "b") < 0 || sd.sd_bus_message_append_basic(m, 'b', &yes) < 0 ||
+            !leave_out(m) || !leave_out(m) { return false }
+    }
+    return close_group(m)
+}
+
+fn encode_add(m: *void, data: *void) -> bool {
+    let p = data as *Panel
+    // sd-bus then clears the message when it frees it.
+    if sd_bus_message_sensitive(m) < 0 || sd_bus_message_set_allow_interactive_authorization(m, 1) < 0 { return false }
+    if sd.sd_bus_message_open_container(m, 'a', "{sa{sv}}") < 0 { return false }
+    if p.job.source != null { if !put_copy(m, p.job.source) { return false } }
+    else if !put_new(m, p) { return false }
+    if p.job.security != Security.Open {
+        var key: *const u8 = "wpa-psk"
+        if p.job.security == Security.Sae { key = "sae" }
+        if p.job.security == Security.Enhanced { key = "owe" }
+        if !open_group(m, "802-11-wireless-security") || !put_text(m, "key-mgmt", key) { return false }
+        if takes_password(p.job.security) && !put_text(m, "psk", &p.secret[0]) { return false }
+        if !close_group(m) { return false }
+    }
+    return leave_out(m) && sd.sd_bus_message_append_basic(m, 'o', &p.job.device[0]) >= 0 &&
+        sd.sd_bus_message_append_basic(m, 'o', &p.job.point[0]) >= 0 &&
+        sd.sd_bus_message_open_container(m, 'a', "{sv}") >= 0 && put_text(m, "persist", "memory") && leave_out(m)
+}
+fn encode_activate(m: *void, data: *void) -> bool {
+    let p = data as *Panel
+    return sd_bus_message_set_allow_interactive_authorization(m, 1) >= 0 &&
+        sd.sd_bus_message_append_basic(m, 'o', &p.job.profile[0]) >= 0 &&
+        sd.sd_bus_message_append_basic(m, 'o', &p.job.device[0]) >= 0 &&
+        sd.sd_bus_message_append_basic(m, 'o', &p.job.point[0]) >= 0
+}
+fn encode_active(m: *void, data: *void) -> bool {
+    return sd_bus_message_set_allow_interactive_authorization(m, 1) >= 0 &&
+        sd.sd_bus_message_append_basic(m, 'o', &(data as *Panel).job.active[0]) >= 0
+}
+fn encode_nothing(m: *void, data: *void) -> bool { return sd_bus_message_set_allow_interactive_authorization(m, 1) >= 0 }
+fn encode_switch(m: *void, data: *void) -> bool {
+    var on: i32 = 0
+    if (data as *Panel).job.want { on = 1 }
+    return sd_bus_message_set_allow_interactive_authorization(m, 1) >= 0 &&
+        sd.sd_bus_message_append_basic(m, 's', SERVICE) >= 0 && sd.sd_bus_message_append_basic(m, 's', "WirelessEnabled") >= 0 &&
+        sd.sd_bus_message_open_container(m, 'v', "b") >= 0 && sd.sd_bus_message_append_basic(m, 'b', &on) >= 0 && leave_out(m)
+}
+fn encode_scan(m: *void, data: *void) -> bool {
+    return sd.sd_bus_message_open_container(m, 'a', "{sv}") >= 0 && leave_out(m)
+}
+
+fn send(p: *Panel, call: Call, method: svc.Method, timeout_ms: i64) -> bool {
+    if svc.request(&p.client, method, timeout_ms) != svc.Error.None { return false }
+    p.call = call
+    return true
+}
+fn send_step(p: *Panel) -> bool {
+    let step = p.job.step
+    var method = svc.Method { path: ROOT_PATH, interface: SERVICE, signature: "", encode: encode_nothing, data: p }
+    var timeout = WRITE_MS
+    if step == Step.Fetch {
+        timeout = READ_MS
+        method.path = &p.job.old[0]; method.interface = PROFILE_IFACE; method.member = "GetSettings"; method.signature = "a{sa{sv}}"
+    } else if step == Step.Add {
+        method.member = "AddAndActivateConnection2"; method.signature = "ooa{sv}"; method.encode = encode_add
+    } else if step == Step.Activate {
+        method.member = "ActivateConnection"; method.signature = "o"; method.encode = encode_activate
+    } else if step == Step.Deactivate {
+        method.member = "DeactivateConnection"; method.encode = encode_active
+    } else if step == Step.Switch {
+        method.interface = PROPS_IFACE; method.member = "Set"; method.encode = encode_switch
+    } else {
+        method.interface = PROFILE_IFACE
+        method.member = "Delete"
+        method.path = &p.job.profile[0]
+        if step == Step.Save { method.member = "Save" }
+        if step == Step.DropOld { method.path = &p.job.old[0] }
+    }
+    let ok = send(p, Call.Step, method, timeout)
+    // The message has it now.
+    if step == Step.Add { wipe(p); drop_source(p) }
+    return ok
+}
+
+fn next_to_forget(p: *Panel) {
+    let i = match_for_forget(p)
+    if i < 0 { wait_for(p, SETTLE_US); return }
+    p.job.profile = p.profiles[i].path
+    p.job.step = Step.Delete
+}
+fn step_done(p: *Panel) {
+    let step = p.job.step
+    let failed = p.client.error != svc.Error.None
+    var result = Result.None
+    if failed { result = remote_error(p) }
+    if step == Step.DropNew { finish(p, p.job.outcome); return }
+    if step == Step.DropOld { finish(p, Result.Done); return }
+    if step == Step.Save {
+        p.operation.kept = !failed
+        // Without a saved new one the old one is still worth having.
+        if !failed && real(&p.job.old[0]) { p.job.step = Step.DropOld } else { finish(p, Result.Done) }
+        return
+    }
+    if step == Step.Deactivate {
+        if p.operation.kind == Kind.Connect { finish(p, p.job.outcome) }
+        else if failed && !(p.client.reply != null && ends(sd.sd_bus_message_get_error(p.client.reply).name, ".ConnectionNotActive")) { finish(p, result) }
+        else { wait_for(p, SETTLE_US) }
+        return
+    }
+    if failed { if p.job.cancelled { result = Result.Cancelled }; finish(p, result); return }
+    if step == Step.Fetch {
+        if p.job.cancelled { finish(p, Result.Cancelled); return }
+        p.job.source = sd.sd_bus_message_ref(p.client.reply)
+        p.job.step = Step.Add
+    } else if step == Step.Add || step == Step.Activate {
+        var path: *const u8
+        if step == Step.Add {
+            if sd.sd_bus_message_read_basic(p.client.reply, 'o', &path) <= 0 || !set_path(&p.job.profile[0], path) { finish(p, Result.Failed); return }
+            p.job.fresh = true
+        }
+        if sd.sd_bus_message_read_basic(p.client.reply, 'o', &path) <= 0 || !set_path(&p.job.active[0], path) { abandon(p, Result.Failed); return }
+        if p.job.cancelled { abandon(p, Result.Cancelled) } else { wait_for(p, CONNECT_US) }
+    } else if step == Step.Delete {
+        let i = profile_at(p, &p.job.profile[0])
+        if i >= 0 { p.profile_count -= 1; p.profiles[i] = p.profiles[p.profile_count] }
+        next_to_forget(p)
+    } else if step == Step.Switch { wait_for(p, SETTLE_US) }
+}
+
+// ---- One call after the other
+
+fn read_failed(p: *Panel, why: Result) {
+    p.reading = false
+    p.status = Status.Failed
+    p.error = why
+    // Somebody waits for this read.
+    if p.job.step == Step.Waiting { p.quiet = true; p.quiet_at_us = nm.now_us() + QUIET_US }
+}
+fn call_done(p: *Panel) {
+    let call = p.call
+    p.call = Call.None
+    if call == Call.Step { step_done(p); return }
+    if call == Call.Scan {
+        // Too soon after the last one, or not allowed: the list stays as it is.
+        if p.client.error != svc.Error.None { p.scan_until_us = 0; rearrange(p) }
+        return
+    }
+    if call == Call.Objects {
+        if p.client.error != svc.Error.None { read_failed(p, remote_error(p)) }
+        else if !read_objects(p, p.client.reply) { read_failed(p, Result.Failed) }
+        return
+    }
+    let i = profile_at(p, &p.call_path[0])
+    if i < 0 { return }
+    // One profile that is gone or private does not spoil the list.
+    if p.client.error != svc.Error.None || !read_profile(p.client.reply, &p.profiles[i]) { p.profiles[i].fetched = true }
+}
+
+fn pump(p: *Panel) {
+    loop {
+        if p.call != Call.None || !svc.available(&p.client) { return }
+        if p.job.step != Step.None && p.job.step != Step.Waiting {
+            if send_step(p) { return }
+            finish(p, Result.Failed)
+            continue
+        }
+        if p.want_scan {
+            p.want_scan = false
+            if p.wifi_device < 0 || p.view.wifi != Wifi.On { continue }
+            p.scan_mark = p.devices[p.wifi_device].last_scan
+            p.scan_until_us = nm.now_us() + SCAN_US
+            rearrange(p)
+            let method = svc.Method { path: &p.devices[p.wifi_device].path[0], interface: WIRELESS_IFACE, member: "RequestScan",
+                signature: "", encode: encode_scan, data: p }
+            if send(p, Call.Scan, method, READ_MS) { return }
+            p.scan_until_us = 0
+            rearrange(p)
+            continue
+        }
+        if p.reading {
+            var at = -1
+            for i in 0..p.profile_count { if !p.profiles[i].fetched { at = i; break } }
+            if at < 0 { p.reading = false; build_view(p); settle(p); continue }
+            p.call_path = p.profiles[at].path
+            let method = svc.Method { path: &p.call_path[0], interface: PROFILE_IFACE, member: "GetSettings",
+                signature: "a{sa{sv}}", encode: null, data: null }
+            if send(p, Call.Profile, method, READ_MS) { return }
+            p.profiles[at].fetched = true
+            continue
+        }
+        let now = nm.now_us()
+        if !p.urgent && !(p.quiet && now >= p.quiet_at_us) { return }
+        p.urgent = false
+        p.quiet = false
+        p.quiet_at_us = now + QUIET_US
+        p.read_id += 1
+        let method = svc.Method { path: OBJECTS_PATH, interface: OBJECTS_IFACE, member: "GetManagedObjects",
+            signature: "a{oa{sa{sv}}}", encode: null, data: null }
+        if !send(p, Call.Objects, method, READ_MS) { read_failed(p, Result.Failed); return }
+        p.reading = true
+    }
+}
+
+fn signalled(m: *void, data: *void, err: *void) -> i32 {
+    let p = data as *Panel
+    let sender = sd.sd_bus_message_get_sender(m)
+    if !svc.available(&p.client) || sender == null || !str_equal(sender, &p.client.owner[0]) { return 0 }
+    let path = sd_bus_message_get_path(m)
+    let member = sd_bus_message_get_member(m)
+    var iface = sd_bus_message_get_interface(m)
+    if path == null || member == null || iface == null { return 0 }
+    if str_equal(member, "StateChanged") && p.job.step == Step.Waiting {
+        var state: u32
+        var reason: u32
+        if str_equal(iface, DEVICE_IFACE) && str_equal(path, &p.job.device[0]) && sd.sd_bus_message_has_signature(m, "uuu") > 0 {
+            var before: u32
+            if sd.sd_bus_message_read_basic(m, 'u', &state) > 0 && sd.sd_bus_message_read_basic(m, 'u', &before) > 0 &&
+                sd.sd_bus_message_read_basic(m, 'u', &reason) > 0 && state == 120 && p.job.reason == 0 { p.job.reason = reason }
+        } else if str_equal(iface, ACTIVE_IFACE) && str_equal(path, &p.job.active[0]) && sd.sd_bus_message_has_signature(m, "uu") > 0 {
+            if sd.sd_bus_message_read_basic(m, 'u', &state) > 0 && sd.sd_bus_message_read_basic(m, 'u', &reason) > 0 {
+                if state == 2 { p.job.up = true }
+                if state == 4 { p.job.active_reason = reason }
+            }
+        }
+    }
+    if str_equal(member, "PropertiesChanged") && sd.sd_bus_message_read_basic(m, 's', &iface) <= 0 { return 0 }
+    if starts(path, "/org/freedesktop/NetworkManager/AccessPoint/") || str_equal(iface, WIRELESS_IFACE) { p.quiet = true; return 0 }
+    if str_equal(iface, STATISTICS_IFACE) { return 0 }
+    if starts(path, "/org/freedesktop/NetworkManager/Settings/") {
+        let i = profile_at(p, path)
+        if i >= 0 { p.profiles[i].fetched = false }
+        p.urgent = true
+    }
+    if str_equal(path, ROOT_PATH) || str_equal(path, "/org/freedesktop/NetworkManager/Settings") ||
+        starts(path, "/org/freedesktop/NetworkManager/Devices/") ||
+        starts(path, "/org/freedesktop/NetworkManager/ActiveConnection/") { p.urgent = true }
+    return 0
+}
+fn installed(m: *void, data: *void, err: *void) -> i32 {
+    if sd.sd_bus_message_get_error(m) != null { (data as *Panel).match_failed = true }
+    return 1
+}
+
+// Nothing of the old service is true for the new one, and nothing is repeated.
+fn forget_service(p: *Panel) {
+    if p.job.step != Step.None { finish(p, Result.Restarted) }
+    let serial = p.view.serial + 1
+    p.view = View { serial: serial }
+    p.call = Call.None
+    p.reading = false
+    p.quiet = false
+    p.want_scan = false
+    p.scan_until_us = 0
+    p.device_count = 0
+    p.point_count = 0
+    p.member_count = 0
+    p.active_count = 0
+    p.profile_count = 0
+    p.wifi_device = -1
+}
+
+// ---- For the panel. A Panel must not move between open() and close().
+
+fn open(p: *Panel, system: bool) -> bool {
+    if p.client.bus != null { return false }
+    *p = Panel { wifi_device: -1, status: Status.Reading }
+    if svc.open(&p.client, SERVICE, system) != svc.Error.None { p.status = Status.Closed; return false }
+    if sd.sd_bus_add_match_async(p.client.bus, &p.match_slot, SIGNALS, signalled, installed, p) < 0 { close(p); return false }
+    return true
+}
+fn close(p: *Panel) {
+    wipe(p)
+    drop_source(p)
+    if p.match_slot != null { p.match_slot = sd.sd_bus_slot_unref(p.match_slot) }
+    svc.close(&p.client)
+    *p = Panel { wifi_device: -1 }
+}
+
+// One step. Call it again until it returns 0, then wait for interest(). Less
+// than 0 means the bus is lost: close and open again later.
+fn dispatch(p: *Panel) -> i32 {
+    var rc = svc.dispatch(&p.client)
+    if p.match_failed { svc.fail(&p.client, svc.Error.Transport); rc = -1 }
+    if rc < 0 {
+        forget_service(p)
+        p.status = Status.Failed
+        p.error = Result.Unavailable
+        return -1
+    }
+    if p.client.generation != p.generation {
+        p.generation = p.client.generation
+        forget_service(p)
+        p.urgent = true
+        p.error = Result.None
+        if svc.available(&p.client) { p.status = Status.Reading } else { p.status = Status.Absent }
+    }
+    if p.call != Call.None && p.client.state == svc.State.Complete { call_done(p) }
+    let now = nm.now_us()
+    if p.job.step == Step.Waiting && now >= p.job.deadline_us {
+        if p.operation.kind == Kind.Connect { abandon(p, Result.TimedOut) } else { finish(p, Result.TimedOut) }
+    }
+    if p.scan_until_us != 0 && now >= p.scan_until_us { p.scan_until_us = 0; p.resort = true; rearrange(p) }
+    pump(p)
+    return rc
+}
+fn interest(p: *Panel, out: *svc.Interest) -> bool {
+    if !svc.interest(&p.client, out) { return false }
+    if p.job.step == Step.Waiting && p.job.deadline_us < out.deadline_us { out.deadline_us = p.job.deadline_us }
+    if p.scan_until_us != 0 && p.scan_until_us < out.deadline_us { out.deadline_us = p.scan_until_us }
+    if p.quiet && p.call == Call.None && p.quiet_at_us < out.deadline_us { out.deadline_us = p.quiet_at_us }
+    return true
+}
+
+fn busy(p: *const Panel) -> bool { return p.job.step != Step.None }
+fn refresh(p: *Panel) { p.urgent = true; pump(p) }
+fn scan(p: *Panel) -> bool {
+    if p.status != Status.Ready || p.view.wifi != Wifi.On { return false }
+    if p.scan_until_us == 0 { p.want_scan = true; pump(p) }
+    return true
+}
+// While the pointer or the keyboard is on a row, that row must not move.
+fn hold_order(p: *Panel, held: bool) {
+    if p.held == held { return }
+    p.held = held
+    if !held && p.status == Status.Ready { p.resort = true; rearrange(p) }
+}
+
+// Every change returns Working when it began, and what became of it is in
+// operation. Any other answer means that nothing was sent.
+fn begin(p: *Panel, kind: Kind, step: Step) -> Result {
+    if p.job.step != Step.None { return Result.Busy }
+    if p.status != Status.Ready { return Result.Unavailable }
+    p.job = Job { step: step }
+    p.operation = Operation { id: p.operation.id + 1, kind: kind, result: Result.Working, kept: true }
+    return Result.Working
+}
+fn join(p: *Panel, ssid: *const u8, n: i64, security: Security, point: *const u8, hidden: bool, password: *const u8, len: i64) -> Result {
+    if p.view.wifi != Wifi.On { return Result.Unavailable }
+    let old = saved_for(p, ssid, n, security)
+    let typed = takes_password(security) && len != 0
+    if typed && !valid_password(security, password, len) { return Result.BadPassword }
+    if old < 0 && (security == Security.Wep || security == Security.Enterprise) { return Result.Unsupported }
+    if old < 0 && takes_password(security) && !typed { return Result.PasswordNeeded }
+    var step = Step.Add
+    if old >= 0 { if typed { step = Step.Fetch } else { step = Step.Activate } }
+    let begun = begin(p, Kind.Connect, step)
+    if begun != Result.Working { return begun }
+    let j = &p.job
+    mem_copy_bytes(&j.ssid[0], ssid, n)
+    j.ssid_len = n
+    p.operation.ssid = j.ssid
+    p.operation.ssid_len = n
+    j.security = security
+    j.hidden = hidden
+    j.with_password = typed
+    j.device = p.devices[p.wifi_device].path
+    let _ = set_path(&j.point[0], point)
+    if old >= 0 { if typed { j.old = p.profiles[old].path } else { j.profile = p.profiles[old].path } }
+    if typed { mem_copy_bytes(&p.secret[0], password, len); p.secret_len = len }
+    pump(p)
+    return Result.Working
+}
+// No password means the saved one. The caller clears its own copy.
+fn connect(p: *Panel, network: *const Network, password: *const u8, len: i64) -> Result {
+    if busy(p) { return Result.Busy }
+    if p.status != Status.Ready { return Result.Unavailable }
+    let i = network_at(&p.view, &network.ssid[0], network.ssid_len, network.security)
+    if i < 0 { return Result.NotFound }
+    let e = &p.view.networks[i]
+    var point: *const u8 = "/"
+    if e.point[0] != 0 { point = &e.point[0] }
+    return join(p, &e.ssid[0], e.ssid_len, e.security, point, false, password, len)
+}
+fn connect_hidden(p: *Panel, ssid: *const u8, n: i64, security: Security, password: *const u8, len: i64) -> Result {
+    if busy(p) { return Result.Busy }
+    if p.status != Status.Ready { return Result.Unavailable }
+    if ssid == null || n < 1 || n > SSID_MAX { return Result.NotFound }
+    return join(p, ssid, n, security, "/", true, password, len)
+}
+fn connect_cable(p: *Panel, device: *const u8) -> Result {
+    let i = device_at(p, device)
+    if i < 0 || p.devices[i].kind != 1 { return Result.NotFound }
+    let begun = begin(p, Kind.Connect, Step.Activate)
+    if begun != Result.Working { return begun }
+    p.job.device = p.devices[i].path
+    // The service picks the profile that fits this cable.
+    let _ = set_path(&p.job.profile[0], "/")
+    let _ = set_path(&p.job.point[0], "/")
+    pump(p)
+    return begun
+}
+fn connect_vpn(p: *Panel, profile: *const u8) -> Result {
+    let i = profile_at(p, profile)
+    if i < 0 || p.profiles[i].kind != ProfileKind.Vpn { return Result.NotFound }
+    let begun = begin(p, Kind.Connect, Step.Activate)
+    if begun != Result.Working { return begun }
+    p.job.profile = p.profiles[i].path
+    let _ = set_path(&p.job.device[0], "/")
+    let _ = set_path(&p.job.point[0], "/")
+    pump(p)
+    return begun
+}
+// active is the field of that name in a network, cable or VPN.
+fn disconnect(p: *Panel, active: *const u8) -> Result {
+    let i = active_at(p, active)
+    if i < 0 { return Result.NotFound }
+    let begun = begin(p, Kind.Disconnect, Step.Deactivate)
+    if begun != Result.Working { return begun }
+    p.job.active = p.actives[i].path
+    pump(p)
+    return begun
+}
+// All saved profiles of this network, or its old password would come back.
+fn forget(p: *Panel, network: *const Network) -> Result {
+    if saved_for(p, &network.ssid[0], network.ssid_len, network.security) < 0 { return Result.NotFound }
+    let begun = begin(p, Kind.Forget, Step.Delete)
+    if begun != Result.Working { return begun }
+    p.job.ssid = network.ssid
+    p.job.ssid_len = network.ssid_len
+    p.job.security = network.security
+    p.operation.ssid = network.ssid
+    p.operation.ssid_len = network.ssid_len
+    next_to_forget(p)
+    pump(p)
+    return begun
+}
+fn switch_wifi(p: *Panel, on: bool) -> Result {
+    if p.status == Status.Ready && p.view.wifi != Wifi.On && p.view.wifi != Wifi.Off { return Result.Unavailable }
+    let begun = begin(p, Kind.Switch, Step.Switch)
+    if begun != Result.Working { return begun }
+    p.job.want = on
+    pump(p)
+    return begun
+}
+// Only a connection that is being made. What it did so far is taken back.
+fn cancel(p: *Panel) -> bool {
+    let step = p.job.step
+    if p.operation.kind != Kind.Connect || p.job.cancelled { return false }
+    if step == Step.Waiting { p.job.cancelled = true; abandon(p, Result.Cancelled); pump(p); return true }
+    if step != Step.Fetch && step != Step.Add && step != Step.Activate { return false }
+    if p.call == Call.Step { p.job.cancelled = true } else { finish(p, Result.Cancelled); pump(p) }
+    return true
+}

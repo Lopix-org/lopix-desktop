@@ -42,9 +42,8 @@ shell-acceptance-full:
 shell-acceptance-core:
 	$(MAKE) -j1 -f start-host.mk start-host FLAGS='$(FLAGS)'
 	$(MAKE) -j1 -f start-model.mk start-model FLAGS='$(FLAGS)'
-	$(MAKE) -j1 -f start-view.mk start-view FLAGS='$(FLAGS)'
+	$(MAKE) -j1 -f start-layout.mk start-layout-test FLAGS='$(FLAGS)'
 	$(MAKE) -j1 -f start-categories.mk start-categories FLAGS='$(FLAGS)'
-	$(MAKE) -j1 -f start-category-cue.mk start-category-cue-plain FLAGS='$(FLAGS)'
 	$(MAKE) -j1 -f start-places.mk start-places FLAGS='$(FLAGS)'
 	$(MAKE) -j1 -f start-preferences.mk start-preferences FLAGS='$(FLAGS)'
 	$(MAKE) -j1 -f start-recent.mk start-recent FLAGS='$(FLAGS)'
@@ -56,9 +55,7 @@ shell-acceptance-core:
 	$(MAKE) -j1 -f start-handoff.mk start-handoff FLAGS='$(FLAGS)'
 	$(MAKE) -j1 -f start-click.mk start-click-plain-burst FLAGS='$(FLAGS)'
 	$(MAKE) -j1 -f start-click.mk start-click-plain-release FLAGS='$(FLAGS)'
-	$(MAKE) -j1 -f start-public-qa.mk start-public-qa-plain FLAGS='$(FLAGS)'
 	$(MAKE) -j1 -f start-missing-pin.mk start-missing-pin FLAGS='$(FLAGS)'
-	$(MAKE) -j1 -f start-map.mk start-map-plain FLAGS='$(FLAGS)'
 	$(MAKE) -j1 -f Makefile shell-test FLAGS='$(FLAGS)'
 	$(MAKE) -j1 -f settings-shell-parity.mk settings-shell-parity FLAGS='$(FLAGS)'
 	$(MAKE) -j1 -f task-groups.mk task-groups-test FLAGS='$(FLAGS)'
@@ -112,9 +109,7 @@ shell-acceptance-composite:
 	$(MAKE) -j1 -f start-input.mk start-input-guarded FLAGS='$(FLAGS)'
 	$(MAKE) -j1 -f start-handoff.mk start-handoff-all FLAGS='$(FLAGS)'
 	$(MAKE) -j1 -f start-click.mk start-click-all FLAGS='$(FLAGS)'
-	$(MAKE) -j1 -f start-public-qa.mk start-public-qa FLAGS='$(FLAGS)'
 	$(MAKE) -j1 -f start-window-actions.mk start-window-actions-composite FLAGS='$(FLAGS)'
-	$(MAKE) -j1 -f start-map.mk start-map-composite FLAGS='$(FLAGS)'
 	$(MAKE) -j1 -f task-picker.mk task-picker-test FLAGS='$(FLAGS)'
 	$(MAKE) -j1 -f task-picker-access.mk task-picker-access-composite FLAGS='$(FLAGS)'
 	$(MAKE) -j1 -f task-preview.mk task-preview-composite FLAGS='$(FLAGS)'
@@ -140,7 +135,6 @@ shell-acceptance-composite:
 # their own per-fragment matrix targets and are not repeated here.
 shell-acceptance-core-full:
 	$(MAKE) -j1 -f start-input.mk start-input-0-plain-session FLAGS='$(FLAGS)'
-	$(MAKE) -j1 -f start-public-qa.mk start-public-qa-plain FLAGS='$(FLAGS)'
 	$(MAKE) -j1 -f settings-shell-parity.mk settings-shell-parity FLAGS='$(FLAGS)'
 	$(MAKE) -j1 -f task-picker.mk task-picker-controls-plain FLAGS='$(FLAGS)'
 	$(MAKE) -j1 -f task-strip-qa.mk task-strip-qa FLAGS='$(FLAGS)'

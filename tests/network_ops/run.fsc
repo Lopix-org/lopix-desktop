@@ -1,0 +1,511 @@
+// shared.network_ops against the stand-in, on a private bus in the place of the
+// system bus. It stops at once when any other system bus can be found.
+import integration.private_bus as pb
+import lopix.service.bus as sd
+import lopix.service.client as svc
+import shared.network_ops as net
+import std.env
+import std.fs
+import std.io
+import std.mem
+import std.os
+import std.process
+import std.testing
+
+extern "libc.so.6" fn poll(fds: *Poll, n: u64, ms: i32) -> i32
+extern "libc.so.6" fn pread(fd: i32, p: *void, n: u64, at: i64) -> i64
+@link_name("open")
+extern "libc.so.6" fn c_open(path: *const u8, flags: i32) -> i32
+@link_name("read")
+extern "libc.so.6" fn c_read(fd: i32, p: *void, n: u64) -> i64
+@link_name("close")
+extern "libc.so.6" fn c_close(fd: i32) -> i32
+extern "libsystemd.so.0" fn sd_bus_call(bus: *void, m: *void, us: u64, err: *void, reply: **void) -> i32
+
+struct Poll { fd: i32, events: i16, returned: i16 }
+const NM = "org.freedesktop.NetworkManager"
+const STAND_IN = "/build/network-ops-fixture"
+const LONG = 10000000000
+
+var p: net.Panel
+var driver: *void
+var before: net.View
+
+fn ask(what: *const u8, v: u32) -> i64 {
+    var m: *void
+    if sd.sd_bus_message_new_method_call(driver, &m, NM, "/org/freedesktop/NetworkManager", "org.lopix.NetworkStandIn", "Do") < 0 { return -1 }
+    defer sd.sd_bus_message_unref(m)
+    var x = v
+    var out: u32
+    var reply: *void
+    if sd.sd_bus_message_append_basic(m, 's', what) < 0 || sd.sd_bus_message_append_basic(m, 'u', &x) < 0 ||
+        sd_bus_call(driver, m, 5000000, null, &reply) < 0 { return -1 }
+    let ok = sd.sd_bus_message_read_basic(reply, 'u', &out) > 0
+    sd.sd_bus_message_unref(reply)
+    if !ok { return -1 }
+    return out as i64
+}
+fn tell(what: *const u8, v: u32) { test_expect(ask(what, v) == 0, what) }
+
+fn wait(done: fn() -> bool, name: *const u8) -> bool {
+    let end = os_clock_ns() + LONG
+    loop {
+        while net.dispatch(&p) > 0 {}
+        if done() { test_expect(true, name); return true }
+        let now = os_clock_ns()
+        var w: svc.Interest
+        if now > end || !net.interest(&p, &w) { test_expect(false, name); return false }
+        var ms = 100
+        if w.deadline_us != net.NEVER {
+            ms = (w.deadline_us as i64 - now / 1000 + 999) / 1000
+            if ms < 0 { ms = 0 }
+            if ms > 100 { ms = 100 }
+        }
+        var fds = [Poll { fd: w.fd, events: w.events }]
+        poll(&fds[0], 1, ms as i32)
+    }
+}
+
+fn find(name: *const u8) -> *net.Network {
+    for i in 0..p.view.network_count { if str_equal(&p.view.networks[i].name[0], name) { return &p.view.networks[i] } }
+    return null
+}
+fn place(name: *const u8) -> i64 {
+    for i in 0..p.view.network_count { if str_equal(&p.view.networks[i].name[0], name) { return i } }
+    return -1
+}
+fn vpn(name: *const u8) -> *net.Vpn {
+    for i in 0..p.view.vpn_count { if str_equal(&p.view.vpns[i].name[0], name) { return &p.view.vpns[i] } }
+    return null
+}
+fn linked(name: *const u8, link: net.Link) -> bool { let e = find(name); return e != null && e.link == link }
+
+// What a wait waits for.
+fn ready() -> bool { return p.status == net.Status.Ready }
+fn absent() -> bool { return p.status == net.Status.Absent }
+fn failed() -> bool { return p.status == net.Status.Failed }
+fn idle() -> bool { return !net.busy(&p) }
+fn quiet() -> bool { return !net.busy(&p) && !p.reading && !p.urgent && p.call == net.Call.None && p.status == net.Status.Ready }
+fn cafe_up() -> bool { return idle() && linked("Cafe", net.Link.Up) }
+fn cafe_trying() -> bool { return linked("Cafe", net.Link.Connecting) }
+fn waiting() -> bool { return p.job.step == net.Step.Waiting && p.read_id >= p.job.after && !p.reading }
+fn no_hardware() -> bool { return p.view.wifi == net.Wifi.NoHardware }
+fn is_on() -> bool { return p.view.wifi == net.Wifi.On }
+fn is_off() -> bool { return p.view.wifi == net.Wifi.Off }
+fn is_blocked() -> bool { return p.view.wifi == net.Wifi.Blocked }
+fn is_unmanaged() -> bool { return p.view.wifi == net.Wifi.Unmanaged }
+fn scan_over() -> bool { return !p.view.scanning && !p.want_scan }
+fn scan_sent() -> bool { return p.view.scanning && p.call == net.Call.None }
+fn strong_seen() -> bool { let e = find("Network 00"); return e != null && e.strength == 95 && quiet() }
+fn new_seen() -> bool { return find("Network 05") != null && quiet() }
+fn gone_seen() -> bool { return find("Network 05") == null && quiet() }
+fn cable_up() -> bool { return idle() && p.view.cable_count == 1 && p.view.cables[0].link == net.Link.Up }
+fn cable_down() -> bool { return idle() && p.view.cables[0].link == net.Link.Down && quiet() }
+fn work_up() -> bool { let e = vpn("Work"); return idle() && e != null && e.link == net.Link.Up }
+fn work_down() -> bool { let e = vpn("Work"); return idle() && e != null && e.link == net.Link.Down && quiet() }
+
+fn result(want: net.Result, name: *const u8) {
+    if !wait(quiet, name) { return }
+    test_expect(p.operation.result == want, name)
+    if p.operation.result != want { io_print("    got "); io_print_i64(p.operation.result as i64); io_println("") }
+}
+
+// The test keeps its passwords scrambled, so that a clear one can only be a copy.
+const MASK = 0x15u8
+var right: [64]u8
+var wrong: [64]u8
+var clear: [64]u8
+fn scramble(dst: *u8, text: *const u8) { for i in 0..str_len(text) { dst[i] = text[i] ^ MASK } }
+fn typed(hidden: *const u8) -> i64 {
+    var n = 0
+    while hidden[n] != 0 { clear[n] = hidden[n] ^ MASK; n += 1 }
+    clear[n] = 0
+    return n
+}
+fn clear_typed() { for i in 0..64 { @atomic_store(&clear[i], 0u8, relaxed) } }
+fn connect(name: *const u8, hidden: *const u8) -> net.Result {
+    let e = find(name)
+    if e == null { return net.Result.None }
+    var n = 0
+    if hidden != null { n = typed(hidden) }
+    let r = net.connect(&p, e, &clear[0], n)
+    clear_typed()
+    return r
+}
+
+var page: [65536]u8
+var maps: [65536]u8
+fn hex(s: *const u8, at: *i64) -> i64 {
+    var v = 0
+    loop {
+        let c = s[*at]
+        if c >= '0' && c <= '9' { v = v * 16 + (c - '0') as i64 }
+        else if c >= 'a' && c <= 'f' { v = v * 16 + (c - 'a') as i64 + 10 }
+        else { return v }
+        *at += 1
+    }
+}
+// Copies of a password in all memory this process can write to.
+fn copies(hidden: *const u8) -> i64 {
+    let list = c_open("/proc/self/maps", 0)
+    if list < 0 { return -1 }
+    defer c_close(list)
+    let memory = c_open("/proc/self/mem", 0)
+    if memory < 0 { return -1 }
+    defer c_close(memory)
+    var got = 0
+    loop {
+        let n = c_read(list, &maps[got], (65535 - got) as u64)
+        if n <= 0 { break }
+        got += n
+    }
+    maps[got] = 0
+    let len = str_len(hidden)
+    var found = 0
+    var at = 0
+    var looked = 0
+    while at < got {
+        var from = hex(&maps[0], &at)
+        at += 1
+        let to = hex(&maps[0], &at)
+        let use = maps[at + 1] == 'r' && maps[at + 2] == 'w'
+        while at < got && maps[at] != 10 { at += 1 }
+        at += 1
+        let own = &page[0] as i64
+        while use && from < to {
+            var size = to - from
+            if size > 65536 { size = 65536 }
+            // Not the copy that this search itself makes.
+            if from < own + 65536 && from + size > own { mem_set_bytes(&page[0], 0, 65536) }
+            let n = pread(memory, &page[0], size as u64, from)
+            if n <= 0 { break }
+            looked += n
+            for i in 0..(n - len + 1) {
+                var k = 0
+                while k < len && (page[i + k] ^ MASK) == hidden[k] { k += 1 }
+                if k == len { found += 1 }
+            }
+            if size < 65536 { break }
+            from += size - 64
+        }
+    }
+    mem_set_bytes(&page[0], 0, 65536)
+    if looked < 100000 { return -1 }
+    return found
+}
+
+fn start_stand_in() -> *Process {
+    if !pb.system_bus_is_private() { return null }
+    let args = [STAND_IN]
+    let child = proc_spawn(args[..], null)
+    return child
+}
+
+fn test_list() {
+    let v = &p.view
+    test_expect(v.wifi == net.Wifi.On && !v.scanning, "Wi-Fi is on")
+    // 40 and five more: two access points of one network are one row, a nameless one is none.
+    test_expect(v.network_count == 44, "every network once")
+    var sorted = true
+    for i in 1..v.network_count { if v.networks[i - 1].strength < v.networks[i].strength { sorted = false } }
+    test_expect(sorted, "by strength")
+    let cafe = find("Cafe")
+    test_expect(cafe != null && cafe.strength == 90 && cafe.bars == 4 && cafe.saved && cafe.security == net.Security.Password, "the best access point speaks for its network")
+    test_expect(find("Network 00").security == net.Security.Open && find("Network 02").security == net.Security.Sae &&
+        find("Office").security == net.Security.Enterprise && find("Museum").security == net.Security.Wep, "kinds of lock")
+    let odd = find("a??é")
+    test_expect(odd != null && odd.ssid_len == 5 && odd.security == net.Security.Enhanced, "a name that is no text can be shown")
+    test_expect(find("Network 09").saved && !find("Network 05").saved, "saved ones are marked")
+    test_expect(v.cable_count == 1 && str_equal(&v.cables[0].name[0], "eth0") && v.cables[0].plugged && v.cables[0].link == net.Link.Down, "one cable")
+    test_expect(v.vpn_count == 2 && vpn("Work") != null && vpn("Work").link == net.Link.Down, "two VPNs")
+    test_expect(ask("writes", 0) == 0 && ask("scans", 0) == 0, "reading changes nothing")
+}
+
+fn test_refused_before_sending() {
+    test_expect(connect("Network 05", null) == net.Result.PasswordNeeded, "a locked network asks for its password")
+    var short: [8]u8
+    scramble(&short[0], "1234567")
+    test_expect(connect("Network 05", &short[0]) == net.Result.BadPassword, "a password that is too short is told at once")
+    test_expect(connect("Office", null) == net.Result.Unsupported && connect("Museum", null) == net.Result.Unsupported, "locks this cannot open")
+    var unknown = *find("Network 05")
+    unknown.ssid[0] = 'X'
+    test_expect(net.connect(&p, &unknown, null, 0) == net.Result.NotFound, "a network that is gone")
+    test_expect(net.forget(&p, find("Network 05")) == net.Result.NotFound, "nothing to forget")
+    test_expect(ask("writes", 0) == 0, "none of these was sent")
+}
+
+fn test_wrong_password() {
+    let profiles = ask("profiles", 0)
+    test_expect(connect("Network 05", &wrong[0]) == net.Result.Working, "connect with a wrong password")
+    result(net.Result.WrongPassword, "a wrong password is called that")
+    test_expect(ask("profiles", 0) == profiles && ask("saves", 0) == 0, "it leaves no profile behind")
+    test_expect(linked("Network 05", net.Link.Down), "not connected")
+    // Any other failure must not blame the password.
+    tell("hold", 1)
+    test_expect(connect("Network 05", &right[0]) == net.Result.Working, "connect without DHCP")
+    wait(waiting, "the attempt runs")
+    test_expect(connect("Network 09", null) == net.Result.Busy, "one change at a time")
+    tell("fail", 17)
+    result(net.Result.Failed, "no address is not a wrong password")
+    test_expect(connect("Network 05", &right[0]) == net.Result.Working, "connect out of range")
+    wait(waiting, "the attempt runs again")
+    tell("fail", 53)
+    result(net.Result.NotFound, "out of range is not a wrong password")
+    tell("hold", 0)
+    test_expect(ask("profiles", 0) == profiles, "no profile left")
+}
+
+fn test_connect() {
+    // The saved password is old. Its other settings must survive the new one.
+    test_expect(connect("Cafe", null) == net.Result.Working, "connect a saved network")
+    result(net.Result.PasswordNeeded, "the saved password no longer works")
+    test_expect(ask("cafe-dns", 0) == 42 && find("Cafe").saved, "the profile stays")
+    let profiles = ask("profiles", 0)
+    test_expect(connect("Cafe", &wrong[0]) == net.Result.Working, "type a wrong one")
+    result(net.Result.WrongPassword, "still wrong")
+    test_expect(ask("profiles", 0) == profiles && ask("cafe-dns", 0) == 42, "the old profile is untouched")
+    tell("hold", 1)
+    test_expect(connect("Cafe", &right[0]) == net.Result.Working, "type the right one")
+    wait(cafe_trying, "it shows as connecting")
+    test_expect(ask("unsaved", 0) == 1, "nothing is saved before it works")
+    tell("hold", 0)
+    tell("up", 0)
+    wait(cafe_up, "connected")
+    result(net.Result.Done, "done")
+    test_expect(p.operation.kept && p.view.networks[0].link == net.Link.Up && str_equal(&p.view.networks[0].name[0], "Cafe"), "the current network is first")
+    test_expect(ask("profiles", 0) == profiles && ask("unsaved", 0) == 0 && ask("cafe-dns", 0) == 42, "one saved profile, with the old settings")
+    // Weaker than the rest, and still first.
+    test_expect(connect("Network 00", null) == net.Result.Working, "an open network needs nothing")
+    result(net.Result.Done, "connected to the weakest")
+    test_expect(str_equal(&p.view.networks[0].name[0], "Network 00") && p.view.networks[0].link == net.Link.Up, "current before strong")
+    test_expect(connect("Network 02", &right[0]) == net.Result.Working, "a WPA3 network")
+    result(net.Result.Done, "connected with WPA3")
+}
+
+fn test_hidden() {
+    let n = typed(&wrong[0])
+    test_expect(net.connect_hidden(&p, "Attic", 5, net.Security.Password, &clear[0], n) == net.Result.Working, "hidden, wrong password")
+    clear_typed()
+    result(net.Result.WrongPassword, "told for a hidden one too")
+    let m = typed(&right[0])
+    test_expect(net.connect_hidden(&p, "Attic", 5, net.Security.Password, &clear[0], m) == net.Result.Working, "hidden network")
+    clear_typed()
+    result(net.Result.Done, "connected to a hidden network")
+    test_expect(ask("hidden", 0) == 1 && str_equal(&p.view.networks[0].name[0], "Attic") && p.view.networks[0].link == net.Link.Up, "it is in the list")
+    test_expect(net.connect_hidden(&p, "", 0, net.Security.Open, null, 0) == net.Result.NotFound, "a name is needed")
+    // Disconnect, then forget.
+    test_expect(net.disconnect(&p, &p.view.networks[0].active[0]) == net.Result.Working, "disconnect")
+    result(net.Result.Done, "disconnected")
+    test_expect(find("Attic") == null, "out of the list")
+}
+
+fn test_forget() {
+    let profiles = ask("profiles", 0)
+    test_expect(net.forget(&p, find("Network 09")) == net.Result.Working, "forget")
+    result(net.Result.Done, "forgotten")
+    test_expect(ask("profiles", 0) == profiles - 2 && !find("Network 09").saved, "both profiles of it are gone")
+    test_expect(connect("Network 09", null) == net.Result.PasswordNeeded, "it asks for the password again")
+}
+
+fn test_cable_and_vpn() {
+    test_expect(net.connect_cable(&p, &p.view.cables[0].device[0]) == net.Result.Working, "connect the cable")
+    wait(cable_up, "cable up")
+    test_expect(net.connect_vpn(&p, &vpn("Work").profile[0]) == net.Result.Working, "connect a VPN")
+    wait(work_up, "VPN up beside the cable")
+    test_expect(p.view.cables[0].link == net.Link.Up, "the cable stays")
+    test_expect(net.disconnect(&p, &vpn("Work").active[0]) == net.Result.Working, "disconnect the VPN")
+    wait(work_down, "VPN down")
+    test_expect(net.disconnect(&p, &p.view.cables[0].active[0]) == net.Result.Working, "disconnect the cable")
+    wait(cable_down, "cable down")
+    test_expect(net.connect_vpn(&p, &vpn("Old office").profile[0]) == net.Result.Working, "a VPN with a bad login")
+    result(net.Result.WrongPassword, "a refused login is told")
+    test_expect(net.connect_vpn(&p, "/org/freedesktop/NetworkManager/Settings/1") == net.Result.NotFound, "a cable is no VPN")
+}
+
+fn same_order() -> bool {
+    // Those of before that are still there, in the order of before.
+    var last = -1
+    for i in 0..before.network_count {
+        let at = place(&before.networks[i].name[0])
+        if at < 0 { continue }
+        if at < last { return false }
+        last = at
+    }
+    return true
+}
+// "strength" takes the number of the network times 256, plus its strength.
+fn test_scan() {
+    wait(quiet, "quiet before the scan")
+    before = p.view
+    test_expect(net.scan(&p), "scan")
+    wait(scan_sent, "scanning shows")
+    test_expect(same_order(), "a scan that begins moves nothing")
+    tell("strength", 95)
+    tell("point", 5)
+    wait(strong_seen, "new strength while it scans")
+    wait(gone_seen, "one is gone")
+    test_expect(p.view.scanning && same_order(), "nothing moves during a scan")
+    before = p.view
+    tell("point", 5)
+    wait(new_seen, "and one is back")
+    test_expect(place("Network 05") == p.view.network_count - 1 && same_order(), "a new one goes to the end")
+    net.hold_order(&p, true)
+    tell("scanned", 0)
+    wait(scan_over, "the scan is over")
+    test_expect(same_order(), "nothing moves under the pointer")
+    net.hold_order(&p, false)
+    test_expect(place("Network 00") < 3 && place("Network 05") < p.view.network_count - 1, "then by strength again")
+    // A small change of strength is not worth a jump.
+    before = p.view
+    tell("strength", 94)
+    tell("strength", 10080)
+    wait(fn_39, "the strength is new")
+    test_expect(same_order(), "the same bars, the same place")
+    tell("strength", 20)
+    tell("deny", 1)
+    test_expect(net.scan(&p), "scan too soon")
+    wait(scan_over, "a refused scan just ends")
+    tell("deny", 0)
+    test_expect(ready() && p.error == net.Result.None && p.view.network_count == before.network_count, "and is no fault")
+}
+fn fn_39() -> bool { let e = find("Network 39"); return e != null && e.strength == 96 && find("Network 00").strength == 94 && quiet() }
+
+fn test_denied() {
+    for how in 1..3 {
+        tell("deny", how as u32)
+        let profiles = ask("profiles", 0)
+        test_expect(connect("Network 05", &right[0]) == net.Result.Working, "connect against the policy")
+        result(net.Result.Denied, "denied is told")
+        test_expect(net.forget(&p, find("Cafe")) == net.Result.Working, "forget against the policy")
+        result(net.Result.Denied, "forget denied")
+        test_expect(find("Cafe").saved && ask("profiles", 0) == profiles, "still saved")
+        test_expect(net.switch_wifi(&p, false) == net.Result.Working, "switch against the policy")
+        result(net.Result.Denied, "switch denied")
+        test_expect(is_on() && ready(), "the list stays")
+        let writes = ask("writes", 0)
+        wait(quiet, "nothing pending")
+        test_expect(ask("writes", 0) == writes, "nothing is tried again")
+    }
+    tell("deny", 0)
+}
+
+fn test_cancel_and_time() {
+    tell("hold", 1)
+    let profiles = ask("profiles", 0)
+    test_expect(connect("Network 05", &right[0]) == net.Result.Working, "connect")
+    wait(waiting, "it takes long")
+    test_expect(net.cancel(&p), "cancel")
+    result(net.Result.Cancelled, "cancelled")
+    test_expect(ask("profiles", 0) == profiles && linked("Network 05", net.Link.Down), "and taken back")
+    test_expect(connect("Network 05", &right[0]) == net.Result.Working && net.cancel(&p), "cancel before the answer")
+    result(net.Result.Cancelled, "cancelled as well")
+    test_expect(ask("profiles", 0) == profiles && linked("Network 05", net.Link.Down), "and taken back too")
+    test_expect(connect("Network 05", &right[0]) == net.Result.Working, "connect once more")
+    wait(waiting, "it never ends")
+    p.job.deadline_us = 1
+    result(net.Result.TimedOut, "time is up")
+    test_expect(ask("profiles", 0) == profiles && linked("Network 05", net.Link.Down), "nothing stays behind")
+    tell("hold", 0)
+}
+
+fn test_adapter() {
+    test_expect(net.switch_wifi(&p, false) == net.Result.Working, "switch off")
+    result(net.Result.Done, "switched off")
+    test_expect(is_off() && p.view.network_count == 0 && !net.scan(&p), "off has no list")
+    test_expect(net.switch_wifi(&p, true) == net.Result.Working, "switch on")
+    result(net.Result.Done, "switched on")
+    test_expect(is_on() && p.view.network_count > 40, "the list is back")
+    tell("hardware", 0)
+    wait(is_blocked, "a key on the computer is a state of its own")
+    test_expect(net.switch_wifi(&p, true) == net.Result.Unavailable, "which the switch cannot change")
+    tell("hardware", 1)
+    tell("managed", 0)
+    wait(is_unmanaged, "so is an adapter that others manage")
+    tell("managed", 1)
+    wait(is_on, "on again")
+    wait(quiet, "read")
+    let profiles = ask("profiles", 0)
+    tell("hold", 1)
+    test_expect(connect("Network 05", &right[0]) == net.Result.Working, "connect")
+    wait(waiting, "while it connects")
+    tell("adapter", 0)
+    result(net.Result.Removed, "the adapter is pulled out")
+    tell("hold", 0)
+    test_expect(no_hardware() && p.view.network_count == 0 && p.view.cable_count == 1 && p.view.vpn_count == 2 && ready(), "no Wi-Fi hardware, and the rest stays")
+    test_expect(ask("profiles", 0) == profiles, "no profile left behind")
+    test_expect(net.switch_wifi(&p, true) == net.Result.Unavailable, "nothing to switch")
+    tell("adapter", 1)
+    wait(is_on, "and in again")
+    tell("malformed", 0)
+    net.refresh(&p)
+    wait(failed, "an answer that makes no sense")
+    test_expect(p.view.network_count > 40, "keeps the list")
+    net.refresh(&p)
+    wait(ready, "the next one is good")
+}
+
+fn test_cache() {
+    wait(quiet, "quiet")
+    let reads = ask("reads", 0)
+    let profiles = ask("profile-reads", 0)
+    net.refresh(&p)
+    wait(quiet, "read again")
+    test_expect(ask("reads", 0) == reads + 1 && ask("profile-reads", 0) == profiles, "saved profiles are not read again")
+    var w: svc.Interest
+    test_expect(net.interest(&p, &w) && w.deadline_us == net.NEVER, "and then it sleeps until something happens")
+}
+
+fn test_restart(child: *Process) -> *Process {
+    tell("hold", 1)
+    test_expect(connect("Network 05", &right[0]) == net.Result.Working, "connect")
+    wait(waiting, "while it connects")
+    proc_kill(child)
+    let _ = proc_wait(child, null)
+    wait(absent, "the service is gone")
+    test_expect(p.operation.result == net.Result.Restarted && !net.busy(&p) && p.view.network_count == 0, "the attempt ends")
+    test_expect(net.switch_wifi(&p, false) == net.Result.Unavailable, "nothing to ask")
+    let next = start_stand_in()
+    test_expect(next != null, "start it again")
+    wait(ready, "and is back")
+    wait(quiet, "read")
+    test_expect(p.view.network_count == 44 && ask("writes", 0) == 0, "with a fresh list, and nothing repeated")
+    return next
+}
+
+fn main() -> i64 {
+    let bus = pb.start_system_bus("/build/network-ops-bus.conf")
+    if bus == null { io_println("network-ops: the system bus is not a private one"); return 1 }
+    defer { proc_kill(bus); let _ = proc_wait(bus, null) }
+    if sd.sd_bus_open_system(&driver) < 0 { return 2 }
+    scramble(&right[0], "stand-in passphrase")
+    scramble(&wrong[0], "mistaken passphrase")
+
+    test_expect(net.open(&p, true), "open")
+    wait(absent, "no service yet")
+    test_expect(net.switch_wifi(&p, true) == net.Result.Unavailable, "nothing without the service")
+    var child = start_stand_in()
+    if child == null { return 3 }
+    if !wait(ready, "ready") { proc_kill(child); let _ = proc_wait(child, null); return test_finish() }
+    test_list()
+    test_refused_before_sending()
+    test_wrong_password()
+    test_expect(copies(&wrong[0]) == 0 && copies(&right[0]) == 0, "no password in memory after a failure")
+    test_connect()
+    test_hidden()
+    test_forget()
+    test_cable_and_vpn()
+    test_scan()
+    test_denied()
+    test_cancel_and_time()
+    test_adapter()
+    test_cache()
+    child = test_restart(child)
+    test_expect(copies(&wrong[0]) == 0 && copies(&right[0]) == 0, "no password in memory at the end")
+    let n = typed(&right[0])
+    test_expect(copies(&right[0]) > 0, "the search would find one")
+    clear_typed()
+    net.close(&p)
+    proc_kill(child)
+    let _ = proc_wait(child, null)
+    return test_finish()
+}

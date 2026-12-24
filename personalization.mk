@@ -15,7 +15,7 @@ build/personalization-test: tests/personalization/run.fsc $(wildcard tests/integ
 	$(COMPILE) -I tests --check $<
 	$(COMPILE) -I tests $< -o $@
 
-GESTURES := gesture-restore gesture-switch gesture-edit gesture-replace gesture-painted gesture-held gesture-rapid gesture-other gesture-unread
+GESTURES := gesture-restore gesture-switch gesture-edit gesture-replace gesture-painted gesture-held gesture-ahead gesture-rapid gesture-other gesture-unread
 .PHONY: gestures $(GESTURES)
 gestures: $(GESTURES)
 $(GESTURES): PRIVATE_EXTRA = --bind "$(CURDIR)/build/$@" /gallery

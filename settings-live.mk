@@ -1,6 +1,6 @@
 include Makefile
 # The pages of Settings that show a service, each on its stand-in.
-LIVE_PAGES := sound power network bluetooth
+LIVE_PAGES := sound power network bluetooth access
 .PHONY: settings-live $(LIVE_PAGES:%=settings-live-%)
 settings-live: $(LIVE_PAGES:%=settings-live-%)
 build/settings-live-%: tests/settings_live/%.fsc tests/settings_live/stage.fsc $(wildcard tests/displays/page.fsc tests/integration/*.fsc tests/response/*.fsc tests/settings_flows/native.fsc tests/settings_frame_access/reader.fsc tests/settings_collection_parity/ui.fsc tests/shortcuts/product.fsc) $(SHARED_INPUTS) settings-live.mk | build
@@ -48,3 +48,10 @@ settings-live-bluetooth-hidden: private PRIVATE_EXTRA = --bind "$(CURDIR)/build/
 	--perms 0700 --dir /tmp/runtime --setenv XDG_RUNTIME_DIR /tmp/runtime --setenv GSETTINGS_BACKEND memory
 settings-live-bluetooth-hidden: settings-live-bluetooth
 	@$(PRIVATE) timeout 90 dbus-run-session -- /build/settings-live-bluetooth hidden
+# Accessibility and Privacy, with stand-ins for Orca and an on-screen keyboard.
+LIVE_ACCESS := $(addprefix build/live-page-access/,orca onboard)
+$(LIVE_ACCESS): tests/accessibility/fake_reader.fsc settings-live.mk $(LIB_INPUTS) | build
+	mkdir -p $(@D)
+	$(COMPILE) $< -o $@
+settings-live-access: $(LIVE_ACCESS)
+settings-live-access: private PRIVATE_EXTRA += --ro-bind "$(CURDIR)/build/live-page-access" /tools

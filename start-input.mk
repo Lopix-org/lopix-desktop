@@ -7,7 +7,7 @@ build/start-input: tests/start_input/run.fsc tests/start_input/grab.fsc tests/in
 START_GAPS := burst 0 6 250
 START_CASES := $(foreach gap,$(START_GAPS),$(foreach mode,plain composite,$(foreach key,F4 F5,start-input-$(gap)-$(mode)-$(key))))
 EXTRA_CASES := $(foreach mode,plain composite,start-input-0-$(mode)-recovery start-input-0-$(mode)-full)
-GUARD_SCENARIOS := session death shell held open chord overlap remap remapPaused solo soloExpiry soloHeld soloOpen soloDeath soloRemap
+GUARD_SCENARIOS := session death shell held open chord overlap remap remapPaused solo soloExpiry soloHeld soloOpen soloDeath soloRemap early soloEarly
 GUARD_CASES := $(foreach mode,plain composite,$(addprefix start-input-0-$(mode)-,$(GUARD_SCENARIOS)))
 .PHONY: start-input-guarded $(GUARD_CASES)
 start-input-guarded: $(GUARD_CASES)

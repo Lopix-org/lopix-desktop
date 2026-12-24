@@ -1,0 +1,263 @@
+// Focus, activation and the stacking order.
+import shared.workspaces as ws
+import wm.spaces as desk
+import wm.prompt as prompt
+import wm.switcher as sw
+import wm.window_menu as menu
+import wm.x11
+import wm.policy
+import wm.protocol
+import wm.frame
+import lopix.x11.core
+import lopix.x11.windows as win
+import wm.registry as registry
+import wm.placing
+import wm.close_requests
+import wm.drags
+import wm.snapping
+
+fn children(ids: []u32) -> i64 {
+    var tree: win.Tree
+    if win.query_tree(&display,root,ids,&tree) != 0 { return 0 }
+    return tree.count
+}
+// A dialog of a window above others belongs there too, or it would open
+// behind its own parent.
+fn raised_above(c: *const Client) -> bool {
+    if c.above { return true }
+    if c.below || c.parent == 0 { return false }
+    return raised_above(&clients.data[c.parent-1])
+}
+fn layer(c: *const Client) -> i32 {
+    if c.dock && !c.below { return 2 }
+    if raised_above(c) { return 1 }
+    if c.below { return -1 }
+    return 0
+}
+fn snapshot(repair: bool) -> u32 {
+    var order: [4096]u32
+    for i in 0..clients.len { order[i] = clients.data[i].id }
+    put(root,clients_key,WINDOW,order[..clients.len])
+    var ids: [65535]u32
+    let count = children(ids[..])
+    var n: i64
+    var top: u32
+    for i in 0..count {
+        var c = find(ids[i])
+        if c == null { c = titled(ids[i]) }
+        if c != null {
+            order[n] = c.id; n += 1
+            c.rank = n
+            if !c.hidden && eligible(c) { top = c.id }
+        }
+    }
+    // Lower an inverted owner immediately below its child. Raising the
+    // whole family here could cover an unrelated foreground application.
+    if repair {
+        var moved = false
+        for i in 0..n {
+            var child = find(order[i])
+            if child.hidden { continue }
+            while child.parent != 0 {
+                let p = &clients.data[child.parent-1]
+                if p.rank > child.rank && (child.fullscreen || layer(p) <= layer(child)) {
+                    win.stack(&display,outer(p),outer(child),1)
+                    p.rank = child.rank
+                    moved = true
+                }
+                child = p
+            }
+        }
+        if moved { return snapshot(false) }
+    }
+    put(root,stacking,WINDOW,order[..n])
+    return top
+}
+fn lists() -> u32 { return snapshot(true) }
+fn guarded() -> *Client {
+    let c = find(focused)
+    if c != null && !c.hidden && !c.suppressed && (c.modal || c.dialog || c.parent != 0) { return c }
+    return null
+}
+fn destination(c: *Client) -> *Client {
+    var target = c
+    let all = clients.data[..clients.len]
+    for depth in 0..(MAX_OWNERS+1) {
+        var best = target
+        for &d in all {
+            if !blocks(all,d,target) { continue }
+            // Group-wide peers cannot redirect one another in a cycle.
+            if blocks(all,target,d) && d.rank <= target.rank { continue }
+            if best == target || d.rank > best.rank { best = d }
+        }
+        if best == target { break }
+        target = best
+    }
+    return target
+}
+// A click on a window freezes the pointer until the focus is there. The server
+// does not accept a click on Start that was made meanwhile, so end it before
+// the drawing and stacking, and before others can see the new active window.
+var frozen: bool
+var thaw_mode: u8
+var thaw_time: u32
+fn thaw() {
+    if !frozen { return }
+    frozen = false
+    check(&display,win.xcb_allow_events_checked(display.conn,thaw_mode,thaw_time))
+}
+fn focus(id: u32) {
+    if prompt.popup != 0 {
+        let prior = find(prompt.client)
+        prompt.hide()
+        if prior != null { finish_close(prior) }
+    }
+    if id != focused { cancel_snap() }
+    if dragging != 0 && dragging != id { end_drag() }
+    let old = find(focused)
+    focused = id
+    if id != 0 {
+        sw.promote(id)
+        desk.spaces.order[ws.index(&desk.spaces,desk.spaces.current)].last = id
+    }
+    if old != null && old.id != focused { cancel_input(old); draw(old) }
+    let c = find(focused)
+    if c == null {
+        win.set_input_focus(&display,1,1,0)
+    } else {
+        if c.attention || c.urgent {
+            c.attention = false
+            c.urgent = false
+            publish(c)
+        }
+        if c.direct { win.set_input_focus(&display,id,1,0) }
+        if c.take { send(id,0,id,protocols,take_focus,server_time,0) }
+        thaw()
+        draw(c)
+    }
+    one(root,active,WINDOW,focused)
+}
+fn reveal(c: *Client) {
+    if c.hidden {
+        c.hidden = false
+        map_window(&display,c.id)
+        publish(c)
+    }
+    if c.frame != 0 { map_window(&display,c.frame) }
+    win.stack(&display,outer(c),0,0)
+}
+// Stack below < covered panels < normal < above < panels < focused
+// fullscreen chain, preserving existing relative order within each layer.
+fn panels() {
+    defer menu.raise()
+    var ids: [65535]u32
+    let count = children(ids[..])
+    var belows: [registry.LIMIT]u32
+    var nb: i64
+    var aboves: [registry.LIMIT]u32
+    var na: i64
+    var docks: [registry.LIMIT]u32
+    var nd: i64
+    var covered: [registry.LIMIT]u32
+    var nc: i64
+    var lowest: u32
+    for i in 0..count {
+        var c = find(ids[i])
+        if c == null { c = titled(ids[i]) }
+        if c == null || c.hidden || c.suppressed { continue }
+        let w = outer(c)
+        if c.dock && c.below { covered[nc] = w; nc += 1; continue }
+        if !c.dock && !c.below && lowest == 0 { lowest = w }
+        if c.dock { docks[nd] = w; nd += 1 }
+        else if c.fullscreen { continue }
+        else if raised_above(c) { aboves[na] = w; na += 1 }
+        else if c.below { belows[nb] = w; nb += 1 }
+    }
+    for i in 0..nb rev { win.stack(&display,belows[i],0,1) }
+    // With no window to be under, the desktop is.
+    for i in 0..nc {
+        if lowest != 0 { win.stack(&display,covered[i],lowest,1) } else { win.stack(&display,covered[i],0,0) }
+    }
+    for i in 0..na { win.stack(&display,aboves[i],0,0) }
+    for i in 0..nd { win.stack(&display,docks[i],0,0) }
+    var c = find(focused)
+    var chain: [33]u32
+    var n: i64
+    while c != null && !c.hidden && n < 33 {
+        chain[n] = outer(c)
+        n += 1
+        if c.fullscreen {
+            for i in 0..n rev { win.stack(&display,chain[i],0,0) }
+            return
+        }
+        if c.parent == 0 { return }
+        c = &clients.data[c.parent-1]
+    }
+}
+fn activate(c: *Client) {
+    if c.suppressed { return }
+    let target = destination(c)
+    if !eligible(target) { return }
+    reveal(c)
+    if target != c {
+        if target.owner == 0 { target.previous = c.id }
+        reveal(target)
+    }
+    focus(target.id)
+    panels()
+    lists()
+}
+fn recover(preferred: u32) {
+    let top = lists()
+    var c = find(preferred)
+    if c == null || c.hidden || !eligible(c) { c = find(top) }
+    if c == null { focus(0) } else { activate(c) }
+}
+fn return_to(c: *Client) -> u32 {
+    if c.parent != 0 { return c.owner }
+    if c.modal || c.dialog { return c.previous }
+    return 0
+}
+fn older_time(a: u32, b: u32) -> bool { return (a - b) as i32 < 0 }
+fn steal_denied(c: *const Client, front: *const Client, all: []const Client) -> bool {
+    if c.has_user_time && c.user_time == 0 { return true }
+    if !c.has_user_time && c.has_startup_time && c.startup_time == 0 { return true }
+    if front == null || front == c || descendant(all,c,front.id) || blocks(all,c,front) { return false }
+    var candidate_time: u32
+    if c.has_user_time { candidate_time = c.user_time }
+    else if c.has_startup_time { candidate_time = c.startup_time }
+    if candidate_time == 0 { return false }
+    var ref_time = last_user_time
+    if front.has_user_time && front.user_time != 0 { ref_time = front.user_time }
+    return ref_time != 0 && older_time(candidate_time,ref_time)
+}
+fn mapped(c: *Client) {
+    if c.suppressed { lists(); return }
+    var front = guarded()
+    let all = clients.data[..clients.len]
+    let active_front = find(focused)
+    let blocked = steal_denied(c,active_front,all)
+    // A delayed dialog from an application the user left should open
+    // over its own parent without switching back to that application.
+    if front == null && c.parent != 0 && !descendant(all,c,focused) { front = active_front }
+    if eligible(c) && !blocked &&
+       (front == null || front == c || descendant(all,c,front.id) || blocks(all,c,front)) {
+        if focused != c.id { c.previous = focused }
+        activate(c)
+        return
+    }
+    if c.hidden { reveal(c) }
+    if blocked && !c.popup && !c.attention {
+        c.attention = true
+        publish(c)
+    }
+    var blocker = front
+    if blocker == null { blocker = active_front }
+    if blocker != null && blocker != c && !c.popup { win.stack(&display,outer(c),outer(blocker),1) }
+    panels()
+    lists()
+}
+fn redirect() {
+    let c = find(focused)
+    if c != null && destination(c) != c { activate(c) }
+}

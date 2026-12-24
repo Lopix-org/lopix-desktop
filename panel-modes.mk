@@ -7,6 +7,6 @@ panel-modes-test: $(PANEL_MODES)
 $(PANEL_MODES): build/panel-modes-run build/lopix-session build/lopix-wm build/lopix-shell
 	$(PRIVATE) timeout 150 dbus-run-session -- /build/panel-modes-run $(patsubst panel-modes-%,%,$@)
 
-build/panel-modes-run: tests/panel_modes/run.fsc $(wildcard tests/integration/*.fsc) tests/live/harness.fsc tests/access/reader.fsc panel-modes.mk $(SHARED_INPUTS) | build
+build/panel-modes-run: tests/panel_modes/run.fsc tests/task_menu/xmenu.fsc $(wildcard tests/integration/*.fsc) tests/live/harness.fsc tests/access/reader.fsc panel-modes.mk $(SHARED_INPUTS) | build
 	$(COMPILE) -I tests --check $<
 	$(COMPILE) -I tests $< -o $@

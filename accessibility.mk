@@ -18,9 +18,10 @@ accessibility: private PRIVATE_EXTRA = --ro-bind "$(CURDIR)/build/reader-tools" 
 accessibility: build/accessibility-run build/reader-tools/orca build/lopix-session build/lopix-wm
 	$(PRIVATE) timeout 120 dbus-run-session -- /build/accessibility-run
 
-# Xvfb has sticky, slow and bounce keys. The Lopix server does not yet.
+# Sticky, slow and bounce keys, on the Lopix server and on Xvfb.
 accessibility-keys: build/accessibility-keys build/lopix-session
-	$(PRIVATE) timeout 90 dbus-run-session -- /build/accessibility-keys
+	$(PRIVATE) timeout 90 dbus-run-session -- /build/accessibility-keys lopix
+	$(PRIVATE) timeout 90 dbus-run-session -- /build/accessibility-keys xvfb
 
 # Night light. Waits for the end of a minute once, so it can take 80 seconds.
 accessibility-picture: build/accessibility-picture build/lopix-session

@@ -3,7 +3,7 @@ SETTINGS_HOST = legacy
 include Makefile
 
 PHRASE_INPUTS = $(wildcard tests/settings_phrases/*.fsc tests/arch_routes/* src/settings/*.fsc) \
-	tests/shortcuts/product.fsc tests/workflows/driver.fsc tests/integration/xlib.fsc \
+	tests/shortcuts/product.fsc tests/workflows/driver.fsc tests/integration/xlib.fsc tests/integration/picture.fsc \
 	$(SHELL_INPUTS) settings-phrases.mk
 PHRASE_COMPILE = $(COMPILE) -I tests -I tests/shortcuts
 .PHONY: settings-phrases settings-phrases-check

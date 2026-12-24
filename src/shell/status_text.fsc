@@ -1,0 +1,224 @@
+// Fields for text in the panels of the status icons: a plain one, and one for a
+// secret, which only ever shows bullets. The host sends the keys here while a
+// field has the keyboard, and wipes everything when a field goes or the panel
+// closes. A secret stands in one fixed buffer, and nowhere else: the model of
+// the field has only stars, and no log, message or screen reader gets it.
+import lopix.draw.canvas
+import lopix.theme.index
+import lopix.theme.metrics
+import lopix.ui.cue
+import lopix.ui.edit
+import lopix.ui.fields
+import lopix.ui.layout
+import lopix.ui.paint as strokes
+import lopix.ui.password
+import lopix.ui.state
+import lopix.x11.core as x
+import lopix.x11.events as ev
+import lopix.x11.keyboard as kb
+import lopix.x11.selection as clip
+import shell.status_panel as panel
+import shell.status_parts as parts
+import std.math
+import std.os
+
+// The words must stay while the field shows, so give constant ones. Limit is in
+// bytes, at most SECRET_MAX. An error makes the edge red.
+struct Text {
+    object: i64, box: Box, name: *const u8, placeholder: *const u8,
+    secret: bool, limit: i64, error: *const u8,
+}
+const FIELDS = 2
+const SECRET_MAX = 128
+struct Field {
+    spec: Text, here: bool, state: FieldState, plain: FieldFrame, hidden: PasswordFrame,
+    store: [SECRET_MAX]u8, len: i64,
+}
+var slots: [FIELDS]Field
+
+// The clipboard, from the first field on. Text that was copied here stays
+// available after the panel.
+var exchange: clip.Exchange
+var ready: bool
+var pasting: i64
+var paste_to: i64
+// The field that had the keyboard last, and where its keys came from.
+var last: i64
+var board: *kb.Keyboard
+
+enum Typed { Other, Taken, Enter }
+
+fn high(c: *const Canvas, t: *const Theme) -> i64 {
+    return native_metrics(t,parts.high(c,parts.style(t,0,400)),false).field_height
+}
+fn of(object: i64) -> *Field {
+    if object == 0 { return null }
+    for &f in slots { if f.spec.object == object { return f } }
+    return null
+}
+// What is in it, borrowed until the next event.
+fn words(object: i64) -> []const u8 {
+    let f = of(object)
+    if f == null { return ""[..] }
+    if f.spec.secret { return f.store[..f.len] }
+    return f.state.edit.line.text.bytes[..f.state.edit.line.text.len]
+}
+
+// ---- Life -------------------------------------------------------------------
+
+fn drop(f: *Field) {
+    if f.spec.object == 0 { return }
+    if paste_to == f.spec.object { stop_paste() }
+    password_wipe(f.store[..])
+    password_secure_clear(&f.state)
+    close_field(&f.plain)
+    f.spec = Text {}
+    f.hidden = PasswordFrame {}
+    f.len = 0
+    f.here = false
+}
+fn begin() { for &f in slots { f.here = false } }
+fn end() { for &f in slots { if !f.here { drop(f) } } }
+fn close() {
+    for &f in slots { drop(f) }
+    leave(0)
+}
+// An accent that was begun does not go on elsewhere.
+fn leave(now: i64) {
+    if last != now && last != 0 && board != null { kb.reset(board) }
+    last = 0
+    if of(now) != null { last = now }
+}
+
+fn place(c: *const Canvas, t: *const Theme, f: *Field) -> bool {
+    let s = &f.spec
+    let view = Viewport { clip:panel.P.view,percent:strokes.theme_percent(t) }
+    let key = panel.key_of(s.object)
+    if s.secret {
+        return arrange_password(c,t,view,s.box,PasswordSpec { key:key,name:s.name,placeholder:s.placeholder,error:s.error,
+            no_reveal:true,outside:true },&f.state,&f.hidden)
+    }
+    close_field(&f.plain)
+    return arrange_field(c,t,view,s.box,FieldSpec { key:key,name:s.name,placeholder:s.placeholder,error:s.error },&f.state,&f.plain)
+}
+fn add(c: *const Canvas, t: *const Theme, spec: Text) -> bool {
+    var f = of(spec.object)
+    if f == null {
+        for &one in slots { if f == null && one.spec.object == 0 { f = one } }
+        if f == null || spec.object == 0 { return false }
+    }
+    f.spec = spec
+    f.spec.limit = min_i64(spec.limit,SECRET_MAX)
+    f.here = true
+    return place(c,t,f)
+}
+fn paint(c: *const Canvas, t: *const Theme, object: i64) {
+    let f = of(object)
+    if f == null || !place(c,t,f) { return }
+    if f.spec.secret { paint_password(c,t,&f.hidden,&f.state,&panel.P.input,panel.all()) }
+    else { paint_field(c,t,&f.plain,&f.state,&panel.P.input) }
+}
+
+// ---- Input ------------------------------------------------------------------
+
+fn give(f: *Field, e: FieldEvent, time: u32) {
+    let input = &panel.P.input
+    if f.spec.secret {
+        let r = dispatch_password(&f.hidden,&f.state,input,panel.all(),e)
+        if r.edit.removed != 0 || r.edit.typed != 0 {
+            password_apply(&f.state,r.edit,e.bytes,f.store[..f.spec.limit],&f.len)
+        }
+        if r.action == PasswordAction.Paste { paste(f,time) }
+        return
+    }
+    let line = &f.state.edit.line
+    if e.kind == FieldEventKind.Insert && line.text.len-abs_i64(line.caret-line.anchor)+e.bytes.len > f.spec.limit { return }
+    let r = dispatch_field(&f.plain,&f.state,input,e)
+    if r.action == FieldAction.Paste { paste(f,time) }
+    if (r.action == FieldAction.Copy || r.action == FieldAction.Cut) && clipboard() {
+        clip.copy_text(&exchange,exchange.clipboard.atom,time,r.payload.bytes[..r.payload.len])
+    }
+}
+
+// A key press while this field has the keyboard. Other means that the host
+// should do with it what it does everywhere.
+fn typed(f: *Field, e: *const ev.Event, keys: *kb.Keyboard, again: bool) -> Typed {
+    var key: kb.Key
+    defer password_wipe((&key as *u8)[0..sizeof(kb.Key)])
+    board = keys
+    if !kb.press(keys,e,&key) { return Typed.Taken }
+    if key.status == kb.COMPOSING || key.status == kb.CANCELLED { return Typed.Taken }
+    let sym = panel.plain_key(key.sym)
+    if sym == 0xff09 || sym == 0xff1b || sym == 0xff52 || sym == 0xff54 || (key.mods & (8u8 | 64)) != 0 { return Typed.Other }
+    if sym == 0xff0d || sym == 0xff8d { if again { return Typed.Taken } return Typed.Enter }
+    let shift = (key.mods & 1) != 0
+    let ctrl = (key.mods & 4) != 0
+    if shift && sym == 0xff63 { paste(f,e.time); return Typed.Taken }
+    let edits = sym == 0xff08 || sym == 0xffff || sym == 0xff50 || sym == 0xff51 || sym == 0xff53 || sym == 0xff57
+    if ctrl || edits {
+        give(f,FieldEvent { kind:FieldEventKind.Key,sym:sym,shift:shift,ctrl:ctrl,repeat:again },e.time)
+    } else if key.len > 0 && key.text[0] >= 0x20 && key.text[0] != 0x7f {
+        give(f,FieldEvent { kind:FieldEventKind.Insert,bytes:key.text[..key.len] },e.time)
+    }
+    return Typed.Taken
+}
+
+// A press on this field, or what follows it. False when no field is held.
+fn pointed(pressed: i64, kind: i64, px: i64, py: i64) -> bool {
+    let input = &panel.P.input
+    var f = of(input.capture.object)
+    if f == null {
+        if kind != InputKind.Down || valid_key(input.capture) { return false }
+        f = of(pressed)
+        if f == null { return false }
+        cue_pointer()
+    }
+    if f.spec.secret { password_pointer(&f.hidden,input,panel.all(),kind,px,py); return true }
+    var what = FieldEventKind.Move
+    if kind == InputKind.Down { what = FieldEventKind.Down }
+    if kind == InputKind.Up { what = FieldEventKind.Up }
+    dispatch_field(&f.plain,&f.state,input,FieldEvent { kind:what,x:px,y:py })
+    return true
+}
+
+// ---- The clipboard ----------------------------------------------------------
+
+fn now() -> i64 { return os_clock_ns()/1000000 }
+fn clipboard() -> bool {
+    if !ready { ready = clip.open_exchange(&exchange,panel.P.display) }
+    return ready
+}
+fn paste(f: *Field, time: u32) {
+    if !clipboard() { return }
+    stop_paste()
+    pasting = clip.paste(&exchange,exchange.clipboard.atom,time,now())
+    if pasting != 0 { paste_to = f.spec.object }
+}
+// This also wipes what came.
+fn stop_paste() {
+    if pasting != 0 { clip.discard(&exchange,exchange.clipboard.atom,pasting) }
+    pasting = 0
+    paste_to = 0
+}
+fn event(e: *const ev.Event) { if ready && e.kind >= 28 && e.kind <= 31 { clip.dispatch(&exchange,e,now()) } }
+
+// True when pasted text has arrived.
+fn service() -> bool {
+    if pasting == 0 { return false }
+    clip.expire(&exchange,now())
+    var came: []const u8
+    let state = clip.result(&exchange,exchange.clipboard.atom,pasting,&came)
+    if state == clip.Paste.Pending { return false }
+    let f = of(paste_to)
+    if state == clip.Paste.Ready && f != null && panel.P.input.focus.object == paste_to {
+        // A copied line often brings its end along.
+        while came.len > 0 && (came[came.len-1] == '\n' || came[came.len-1] == '\r') { came = came[..came.len-1] }
+        give(f,FieldEvent { kind:FieldEventKind.Insert,bytes:came },0)
+    }
+    stop_paste()
+    return true
+}
+fn shutdown() {
+    close()
+    if ready { clip.close_exchange(&exchange); ready = false }
+}

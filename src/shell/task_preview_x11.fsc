@@ -1,244 +1,18 @@
-// On-demand private task preview capture for . Uses an existing
-// compositor's named pixmaps and DAMAGE notifications. It never redirects
-// the screen or windows, never claims _NET_WM_CM, never changes client
-// windows and keeps no disk cache. Every acquired pixmap and damage object
-// has one explicit release path.
+// Taskbar side of window previews : readable titles, and the capture
+// resources kept in step with the policy in shell.task_preview. The capture
+// itself is shared.window_capture.
 import lopix.x11.core
 import lopix.x11.properties as prop
-import lopix.x11.events as ev
 import lopix.x11.windows as win
 import shared.window_title as titles
+import shared.window_capture as wc
 import shared.task_groups as groups
 import shell.task_filter as tf
 import shell.task_preview as tp
 import std.mem
 
-const MAX_SAMPLE_W = 320
-const MAX_SAMPLE_H = 180
-const SAMPLE_BYTES = MAX_SAMPLE_W * MAX_SAMPLE_H * 4
-const MAX_SOURCE_W = 1024
-const MAX_SOURCE_H = 768
-const MAX_SOURCE_PIXELS = MAX_SOURCE_W * MAX_SOURCE_H
-const MAX_SOURCE_DIM = 4096
-const MAX_ROW_BATCH = 8
-const PUMP_LIMIT = 16
-const NO_PIXEL = 0xffffffffu32
-
-struct QueryReply {
-    response: u8, pad: u8, sequence: u16, length: u32, major: u32, minor: u32,
-}
-struct ImageReply {
-    response: u8, depth: u8, sequence: u16, length: u32, visual: u32, pad: [20]u8,
-}
 struct Title {
     bytes: [256]u8, length: i64, valid: bool,
-}
-struct Capture {
-    probe: bool, composite_ok: bool, damage_ok: bool,
-    damage_event: u8, damage_opcode: u8,
-    xfixes_ok: bool, xfixes_event: u8,
-    selection_atom: u32, subscribed: bool, selection_changed: bool,
-    available: bool, owner: u32,
-    pixmap: u32, damage: u32,
-    window: u32, target: groups.Target, source: i64,
-    width: i64, height: i64, stride: i64,
-    pixels: *u8, capacity: i64,
-    valid: bool,
-    damage_events: i64, requests: i64,
-    created_pixmaps: i64, freed_pixmaps: i64,
-    created_damages: i64, freed_damages: i64,
-    last_error: i32,
-}
-struct CaptureResult {
-    ok: bool, service: bool, unreadable: bool, unmapped: bool,
-    width: i64, height: i64,
-}
-
-extern "libxcb.so.1" fn xcb_free_pixmap_checked(c: *void, id: u32) -> u32
-extern "libxcb.so.1" fn xcb_get_image(c: *void, fmt: u8, id: u32, x: i16, y: i16, w: u16, h: u16, mask: u32) -> u32
-extern "libxcb.so.1" fn xcb_get_image_reply(c: *void, seq: u32, err: **u8) -> *u8
-extern "libxcb.so.1" fn xcb_get_image_data(reply: *const void) -> *u8
-extern "libxcb.so.1" fn xcb_get_image_data_length(reply: *const void) -> i32
-extern "libxcb-composite.so.0" fn xcb_composite_query_version(c: *void, major: u32, minor: u32) -> u32
-extern "libxcb-composite.so.0" fn xcb_composite_query_version_reply(c: *void, seq: u32, err: **u8) -> *QueryReply
-extern "libxcb-composite.so.0" fn xcb_composite_name_window_pixmap_checked(c: *void, win: u32, pix: u32) -> u32
-extern "libxcb-damage.so.0" fn xcb_damage_query_version(c: *void, major: u32, minor: u32) -> u32
-extern "libxcb-damage.so.0" fn xcb_damage_query_version_reply(c: *void, seq: u32, err: **u8) -> *QueryReply
-extern "libxcb-damage.so.0" fn xcb_damage_create_checked(c: *void, damage: u32, drawable: u32, level: u8) -> u32
-extern "libxcb-damage.so.0" fn xcb_damage_destroy_checked(c: *void, damage: u32) -> u32
-extern "libxcb-xfixes.so.0" fn xcb_xfixes_select_selection_input_checked(c: *void, window: u32, selection: u32, mask: u32) -> u32
-
-fn call_error(d: *const Display, status: i32, cap: *Capture) -> bool {
-    if status != 0 && cap.last_error == 0 { cap.last_error = status }
-    return status == 0
-}
-
-fn init(d: *const Display, cap: *Capture) -> bool {
-    cap[0] = Capture {}
-    cap.source = -1
-    let storage = heap_alloc_zeroed(SAMPLE_BYTES)
-    if storage == null { return false }
-    cap.pixels = storage
-    cap.capacity = SAMPLE_BYTES
-    probe(d, cap)
-    return true
-}
-
-fn blank(cap: *Capture) {
-    if cap.pixels != null && cap.capacity > 0 {
-        mem_set_bytes(cap.pixels, 0, cap.capacity)
-    }
-    cap.width = 0
-    cap.height = 0
-    cap.stride = 0
-    cap.valid = false
-}
-
-fn release_pixmap(d: *const Display, cap: *Capture) -> bool {
-    if cap.pixmap == 0 { return true }
-    let status = check(d, xcb_free_pixmap_checked(d.conn, cap.pixmap))
-    if status == 0 { cap.freed_pixmaps += 1 } else if cap.last_error == 0 { cap.last_error = status }
-    cap.pixmap = 0
-    return status == 0
-}
-
-fn release_damage(d: *const Display, cap: *Capture) -> bool {
-    if cap.damage == 0 { return true }
-    let status = check(d, xcb_damage_destroy_checked(d.conn, cap.damage))
-    if status == 0 { cap.freed_damages += 1 } else if cap.last_error == 0 { cap.last_error = status }
-    cap.damage = 0
-    return status == 0
-}
-
-fn discard(d: *const Display, cap: *Capture) -> bool {
-    let a = release_pixmap(d, cap)
-    let b = release_damage(d, cap)
-    blank(cap)
-    cap.window = 0
-    cap.source = -1
-    cap.target = groups.Target {}
-    return a && b
-}
-
-fn shutdown(d: *const Display, cap: *Capture) -> bool {
-    let ok = discard(d, cap)
-    if cap.pixels != null {
-        heap_free(cap.pixels)
-        cap.pixels = null
-        cap.capacity = 0
-    }
-    return ok
-}
-
-fn probe(d: *const Display, cap: *Capture) {
-    if cap.probe { return }
-    cap.probe = true
-    let c = d.conn
-    let ext = win.xcb_query_extension_reply(c, win.xcb_query_extension(c, 6, "DAMAGE"), null)
-    if ext != null {
-        if ext.bytes[8] != 0 {
-            cap.damage_opcode = ext.bytes[9]
-            cap.damage_event = ext.bytes[10]
-        }
-        d.release(ext as *void)
-    }
-    let xf = win.xcb_query_extension_reply(c, win.xcb_query_extension(c, 6, "XFIXES"), null)
-    if xf != null {
-        if xf.bytes[8] != 0 && xf.bytes[10] >= 64 {
-            cap.xfixes_ok = true
-            cap.xfixes_event = xf.bytes[10]
-        }
-        d.release(xf as *void)
-    }
-    var err: *u8
-    let v = xcb_composite_query_version_reply(c, xcb_composite_query_version(c, 0, 2), &err)
-    if v != null {
-        cap.composite_ok = v.major > 0 || (v.major == 0 && v.minor >= 2)
-        d.release(v as *void)
-    } else if err != null { d.release(err as *void) }
-    var err2: *u8
-    let dv = xcb_damage_query_version_reply(c, xcb_damage_query_version(c, 1, 1), &err2)
-    if dv != null {
-        cap.damage_ok = dv.major == 1 && dv.minor >= 1
-        d.release(dv as *void)
-    } else if err2 != null { d.release(err2 as *void) }
-}
-
-fn cm_selection(d: *const Display, out: *u32, atom_out: *u32) -> bool {
-    var name: [24]u8
-    let prefix = "_NET_WM_CM_S"[..]
-    for i in 0..prefix.len { name[i] = prefix[i] }
-    var n = prefix.len
-    var number = d.number
-    if number < 0 { number = 0 }
-    var digits: [10]u8
-    var count = 0
-    if number == 0 {
-        digits[0] = '0'
-        count = 1
-    } else {
-        while number > 0 && count < 10 {
-            digits[count] = (48 + number % 10) as u8
-            number /= 10
-            count += 1
-        }
-    }
-    for i in 0..count { name[n] = digits[count-1-i]; n += 1 }
-    let atom = prop.atom(d, name[..n])
-    if atom == 0 { return false }
-    atom_out[0] = atom
-    return prop.owner(d, atom, out)
-}
-
-// True only while another client owns the compositor selection and both
-// extensions are usable. We never create or redirect on our own behalf.
-fn service(d: *const Display, cap: *Capture) -> bool {
-    probe(d, cap)
-    if !cap.composite_ok || !cap.damage_ok {
-        discard(d, cap)
-        cap.available = false
-        cap.owner = 0
-        return false
-    }
-    var owner: u32 = 0
-    var selection: u32 = 0
-    if !cm_selection(d, &owner, &selection) {
-        cap.selection_changed = false
-        cap.available = false
-        cap.owner = 0
-        return false
-    }
-    if cap.xfixes_ok && selection != 0 && !cap.subscribed {
-        // Watch ownership changes even when a replacement compositor reuses
-        // the same owner XID. Delivery uses on_event/pump on this connection.
-        let status = check(d, xcb_xfixes_select_selection_input_checked(d.conn,
-            d.screen.root, selection, 7))
-        if status == 0 {
-            cap.subscribed = true
-            cap.selection_atom = selection
-        }
-        cap.selection_changed = false
-    }
-    if owner == 0 {
-        discard(d, cap)
-        cap.available = false
-        cap.owner = 0
-        return false
-    }
-    if cap.owner != 0 && cap.owner != owner {
-        // A replacement compositor invalidates named pixmaps.
-        discard(d, cap)
-    }
-    cap.owner = owner
-    cap.available = true
-    return true
-}
-
-fn viewable(d: *const Display, window: u32) -> bool {
-    if window == 0 { return false }
-    var a: win.Attributes
-    if win.attributes(d, window, &a) != 0 { return false }
-    return a.map_state == 2 && a.class_id == 1
 }
 
 fn fallback_title(out: *Title) {
@@ -268,297 +42,50 @@ fn read_title(d: *const Display, window: u32, out: *Title) -> bool {
     return false
 }
 
-fn thumbnail_dims(w: i64, h: i64, out_w: *i64, out_h: *i64) {
-    var tw = w
-    var th = h
-    if tw > MAX_SAMPLE_W || th > MAX_SAMPLE_H {
-        // Fit the whole window inside 320x180 while preserving aspect ratio.
-        if w * MAX_SAMPLE_H > MAX_SAMPLE_W * h {
-            tw = MAX_SAMPLE_W
-            th = (h * MAX_SAMPLE_W + w / 2) / w
-        } else {
-            th = MAX_SAMPLE_H
-            tw = (w * MAX_SAMPLE_H + h / 2) / h
-        }
-    }
-    if tw < 1 { tw = 1 }
-    if th < 1 { th = 1 }
-    if tw > MAX_SAMPLE_W { tw = MAX_SAMPLE_W }
-    if th > MAX_SAMPLE_H { th = MAX_SAMPLE_H }
-    out_w[0] = tw
-    out_h[0] = th
-}
-
-// Sample one source scanline into a thumbnail row with nearest-neighbour
-// centre sampling, retaining the whole source width.
-fn sample_row(dst: *u8, srcrow: *const u8, w: i64, tw: i64) {
-    for x in 0..tw {
-        var sx = ((2 * x + 1) * w) / (2 * tw)
-        if sx >= w { sx = w - 1 }
-        mem_copy_bytes(dst + x * 4, srcrow + sx * 4, 4)
-    }
-}
-
-// Small sources are read in one bounded reply, as before.
-fn read_single(d: *const Display, cap: *Capture, drawable: u32, w: i64, h: i64,
-               tw: i64, th: i64) -> bool {
-    let seq = xcb_get_image(d.conn, 2, drawable, 0, 0, w as u16, h as u16, 0xffffffff)
-    var err: *u8
-    let raw = xcb_get_image_reply(d.conn, seq, &err)
-    if raw == null {
-        if err != null { d.release(err as *void) }
-        return false
-    }
-    defer d.release(raw as *void)
-    let reply = raw as *ImageReply
-    if reply.depth != 24 && reply.depth != 32 { return false }
-    let data = xcb_get_image_data(raw as *const void)
-    let length = xcb_get_image_data_length(raw as *const void) as i64
-    if data == null || length < w * h * 4 { return false }
-    let stride = tw * 4
-    if stride > cap.capacity { return false }
-    for y in 0..th {
-        var sy = ((2 * y + 1) * h) / (2 * th)
-        if sy >= h { sy = h - 1 }
-        sample_row(cap.pixels + y * stride, data + (sy * w) * 4, w, tw)
-    }
-    cap.width = tw
-    cap.height = th
-    cap.stride = stride
-    cap.valid = true
-    return true
-}
-
-// Large sources above the single-reply cap are read as at most th bounded
-// centre-sampled source rows on the named pixmap. Requests are issued in small
-// batches with XCB cookies so there is no serial round trip per scanline; every
-// issued reply (including failures) is collected and released before returning.
-// Only the sampled columns enter the retained thumbnail buffer.
-fn read_rows(d: *const Display, cap: *Capture, drawable: u32, w: i64, h: i64,
-             tw: i64, th: i64) -> bool {
-    let stride = tw * 4
-    if stride <= 0 || stride > cap.capacity { return false }
-    var y: i64 = 0
-    while y < th {
-        var count = th - y
-        if count > MAX_ROW_BATCH { count = MAX_ROW_BATCH }
-        var cookies: [MAX_ROW_BATCH]u32 = [0, 0, 0, 0, 0, 0, 0, 0]
-        for i in 0..count {
-            var sy = ((2 * (y + i) + 1) * h) / (2 * th)
-            if sy >= h { sy = h - 1 }
-            cookies[i] = xcb_get_image(d.conn, 2, drawable, 0, sy as i16,
-                w as u16, 1, 0xffffffff)
-        }
-        var ok = true
-        for i in 0..count {
-            var err: *u8
-            let raw = xcb_get_image_reply(d.conn, cookies[i], &err)
-            if raw == null {
-                if err != null { d.release(err as *void) }
-                ok = false
-                continue
-            }
-            if ok {
-                let reply = raw as *ImageReply
-                let data = xcb_get_image_data(raw as *const void)
-                let length = xcb_get_image_data_length(raw as *const void) as i64
-                if (reply.depth != 24 && reply.depth != 32) || data == null ||
-                   length < w * 4 {
-                    ok = false
-                } else {
-                    let dst = cap.pixels + (y + i) * stride
-                    sample_row(dst, data, w, tw)
-                }
-            }
-            d.release(raw as *void)
-        }
-        if !ok { return false }
-        y += count
-    }
-    cap.width = tw
-    cap.height = th
-    cap.stride = stride
-    cap.valid = true
-    return true
-}
-
-// Read a bounded whole-window snapshot and retain a nearest-neighbour
-// thumbnail whose aspect ratio matches the source. Sources up to
-// MAX_SOURCE_W x MAX_SOURCE_H use one reply; larger sources up to
-// MAX_SOURCE_DIM in each dimension use bounded centre-sampled rows. Anything
-// beyond MAX_SOURCE_DIM is rejected so callers use the fallback.
-fn read_pixels(d: *const Display, cap: *Capture, drawable: u32, w: i64, h: i64) -> bool {
-    if cap.pixels == null || w <= 0 || h <= 0 { return false }
-    if w > MAX_SOURCE_DIM || h > MAX_SOURCE_DIM { return false }
-    var tw = 1i64
-    var th = 1i64
-    thumbnail_dims(w, h, &tw, &th)
-    if tw <= 0 || th <= 0 || tw * th * 4 > cap.capacity { return false }
-    if w <= MAX_SOURCE_W && h <= MAX_SOURCE_H && w * h <= MAX_SOURCE_PIXELS {
-        return read_single(d, cap, drawable, w, h, tw, th)
-    }
-    return read_rows(d, cap, drawable, w, h, tw, th)
-}
-
-// Acquire one bounded snapshot from the current compositor. The caller must
-// already have decided to request an image for a verified visible target.
-fn acquire(d: *const Display, cap: *Capture, target: groups.Target, source: i64,
-           out: *CaptureResult) -> bool {
-    out[0] = CaptureResult {}
-    cap.requests += 1
-    if !service(d, cap) { return false }
-    out.service = true
-    if target.id == 0 || !viewable(d, target.id) {
-        discard(d, cap)
-        out.unmapped = true
-        return false
-    }
-    var g: win.Geometry
-    if win.geometry(d, target.id, &g) != 0 || g.width == 0 || g.height == 0 {
-        discard(d, cap)
-        out.unreadable = true
-        return false
-    }
-    if cap.window != target.id || cap.target.serial != target.serial ||
-       cap.target.id != target.id {
-        discard(d, cap)
-    } else {
-        // Refresh: discard the old image before naming a new pixmap so no
-        // stale pixels can be presented while the request is in flight.
-        release_pixmap(d, cap)
-        blank(cap)
-    }
-    if cap.damage == 0 {
-        let id = xcb_generate_id(d.conn)
-        if id == 0 || id == NO_PIXEL { out.unreadable = true; return false }
-        let status = check(d, xcb_damage_create_checked(d.conn, id, target.id, 0))
-        if status != 0 {
-            if cap.last_error == 0 { cap.last_error = status }
-            out.unreadable = true
-            return false
-        }
-        cap.damage = id
-        cap.created_damages += 1
-    }
-    let pixmap = xcb_generate_id(d.conn)
-    if pixmap == 0 || pixmap == NO_PIXEL {
-        discard(d, cap)
-        out.unreadable = true
-        return false
-    }
-    let status = check(d, xcb_composite_name_window_pixmap_checked(d.conn, target.id, pixmap))
-    if status != 0 {
-        if cap.last_error == 0 { cap.last_error = status }
-        discard(d, cap)
-        out.unreadable = true
-        return false
-    }
-    cap.pixmap = pixmap
-    cap.created_pixmaps += 1
-    if !read_pixels(d, cap, pixmap, g.width as i64, g.height as i64) {
-        discard(d, cap)
-        out.unreadable = true
-        return false
-    }
-    cap.window = target.id
-    cap.target = target
-    cap.source = source
-    out.ok = true
-    out.width = cap.width
-    out.height = cap.height
-    return true
-}
-
-// Blank and release the current image but keep the DAMAGE subscription for
-// an immediate same-window refresh.
-fn invalidate(d: *const Display, cap: *Capture) -> bool {
-    let ok = release_pixmap(d, cap)
-    blank(cap)
-    return ok
-}
-
-// Process one event already read by a caller's shared event loop. Never
-// consumes other events, so Shell input can be forwarded harmlessly.
-fn on_event(cap: *Capture, e: *const ev.Event) -> bool {
-    if cap.subscribed && cap.xfixes_event != 0 &&
-       (e.kind as i64) == (cap.xfixes_event as i64) &&
-       e.raw.words[3] == cap.selection_atom {
-        cap.selection_changed = true
-        return false
-    }
-    if cap.damage != 0 && cap.damage_event != 0 &&
-       (e.kind as i64) == (cap.damage_event as i64) {
-        if e.raw.words[2] == cap.damage {
-            cap.damage_events += 1
-            return true
-        }
-    }
-    return false
-}
-
-// Convenience pump for a dedicated preview connection: consume at most
-// PUMP_LIMIT events in one call and stop after a matching damage notice.
-// For a shared Shell connection, read events in the host loop and forward
-// each event to on_event instead so unrelated input is never dropped.
-fn pump(d: *const Display, cap: *Capture) -> bool {
-    var seen = false
-    if d.conn == null { return false }
-    for i in 0..PUMP_LIMIT {
-        var e: ev.Event
-        let n = ev.next(d, false, &e)
-        if n <= 0 {
-            if n < 0 && cap.last_error == 0 { cap.last_error = -1 }
-            break
-        }
-        if on_event(cap, &e) { seen = true; break }
-    }
-    return seen
-}
-
 // Recheck service, visibility, mapping and policy. Any failure discards the
 // current image and resources immediately so the fallback remains current.
-fn synchronize(d: *const Display, cap: *Capture, p: *tp.Preview,
+fn synchronize(d: *const Display, cap: *wc.Capture, p: *tp.Preview,
                view: *const tf.View, model: *const groups.Model,
                target: groups.Target, env: *const tp.Env) -> bool {
     if p.phase == tp.Phase.Idle { return false }
     let prior_owner = cap.owner
     let notified = cap.selection_changed
     var adjusted = *env
-    adjusted.service = service(d, cap)
+    adjusted.service = wc.service(d, cap)
     if (prior_owner != 0 && cap.owner != 0 && cap.owner != prior_owner) ||
        (notified && cap.owner != 0) {
         // A replacement compositor invalidates named pixmaps even when its
         // selection owner reuses the previous XID.
         cap.selection_changed = false
         tp.invalidate(p, tp.Cause.ServiceChanged)
-        discard(d, cap)
+        wc.discard(d, cap)
         return true
     }
     if cap.owner == 0 { cap.selection_changed = false }
     if target.id != p.target.id || target.serial != p.target.serial {
         tp.invalidate(p, tp.Cause.TargetChanged)
-        discard(d, cap)
+        wc.discard(d, cap)
         return true
     }
-    if !viewable(d, p.target.id) {
+    if !wc.viewable(d, p.target.id) {
         tp.invalidate(p, tp.Cause.Unmapped)
-        discard(d, cap)
+        wc.discard(d, cap)
         return true
     }
     if tp.observe(p, view, model, target, &adjusted) {
-        discard(d, cap)
+        wc.discard(d, cap)
         return true
     }
     if tp.has_image(p) && !cap.valid {
         tp.invalidate(p, tp.Cause.Invalidated)
-        discard(d, cap)
+        wc.discard(d, cap)
         return true
     }
     return false
 }
 
 // Host helpers keep capture resources aligned with the policy lifecycle.
-fn begin(d: *const Display, cap: *Capture, p: *tp.Preview,
+fn begin(d: *const Display, cap: *wc.Capture, p: *tp.Preview,
          view: *const tf.View, model: *const groups.Model,
          target: groups.Target, env: *const tp.Env, now_ms: i64) -> bool {
     let same = p.target.id == target.id && p.target.serial == target.serial
@@ -566,16 +93,16 @@ fn begin(d: *const Display, cap: *Capture, p: *tp.Preview,
     let was_active = before == tp.Phase.Waiting || before == tp.Phase.Requested ||
         before == tp.Phase.Image
     if !tp.request(p, view, model, target, env, now_ms) {
-        discard(d, cap)
+        wc.discard(d, cap)
         return false
     }
     let stays = p.phase == tp.Phase.Waiting || p.phase == tp.Phase.Requested ||
         p.phase == tp.Phase.Image
-    if !(same && was_active && stays) { discard(d, cap) }
+    if !(same && was_active && stays) { wc.discard(d, cap) }
     return true
 }
 
-fn cancel(d: *const Display, cap: *Capture, p: *tp.Preview) {
+fn cancel(d: *const Display, cap: *wc.Capture, p: *tp.Preview) {
     tp.cancel(p)
-    discard(d, cap)
+    wc.discard(d, cap)
 }

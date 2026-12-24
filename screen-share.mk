@@ -1,6 +1,8 @@
-include Makefile
+include ux-review.mk
 
-.PHONY: screen-share-check screen-share-capture-test screen-share-question-test screen-share-test
+SIGN_RUNS := use ends reader hidden
+SIGN_TESTS := $(addprefix screen-share-sign-,$(SIGN_RUNS))
+.PHONY: screen-share-check screen-share-capture-test screen-share-question-test screen-share-test $(SIGN_TESTS)
 build/lopix-screen-share: src/session/screen_share_cli.fsc $(wildcard src/session/screen_share*.fsc) src/settings/placement.fsc screen-share.mk $(SHARED_INPUTS) | build
 	$(COMPILE) --check src/session/screen_share.fsc
 	$(COMPILE) --check $<
@@ -19,4 +21,14 @@ screen-share-capture-test: screen-share-check
 	$(PRIVATE) timeout 60 dbus-run-session -- /build/screen-share-test
 screen-share-question-test: screen-share-check build/lopix-wm
 	set -e; for run in $(ASK_RUNS); do echo "$$run"; $(PRIVATE) timeout 60 dbus-run-session -- /build/screen-share-question-test $$run; done
-screen-share-test: screen-share-capture-test screen-share-question-test
+
+# The sign on the taskbar, in the real desktop.
+$(UX_BIN)/screen-share-sign: tests/screen_share_sign/run.fsc tests/ux/stage.fsc tests/live/harness.fsc $(wildcard tests/integration/*.fsc) tests/settings_frame_access/reader.fsc $(SHARED_INPUTS) screen-share.mk $(LIVE_STAMP) | $(UX_BIN)
+	$(COMPILE) -I tests $< -o $@
+$(SIGN_TESTS): private PRIVATE_EXTRA = --bind "$(CURDIR)/$(LIVE_STAGE)" /opt/lopix/bin --ro-bind "$(CURDIR)/$(UX_BIN)" /opt/ux --bind "$(CURDIR)/build/$@" /out --setenv UX_THEME $(THEME) --setenv UX_SCALE $(SCALE)
+$(SIGN_TESTS): $(UX_DESKTOP) $(UX_BIN)/screen-share-sign
+	mkdir -p build/$@
+	rm -f build/$@/failed.png
+	$(PRIVATE) timeout 150 dbus-run-session -- $(call UX_RUN,screen-share-sign $(patsubst screen-share-sign-%,%,$@))
+
+screen-share-test: screen-share-capture-test screen-share-question-test $(SIGN_TESTS)

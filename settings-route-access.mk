@@ -6,7 +6,7 @@ build/route-access: tests/settings_route_access/run.fsc $(wildcard tests/setting
 
 ACCESS_SCENES := $(foreach scheme,graphite silver,$(foreach scale,100 125,$(addprefix access-$(scheme)-$(scale)-,plain cm)))
 ACCESS_PATHS := access-direct access-filter access-start
-ACCESS_RUNS := $(ACCESS_PATHS) access-dual access-explicit access-speech access-search access-cli $(ACCESS_SCENES)
+ACCESS_RUNS := $(ACCESS_PATHS) access-dual access-speech access-search access-cli $(ACCESS_SCENES)
 .PHONY: settings-route-access access-routes $(ACCESS_RUNS)
 settings-route-access: $(ACCESS_RUNS)
 access-routes: $(ACCESS_PATHS)

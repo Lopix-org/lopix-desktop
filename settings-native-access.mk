@@ -5,7 +5,7 @@ ACCESS_RUNS := native-access-graphite native-access-silver-cm native-access-grap
 .PHONY: settings-native-access $(ACCESS_RUNS)
 settings-native-access: $(ACCESS_RUNS)
 
-build/native-access-test: tests/settings_native_access/run.fsc $(wildcard tests/settings_host/*.fsc tests/settings_journey/startup.fsc tests/settings_input/clipboard.fsc tests/settings_frame_access/reader.fsc tests/settings_flows/native.fsc tests/integration/*.fsc tests/response/*.fsc src/session/*.fsc) settings-native-access.mk $(SHARED_INPUTS) | build
+build/native-access-test: tests/settings_native_access/run.fsc $(wildcard tests/settings_host/*.fsc tests/settings_journey/startup.fsc tests/settings_frame_access/reader.fsc tests/settings_flows/native.fsc tests/integration/*.fsc tests/response/*.fsc src/session/*.fsc) settings-native-access.mk $(SHARED_INPUTS) | build
 	$(COMPILE) -I tests --check $<
 	$(COMPILE) -I tests $< -o $@
 

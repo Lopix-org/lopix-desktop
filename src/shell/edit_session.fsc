@@ -1,0 +1,390 @@
+import shared.layout as l
+import shared.panel_behavior as pb
+import shared.task_preferences as tp
+import shared.taskbar_state as ts
+import shared.widget_bus as api
+import shared.widget_layout as codec
+import shared.widgets as w
+
+// One editing session over everything in shared.taskbar_state. It knows no
+// window and no drawing. draft() is what the desktop shows meanwhile, and
+// nothing reaches the disk before save().
+
+const STEPS = 256
+
+enum Problem {
+    None, Changed, Unreachable, Unconfirmed, Unreadable, WriteFailed, Exhausted, Refused, Closed,
+}
+
+// The selection travels with each state, so undo returns to it.
+struct Moment { state: ts.State, panel: i64, item: i64 }
+
+// Several megabytes. Keep it in a global variable, never on the stack.
+struct Session {
+    active: bool,
+    // What the files held, exactly as read. A save only replaces this.
+    base: ts.State,
+    // The same, with one behavior entry for each panel. Discard returns here.
+    entry: ts.State,
+    // A ring of states. The draft is number pos of count, counted from first.
+    moments: [STEPS+1]Moment, first: i64, pos: i64, count: i64,
+    gesture: i64,
+    // Item IDs are never given twice, not even after undo.
+    next_id: i64,
+    // Another program saved meanwhile. Waits for keep_mine or take_theirs.
+    conflict: bool, theirs: ts.State,
+    problem: i64,
+}
+
+fn moment(s: *Session, i: i64) -> *Moment { return &s.moments[(s.first+i)%(STEPS+1)] }
+
+fn draft(s: *const Session) -> *const ts.State { return &s.moments[(s.first+s.pos)%(STEPS+1)].state }
+fn selected_panel(s: *const Session) -> i64 { return s.moments[(s.first+s.pos)%(STEPS+1)].panel }
+fn selected_item(s: *const Session) -> i64 { return s.moments[(s.first+s.pos)%(STEPS+1)].item }
+fn can_undo(s: *const Session) -> bool { return s.active && s.pos > 0 }
+fn can_redo(s: *const Session) -> bool { return s.active && s.pos+1 < s.count }
+fn changed(s: *const Session) -> bool { return s.active && !ts.same(&s.entry,draft(s)) }
+
+fn behavior_index(d: *const pb.Document, panel: i64) -> i64 {
+    for i in 0..d.count { if d.entries[i].panel_id == panel { return i } }
+    return -1
+}
+
+// Give each panel exactly one behavior entry, in panel order, and drop
+// preferences of items that are gone. Entries that were already without an
+// item in the file stay as they are.
+fn fit(base: *const ts.State, s: *ts.State) -> bool {
+    if s.behavior_usable {
+        var next = s.behavior
+        let panels = &s.layout.view.source
+        next.count = panels.count
+        for i in 0..panels.count {
+            let id = l.panel_at(panels,i).id
+            let old = behavior_index(&s.behavior,id)
+            if old >= 0 { next.entries[i] = s.behavior.entries[old] }
+            else { next.entries[i] = pb.default_behavior(id) }
+        }
+        for i in panels.count..pb.MAX_PANELS { next.entries[i] = pb.Behavior {} }
+        s.behavior = next
+    }
+    if s.tasks_usable {
+        var next = tp.defaults()
+        next.revision = base.tasks.revision
+        for &e in base.tasks.entries[..base.tasks.count] {
+            if !ts.owns_policy(&s.layout,&e.target) && !tp.set_entry(&next,&e.target,&e.policy) { return false }
+        }
+        for &e in s.tasks.entries[..s.tasks.count] {
+            if ts.owns_policy(&s.layout,&e.target) && !tp.set_entry(&next,&e.target,&e.policy) { return false }
+        }
+        s.tasks = next
+    }
+    return ts.valid(s)
+}
+
+fn restart(s: *Session, saved: *const ts.State, panel: i64, item: i64) -> bool {
+    var entry = *saved
+    if !ts.valid(saved) || !fit(saved,&entry) { return false }
+    s.base = *saved
+    s.entry = entry
+    s.first = 0; s.pos = 0; s.count = 1
+    s.moments[0].state = entry
+    s.gesture = 0
+    s.next_id = entry.layout.next_id
+    s.conflict = false
+    s.problem = Problem.None
+    s.active = true
+    return select(s,panel,item)
+}
+
+// saved comes from ts.request with a null draft.
+fn begin(s: *Session, saved: *const ts.State) -> bool {
+    s.active = false
+    return restart(s,saved,l.panel_at(&saved.layout.view.source,0).id,0)
+}
+
+// A selection is no step. A missing panel or item falls back to a valid one.
+fn select(s: *Session, panel: i64, item: i64) -> bool {
+    if !s.active { return false }
+    let m = moment(s,s.pos)
+    let v = &m.state.layout.view
+    m.panel = panel
+    m.item = item
+    let at = w.find(v,item)
+    if at < 0 { m.item = 0 }
+    else { m.panel = v.items[at].place.panel }
+    // Zero is the desktop.
+    if m.panel != 0 && l.panel_index(&v.source,m.panel) < 0 { m.panel = l.panel_at(&v.source,0).id }
+    return true
+}
+
+// Adopt a changed copy of draft() as one step. Calls with the same gesture
+// other than zero are one step, for a drag or a slider. False: nothing
+// changed, or Session would refuse the result.
+fn change(s: *Session, wanted: *const ts.State, panel: i64, item: i64, gesture: i64) -> bool {
+    if !s.active { return false }
+    var next = *wanted
+    next.layout.view.source.revision = s.base.layout.view.source.revision
+    if next.layout.next_id < s.next_id { next.layout.next_id = s.next_id }
+    if next.behavior_usable != s.base.behavior_usable || next.tasks_usable != s.base.tasks_usable ||
+       !fit(&s.base,&next) { return false }
+    var check: codec.State
+    if !codec.prepare(&s.base.layout,&next.layout,&check) || ts.same(&next,draft(s)) { return false }
+    s.next_id = next.layout.next_id
+    s.problem = Problem.None
+    if gesture != 0 && gesture == s.gesture {
+        moment(s,s.pos).state = next
+        if ts.same(&next,&moment(s,s.pos-1).state) {
+            // Dragged back to the start: no step is left.
+            s.pos -= 1
+            s.count = s.pos+1
+            s.gesture = 0
+        }
+        return select(s,panel,item)
+    }
+    if s.pos == STEPS { s.first = (s.first+1)%(STEPS+1) }
+    else { s.pos += 1 }
+    s.count = s.pos+1
+    s.gesture = gesture
+    moment(s,s.pos).state = next
+    return select(s,panel,item)
+}
+
+fn end_gesture(s: *Session) { s.gesture = 0 }
+
+fn move(s: *Session, by: i64) -> bool {
+    s.pos += by
+    s.gesture = 0
+    s.problem = Problem.None
+    moment(s,s.pos).state.layout.next_id = s.next_id
+    return true
+}
+fn undo(s: *Session) -> bool { return can_undo(s) && move(s,-1) }
+fn redo(s: *Session) -> bool { return can_redo(s) && move(s,1) }
+
+// Close without saving. out is the state at entry, or what another program
+// saved since then, which is what the next start shows.
+fn discard(s: *Session, out: *ts.State) -> bool {
+    if !s.active { return false }
+    *out = s.entry
+    if s.conflict { *out = s.theirs }
+    s.active = false
+    return true
+}
+
+// Changes. Each is one step and leaves the draft alone when it fails.
+
+fn add_item(s: *Session, item: w.Instance) -> i64 {
+    if !s.active { return 0 }
+    var next = *draft(s)
+    let id = codec.add(&next.layout,item)
+    if id == 0 || !change(s,&next,item.place.panel,id,0) { return 0 }
+    return id
+}
+
+fn remove_item(s: *Session, id: i64) -> bool {
+    if !s.active { return false }
+    var next = *draft(s)
+    return codec.remove(&next.layout,id) && change(s,&next,selected_panel(s),0,0)
+}
+
+// Place, size and options of one item, and its final index among all items.
+fn update_item(s: *Session, item: w.Instance, index: i64, gesture: i64) -> bool {
+    if !s.active { return false }
+    var next = *draft(s)
+    return codec.update(&next.layout,item,index) && change(s,&next,item.place.panel,item.id,gesture)
+}
+
+fn add_panel(s: *Session) -> i64 {
+    if !s.active { return 0 }
+    var next = *draft(s)
+    let id = codec.add_panel(&next.layout)
+    if id == 0 || !change(s,&next,id,0,0) { return 0 }
+    return id
+}
+
+fn remove_panel(s: *Session, id: i64) -> bool {
+    if !s.active { return false }
+    var next = *draft(s)
+    return codec.remove_panel(&next.layout,id) && change(s,&next,0,0,0) &&
+        select(s,l.panel_at(&draft(s).layout.view.source,0).id,0)
+}
+
+// The place, items, hiding and floating of a new user.
+fn reset_panel(s: *Session, id: i64) -> bool {
+    if !s.active { return false }
+    var next = *draft(s)
+    if !codec.reset_panel(&next.layout,id) { return false }
+    let i = behavior_index(&next.behavior,id)
+    if next.behavior_usable && i >= 0 { next.behavior.entries[i] = pb.default_behavior(id) }
+    return change(s,&next,id,0,0)
+}
+
+// Edge, length, thickness, alignment and monitor. The ID selects the panel.
+fn set_panel(s: *Session, panel: *const l.Panel, gesture: i64) -> bool {
+    if !s.active { return false }
+    var next = *draft(s)
+    let p = l.edit_panel(&next.layout.view.source,l.panel_index(&next.layout.view.source,panel.id))
+    if p == null { return false }
+    *p = *panel
+    return change(s,&next,panel.id,0,gesture)
+}
+
+fn set_behavior(s: *Session, b: *const pb.Behavior, gesture: i64) -> bool {
+    if !s.active { return false }
+    var next = *draft(s)
+    let i = behavior_index(&next.behavior,b.panel_id)
+    if !next.behavior_usable || i < 0 { return false }
+    next.behavior.entries[i] = *b
+    return change(s,&next,b.panel_id,0,gesture)
+}
+
+// The preferences of one open-apps item.
+fn set_policy(s: *Session, item: i64, policy: *const tp.Policy) -> bool {
+    if !s.active { return false }
+    var next = *draft(s)
+    let target = tp.instance_target(item)
+    return next.tasks_usable && ts.owns_policy(&next.layout,&target) &&
+        tp.set_entry(&next.tasks,&target,policy) && change(s,&next,selected_panel(s),item,0)
+}
+
+// Another program and the draft.
+
+// Tell the session what the files hold now. An untouched draft follows
+// them. Otherwise both sides stay until the user chooses.
+fn observe(s: *Session, latest: *const ts.State) -> bool {
+    if !s.active || !ts.valid(latest) { return false }
+    if ts.unmoved(&s.base,latest) { s.conflict = false; return true }
+    if s.count == 1 { return restart(s,latest,selected_panel(s),selected_item(s)) }
+    s.theirs = *latest
+    s.conflict = true
+    s.problem = Problem.Changed
+    return true
+}
+
+fn take_theirs(s: *Session) -> bool {
+    if !s.active || !s.conflict { return false }
+    let latest = s.theirs
+    return restart(s,&latest,selected_panel(s),selected_item(s))
+}
+
+// How item IDs of the draft continue after a save by someone else. New
+// items move above their new ones. An item that they removed is gone for
+// good, so mine returns under a new ID.
+fn carried(s: *const Session, id: i64) -> i64 {
+    let old = &s.base.layout
+    let new = &s.theirs.layout
+    var shift = new.next_id-old.next_id
+    if shift < 0 { shift = 0 }
+    if id >= old.next_id { return id+shift }
+    let mine = w.find(&old.view,id)
+    let there = w.find(&new.view,id)
+    if mine < 0 || (there >= 0 && new.view.items[there].kind == old.view.items[mine].kind) { return id }
+    return s.next_id+shift+mine
+}
+
+fn carry(s: *const Session, state: *ts.State, next_id: i64) -> bool {
+    let v = &state.layout.view
+    if state.behavior_usable != s.theirs.behavior_usable {
+        state.behavior = s.theirs.behavior
+        state.behavior_usable = s.theirs.behavior_usable
+    }
+    var tasks = s.theirs.tasks
+    if state.tasks_usable && s.theirs.tasks_usable {
+        tasks.count = 0
+        for &e in state.tasks.entries[..state.tasks.count] {
+            if !ts.owns_policy(&state.layout,&e.target) { continue }
+            let target = tp.instance_target(carried(s,e.target.id))
+            if !tp.set_entry(&tasks,&target,&e.policy) { return false }
+        }
+    }
+    state.tasks = tasks
+    state.tasks_usable = s.theirs.tasks_usable
+    for i in 0..v.count { v.items[i].id = carried(s,v.items[i].id) }
+    v.source.revision = s.theirs.layout.view.source.revision
+    state.layout.next_id = next_id
+    var check: codec.State
+    return fit(&s.theirs,state) && codec.prepare(&s.theirs.layout,&state.layout,&check)
+}
+
+// Go on with the draft and its whole history on top of what they saved.
+// The next save then replaces their change, which stays in the backup.
+fn keep_mine(s: *Session) -> bool {
+    if !s.active || !s.conflict { return false }
+    var shift = s.theirs.layout.next_id-s.base.layout.next_id
+    if shift < 0 { shift = 0 }
+    if s.next_id > l.LAST_LAYOUT_REVISION-w.CAPACITY-shift { return false }
+    let next_id = s.next_id+shift+w.CAPACITY
+    var entry = s.theirs
+    if !fit(&s.theirs,&entry) { return false }
+    // Check all steps first, so a refusal leaves everything as it was.
+    for write in [false,true] {
+        for i in 0..s.count {
+            let m = moment(s,i)
+            var state = m.state
+            if !carry(s,&state,next_id) { return false }
+            if !write { continue }
+            if m.item != 0 { m.item = carried(s,m.item) }
+            m.state = state
+        }
+    }
+    s.base = s.theirs
+    s.entry = entry
+    s.next_id = next_id
+    s.gesture = 0
+    s.conflict = false
+    s.problem = Problem.None
+    return true
+}
+
+fn problem_of(status: i64) -> i64 {
+    if status == api.Result.Unreadable { return Problem.Unreadable }
+    if status == api.Result.WriteFailed { return Problem.WriteFailed }
+    if status == api.Result.Exhausted { return Problem.Exhausted }
+    if status == api.Result.Invalid { return Problem.Refused }
+    return Problem.Unconfirmed
+}
+
+fn finish(s: *Session, saved: *const ts.State, out: *ts.State) -> i64 {
+    *out = *saved
+    s.active = false
+    s.problem = Problem.None
+    return Problem.None
+}
+
+// Save everything at once. On success the session closes and out is what is
+// stored. Otherwise the draft and its history stay and problem says why.
+fn save(s: *Session, c: *void, out: *ts.State) -> i64 {
+    if !s.active { return Problem.Closed }
+    s.gesture = 0
+    if s.conflict { s.problem = Problem.Changed; return s.problem }
+    if c == null { s.problem = Problem.Unreachable; return s.problem }
+    var result: ts.State
+    if !changed(s) {
+        // Nothing to write, but the caller shows what is stored now.
+        if ts.request(c,null,null,&result) == api.Result.Ok { return finish(s,&result,out) }
+        return finish(s,&s.base,out)
+    }
+    let status = ts.request(c,&s.base,draft(s),&result)
+    if status == api.Result.Ok { return finish(s,&result,out) }
+    s.problem = problem_of(status)
+    if status != api.Result.Stale && status != api.Result.Uncertain { return s.problem }
+    // The reply can be lost although the save worked, and a second try is
+    // then out of date. This read waits behind the write, so it knows.
+    var latest: ts.State
+    if ts.request(c,null,null,&latest) != api.Result.Ok { return s.problem }
+    if ts.same(&latest,draft(s)) { return finish(s,&latest,out) }
+    observe(s,&latest)
+    return s.problem
+}
+
+fn reason(problem: i64) -> *const u8 {
+    if problem == Problem.Changed { return "Not saved. The taskbar was changed elsewhere meanwhile." }
+    if problem == Problem.Unreachable { return "Not saved. The Lopix session does not answer." }
+    if problem == Problem.Unconfirmed { return "Not saved yet. The Lopix session did not confirm it. Try again." }
+    if problem == Problem.Unreadable { return "Not saved. The stored taskbar settings cannot be read." }
+    if problem == Problem.WriteFailed { return "Not saved. The settings folder cannot be written. Check for free space." }
+    if problem == Problem.Exhausted { return "Not saved. The taskbar settings cannot count any further." }
+    if problem == Problem.Refused { return "Not saved. The Lopix session refused this change." }
+    if problem == Problem.Closed { return "Editing has already ended." }
+    return ""
+}

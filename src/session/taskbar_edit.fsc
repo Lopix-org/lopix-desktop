@@ -1,0 +1,186 @@
+import shared.bus as bus
+import shared.panel_behavior as pb
+import shared.task_preferences as tp
+import shared.taskbar_state as ts
+import shared.layout as l
+import shared.widget_bus as api
+import shared.widget_file as saved
+import shared.widget_layout as codec
+import session.layout as files
+import session.taskbar_journal as journal
+import lopix.config.file as config
+
+// Session's side of taskbar editing: one read and one write for all files
+// that shared.taskbar_state describes. The writes are single steps, so the
+// tests can stop after each one like a crash would.
+
+enum Step { Journal, Behavior, Tasks, Backup, Layout, Clean, Done }
+
+struct Commit { desktop: *const u8, next: ts.State, old: journal.Old, step: i64 }
+
+// The three files as they are now, with the old text of the smaller two.
+fn stored(desktop: *const u8, out: *ts.State, old: *journal.Old) -> bool {
+    var path: [4096]u8
+    if !journal.settle(desktop) || !files.layout_path(desktop,&path) ||
+       !saved.current_widgets(&path,&out.layout) { return false }
+    out.behavior = pb.defaults()
+    out.tasks = tp.defaults()
+    old.revision = out.layout.view.source.revision
+    let behavior = &old.parts[0]
+    out.behavior_usable = journal.read_part(desktop,0,behavior) &&
+        (behavior.len < 0 || pb.decode(behavior.data[..behavior.len],&out.behavior))
+    let tasks = &old.parts[1]
+    out.tasks_usable = journal.read_part(desktop,1,tasks) &&
+        (tasks.len < 0 || tp.decode(tasks.data[..tasks.len],&out.tasks))
+    return true
+}
+
+fn allowed(now: *const ts.State, draft: *const ts.State) -> bool {
+    if draft.behavior_usable != now.behavior_usable || draft.tasks_usable != now.tasks_usable { return false }
+    if draft.behavior_usable && !ts.same_behavior(now,draft) {
+        for &b in draft.behavior.entries[..draft.behavior.count] {
+            if l.panel_index(&draft.layout.view.source,b.panel_id) < 0 { return false }
+        }
+    }
+    if !draft.tasks_usable { return true }
+    for &e in draft.tasks.entries[..draft.tasks.count] {
+        if ts.owns_policy(&draft.layout,&e.target) { continue }
+        let i = tp.find_entry(&now.tasks,&e.target)
+        if i < 0 || !tp.same_entry(&now.tasks.entries[i],e) { return false }
+    }
+    return true
+}
+
+// Check a draft against the files. before is the behavior the editor read.
+fn plan(desktop: *const u8, draft: *const ts.State, before: *const pb.Document, before_usable: bool,
+        out: *Commit) -> i64 {
+    var now: ts.State
+    *out = Commit { desktop:desktop }
+    if !stored(desktop,&now,&out.old) { return api.Result.Unreadable }
+    if draft.layout.view.source.revision != now.layout.view.source.revision ||
+       before_usable != now.behavior_usable ||
+       (before_usable && !pb.same_document(before,&now.behavior)) ||
+       (now.tasks_usable && draft.tasks_usable && draft.tasks.revision != now.tasks.revision) {
+        return api.Result.Stale
+    }
+    if now.layout.view.source.revision == l.LAST_LAYOUT_REVISION { return api.Result.Exhausted }
+    out.next = *draft
+    if !allowed(&now,draft) || !codec.prepare(&now.layout,&draft.layout,&out.next.layout) { return api.Result.Invalid }
+    out.old.parts[0].replaced = draft.behavior_usable && !ts.same_behavior(&now,draft)
+    if draft.tasks_usable && !ts.same_tasks(&now,draft) {
+        out.old.parts[1].replaced = true
+        out.next.tasks.revision = tp.next_revision(now.tasks.revision)
+        if out.next.tasks.revision == 0 { return api.Result.Exhausted }
+    }
+    return api.Result.Ok
+}
+
+fn write_part(c: *Commit, i: i64) -> bool {
+    if !c.old.parts[i].replaced { return true }
+    var path: [4096]u8
+    if !journal.sibling(c.desktop,journal.part_name(i),&path) { return false }
+    if i == 0 {
+        var text: ts.BehaviorText
+        return ts.behavior_text(&c.next.behavior,true,&text) && config.atomic_write(&path,text.data[..text.len])
+    }
+    var text: tp.WireDocument
+    return ts.tasks_text(&c.next.tasks,true,&text) && config.atomic_write(&path,text.data[..text.len])
+}
+
+fn write_layout(c: *Commit) -> bool {
+    var path: [4096]u8
+    var doc: codec.Document
+    return files.layout_path(c.desktop,&path) && codec.encode(&c.next.layout,&doc) &&
+        config.atomic_write(&path,doc.data[..doc.len])
+}
+
+// One write to the disk. False means that it failed.
+fn advance(c: *Commit) -> bool {
+    let at = c.step
+    c.step += 1
+    let several = c.old.parts[0].replaced || c.old.parts[1].replaced
+    if at == Step.Journal { return !several || journal.write_journal(c.desktop,&c.old) }
+    if at == Step.Behavior { return write_part(c,0) }
+    if at == Step.Tasks { return write_part(c,1) }
+    if at == Step.Backup {
+        // Without a backup the change is still safe, as for ApplyTaskbar.
+        var path: [4096]u8
+        if files.layout_path(c.desktop,&path) { files.keep_backup(&path) }
+        return true
+    }
+    if at == Step.Layout { return write_layout(c) }
+    // The change counts by now. A journal that stays is dropped later.
+    if several { journal.drop_journal(c.desktop) }
+    return true
+}
+
+fn run(c: *Commit) -> bool {
+    while c.step < Step.Done {
+        if advance(c) { continue }
+        // A failed step may still have replaced its file. Ask the disk.
+        journal.settle(c.desktop)
+        var path: [4096]u8
+        var now: codec.State
+        return files.layout_path(c.desktop,&path) && saved.current_widgets(&path,&now) &&
+            now.view.source.revision == c.next.layout.view.source.revision
+    }
+    return true
+}
+
+fn refuse(m: *void, status: i64) -> *void {
+    if status == api.Result.Stale {
+        return bus.dbus_message_new_error(m,api.STALE,"The taskbar changed. Read again before saving")
+    }
+    if status == api.Result.Unreadable {
+        return bus.dbus_message_new_error(m,api.UNREADABLE,"Cannot read the taskbar files")
+    }
+    if status == api.Result.Exhausted {
+        return bus.dbus_message_new_error(m,api.EXHAUSTED,"Taskbar revision exhausted")
+    }
+    if status == api.Result.WriteFailed {
+        return bus.dbus_message_new_error(m,api.WRITE_FAILED,"Cannot replace the taskbar files")
+    }
+    return bus.dbus_message_new_error(m,api.INVALID,"Invalid taskbar change")
+}
+
+fn read_request(m: *void, draft: *ts.State, before: *pb.Document, usable: *bool) -> bool {
+    var it: bus.Iter
+    var text: []const u8
+    return bus.dbus_message_has_signature(m,"ssss") != 0 && bus.dbus_message_iter_init(m,&it) != 0 &&
+        ts.read(&it,draft) && ts.text(&it,pb.MAX_DOCUMENT,&text) && ts.read_behavior(text,before,usable)
+}
+
+enum Op { None, Read, Write }
+
+fn operation(m: *void) -> i64 {
+    if bus.dbus_message_is_method_call(m,bus.SERVICE,ts.GET) != 0 { return Op.Read }
+    if bus.dbus_message_is_method_call(m,bus.SERVICE,ts.APPLY) != 0 { return Op.Write }
+    return Op.None
+}
+
+// Prepare the complete answer before the first write, as layout_reply does.
+fn reply(desktop: *const u8, m: *void, write: bool) -> *void {
+    var c: Commit
+    if write {
+        var draft: ts.State
+        var before: pb.Document
+        var usable: bool
+        if !read_request(m,&draft,&before,&usable) { return refuse(m,api.Result.Invalid) }
+        let status = plan(desktop,&draft,&before,usable,&c)
+        if status != api.Result.Ok { return refuse(m,status) }
+    } else {
+        if bus.dbus_message_has_signature(m,"") == 0 { return refuse(m,api.Result.Invalid) }
+        if !stored(desktop,&c.next,&c.old) { return refuse(m,api.Result.Unreadable) }
+    }
+    let answer = bus.dbus_message_new_method_return(m)
+    if answer == null { return null }
+    if !ts.append(answer,&c.next) {
+        bus.dbus_message_unref(answer)
+        return null
+    }
+    if write && !run(&c) {
+        bus.dbus_message_unref(answer)
+        return refuse(m,api.Result.WriteFailed)
+    }
+    return answer
+}

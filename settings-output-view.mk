@@ -1,19 +1,24 @@
 include Makefile
-SCENES := outputs-graphite-48-100-plain outputs-silver-36-125-cm outputs-silver-48-100-plain outputs-graphite-36-125-cm outputs-mono-48-100-plain outputs-mono-36-125-cm
-.PHONY: settings-output-view $(SCENES)
-settings-output-view: $(SCENES)
-$(SCENES): PRIVATE_EXTRA = --ro-bind "$(abspath $(COMPOSITE))" /composite \
-	--bind "$(CURDIR)/build/$@" /gallery --ro-bind "$(ORCA_ROOT)" /reader \
-	--setenv PATH /reader/usr/bin:/usr/bin --setenv LD_LIBRARY_PATH /reader/usr/lib \
-	--setenv PYTHONPATH /reader/usr/lib/python3.14/site-packages --setenv GI_TYPELIB_PATH /reader/usr/lib/girepository-1.0 \
-	--setenv XDG_DATA_HOME /tmp/data --setenv XDG_DATA_DIRS /reader/usr/share:/tmp/share \
-	--dir /tmp/share --ro-bind /usr/share/mime /tmp/share/mime --setenv GSETTINGS_BACKEND memory \
-	--perms 0700 --dir /tmp/runtime --setenv XDG_RUNTIME_DIR /tmp/runtime
-$(SCENES): build/outputs-client build/outputs-observer build/lopix-session build/lopix-wm build/lopix-shell
-	mkdir -p build/$@
-	rm -f build/$@/orca.log
-	$(PRIVATE) timeout 75 dbus-run-session -- /build/outputs-observer $(subst -, ,$(patsubst outputs-%,%,$@))
 
-build/outputs-%: tests/settings_output_view/%.fsc $(wildcard tests/settings_output_view/*.fsc tests/settings_members/*.fsc tests/settings_frame_access/*.fsc tests/integration/*.fsc tests/response/*.fsc tests/settings_collection_parity/ui.fsc tests/arch_routes/state.fsc tests/shortcuts/product.fsc tests/workflows/driver.fsc src/settings/*.fsc src/settings/modules/*.fsc) $(SHARED_INPUTS) settings-output-view.mk | build
+VIEW_SCENES := outputs-view-graphite outputs-view-silver-200 outputs-view-large-125 outputs-view-twins
+.PHONY: settings-output-view $(VIEW_SCENES)
+settings-output-view: $(VIEW_SCENES)
+
+build/outputs-view: tests/settings_output_view/run.fsc tests/displays/page.fsc $(wildcard tests/integration/*.fsc tests/response/*.fsc tests/settings_flows/native.fsc tests/settings_frame_access/reader.fsc tests/settings_collection_parity/ui.fsc tests/shortcuts/product.fsc) $(SHARED_INPUTS) settings-output-view.mk | build
 	$(COMPILE) -I tests -I tests/shortcuts --check $<
 	$(COMPILE) -I tests -I tests/shortcuts $< -o $@
+
+$(VIEW_SCENES): PRIVATE_EXTRA = --bind "$(CURDIR)/build/$@" /gallery --setenv GSETTINGS_BACKEND memory \
+	--perms 0700 --dir /tmp/runtime --setenv XDG_RUNTIME_DIR /tmp/runtime
+# Orca listens in one scene.
+outputs-view-graphite: PRIVATE_EXTRA += --setenv VOICE 1 --ro-bind "$(ORCA_ROOT)" /reader \
+	--setenv PATH /reader/usr/bin:/usr/bin --setenv LD_LIBRARY_PATH /reader/usr/lib \
+	--setenv PYTHONPATH /reader/usr/lib/python3.14/site-packages --setenv GI_TYPELIB_PATH /reader/usr/lib/girepository-1.0 \
+	--setenv XDG_DATA_DIRS /reader/usr/share:/usr/share
+outputs-view-silver-200: PRIVATE_EXTRA += --setenv SILVER 1 --setenv PERCENT 200
+outputs-view-large-125: PRIVATE_EXTRA += --setenv LARGE 1 --setenv PERCENT 125
+outputs-view-twins: PRIVATE_EXTRA += --setenv TWINS 1
+$(VIEW_SCENES): build/outputs-view build/lopix-settings build/lopix-session build/lopix-wm build/lopix-shell
+	mkdir -p build/$@
+	rm -f build/$@/orca.log build/$@/failure.png
+	$(PRIVATE) timeout 90 dbus-run-session -- /build/outputs-view

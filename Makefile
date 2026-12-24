@@ -71,7 +71,7 @@ endif
 
 SHARED_INPUTS = $(wildcard src/shared/*.fsc) $(LIB_INPUTS) Makefile dependencies.lock
 check: $(LIB_INPUTS)
-build/lopix-wm: $(SHARED_INPUTS)
+build/lopix-wm build/policy: $(SHARED_INPUTS)
 build/lopix-session: src/session/main.fsc $(wildcard src/session/*.fsc) $(SHARED_INPUTS) | build
 	$(COMPILE) $< -o $@
 # Temporary diagnosis selector. A single surviving stamp makes a change of

@@ -1,6 +1,6 @@
 include live-session.mk
 
-CUSTOM_INPUTS = tests/customization/run.fsc tests/customization/rule_probe.fsc tests/customization/cups_fixture.fsc customization-pages.mk $(SHARED_INPUTS)
+CUSTOM_INPUTS = tests/customization/run.fsc tests/customization/zones.fsc tests/customization/rule_probe.fsc tests/customization/cups_fixture.fsc customization-pages.mk $(SHARED_INPUTS)
 CUSTOM_CAPTURES ?= build/custom-captures
 
 .PHONY: customization-pages-check customization-pages customization-pages-test customization-pages-100 customization-pages-200 customization-pages-cups customization-pages-behavior customization-pages-timeout-decorations customization-pages-timeout-wallpaper

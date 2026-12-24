@@ -1,5 +1,4 @@
-# The shipped editor has its own sizes and is checked against them by
-# settings-placement-parity.mk. This suite keeps the stock editor honest.
+# This suite keeps the stock editor honest. The shipped editor has other sizes.
 SETTINGS_HOST = legacy
 include Makefile
 

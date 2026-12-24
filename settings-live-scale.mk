@@ -1,6 +1,6 @@
 include settings-candidate.mk
 
-LIVE_SCENES := live-graphite-normal-plain-combo live-silver-tile-cm-combo live-silver-small-plain-combo live-graphite-normal-cm-filter live-silver-tile-plain-filter live-graphite-small-cm-filter live-silver-small-plain-fit live-graphite-normal-plain-scale
+LIVE_SCENES := live-graphite-normal-plain-combo live-silver-tile-cm-combo live-silver-small-plain-combo live-graphite-normal-cm-filter live-silver-tile-plain-filter live-graphite-small-cm-filter live-silver-small-plain-fit live-graphite-normal-plain-scale live-graphite-normal-plain-late live-silver-normal-cm-late
 .PHONY: settings-live-scale $(LIVE_SCENES)
 settings-live-scale: $(LIVE_SCENES)
 $(LIVE_SCENES): PRIVATE_EXTRA = --ro-bind "$(abspath $(COMPOSITE))" /composite --bind "$(CURDIR)/build/$@" /gallery

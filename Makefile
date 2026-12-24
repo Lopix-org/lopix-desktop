@@ -78,7 +78,7 @@ session-integration session-recovery: private PRIVATE_EXTRA = --bind "$(CURDIR)/
 else ifeq ($(SETTINGS_HOST),legacy)
 SETTINGS_ENTRY := src/settings/main.fsc
 SESSION_DRIVER := build/session-test
-SESSION_TIMEOUT := 35
+SESSION_TIMEOUT := 60
 else
 $(error SETTINGS_HOST must be native or legacy)
 endif

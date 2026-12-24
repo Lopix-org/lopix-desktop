@@ -20,7 +20,6 @@ from pathlib import Path
 RULE_RE = re.compile(r'^([a-z0-9][a-z0-9 -]*):(?![=:])', re.M)
 INCLUDE_RE = re.compile(r'^include\s', re.M)
 NESTED_RE = re.compile(r'\$\(MAKE\)')
-LEGACY_RE = re.compile(r'^\s*SETTINGS_HOST\s*:?=\s*legacy', re.M)
 TASK_RE = re.compile(r'^[A-Z]+-[0-9]+\b')
 TABLE = 'feature-suites.tsv'
 # Programs a suite takes from the caller. The value is the default, if any.
@@ -34,7 +33,7 @@ TOOLS = {
 BESIDE = {'LOPIX_LIBS_REPO': '../lopix-libs', 'COMPOSITE_REPO': '../lopix-composite',
           'LOPIX_CONCEPT': 'build/references'}
 COMMON = ['all', 'build/lopix-shell']
-Suite = namedtuple('Suite', 'mk targets known legacy files nested')
+Suite = namedtuple('Suite', 'mk targets known files nested')
 Result = namedtuple('Result', 'suite rc seconds log again')
 
 
@@ -68,7 +67,6 @@ def load(root):
     suites = []
     for file in sorted(root.glob('*.mk')):
         text = file.read_text()
-        legacy = bool(LEGACY_RE.search(text))
         nested = bool(NESTED_RE.search(text))
         files = ['-f', file.name]
         if not INCLUDE_RE.search(text):
@@ -82,11 +80,11 @@ def load(root):
             if action == 'skip':
                 left.append((file.name, targets, note))
             elif action == 'known':
-                suites.append(Suite(file.name, targets, note, legacy, files, nested))
+                suites.append(Suite(file.name, targets, note, files, nested))
             else:
                 run += targets
         if run:
-            suites.append(Suite(file.name, run, None, legacy, files, nested))
+            suites.append(Suite(file.name, run, None, files, nested))
     return suites, left, errors
 
 
@@ -148,16 +146,15 @@ class Sweep:
             print(f'{word} {name} {result.seconds:.0f}s', flush=True)
         return result
 
-    def lane(self, tree, queues):
-        for queue in queues:
-            while True:
-                with self.lock:
-                    if not queue:
-                        break
-                    suite = queue.pop(0)
-                result = self.run(tree, suite)
-                with self.lock:
-                    self.results.append(result)
+    def lane(self, tree, queue):
+        while True:
+            with self.lock:
+                if not queue:
+                    break
+                suite = queue.pop(0)
+            result = self.run(tree, suite)
+            with self.lock:
+                self.results.append(result)
 
 
 def absolute_paths(root, env):
@@ -176,7 +173,7 @@ def copy_tree(root, lane):
     (lane / 'build').mkdir()
     build = root / 'build'
     parts = [p for p in root.iterdir() if p.name not in ('build', '.git')]
-    kept = [p for p in build.iterdir() if p.name.startswith(('lopix-', '.settings-'))]
+    kept = [p for p in build.iterdir() if p.name.startswith('lopix-')]
     for items, to in ((parts, lane), (kept, lane / 'build')):
         subprocess.check_call(['cp', '-a', '--reflink=auto', '-t', str(to), *map(str, items)])
 
@@ -226,14 +223,11 @@ def main():
         else:
             ready.append(suite)
 
-    # Every lane starts from the same built programs. Suites for the classic
-    # editor stay in one lane, because a change of editor builds it again.
+    # Every lane starts from the same built programs.
     if sweep.make(root, ['-k', *COMMON], log_dir / 'build.log'):
         print(f'feature-suites: the build failed ({log_dir / "build.log"})')
         return 1
-    legacy = [s for s in ready if s.legacy]
-    native = [s for s in ready if not s.legacy]
-    native.sort(key=lambda s: not s.mk.startswith('settings-'))  # the long ones first
+    ready.sort(key=lambda s: not s.mk.startswith('settings-'))  # the long ones first
     count = max(1, min(args.lanes, len(ready)))
     scratch = Path(tempfile.mkdtemp(prefix='feature-suites.'))
     try:
@@ -241,8 +235,7 @@ def main():
         for i in range(1, count):
             copy_tree(root, scratch / str(i))
             trees.append(scratch / str(i))
-        lanes = [threading.Thread(target=sweep.lane, args=(tree, [legacy, native] if i == 0 else [native, legacy]))
-                 for i, tree in enumerate(trees)]
+        lanes = [threading.Thread(target=sweep.lane, args=(tree, ready)) for tree in trees]
         for lane in lanes:
             lane.start()
         for lane in lanes:

@@ -74,29 +74,13 @@ check: $(LIB_INPUTS)
 build/lopix-wm build/policy: $(SHARED_INPUTS)
 build/lopix-session: src/session/main.fsc $(wildcard src/session/*.fsc) $(SHARED_INPUTS) | build
 	$(COMPILE) $< -o $@
-# Temporary diagnosis selector. A single surviving stamp makes a change of
-# host invalidate the public executable even when both sources are older.
-SETTINGS_HOST ?= native
-ifeq ($(SETTINGS_HOST),native)
-SETTINGS_ENTRY := src/settings/candidate.fsc
+SETTINGS_ENTRY := src/settings/main.fsc
 SESSION_DRIVER := build/settings-session-test
 SESSION_TIMEOUT := 100
 session-integration session-recovery: private PRIVATE_EXTRA = --bind "$(CURDIR)/build/$@" /gallery
-else ifeq ($(SETTINGS_HOST),legacy)
-SETTINGS_ENTRY := src/settings/main.fsc
-SESSION_DRIVER := build/session-test
-SESSION_TIMEOUT := 60
-else
-$(error SETTINGS_HOST must be native or legacy)
-endif
-
-SETTINGS_STAMP := build/.settings-$(SETTINGS_HOST)
-$(SETTINGS_STAMP): | build
-	rm -f build/.settings-native build/.settings-legacy
-	touch $@
 
 SETTINGS_INPUTS := $(wildcard src/settings/*.fsc src/settings/modules/*.fsc) $(addprefix src/shell/,art.fsc quick_audio.fsc quick_power.fsc edit_launcher_icon.fsc bluetooth_agent.fsc bluetooth_live.fsc bluetooth_words.fsc quick_bluetooth.fsc status_parts.fsc platform.fsc) $(SHARED_INPUTS)
-build/lopix-settings: $(SETTINGS_ENTRY) $(SETTINGS_INPUTS) $(SETTINGS_STAMP) | build
+build/lopix-settings: $(SETTINGS_ENTRY) $(SETTINGS_INPUTS) | build
 	$(COMPILE) $< -o $@
 
 # Only the editor input profile changes. Keep the same entry point and Session fixtures.
@@ -115,16 +99,12 @@ session-check: $(LIB_INPUTS)
 	$(COMPILE) --check src/session/main.fsc
 	$(COMPILE) --check $(SETTINGS_ENTRY)
 	$(COMPILE) --check tests/session/run.fsc
-ifeq ($(SETTINGS_HOST),native)
 	$(COMPILE) $(NATIVE_SESSION_PROFILE) --check tests/session/run.fsc
-endif
 
 .PHONY: session-recovery
 session-recovery: build/lopix-wm build/lopix-shell
 session-integration session-recovery: build/lopix-session build/lopix-settings build/session-test $(SESSION_DRIVER)
-ifeq ($(SETTINGS_HOST),native)
 	mkdir -p build/$@
-endif
 	$(PRIVATE) timeout $(SESSION_TIMEOUT) dbus-run-session -- /$(SESSION_DRIVER) $(if $(filter session-recovery,$@),recovery)
 
 -include shell.mk

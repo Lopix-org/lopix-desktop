@@ -1,7 +1,6 @@
 ifeq ($(SHELL_MK_INCLUDED),)
 SHELL_MK_INCLUDED := 1
 ifeq ($(COMPILE),)
-SETTINGS_HOST = legacy
 include Makefile
 endif
 LOPIX_LIBS ?= ../lopix-libs

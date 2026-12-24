@@ -25,12 +25,19 @@ const WATCH_ROWS = "type='signal',interface='org.lopix.NotificationCenter1',memb
 // rarely. A clear refusal ends after REFUSALS tries, until an owner changes.
 const CALL_MS = 1200
 const REFUSALS = 10
+const QUEUE = 32
 
 enum Phase { SessionWatch, ServiceWatch, RowsWatch, Resolve, Parent, Register, Verify, Fetch, Command, Idle, Dormant }
 struct NoticeBus {
-    rows: [64]Notice, count: i64, quiet: bool, available: bool, revision: u64,
+    rows: [LIMIT]Notice, count: i64, quiet: bool, available: bool, revision: u64,
     connection: *void, fd: i32, parent: i32, session: BusName, owner: BusName,
     phase: i64, serial: u32, deadline: i64, failures: i64, refusals: i64, dirty: bool, more: bool,
+    // What the user asked for and the service has not heard yet, the first one
+    // sent first. Sent is the one that waits for an answer.
+    queue: [QUEUE]NoticeRequest, waiting: i64, sent: NoticeRequest,
+    // Already gone for the user: these generations, and all up to cleared.
+    // The service gives a generation only once.
+    gone: [LIMIT]u64, next_gone: i64, cleared: u64,
 }
 
 fn notice_now() -> i64 { return os_clock_ns()/1000000 }
@@ -42,6 +49,11 @@ fn invalidate(b: *NoticeBus) {
     b.quiet = false
     b.dirty = false
     b.serial = 0
+    b.waiting = 0
+    b.sent = NoticeRequest {}
+    for &g in b.gone { *g = 0 }
+    b.next_gone = 0
+    b.cleared = 0
     b.session = BusName {}
     b.owner = BusName {}
     b.revision += 1
@@ -76,7 +88,7 @@ fn notice_events(b: *NoticeBus) -> i16 {
 }
 
 fn notice_timeout(b: *NoticeBus) -> i32 {
-    if b.more || (b.phase == Phase.Idle && b.dirty) { return 0 }
+    if b.more || (b.phase == Phase.Idle && (b.dirty || b.waiting > 0)) { return 0 }
     if b.phase >= Phase.Idle { return -1 }
     let remaining = b.deadline-notice_now()
     if remaining <= 0 { return 0 }
@@ -158,6 +170,9 @@ fn accept_reply(b: *NoticeBus, m: *void) -> bool {
     if count < 0 { b.count = LIMIT; return false }
     if count < b.count { for &n in b.rows[count..b.count] { *n = Notice {} } }
     b.count = count
+    drop_gone(b)
+    // A switch that the service has not heard of yet.
+    for &r in b.queue[..b.waiting] { if r.op == NoticeOp.SetDnd { set_quiet(b,r.quiet) } }
     b.available = true
     b.revision += 1
     b.failures = 0
@@ -194,12 +209,11 @@ fn receive(b: *NoticeBus, m: *void) {
     if b.phase == Phase.Fetch || b.phase == Phase.Command { expected = &b.owner.value }
     if !str_equal(sender,expected) { return }
     if dbus_message_get_type(m) != 2 || !accept_reply(b,m) {
-        // A replacement racing an input looks like lease loss. Clear data
-        // immediately, then check access once without reclaiming the lease.
+        // The notification was replaced or closed in the same moment, or this
+        // is not the panel any more. Reading them again tells which, once.
         if b.phase == Phase.Command {
-            let verified = b.owner
-            invalidate(b)
-            b.owner = verified
+            take_back(b)
+            b.serial = 0
             b.phase = Phase.Fetch
             b.deadline = 0
         } else if b.phase == Phase.Fetch {
@@ -237,6 +251,7 @@ fn notice_pump(b: *NoticeBus) {
         if late.unread(b.fd) { b.more = true; return }
         retry(b,false)
     }
+    if b.phase == Phase.Idle && b.waiting > 0 { send_next(b) }
     if b.phase == Phase.Idle && b.dirty { b.phase = Phase.Fetch }
     if b.serial == 0 && b.phase < Phase.Idle && notice_now() >= b.deadline {
         if b.phase == Phase.Fetch { b.dirty = false }
@@ -250,8 +265,9 @@ fn notice_refresh(b: *NoticeBus) {
 
 fn offered(b: *NoticeBus, r: *const NoticeRequest) -> bool {
     for &n in b.rows[..b.count] {
-        if n.id != r.id || n.generation != r.generation || n.reason != 0 { continue }
+        if n.id != r.id || n.generation != r.generation { continue }
         if r.op == NoticeOp.Dismiss { return true }
+        if n.reason != 0 { return false }
         for ch in r.key {
             if ch == 0 { return action_index(n,&r.key) >= 0 }
         }
@@ -259,28 +275,81 @@ fn offered(b: *NoticeBus, r: *const NoticeRequest) -> bool {
     return false
 }
 
-// Pass the revision used to lay out the surface. Never replay a command.
-fn notice_submit(b: *NoticeBus, revision: u64, r: *const NoticeRequest) -> bool {
-    if revision != b.revision || !b.available || b.phase != Phase.Idle || b.dirty || b.more { return false }
-    var op: *const u8
+fn set_quiet(b: *NoticeBus, quiet: bool) {
+    b.quiet = quiet
+    if quiet { for &n in b.rows[..b.count] { n.popup = false } }
+}
+
+// Take out the rows that are gone for the user.
+fn drop_gone(b: *NoticeBus) {
+    var kept = 0
+    for i in 0..b.count {
+        let g = b.rows[i].generation
+        var out = g <= b.cleared
+        for one in b.gone { if one == g { out = true; break } }
+        if out { continue }
+        if kept != i { b.rows[kept] = b.rows[i] }
+        kept += 1
+    }
+    for &n in b.rows[kept..b.count] { *n = Notice {} }
+    b.count = kept
+}
+
+// The service refused the command in question: what it was about is still there.
+fn take_back(b: *NoticeBus) {
+    for &g in b.gone { if *g == b.sent.generation { *g = 0 } }
+    if b.sent.op == NoticeOp.Clear { b.cleared = 0 }
+}
+
+// Do what the user asked for, once. It shows at once, and the service hears of
+// it in the same order, also when it is busy just now. False when it cannot be:
+// the notification is not this one any more, or too much waits already.
+fn notice_submit(b: *NoticeBus, r: *const NoticeRequest) -> bool {
+    if !b.available || b.waiting == QUEUE { return false }
     match r.op {
-        NoticeOp.Invoke => { op = "Invoke" }
-        NoticeOp.Dismiss => { op = "Dismiss" }
-        NoticeOp.SetDnd => { op = "SetDnd" }
-        NoticeOp.ClearHistory => { op = "ClearHistory" }
+        NoticeOp.Invoke, NoticeOp.Dismiss => {
+            if !offered(b,r) { return false }
+            var stays = false
+            for &n in b.rows[..b.count] { if n.id == r.id { stays = r.op == NoticeOp.Invoke && n.resident } }
+            if !stays {
+                b.gone[b.next_gone] = r.generation
+                b.next_gone = (b.next_gone+1)%LIMIT
+                drop_gone(b)
+            }
+        }
+        NoticeOp.Clear => { b.cleared = r.generation; drop_gone(b) }
+        NoticeOp.SetDnd => { set_quiet(b,r.quiet) }
         _ => { return false }
     }
-    let target = r.op == NoticeOp.Invoke || r.op == NoticeOp.Dismiss
-    if target && !offered(b,r) { return false }
+    b.revision += 1
+    b.queue[b.waiting] = *r
+    b.waiting += 1
+    if b.phase == Phase.Idle { send_next(b) }
+    return true
+}
+
+fn send_next(b: *NoticeBus) {
+    b.sent = b.queue[0]
+    b.waiting -= 1
+    for i in 0..b.waiting { b.queue[i] = b.queue[i+1] }
+    if !send_command(b,&b.sent) { take_back(b); b.dirty = true; return }
+    b.phase = Phase.Command
+}
+fn send_command(b: *NoticeBus, r: *const NoticeRequest) -> bool {
+    var op = "Invoke"
+    if r.op == NoticeOp.Dismiss { op = "Dismiss" }
+    if r.op == NoticeOp.SetDnd { op = "SetDnd" }
+    if r.op == NoticeOp.Clear { op = "Clear" }
     let m = dbus_message_new_method_call(&b.owner.value,NOTIFICATION_PATH,VIEW,op)
     if m == null { return false }
     defer dbus_message_unref(m)
     var it: Iter
     dbus_message_iter_init_append(m,&it)
-    if target && (!add(&it,'u',r.id) || !add(&it,'t',r.generation)) { return false }
-    if r.op == NoticeOp.Invoke && !add(&it,'s',&r.key) { return false }
-    if r.op == NoticeOp.SetDnd && !add(&it,'b',r.quiet as u32) { return false }
-    if !queue_call(b,m) { return false }
-    b.phase = Phase.Command
-    return true
+    var ok: bool
+    match r.op {
+        NoticeOp.SetDnd => { ok = add(&it,'b',r.quiet as u32) }
+        NoticeOp.Clear => { ok = add(&it,'t',r.generation) }
+        _ => { ok = add(&it,'u',r.id) && add(&it,'t',r.generation) && (r.op != NoticeOp.Invoke || add(&it,'s',&r.key)) }
+    }
+    return ok && queue_call(b,m)
 }

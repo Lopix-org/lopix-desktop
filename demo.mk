@@ -9,10 +9,10 @@ demo-build: $(DEMO_PROGRAMS)
 demo: demo-build
 	build/lopix-demo
 
-build/lopix-demo: tools/demo/main.fsc tools/demo/lifecycle.fsc demo.mk $(SHARED_INPUTS) | build
+build/lopix-demo: tools/demo/main.fsc tools/demo/lifecycle.fsc tools/demo/journal.fsc tools/demo/ended.fsc demo.mk $(SHARED_INPUTS) | build
 	$(COMPILE) -I tools $< -o $@
 
-build/demo-test: tests/demo/run.fsc tools/demo/lifecycle.fsc demo.mk $(SHARED_INPUTS) | build
+build/demo-test: tests/demo/run.fsc tools/demo/lifecycle.fsc tools/demo/journal.fsc tools/demo/ended.fsc demo.mk $(SHARED_INPUTS) | build
 	$(COMPILE) -I tools $< -o $@
 
 demo-check: $(LIB_INPUTS)
@@ -24,7 +24,7 @@ DEMO_PARENT = bwrap --unshare-all --die-with-parent --new-session --clearenv \
 	--symlink usr/lib /lib --symlink usr/lib64 /lib64 --proc /proc --dev /dev \
 	--tmpfs /tmp --perms 1777 --dir /tmp/.X11-unix --dir /tmp/home \
 	--setenv HOME /tmp/home --setenv PATH /usr/bin --setenv LANG C.UTF-8 \
-	--setenv DISPLAY :91 --setenv XAUTHORITY /tmp/auth \
+	--setenv DISPLAY :91 --setenv XAUTHORITY /tmp/auth --setenv LOPIX_DEMO_LOG /tmp/demo.log \
 	--setenv DBUS_SESSION_BUS_ADDRESS unix:path=/nonexistent \
 	--ro-bind "$(abspath $(SERVER))" /lopix-server/build/lopix-server --chdir /
 DEMO_PRIVATE = $(DEMO_PARENT) --ro-bind "$(CURDIR)/build" /build

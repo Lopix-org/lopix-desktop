@@ -5,7 +5,7 @@ task-live: build/task-live-test build/lopix-session build/lopix-wm build/lopix-s
 	mkdir -p build/task-live
 	$(PRIVATE) timeout 90 dbus-run-session -- /build/task-live-test
 
-build/task-live-test: tests/task_live/run.fsc $(wildcard tests/integration/*.fsc) task-live.mk $(SHARED_INPUTS) | build
+build/task-live-test: tests/task_live/run.fsc tests/task_menu/xmenu.fsc tests/live/harness.fsc $(wildcard tests/integration/*.fsc) task-live.mk $(SHARED_INPUTS) | build
 	$(COMPILE) -I tests --check $<
 	$(COMPILE) -I tests $< -o $@
 

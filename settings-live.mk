@@ -1,6 +1,6 @@
 include Makefile
 # The pages of Settings that show a service, each on its stand-in.
-LIVE_PAGES := sound power network effects date-region
+LIVE_PAGES := sound power network effects date-region about
 .PHONY: settings-live $(LIVE_PAGES:%=settings-live-%)
 settings-live: $(LIVE_PAGES:%=settings-live-%)
 build/settings-live-%: tests/settings_live/%.fsc tests/settings_live/stage.fsc $(wildcard tests/displays/page.fsc tests/integration/*.fsc tests/response/*.fsc tests/settings_flows/native.fsc tests/settings_frame_access/reader.fsc tests/settings_collection_parity/ui.fsc tests/shortcuts/product.fsc) $(SHARED_INPUTS) settings-live.mk | build
@@ -51,3 +51,12 @@ build/live-page-date-region/locale/%.utf8/LC_TIME: settings-live.mk | build
 	localedef -i $* -f UTF-8 $(CURDIR)/$(@D)
 settings-live-date-region: build/live-page-date-region/clock $(LIVE_LOCALES:%=build/live-page-date-region/locale/%.utf8/LC_TIME)
 settings-live-date-region: private PRIVATE_EXTRA += --overlay-src /etc --tmp-overlay /etc --setenv LOCPATH /build/live-page-date-region/locale --setenv LANG en_US.UTF-8
+# A computer that is made up, and what must not be in a report about it.
+LIVE_COMPUTER := $(CURDIR)/tests/settings_live/computer
+settings-live-about: build/live-page-network/chooser
+settings-live-about: private PRIVATE_EXTRA += --hostname marisol-machine-0451 --ro-bind "$(LIVE_COMPUTER)/cpuinfo" /proc/cpuinfo \
+	--ro-bind "$(LIVE_COMPUTER)/meminfo" /proc/meminfo --ro-bind "$(LIVE_COMPUTER)/drm" /sys/class/drm \
+	--overlay-src /etc --tmp-overlay /etc --ro-bind "$(LIVE_COMPUTER)/os-release" /etc/os-release --tmpfs /etc/NetworkManager \
+	--ro-bind "$(LIVE_COMPUTER)/orchard-wifi.nmconnection" /etc/NetworkManager/system-connections/orchard-wifi.nmconnection \
+	$(foreach file,$(wildcard /usr/share/dbus-1/services/org.freedesktop.portal.Desktop.service),--ro-bind /dev/null $(file)) \
+	--setenv USER marisol --setenv LOGNAME marisol --setenv LANG en_US.UTF-8

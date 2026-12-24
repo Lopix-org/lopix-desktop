@@ -8,7 +8,7 @@ super-key-test: super-key-check $(SUPER_CASES)
 super-key-check: $(LIB_INPUTS)
 	$(COMPILE) -I tests --check tests/super_key/run.fsc
 
-$(UX_BIN)/super-key: tests/super_key/run.fsc tests/ux/stage.fsc tests/live/harness.fsc $(wildcard tests/integration/*.fsc) $(SHARED_INPUTS) super-key.mk $(LIVE_STAMP) | $(UX_BIN)
+$(UX_BIN)/super-key: tests/super_key/run.fsc tests/window_menu/popups.fsc tests/ux/stage.fsc tests/live/harness.fsc $(wildcard tests/integration/*.fsc) $(SHARED_INPUTS) super-key.mk $(LIVE_STAMP) | $(UX_BIN)
 	$(COMPILE) -I tests $< -o $@
 
 $(UX_BIN)/lopix-screenshot-overlay: src/shell/screenshot_overlay.fsc $(SHARED_INPUTS) super-key.mk $(LIVE_STAMP) | $(UX_BIN)

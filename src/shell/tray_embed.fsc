@@ -21,6 +21,8 @@ struct TrayConfig {
     bounds: TrayBox,
     icon: i32,
     orientation: i64,
+    // The connection that owns the surface when it is not the manager's own.
+    holder: *const Display,
 }
 struct TrayClient {
     window: u32,
@@ -32,6 +34,9 @@ struct TrayClient {
 }
 struct TrayEmbed {
     d: Display,
+    holder: *const Display,
+    fixes: bool,
+    holder_fixes: bool,
     generation: u64,
     surface: u32,
     owner: u32,
@@ -50,6 +55,49 @@ struct TrayEmbed {
     capacity: i64,
     clients: [MAX_TRAY_CLIENTS]TrayClient,
     count: i64,
+    // Clients that asked while no slot was free, oldest first.
+    waiting: [MAX_TRAY_CLIENTS]u32,
+    waiting_count: i64,
+}
+
+extern "libxcb-xfixes.so.0" fn xcb_xfixes_query_version(c: *void, major: u32, minor: u32) -> u32
+extern "libxcb-xfixes.so.0" fn xcb_xfixes_query_version_reply(c: *void, seq: u32, err: **u8) -> *void
+extern "libxcb-xfixes.so.0" fn xcb_xfixes_change_save_set_checked(c: *void, mode: u8, target: u8, map: u8, window: u32) -> u32
+
+fn has_fixes(d: *const Display) -> bool {
+    let q = xcb_query_extension_reply(d.conn,xcb_query_extension(d.conn,6,"XFIXES"),null)
+    if q == null { return false }
+    let present = q.bytes[8] != 0
+    d.release(q as *void)
+    if !present { return false }
+    var err: *u8
+    let v = xcb_xfixes_query_version_reply(d.conn,xcb_xfixes_query_version(d.conn,2,0),&err)
+    if err != null { d.release(err as *void) }
+    if v == null { return false }
+    d.release(v)
+    return true
+}
+
+// A window that is lost with its connection goes to the root and stays
+// unmapped there: mapped, a window manager would frame it as a program window
+// and the next tray could not take it.
+fn keep(d: *const Display, fixes: bool, window: u32, insert: bool) -> bool {
+    if !fixes { return save_set(d, window, insert) == 0 }
+    var mode: u8 = 1
+    if insert { mode = 0 }
+    return check(d, xcb_xfixes_change_save_set_checked(d.conn, mode, 1, 1, window)) == 0
+}
+
+// The dock belongs to another connection than the frames. When the process
+// ends without a chance to clean up, the server may close either one first and
+// destroys everything inside its windows, so each must save the clients.
+fn protect(m: *const TrayEmbed, window: u32, insert: bool) -> bool {
+    var ok = keep(&m.d, m.fixes, window, insert)
+    if m.holder != null && (ok || !insert) {
+        ok = keep(m.holder, m.holder_fixes, window, insert) && ok
+        if insert && !ok { keep(&m.d, m.fixes, window, false) }
+    }
+    return ok
 }
 
 fn shape(bounds: *const TrayBox, icon: i32, orientation: i64,
@@ -183,16 +231,17 @@ fn parent_is(d: *const Display, window: u32, expected: u32) -> bool {
     return parent == expected
 }
 
-fn detach_to_root(d: *const Display, window: u32, frame: u32) {
+fn detach_to_root(m: *const TrayEmbed, window: u32, frame: u32) {
+    let d = &m.d
     if window != 0 {
         var parent: u32
         if parent_of(d, window, &parent) {
             if frame != 0 && parent == frame {
                 let unmapped = unmap(d, window) == 0
                 let moved = reparent(d, window, d.screen.root, 0, 0) == 0
-                if unmapped && moved { save_set(d, window, false) }
+                if unmapped && moved { protect(m, window, false) }
             } else {
-                save_set(d, window, false)
+                protect(m, window, false)
             }
             select_events(d, window, 0)
         }
@@ -201,13 +250,33 @@ fn detach_to_root(d: *const Display, window: u32, frame: u32) {
 }
 
 fn retire_entry(m: *TrayEmbed, idx: i64) {
-    detach_to_root(&m.d, m.clients[idx].window, m.clients[idx].frame)
+    detach_to_root(m, m.clients[idx].window, m.clients[idx].frame)
     m.clients[idx] = TrayClient {}
     m.count -= 1
 }
 
-fn rollback_dock(d: *const Display, window: u32, frame: u32) {
-    detach_to_root(d, window, frame)
+fn forget(m: *TrayEmbed, window: u32) -> bool {
+    var at: i64 = 0
+    while at < m.waiting_count && m.waiting[at] != window { at += 1 }
+    if at >= m.waiting_count { return false }
+    m.waiting_count -= 1
+    while at < m.waiting_count { m.waiting[at] = m.waiting[at+1]; at += 1 }
+    m.waiting[m.waiting_count] = 0
+    return true
+}
+
+// The program asks only once, so a client without a slot is remembered until
+// one is free. Its destruction is watched: the id may then name another window.
+fn remember(m: *TrayEmbed, window: u32) {
+    for i in 0..m.waiting_count { if m.waiting[i] == window { return } }
+    if m.waiting_count >= MAX_TRAY_CLIENTS { return }
+    if select_events(&m.d, window, STRUCTURE) != 0 { return }
+    m.waiting[m.waiting_count] = window
+    m.waiting_count += 1
+}
+
+fn rollback_dock(m: *const TrayEmbed, window: u32, frame: u32) {
+    detach_to_root(m, window, frame)
 }
 
 // Close sparse slot gaps left by retirement so callers can size placement from
@@ -309,7 +378,8 @@ fn dock(m: *TrayEmbed, window: u32, timestamp: u32) -> bool {
     if !inspect_dock(m, window, &g, &a) { return true }
     let slot = free_slot(m)
     let entry = free_entry(m)
-    if slot < 0 || entry < 0 { return true }
+    if slot < 0 || entry < 0 { remember(m, window); return true }
+    forget(m, window)
     var version: u32 = 0
     var flags: u32 = 1
     var mapped = true
@@ -319,9 +389,9 @@ fn dock(m: *TrayEmbed, window: u32, timestamp: u32) -> bool {
         version = 0
         flags = 1
     }
-    if save_set(&m.d, window, true) != 0 { return true }
+    if !protect(m, window, true) { return true }
     if select_events(&m.d, window, STRUCTURE | PROPERTY) != 0 {
-        save_set(&m.d, window, false)
+        protect(m, window, false)
         return true
     }
     var fx: i16
@@ -330,21 +400,21 @@ fn dock(m: *TrayEmbed, window: u32, timestamp: u32) -> bool {
     let cell = m.cell as u16
     let frame = create_frame(&m.d, m.surface, &a, &g, fx, fy, cell)
     if frame == 0 {
-        rollback_dock(&m.d, window, 0)
+        rollback_dock(m, window, 0)
         return true
     }
     if !parent_is(&m.d, window, m.d.screen.root) {
-        rollback_dock(&m.d, window, frame)
+        rollback_dock(m, window, frame)
         return true
     }
     if !mapped {
         if unmap(&m.d, window) != 0 {
-            rollback_dock(&m.d, window, frame)
+            rollback_dock(m, window, frame)
             return true
         }
     }
     if reparent(&m.d, window, frame, 0, 0) != 0 {
-        rollback_dock(&m.d, window, frame)
+        rollback_dock(m, window, frame)
         return true
     }
     var ok = configure(&m.d, frame, 15, Changes { x: fx, y: fy, width: cell, height: cell }) == 0
@@ -355,7 +425,7 @@ fn dock(m: *TrayEmbed, window: u32, timestamp: u32) -> bool {
     if ok && mapped { ok = map_window(&m.d, window) }
     if ok && !mapped { ok = unmap(&m.d, window) == 0 }
     if !ok {
-        rollback_dock(&m.d, window, frame)
+        rollback_dock(m, window, frame)
         return true
     }
     var c = TrayClient {}
@@ -371,7 +441,7 @@ fn dock(m: *TrayEmbed, window: u32, timestamp: u32) -> bool {
     if send_message(&m.d, window, 0, &msg) != 0 {
         m.clients[entry] = TrayClient {}
         m.count -= 1
-        rollback_dock(&m.d, window, frame)
+        rollback_dock(m, window, frame)
     }
     return true
 }
@@ -406,7 +476,7 @@ fn retire(m: *TrayEmbed, status: i64) -> i64 {
     if m.d.conn != null && xcb_connection_has_error(m.d.conn) == 0 {
         for i in 0..MAX_TRAY_CLIENTS {
             if m.clients[i].window != 0 {
-                detach_to_root(&m.d, m.clients[i].window, m.clients[i].frame)
+                detach_to_root(m, m.clients[i].window, m.clients[i].frame)
                 m.clients[i] = TrayClient {}
             }
         }
@@ -435,6 +505,9 @@ fn tray_embed_start(m: *TrayEmbed, display: *const u8, config: *const TrayConfig
     let gen = m.generation
     *m = TrayEmbed { generation: gen }
     m.d = d
+    m.fixes = has_fixes(&m.d)
+    m.holder = config.holder
+    if m.holder != null { m.holder_fixes = has_fixes(m.holder) }
     m.surface = config.surface
     m.bounds = config.bounds
     m.orientation = config.orientation
@@ -544,7 +617,9 @@ fn tray_embed_update(m: *TrayEmbed, generation: u64, bounds: TrayBox, icon: i32,
     if !inside_surface(bounds, &g) { return TrayResult.Invalid }
     for i in 0..MAX_TRAY_CLIENTS {
         if m.clients[i].window != 0 && m.clients[i].slot >= capacity {
+            let window = m.clients[i].window
             retire_entry(m, i)
+            remember(m, window)
         }
     }
     m.bounds = bounds
@@ -606,7 +681,16 @@ fn dispatch_impl(m: *TrayEmbed, generation: u64, yield_dock: bool) -> i64 {
     for i in 0..32 {
         var e: Event
         let n = next(&m.d, false, &e)
-        if n == 0 { return 0 }
+        if n == 0 {
+            let before = m.count
+            while m.waiting_count > 0 && free_slot(m) >= 0 {
+                let window = m.waiting[0]
+                forget(m, window)
+                dock(m, window, 0)
+                if yield_dock && m.count > before { return TRAY_DISPATCH_YIELD }
+            }
+            return 0
+        }
         if n < 0 || e.kind == 0 { retire(m, TrayResult.Lost); return -1 }
         if e.kind != 33 && e.synthetic { continue }
         if e.kind == 29 {
@@ -621,6 +705,7 @@ fn dispatch_impl(m: *TrayEmbed, generation: u64, yield_dock: bool) -> i64 {
                 retire(m, TrayResult.Lost)
                 return -1
             }
+            forget(m, e.window)
             let idx = find_window(m, e.window)
             if idx >= 0 {
                 retire_entry(m, idx)

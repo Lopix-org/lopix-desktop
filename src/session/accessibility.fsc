@@ -1,0 +1,216 @@
+// Puts the accessibility settings and the night light into effect: at login,
+// on a change, after a Session restart and after a monitor change.
+import session.children as ch
+import session.idle_preferences as beside
+import session.key_controls as keys
+import session.night_light as night
+import session.notice as tell
+import session.pointer_size as pointer
+import session.restart as restart
+import shared.accessibility
+import shared.bus
+import shared.custom_commands as programs
+import shared.event_wait as wait
+import lopix.config.file
+import lopix.x11.core
+import lopix.x11.events
+import lopix.x11.properties
+import std.fs
+import std.os
+import std.process
+
+const READER = "orca"
+
+struct Access {
+    display: *Display, bus: *void, path: [4096]u8,
+    report: Report,
+    reader: ch.Child, reader_key: u32,
+    controls: keys.Controls, light: night.Light,
+    pointer: u32,
+}
+
+fn stored(path: *const u8) -> Settings {
+    var s = defaults()
+    var st: FsStat
+    if fs_lstat(path,&st) != 0 || st.kind != FS_KIND_FILE || st.size <= 0 || st.size > MAX_DOCUMENT { return s }
+    var data: [MAX_DOCUMENT]u8
+    let n = read_file(path,data[..])
+    if n > 0 && decode_file(data[..n],&s) { return s }
+    return defaults()
+}
+
+fn write_file(path: *const u8, s: *const Settings) -> bool {
+    var data: [MAX_DOCUMENT]u8
+    let n = encode_file(s,data[..])
+    return n > 0 && atomic_write(path,data[..n])
+}
+
+// A mark on the root window tells a restart of the Session, where the reader
+// stays as it was, from a login.
+fn open_access(a: *Access, d: *Display, bus: *void, desktop: *const u8) {
+    *a = Access { display:d, bus:bus }
+    a.report.settings = defaults()
+    if beside.sibling_path(desktop,"accessibility.conf",&a.path[0]) { a.report.settings = stored(&a.path[0]) }
+    let s = &a.report.settings
+    a.reader_key = atom(d,"_LOPIX_SCREEN_READER"[..])
+    var mark: [1]u32
+    let restarted = get32(d,d.screen.root,a.reader_key,6,mark[..]) == 1
+    var reader = on(s,Word.ReaderLogin)
+    if restarted { reader = mark[0] == 1 }
+    keys.open_controls(&a.controls,d)
+    night.open_light(&a.light,d)
+    set_reader(a,reader)
+    apply(a)
+    survey(a)
+    tick_reader(a)
+}
+
+// ended: the login is over, so the reader is not to come back.
+fn close_access(a: *Access, ended: bool) {
+    let d = a.display
+    ch.shutdown(&a.reader)
+    if ended { check(d,xcb_delete_property_checked(d.conn,d.screen.root,a.reader_key)) }
+    let off = defaults()
+    keys.apply_controls(&a.controls,d,&off)
+    night.follow(&a.light,d,&off)
+    night.close_light(&a.light)
+    if a.pointer != 0 { pointer.show(d,0) }
+}
+
+fn apply(a: *Access) {
+    let s = &a.report.settings
+    keys.apply_controls(&a.controls,a.display,s)
+    night.follow(&a.light,a.display,s)
+}
+
+// What can work now. A program may have been installed since the last time.
+fn survey(a: *Access) {
+    let states = &a.report.states
+    for i in 0..3 { states[Need.Sticky as i64+i] = a.controls.states[i] }
+    states[Need.Night] = a.light.state
+    if states[Need.Reader] == State.Failed as u32 { return }
+    var path: [4096]u8
+    states[Need.Reader] = State.Missing as u32
+    if programs.find_program(READER,path[..]) { states[Need.Reader] = State.Ready as u32 }
+}
+
+// --- the screen reader
+
+fn set_reader(a: *Access, wanted: bool) {
+    let d = a.display
+    let c = &a.reader
+    var running = wanted
+    if wanted && !on(&a.report.settings,Word.Reader) {
+        *c = ch.Child {}
+        a.report.states[Need.Reader] = State.Ready as u32
+        // It ends one that was left behind by a Session before this one.
+        c.supervisor = "--replace"
+        running = programs.find_program(READER,c.path[..])
+    }
+    if !wanted { ch.shutdown(c) }
+    a.report.settings.words[Word.Reader] = running as u32
+    let mark = [running as u32]
+    put32(d,d.screen.root,a.reader_key,6,mark[..])
+}
+
+fn announce(a: *Access) {
+    survey(a)
+    let m = dbus_message_new_signal(OBJECT,SERVICE,CHANGED)
+    if m == null { return }
+    defer dbus_message_unref(m)
+    if append_report(m,&a.report) { dbus_connection_send(a.bus,m,null); dbus_connection_flush(a.bus) }
+}
+
+fn tick_reader(a: *Access) {
+    if !on(&a.report.settings,Word.Reader) { return }
+    let c = &a.reader
+    if c.process != null {
+        var status: ProcStatus
+        if proc_try_wait(c.process,&status) == 0 { return }
+        proc_close(c.process)
+        c.process = null
+        // Ended by its own command, so it was meant.
+        if status.exited && status.exit_code == 0 { set_reader(a,false); announce(a); return }
+        let now = os_clock_ns()
+        c.attempts = restart.attempts_after_exit(c.attempts,c.started_ns,now,restart.STABLE_NS)
+        c.due = restart.due_after_exit(now,c.attempts,c.started_ns,restart.STABLE_NS)
+    }
+    if ch.launch(c) { return }
+    set_reader(a,false)
+    a.report.states[Need.Reader] = State.Failed as u32
+    tell.send(a.bus,"Screen reader","It stopped several times and is now off.",2u8)
+    announce(a)
+}
+
+// --- the loop
+
+fn event(a: *Access, e: *const Event, randr: u8) {
+    if randr != 0 && (e.kind == randr || e.kind == randr+1) { a.light.due = true }
+}
+
+fn tick(a: *Access) {
+    tick_reader(a)
+    let before = a.light.state
+    if night.tick_light(&a.light,a.display,&a.report.settings) && a.light.state != before { announce(a) }
+}
+
+fn watch(a: *const Access, w: *wait.Wait) {
+    if on(&a.report.settings,Word.Reader) && a.reader.process == null { wait.before(w,a.reader.due | 1) }
+    if a.light.timer >= 0 { wait.add(w,a.light.timer,wait.READ) }
+}
+
+// 0 while the pointer is not larger, else its size without a choice: programs
+// use 24, the pointer libraries a part of the screen.
+fn large(a: *const Access) -> u32 {
+    if !on(&a.report.settings,Word.LargePointer) { return 0 }
+    let screen = a.display.screen
+    var short = screen.width as u32
+    if screen.height as u32 < short { short = screen.height as u32 }
+    if short/48 > 24 { return short/48 }
+    return 24
+}
+
+// size is the pointer size chosen for programs, 0 without a choice.
+fn show_pointer(a: *Access, size: u32) {
+    var wanted = 0u32
+    let usual = large(a)
+    if usual != 0 { wanted = larger(size,usual) }
+    if wanted == a.pointer { return }
+    if pointer.show(a.display,wanted) { a.pointer = wanted }
+}
+
+fn answer(a: *Access, m: *void, write: bool) -> *void {
+    if write {
+        let now = a.report.settings
+        var next: Settings
+        if !unpack_settings(m,&next) || next.words[Word.Revision] != now.words[Word.Revision] || a.path[0] == 0 { return null }
+        advance(&next,now.words[Word.Revision])
+        if !write_file(&a.path[0],&next) { return null }
+        let reader = on(&next,Word.Reader)
+        next.words[Word.Reader] = now.words[Word.Reader]
+        a.report.settings = next
+        if reader != on(&now,Word.Reader) { set_reader(a,reader); tick_reader(a) }
+        apply(a)
+        announce(a)
+    } else if dbus_message_has_signature(m,"") == 0 { return null }
+    else { survey(a) }
+    let reply = dbus_message_new_method_return(m)
+    if reply == null { return null }
+    if append_report(reply,&a.report) { return reply }
+    dbus_message_unref(reply)
+    return null
+}
+
+// True when the message was for here.
+fn handle(a: *Access, m: *void) -> bool {
+    let write = dbus_message_is_method_call(m,SERVICE,SET) != 0
+    if !write && dbus_message_is_method_call(m,SERVICE,GET) == 0 { return false }
+    if dbus_message_has_path(m,OBJECT) == 0 { return false }
+    var reply = answer(a,m,write)
+    if reply == null { reply = dbus_message_new_error(m,REJECTED,"Invalid or stale accessibility settings") }
+    if reply == null { return true }
+    defer dbus_message_unref(reply)
+    dbus_connection_send(a.bus,reply,null)
+    dbus_connection_flush(a.bus)
+    return true
+}

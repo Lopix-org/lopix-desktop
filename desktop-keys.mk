@@ -18,7 +18,7 @@ $(KEYS_STAGE)/.ready: $(UX_DESKTOP) $(KEYS_STAGE)/lopix-locker
 	cp $(LIVE_STAGE)/lopix-* $(KEYS_STAGE)/
 	touch $@
 
-$(UX_BIN)/desktop-keys: tests/desktop_keys/run.fsc tests/ux/stage.fsc tests/live/harness.fsc $(wildcard tests/integration/*.fsc) $(SHARED_INPUTS) desktop-keys.mk $(LIVE_STAMP) | $(UX_BIN)
+$(UX_BIN)/desktop-keys: tests/desktop_keys/run.fsc tests/window_menu/popups.fsc tests/ux/stage.fsc tests/live/harness.fsc $(wildcard tests/integration/*.fsc) $(SHARED_INPUTS) desktop-keys.mk $(LIVE_STAMP) | $(UX_BIN)
 	$(COMPILE) -I tests $< -o $@
 
 $(KEYS_CASES): private PRIVATE_EXTRA = --bind "$(CURDIR)/$(KEYS_STAGE)" /opt/lopix/bin --ro-bind "$(CURDIR)/$(UX_BIN)" /opt/ux --bind "$(CURDIR)/build/$@" /out

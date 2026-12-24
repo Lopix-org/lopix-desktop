@@ -2,6 +2,8 @@ include settings-reads.mk
 
 HEALTH := background-launch-delay background-focus-omit
 ARRIVAL := background-apps background-appfocus background-keys background-search background-filter background-close
+# The same with the first request held past the time Settings waits for it.
+ARRIVAL += $(addsuffix -slow,background-apps background-appfocus background-keys background-search background-close)
 .PHONY: settings-background $(HEALTH) $(ARRIVAL) background-owner
 settings-background: $(HEALTH) $(ARRIVAL) background-owner
 
@@ -12,7 +14,7 @@ $(HEALTH): build/reads-test build/lopix-settings-candidate build/lopix-wm
 
 $(ARRIVAL): build/background-native build/reads-test build/lopix-settings-candidate all build/lopix-shell
 	mkdir -p build/$@
-	$(PRIVATE) timeout 20 dbus-run-session -- /build/background-native $(patsubst background-%,%,$@)
+	$(PRIVATE) timeout 20 dbus-run-session -- /build/background-native $(subst -, ,$(patsubst background-%,%,$@))
 
 background-owner: build/background-owner
 	$(PRIVATE) timeout 20 dbus-run-session -- /build/background-owner

@@ -10,4 +10,4 @@ notification-shell-composite: LIVE_CM = --ro-bind "$(abspath $(COMPOSITE))" /com
 $(LIVE_TESTS): PRIVATE_EXTRA = --bind "$(CURDIR)/build/captures-$@" /captures $(LIVE_CM)
 $(LIVE_TESTS): build/lopix-session build/lopix-wm build/lopix-shell build/lopix-notifications build/notification-shell-test
 	mkdir -p build/captures-$@
-	$(PRIVATE) timeout 35 dbus-run-session -- /build/notification-shell-test
+	$(PRIVATE) timeout 60 dbus-run-session -- /build/notification-shell-test

@@ -2,7 +2,6 @@ import shared.audio as au
 import shared.mpris as mp
 import shared.quick_preferences as qp
 import shell.quick_view as qv
-import lopix.service.bus as sd
 import lopix.service.client as svc
 import std.env as env
 import std.fs
@@ -14,10 +13,6 @@ extern "libc.so.6" fn eventfd(initial: u32, flags: i32) -> i32
 @link_name("close")
 extern "libc.so.6" fn fd_close(fd: i32) -> i32
 extern "libc.so.6" fn poll(fds: *PollFd, n: i64, timeout: i32) -> i32
-extern "libsystemd.so.0" fn sd_bus_open_user(ret: **void) -> i32
-extern "libsystemd.so.0" fn sd_bus_flush_close_unref(bus: *void) -> *void
-extern "libsystemd.so.0" fn sd_bus_call(bus: *void, m: *void, usec: u64, err: *void, reply: **void) -> i32
-
 struct PollFd { fd: i32, events: i16, ready: i16 }
 
 const CMD_NONE = 0
@@ -42,6 +37,9 @@ enum Status {
     Malformed = 7,
 }
 
+// The player to show. The title is empty when the player has none.
+struct Song { name: [256]u8, status: mp.PlaybackStatus, title: [256]u8 }
+
 struct Snapshot {
     generation: u64,
     revision: u64,
@@ -50,7 +48,7 @@ struct Snapshot {
     has_audio: bool,
     audio: au.Snapshot,
     has_mpris: bool,
-    mpris: mp.Observation,
+    mpris: Song,
     pending: bool,
     reading: bool,
     recoverable: bool,
@@ -81,11 +79,7 @@ struct Worker {
     ctrl: au.Controller,
     has_audio: bool,
     audio_snap: au.Snapshot,
-    mpris: mp.Adapter,
-    mpris_open: bool,
-    has_mpris: bool,
-    mpris_snap: mp.Observation,
-    mpris_name: [256]u8,
+    players: mp.Players,
     generation: u64,
     revision: u64,
     revision_auth: u64,
@@ -94,6 +88,11 @@ struct Worker {
     bad_status: i64,
     applying: bool,
 }
+
+// Each opening of Quick Settings has its own worker. This passes on which
+// player was shown.
+var qau_kept_lock: Mutex
+var qau_kept: mp.Remembered
 
 var qau_token_counter: AtomicU64 = AtomicU64 { val: 0 }
 
@@ -112,17 +111,18 @@ fn qau_next_token() -> u64 {
 
 fn qau_signal_wake(c: *Controller) {
     let one = 1i64
-    if c.wake >= 0 { os.os_write(c.wake as i64, &one as *const u8, 8) }
+    // Fails only when full, and then the reader wakes anyway.
+    if c.wake >= 0 { let _ = os.os_write(c.wake as i64, &one as *const u8, 8) }
 }
 
 fn qau_notify_host(c: *Controller) {
     let one = 1i64
-    if c.notify >= 0 { os.os_write(c.notify as i64, &one as *const u8, 8) }
+    if c.notify >= 0 { let _ = os.os_write(c.notify as i64, &one as *const u8, 8) }
 }
 
 fn qau_drain_fd(fd: i32) {
     var value: i64 = 0
-    if fd >= 0 { os.os_read(fd as i64, &value as *u8, 8) }
+    if fd >= 0 { let _ = os.os_read(fd as i64, &value as *u8, 8) }
 }
 
 fn qau_clear_command(c: *Controller) {
@@ -198,45 +198,16 @@ fn qau_find_node(s: *const au.Snapshot, id: u32) -> i64 {
     return -1
 }
 
-// Read-only, non-activating discovery of the first org.mpris.MediaPlayer2.*
-// name on the session bus.
-fn qau_discover_mpris(out: *u8) -> bool {
-    out[0] = 0
-    if !env.env_has("DBUS_SESSION_BUS_ADDRESS") { return false }
-    var bus: *void = null
-    if sd_bus_open_user(&bus) < 0 || bus == null { return false }
-    defer sd_bus_flush_close_unref(bus)
-    var m: *void = null
-    if sd.sd_bus_message_new_method_call(bus, &m, "org.freedesktop.DBus",
-            "/org/freedesktop/DBus", "org.freedesktop.DBus", "ListNames") < 0 || m == null {
-        return false
-    }
-    defer sd.sd_bus_message_unref(m)
-    var reply: *void = null
-    if sd_bus_call(bus, m, 300000, null, &reply) < 0 || reply == null { return false }
-    defer sd.sd_bus_message_unref(reply)
-    if sd.sd_bus_message_enter_container(reply, 'a', "s") <= 0 { return false }
-    let prefix = mp.PREFIX
-    let plen = str_len(prefix)
-    var found = false
-    for _ in 0..256 {
-        var name: *const u8 = null
-        if sd.sd_bus_message_read_basic(reply, 's', &name) <= 0 || name == null { break }
-        if !found && mp.valid_player_name(name) && str_len(name) > plen {
-            mem_set_bytes(out, 0, 256)
-            mem_copy_bytes(out, name, str_len(name) + 1)
-            found = true
-        }
-    }
-    return found
-}
-
 fn qau_map_audio_status(s: au.Status) -> i64 {
     if s == au.Status.Ready { return Status.Ready }
     if s == au.Status.Absent { return Status.Absent }
     if s == au.Status.Denied { return Status.Denied }
     if s == au.Status.Malformed { return Status.Malformed }
     return Status.Failed
+}
+
+fn same_song(a: *const Song, b: *const Song) -> bool {
+    return a.status == b.status && str_equal(&a.name, &b.name) && str_equal(&a.title, &b.title)
 }
 
 fn qau_pub_eq(a: *const Snapshot, b: *const Snapshot) -> bool {
@@ -258,13 +229,7 @@ fn qau_pub_eq(a: *const Snapshot, b: *const Snapshot) -> bool {
                 mem_cmp_bytes(&x.name, &y.name, 128) != 0 { return false }
         }
     }
-    if a.has_mpris {
-        if a.mpris.authority != b.mpris.authority || a.mpris.generation != b.mpris.generation ||
-            a.mpris.status != b.mpris.status ||
-            mem_cmp_bytes(&a.mpris.bus_name, &b.mpris.bus_name, 256) != 0 ||
-            a.mpris.has_title != b.mpris.has_title ||
-            mem_cmp_bytes(&a.mpris.title, &b.mpris.title, 256) != 0 { return false }
-    }
+    if a.has_mpris && !same_song(&a.mpris, &b.mpris) { return false }
     return true
 }
 
@@ -290,11 +255,14 @@ fn qau_publish(c: *Controller, w: *Worker) {
         generation: w.generation,
         revision: w.revision,
         has_audio: w.has_audio,
-        has_mpris: w.has_mpris,
         pending: w.applying,
     }
     if w.has_audio { next.audio = w.audio_snap }
-    if w.has_mpris { next.mpris = w.mpris_snap }
+    let x = mp.players_shown(&w.players)
+    if x != null {
+        next.has_mpris = true
+        next.mpris = Song { name: x.name, status: x.track.status, title: x.track.title }
+    }
     if w.bad_status >= 0 {
         next.status = w.bad_status
         next.recoverable = true
@@ -346,71 +314,23 @@ fn qau_sync_audio(w: *Worker) {
     w.generation += 1
 }
 
+// Reads what came. After a lost connection the next turn begins again.
 fn qau_dispatch_mpris(c: *Controller, w: *Worker) {
-    if !c.enable_mpris { return }
-    if !w.mpris_open {
-        var name: [256]u8
-        if qau_discover_mpris(&name[0]) && mp.open(&w.mpris, &name[0]) {
-            w.mpris_open = true
-            mem_copy_bytes(&w.mpris_name[0], &name[0], 256)
-        } else {
-            w.has_mpris = false
-            return
-        }
-    }
-    if mp.dispatch(&w.mpris) < 0 {
-        mp.close(&w.mpris)
-        w.mpris_open = false
-        w.has_mpris = false
-        w.mpris_snap = mp.Observation {}
-        return
-    }
-    while mp.pending(&w.mpris) && w.mpris.client.state == svc.State.Complete {
-        mp.complete(&w.mpris)
-    }
-    if w.mpris.error == mp.Err.Absent {
-        mp.close(&w.mpris)
-        w.mpris_open = false
-        w.has_mpris = false
-        w.mpris_snap = mp.Observation {}
-        return
-    }
-    if w.mpris.has_snapshot {
-        var obs = w.mpris.snapshot
-        if mp.current(&w.mpris, &obs) {
-            w.mpris_snap = obs
-            w.has_mpris = true
-        }
-    } else {
-        w.has_mpris = false
-    }
-    if !mp.pending(&w.mpris) && w.mpris.error == mp.Err.None &&
-        (w.mpris.need_refresh || !w.mpris.has_snapshot) && svc.available(&w.mpris.client) {
-        mp.refresh(&w.mpris)
-    }
+    if !c.enable_mpris || !env.env_has("DBUS_SESSION_BUS_ADDRESS") { return }
+    if !mp.players_start(&w.players) { return }
+    while mp.players_step(&w.players) > 0 {}
 }
 
 fn qau_do_command(c: *Controller, w: *Worker, kind: i64, token: u64, node_id: u32, muted: bool, value: i64) {
     if kind == CMD_REFRESH {
         w.bad_status = -1
         qau_sync_audio(w)
-        if w.mpris_open && !mp.pending(&w.mpris) && svc.available(&w.mpris.client) {
-            mp.refresh(&w.mpris)
-        }
         qau_publish(c, w)
         return
     }
     if kind == CMD_MEDIA {
-        if w.mpris_open && w.has_mpris {
-            var obs = w.mpris_snap
-            if mp.current(&w.mpris, &obs) {
-                var ok = false
-                if value == mp.Action.PlayPause { ok = mp.play_pause(&w.mpris, &obs) }
-                else if value == mp.Action.Previous { ok = mp.previous(&w.mpris, &obs) }
-                else if value == mp.Action.Next { ok = mp.next(&w.mpris, &obs) }
-                if !ok { w.bad_status = Status.Failed }
-            }
-        }
+        let x = mp.players_shown(&w.players)
+        if x != null && !mp.player_do(x, value as mp.Action) { w.bad_status = Status.Failed }
         qau_publish(c, w)
         return
     }
@@ -480,6 +400,9 @@ fn qau_worker(ctx: *Controller) {
         qau_notify_host(c)
         return
     }
+    mutex_lock(&qau_kept_lock)
+    w.players.kept = qau_kept
+    mutex_unlock(&qau_kept_lock)
     var last_poll_ns: i64 = 0
     loop {
         mutex_lock(&c.mutex)
@@ -518,26 +441,26 @@ fn qau_worker(ctx: *Controller) {
         var n: i64 = 1
         fds[0] = PollFd { fd: c.wake, events: 1 }
         var timeout: i32 = POLL_INTERVAL_MS
-        if !qau_backend_present(&w.ctrl.cfg) && !w.mpris_open { timeout = POLL_INTERVAL_MS }
-        if w.mpris_open {
-            var mi: svc.Interest
-            if mp.interest(&w.mpris, &mi) {
-                fds[n] = PollFd { fd: mi.fd, events: mi.events }
-                n += 1
-                if mi.deadline_us != 0xffffffffffffffffu64 {
-                    let now_us = (os.os_clock_ns() / 1000) as u64
-                    if mi.deadline_us <= now_us { timeout = 0 }
-                    else {
-                        let ms = ((mi.deadline_us - now_us + 999) / 1000) as i32
-                        if ms < timeout { timeout = ms }
-                    }
+        var mi: svc.Interest
+        if mp.players_interest(&w.players, &mi) {
+            fds[n] = PollFd { fd: mi.fd, events: mi.events }
+            n += 1
+            if mi.deadline_us != mp.PLAYERS_NEVER {
+                let now_us = (os.os_clock_ns() / 1000) as u64
+                if mi.deadline_us <= now_us { timeout = 0 }
+                else {
+                    let ms = ((mi.deadline_us - now_us + 999) / 1000) as i32
+                    if ms < timeout { timeout = ms }
                 }
             }
         }
         let rc = poll(&fds[0], n, timeout)
         if rc >= 0 && (fds[0].ready & 1) != 0 { qau_drain_fd(c.wake) }
     }
-    if w.mpris_open { mp.close(&w.mpris); w.mpris_open = false }
+    mp.players_stop(&w.players)
+    mutex_lock(&qau_kept_lock)
+    qau_kept = w.players.kept
+    mutex_unlock(&qau_kept_lock)
     au.close(&w.ctrl)
     mutex_lock(&c.mutex)
     c.done = true
@@ -600,7 +523,7 @@ fn finished(c: *Controller) -> bool {
 fn close(c: *Controller) {
     if c == null || !c.started { return }
     request_stop(c)
-    if thread_valid(c.worker) { thread_join(&c.worker) }
+    if thread_valid(c.worker) { let _ = thread_join(&c.worker) }
     if c.wake >= 0 { fd_close(c.wake) }
     if c.notify >= 0 { fd_close(c.notify) }
     *c = Controller {}
@@ -721,9 +644,11 @@ fn qau_format_state(s: *const Snapshot, dst: *u8, cap: i64) {
         if s.mpris.status == mp.PlaybackStatus.Playing { qau_append(dst, cap, &pos, "Playing") }
         else if s.mpris.status == mp.PlaybackStatus.Paused { qau_append(dst, cap, &pos, "Paused") }
         else { qau_append(dst, cap, &pos, "Stopped") }
-        if s.mpris.has_title && s.mpris.title[0] != 0 {
+        if s.mpris.title[0] != 0 {
             qau_append(dst, cap, &pos, ": ")
-            qau_append(dst, cap, &pos, &s.mpris.title[0])
+            // Real titles can be long. The cut leaves whole characters.
+            mp.copy_text(dst + pos, cap - pos, &s.mpris.title[0])
+            pos += str_len(dst + pos)
         }
     }
     if pos == 0 { qau_append(dst, cap, &pos, "Audio") }

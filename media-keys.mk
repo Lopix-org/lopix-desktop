@@ -4,7 +4,7 @@ include desktop-keys.mk
 # the real desktop, with stand-in services, without them, and locked.
 MEDIA_STAGE := build/media-keys-stage
 MEDIA_CASES := $(addprefix media-keys-,services missing locked print commands settings)
-KEYS_PROGRAM := $(wildcard src/keys/*.fsc) src/settings/placement.fsc
+KEYS_PROGRAM := $(wildcard src/keys/*.fsc) src/settings/placement.fsc src/session/lock_mark.fsc
 .PHONY: media-keys-check media-keys-test $(MEDIA_CASES)
 media-keys-test: media-keys-check $(MEDIA_CASES)
 media-keys-check: $(LIB_INPUTS)
@@ -26,7 +26,7 @@ $(MEDIA_STAGE)/.ready: $(KEYS_STAGE)/.ready $(addprefix $(MEDIA_STAGE)/,lopix-ke
 	cp $(KEYS_STAGE)/lopix-* $(MEDIA_STAGE)/
 	touch $@
 
-$(UX_BIN)/fake-player: tests/mpris/fixture.fsc media-keys.mk $(LIB_INPUTS) $(LIVE_STAMP) | $(UX_BIN)
+$(UX_BIN)/fake-player: tests/mpris/player.fsc media-keys.mk $(LIB_INPUTS) $(LIVE_STAMP) | $(UX_BIN)
 	$(COMPILE) -I tests $< -o $@
 $(UX_BIN)/media-keys: tests/media_keys/run.fsc tests/ux/stage.fsc tests/ux/hardware.fsc tests/live/harness.fsc $(wildcard tests/integration/*.fsc) $(SETTINGS_INPUTS) media-keys.mk $(LIVE_STAMP) | $(UX_BIN)
 	$(COMPILE) -I tests $< -o $@

@@ -1,0 +1,235 @@
+// Runs lopix-composite with the saved effects and hands over new ones while it
+// runs. When it keeps ending with effects it goes on without them, and when that
+// does not hold either, without a compositor. The saved choice stays as it is, so
+// the next login tries it again. No compositor, or one of somebody else, is fine.
+import lopix.x11.core as x
+import lopix.x11.properties as props
+import session.children as ch
+import session.effects as eff
+import session.notice as tell
+import session.restart as restart
+import session.store as store
+import shared.appearance
+import shared.event_wait as wait
+import shared.preferences
+import std.fs
+import std.io
+import std.mem
+import std.os
+import std.process
+
+extern "libc.so.6" fn fcntl(fd: i32, op: i32, arg: i32) -> i32
+
+const LABEL = "Compositor"
+const RESTARTING = "Component exited unexpectedly; restarting."
+const NO_EFFECTS = "Effects are off until you log in again, because the compositor kept stopping."
+const NO_COMPOSITOR = "Repeated crashes detected; switched to opaque safe mode."
+// So many starts with effects. Without them it gets as many as every other part.
+const EFFECT_ATTEMPTS = 3
+// The server may need a moment to notice that the last one is gone.
+const OWNER_LOOKS = 5
+const TAKEN = 3
+
+struct Compositor {
+    child: ch.Child, effects: eff.Effects,
+    enabled: bool, safe_mode: bool, restarts: u32,
+    // Goes on without the saved effects.
+    fallen: bool,
+    // Another one keeps this screen.
+    aside: bool, looks: i64, manager: u32, own: u32,
+    // It has shown its first picture. Before that a signal would end it.
+    ready: bool, late: bool, stalled: bool,
+    reading: bool, line: [8]u8, used: i64,
+    // What to tell the user next. null for nothing.
+    news: *const u8, last: bool,
+}
+
+fn less_motion(s: *const Snapshot) -> bool { return s.words[Word.Motion] == 1 }
+
+fn open(c: *Compositor, desktop: *const u8) {
+    *c = Compositor {}
+    if !ch.sibling(&c.child, "lopix-composite") || !fs_exists(&c.child.path[0]) { return }
+    var look = defaults()
+    store.load(desktop, &look)
+    if !eff.open(&c.effects, desktop, less_motion(&look)) { io_println("lopix-session: no effects this time") }
+    c.enabled = true
+}
+
+fn active(c: *const Compositor) -> bool { return c.enabled && !c.safe_mode && !c.aside }
+
+fn limit(c: *const Compositor) -> i64 {
+    if eff.wanted(&c.effects) && !c.fallen { return EFFECT_ATTEMPTS }
+    return restart.MAX_ATTEMPTS
+}
+
+// The saved effects or reduced motion have changed, or the fallback has.
+fn hand_over(c: *Compositor) {
+    if !eff.write_profile(&c.effects, c.fallen) || c.child.process == null || c.stalled { return }
+    if c.ready { ch.kill(proc_pid(c.child.process) as i32, 1) } else { c.late = true }
+}
+
+// The look of the desktop as it is now.
+fn follow(c: *Compositor, look: *const Snapshot) {
+    let motion = less_motion(look)
+    if !active(c) || c.effects.motion == motion { return }
+    c.effects.motion = motion
+    hand_over(c)
+}
+
+fn holder(c: *Compositor, d: *const x.Display) -> u32 {
+    if c.manager == 0 {
+        var name: [24]u8
+        mem_copy_bytes(&name[0], "_NET_WM_CM_S", 12)
+        let n = store.digits(&name[12], d.number as u32)
+        c.manager = props.atom(d, name[..12+n])
+    }
+    var id: u32
+    if !props.owner(d, c.manager, &id) { return 0 }
+    return id
+}
+
+// Its words go to the log of the session.
+fn read_words(c: *Compositor, d: *const x.Display) {
+    if !c.reading { return }
+    var text: [512]u8
+    for _ in 0..16 {
+        let n = proc_read_stdout(c.child.process, &text[0], 512)
+        if n == 0 { c.reading = false }
+        if n <= 0 { return }
+        let _ = os_write(1, &text[0], n)
+        for i in 0..n {
+            if text[i] != '\n' {
+                if c.used < 8 { c.line[c.used] = text[i] }
+                c.used += 1
+                continue
+            }
+            let done = c.used == 5 && mem_cmp_bytes(&c.line[0], "ready", 5) == 0
+            c.used = 0
+            if !done || c.ready { continue }
+            c.ready = true
+            c.own = holder(c, d)
+            if c.late { c.late = false; ch.kill(proc_pid(c.child.process) as i32, 1) }
+        }
+    }
+}
+
+fn stand_aside(c: *Compositor) {
+    c.aside = true
+    io_println("lopix-session: another compositor runs on this screen")
+}
+
+// A notice would open above a locked screen, and nobody would read it there. So
+// one that stays true waits, and the others are dropped.
+fn speak(c: *Compositor, bus: *void, locked: bool) {
+    if c.news == null || (locked && c.last) { return }
+    if c.last { tell.send(bus, LABEL, c.news, 2u8) }
+    else if !locked { tell.send(bus, LABEL, c.news, 1u8) }
+    c.news = null
+}
+
+fn step_down(c: *Compositor, now: i64) {
+    if limit(c) == EFFECT_ATTEMPTS {
+        c.fallen = true
+        c.child.attempts = 0
+        c.child.due = now + restart.BACKOFF_NS
+        hand_over(c)
+        c.news = NO_EFFECTS
+        c.last = true
+        return
+    }
+    c.safe_mode = true
+    if !c.fallen { c.news = NO_COMPOSITOR; c.last = true }
+    else { io_println("lopix-session: no compositor until the next login") }
+}
+
+// True when it has ended, for whatever reason.
+fn ended(c: *Compositor, d: *const x.Display, now: i64) -> bool {
+    var st: ProcStatus
+    if proc_try_wait(c.child.process, &st) == 0 {
+        if !c.ready && !c.stalled && restart.elapsed_ns(now, c.child.started_ns) >= restart.STALL_NS {
+            io_println("lopix-session: the compositor does not get ready")
+            c.stalled = true
+            proc_kill(c.child.process)
+        }
+        return false
+    }
+    read_words(c, d)
+    proc_close(c.child.process)
+    c.child.process = null
+    c.reading = false
+    // It gives way by itself when another one takes over.
+    if st.exited && (st.exit_code == 0 || st.exit_code == TAKEN) {
+        let id = holder(c, d)
+        if id != 0 && id != c.own { stand_aside(c); return true }
+    }
+    c.restarts += 1
+    io_print("lopix-session: exited ")
+    io_println(&c.child.path[0])
+    c.child.attempts = restart.attempts_after_exit(c.child.attempts, c.child.started_ns, now, restart.STABLE_NS)
+    // Waiting that long again would help nobody.
+    if c.stalled { c.child.attempts = limit(c) }
+    c.child.due = restart.due_after_exit(now, c.child.attempts, c.child.started_ns, restart.STABLE_NS)
+    if c.child.attempts < limit(c) && !c.fallen { c.news = RESTARTING; c.last = false }
+    return true
+}
+
+fn launch(c: *Compositor, d: *const x.Display, now: i64) {
+    if holder(c, d) != 0 {
+        c.looks += 1
+        if c.restarts == 0 || c.looks >= OWNER_LOOKS { stand_aside(c) }
+        else { c.child.due = now + restart.BACKOFF_NS }
+        return
+    }
+    c.looks = 0
+    eff.write_profile(&c.effects, c.fallen)
+    var args: [4]*const u8 = [&c.child.path[0], "-n", "--profile", &c.effects.profile[0]]
+    var count = 4
+    if c.effects.len == 0 { count = 2 }
+    let how = ProcOpts { stdout_mode: PROC_STDIO_PIPE }
+    c.child.attempts += 1
+    c.ready = false
+    c.late = false
+    c.stalled = false
+    c.used = 0
+    c.own = 0
+    c.child.process = proc_spawn(args[..count], &how)
+    c.child.due = restart.due_after_spawn(now, c.child.attempts)
+    if c.child.process == null { return }
+    c.child.started_ns = now
+    // F_SETFL, O_NONBLOCK: the session never waits for its words.
+    c.reading = fcntl(c.child.process.stdout_fd as i32, 4, 2048) == 0
+}
+
+fn tick(c: *Compositor, d: *const x.Display) {
+    if !active(c) { return }
+    let now = os_clock_ns()
+    if eff.chosen(&c.effects) {
+        // A new choice deserves a new try. The one that runs is the first.
+        if c.fallen {
+            c.fallen = false
+            c.child.attempts = 0
+            if c.child.process != null { c.child.attempts = 1 }
+            c.news = null
+        }
+        hand_over(c)
+    }
+    if c.child.process != null {
+        read_words(c, d)
+        if !ended(c, d, now) || !active(c) { return }
+    }
+    if c.child.attempts >= limit(c) { step_down(c, now); return }
+    if now >= c.child.due { launch(c, d, now) }
+}
+
+fn watch(c: *const Compositor, w: *wait.Wait) {
+    if !active(c) { return }
+    eff.watch(&c.effects, w)
+    if c.child.process == null { wait.before(w, c.child.due); return }
+    if c.reading { wait.add(w, c.child.process.stdout_fd as i32, wait.READ) }
+    if !c.ready && !c.stalled { wait.before(w, c.child.started_ns + restart.STALL_NS) }
+}
+
+fn close(c: *Compositor) {
+    ch.shutdown(&c.child)
+    eff.close(&c.effects)
+}

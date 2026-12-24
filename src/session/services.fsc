@@ -1,0 +1,336 @@
+// Everything a session runs for the desktop, in one struct, and one function
+// for each step of its life: open, tend, event, tick, message, watch, close.
+// A new service has its own file, a field here and a line in the steps it
+// needs. The order of the lines counts. In message() the first service that
+// knows a message keeps it, and close() goes backwards through open().
+import session.accessibility as access
+import session.app_appearance
+import session.children
+import session.clipboard as cb
+import session.compositor as comp
+import session.customization as custom
+import session.display as displays
+import session.layout as taskbar
+import session.lock_guard
+import session.notice as tell
+import session.notifications as notices
+import session.optional_daemons as od
+import session.programs as programs
+import session.service
+import session.setup_service as setups
+import session.shortcuts as shortcuts
+import session.store
+import session.theme
+import session.workspaces
+import session.xdnd as xdnd
+import shared.appearance
+import shared.bus
+import shared.event_wait as wait
+import shared.notification_bus
+import lopix.x11.core
+import lopix.x11.events
+import lopix.x11.properties
+import std.env as env
+import std.io
+import std.mem
+import std.os
+
+extern "libdbus-1.so.3" fn dbus_connection_get_unix_fd(c: *void, fd: *i32) -> i32
+extern "libdbus-1.so.3" fn dbus_connection_has_messages_to_send(c: *void) -> i32
+
+// What open() returns when the session can run. Anything else is the exit code.
+const OPENED = -1
+
+// How far open() came. close() undoes that and nothing more. Only a step after
+// which open() can still fail needs a stage of its own.
+enum Stage { None, Signals, Display, Bus, Lock, Programs, Appearance, All }
+
+struct Services {
+    stage: i64,
+    only: bool, notifications: bool,
+    display: Display, selection: u32,
+    bus: *void, on_bus: bool, bus_fd: i32,
+    path: [4096]u8, lock: i64,
+    gate: setups.Gate, notice: taskbar.LayoutNotice,
+    wm: Child, shell: Child, optional: notices.Notifications, daemons: od.OptionalDaemons,
+    core: Service, ease: access.Access, app: AppAppearance, custom: custom.CustomState,
+    clip: cb.Manager, clip_active: bool, drop: xdnd.Target, drop_active: bool,
+    guard: LockGuard,
+}
+
+// s is all zero. Call close() afterwards, whatever this returns.
+fn open(s: *Services, only: bool, timeout_ns: i64, notifications: bool) -> i64 {
+    s.only = only
+    s.notifications = notifications
+    var status = open_ground(s)
+    if status == OPENED { status = open_programs(s,timeout_ns) }
+    if status == OPENED { status = open_services(s) }
+    return status
+}
+
+// What makes this the one session here: display, bus name and writer lock.
+fn open_ground(s: *Services) -> i64 {
+    let d = &s.display
+    if !wait.open_signals() { return 1 }
+    s.stage = Stage.Signals
+    signal(17,programs.child_changed)
+    if !connect(null,d) { return 1 }
+    s.stage = Stage.Display
+    if !s.only {
+        var name: [16]u8
+        mem_copy_bytes(&name,"WM_S",4)
+        let len = digits(&name[4],d.number as u32)
+        s.selection = atom(d,name[..4+len])
+        var existing: u32
+        if !owner(d,s.selection,&existing) || existing != 0 { return 2 }
+    }
+    s.bus = open_bus()
+    if s.bus == null { return 1 }
+    s.on_bus = true
+    s.stage = Stage.Bus
+    // Observe loss even for clients that call immediately at name acquisition.
+    dbus_bus_add_match(s.bus,"type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged'",null)
+    if dbus_bus_request_name(s.bus,SERVICE,4,null) != 1 { return 2 }
+    if !config_path(s.path[..]) { return 1 }
+    var lock: [4102]u8
+    let n = str_len(&s.path)
+    mem_copy_bytes(&lock,&s.path,n)
+    mem_copy_bytes(&lock[n],".lock",6)
+    s.lock = os_open(&lock,0xa0042,384)
+    if s.lock < 0 { return 1 }
+    s.stage = Stage.Lock
+    if flock(s.lock as i32,6) != 0 { return 2 }
+    return OPENED
+}
+
+// The window manager, the Shell and the optional daemons.
+fn open_programs(s: *Services, timeout_ns: i64) -> i64 {
+    let d = &s.display
+    // First of all: an interrupted import goes back before anything reads.
+    setups.open_gate(&s.gate,&s.path)
+    if s.gate.blocked { io_eprintln("lopix-session: an interrupted import cannot be taken back yet") }
+    taskbar.announce_layout(&s.notice,taskbar.prepare_layout(&s.path))
+    shortcuts.initialize(d,&s.path,s.only)
+    s.stage = Stage.Programs
+    notices.init_dnd(&s.optional,&s.path)
+    if !s.only { od.init_optional(&s.daemons,&s.path) }
+    var no_auto: [8]u8
+    let na = env.env_get("LOPIX_NO_AUTO_DISPLAY",no_auto[..])
+    let auto_display = !s.only && !(na == 1 && no_auto[0] == '1')
+    if !s.only {
+        if auto_display { let _ = displays.restore_kept(d) }
+        if s.notifications && sibling(&s.optional.child,"lopix-notifications") {
+            s.optional.child.supervisor = dbus_bus_get_unique_name(s.bus)
+            notices.tick(&s.optional,&s.shell,s.bus)
+        }
+        let status = programs.start(d,s.selection,&s.wm,&s.shell,s.notifications)
+        if @atomic_load(&programs.stopping,relaxed) != 0 { return 0 }
+        if status != 0 { tell.send(s.bus, "Session startup failed", "Window manager or shell failed to start.", 2u8); return status }
+        od.tick_optional(&s.daemons,d,s.bus)
+    }
+    s.core = Service { display: d, bus: s.bus, path: &s.path, applied: defaults(),
+        timeout_ns:timeout_ns, key: atom(d,APPEARANCE_KEY[..]) }
+    s.core.preview.auto.enabled = auto_display
+    return OPENED
+}
+
+// Everything that needs a running desktop.
+fn open_services(s: *Services) -> i64 {
+    let d = &s.display
+    let c = &s.core
+    load(&s.path,&c.applied)
+    var old: Snapshot
+    if read_appearance(d,c.key,&old) { advance(&c.applied,old.words[1]) }
+    c.current = c.applied
+    if !publish(c) { return 1 }
+    s.stage = Stage.Appearance
+    if !start_theme(&c.theme,d,&s.path) { return 1 }
+    start_workspaces(&c.workspaces,&s.path,d,s.only)
+    access.open_access(&s.ease,d,s.bus,&s.path)
+    start_app_appearance(&s.app,&s.path,s.bus,&c.applied,&c.theme.saved,c.base_commit_seq,c.theme.commit_seq,c.reload_seq,access.large(&s.ease))
+    access.show_pointer(&s.ease,s.app.extras.cursor_size)
+    let _ = custom.init(&s.custom,d,s.bus,&s.path[0])
+    if !s.only && cb.init_manager(&s.clip,d) {
+        s.clip_active = true
+        if xdnd.target_init(&s.drop,d,s.clip.win) { s.drop_active = true }
+    }
+    displays.follow(&c.preview,d,s.bus)
+    if !s.only && !guard_open(&s.guard,d) { io_println("lopix-session: cannot watch the lock screen") }
+    // Nothing between the theme and here returns. A service that can fail the
+    // start needs its own stage.
+    s.stage = Stage.All
+    if dbus_connection_get_unix_fd(s.bus,&s.bus_fd) == 0 { return 1 }
+    return OPENED
+}
+
+// First in every round: programs that ended start again. False when a required
+// one has ended too often.
+fn tend(s: *Services) -> bool {
+    if !s.only {
+        // A panel that opens while the screen is locked would show for a
+        // moment. It comes back when the screen is open.
+        s.shell.hold = s.guard.locked
+        let shown = s.shell.started_ns
+        let up = s.shell.process != null
+        if !shortcuts.supervise(&s.wm,true) || !programs.panel_child(&s.shell,s.notifications) {
+            tell.send(s.bus, "Session stopped", "A required desktop component stopped restarting.", 2u8)
+            return false
+        }
+        if up && (s.shell.process == null || s.shell.started_ns != shown) { displays.shell_ended(&s.core.preview,&s.display) }
+        notices.tick(&s.optional,&s.shell,s.bus)
+        comp.follow(&s.daemons.compositor,&s.core.current)
+        od.tick_optional(&s.daemons,&s.display,s.bus)
+    }
+    taskbar.tick_layout_notice(&s.notice,s.bus)
+    return true
+}
+
+// Everybody sees every X event.
+fn event(s: *Services, e: *const Event) {
+    displays.event(&s.core.preview,e)
+    access.event(&s.ease,e,s.core.preview.event_base)
+    shortcuts.event(e)
+    if s.guard.on { guard_event(&s.guard,e) }
+    if s.clip_active { let _ = cb.handle_event(&s.clip,e) }
+    if s.drop_active { let _ = xdnd.target_handle_event(&s.drop,e) }
+}
+
+// Once in every round, after the X events.
+fn tick(s: *Services) {
+    shortcuts.tick()
+    guard_tick(&s.guard)
+    comp.speak(&s.daemons.compositor,s.bus,s.guard.locked)
+    if s.clip_active {
+        let _ = cb.tick(&s.clip,cb.now_ms())
+        if s.clip.lost {
+            if s.drop_active { xdnd.close_target(&s.drop); s.drop_active = false }
+            cb.close_manager(&s.clip)
+            s.clip_active = false
+        }
+    }
+    if s.drop_active { let _ = xdnd.tick_target(&s.drop,xdnd.now_ms()) }
+    access.tick(&s.ease)
+    tick_app_appearance(&s.app)
+    custom.tick_custom(&s.custom,os_clock_ns())
+}
+
+// Before every bus message: a preview whose time is up goes back first.
+// False when the session cannot go on.
+fn expire(s: *Services) -> bool {
+    let c = &s.core
+    displays.tick(&c.preview,&s.display,false)
+    if c.theme.editor[0] != 0 && os_clock_ns() >= c.theme.deadline && !rollback_theme(&c.theme) { return false }
+    if c.editor[0] != 0 && os_clock_ns() >= c.deadline && !rollback(c) { return false }
+    return true
+}
+
+// Offers a bus message to one after the other until somebody takes it. False
+// when the session cannot go on.
+fn message(s: *Services, m: *void) -> bool {
+    taskbar.follow_layout_notice(&s.notice,m)
+    if s.notifications && dbus_message_has_path(m,OBJECT) != 0 && dbus_message_is_method_call(m,SERVICE,REGISTER) != 0 {
+        notices.register(&s.optional,&s.shell,s.bus,m)
+        return true
+    }
+    if notices.handle_control(&s.optional,s.bus,m) { return true }
+    if od.handle_health(&s.daemons,s.bus,m) { return true }
+    if dispatch_app_portal(&s.app,m) { return true }
+    let taken = setups.take_setup(&s.gate,&s.core,&s.custom,m)
+    if taken == setups.Taken.Failed { return false }
+    if taken == setups.Taken.Yes { follow_appearance(s); return true }
+    if custom.dispatch_custom(&s.custom,m,&s.core.reload_seq) { follow_appearance(s); return true }
+    if access.handle(&s.ease,m) { follow_appearance(s); return true }
+    if is_logout(m) {
+        if !logout_reply(s.bus,m) {
+            io_println("lopix-session: LogOut reply failed; stopping cleanly anyway")
+        }
+        @atomic_store(&programs.stopping,1,relaxed)
+        return true
+    }
+    if !dispatch(&s.core,m) { return false }
+    follow_appearance(s)
+    return true
+}
+
+// What can end the sleep. False when there is more to do already.
+fn watch(s: *Services, w: *wait.Wait) -> bool {
+    if watch_app_appearance(&s.app,w) || custom.watch(&s.custom,w) { return false }
+    wait.add(w,xcb_get_file_descriptor(s.display.conn),wait.READ)
+    var bus_events = wait.READ
+    if dbus_connection_has_messages_to_send(s.bus) != 0 { bus_events |= wait.WRITE }
+    wait.add(w,s.bus_fd,bus_events)
+    if !s.only {
+        programs.watch_child(&s.wm,w)
+        programs.watch_child(&s.shell,w)
+        if s.optional.child.supervisor != null { programs.watch_child(&s.optional.child,w) }
+        od.watch(&s.daemons,w)
+    }
+    taskbar.watch_layout_notice(&s.notice,w)
+    shortcuts.watch(w)
+    guard_watch(&s.guard,w)
+    if s.clip_active { cb.watch(&s.clip,w) }
+    if s.drop_active { xdnd.watch_target(&s.drop,w) }
+    displays.watch(&s.core.preview,w)
+    access.watch(&s.ease,w)
+    if s.core.theme.editor[0] != 0 { wait.before(w,s.core.theme.deadline) }
+    if s.core.editor[0] != 0 { wait.before(w,s.core.deadline) }
+    return true
+}
+
+// Backwards through open(), from the stage it reached.
+fn close(s: *Services) {
+    if s.stage >= Stage.All {
+        guard_close(&s.guard)
+        if s.drop_active { xdnd.close_target(&s.drop) }
+        if s.clip_active { cb.close_manager(&s.clip) }
+        custom.close(&s.custom)
+        stop_app_appearance(&s.app)
+        access.close_access(&s.ease,@atomic_load(&programs.stopping,relaxed) != 0)
+        displays.rollback_display(&s.core.preview,&s.display)
+        rollback_theme(&s.core.theme)
+    }
+    if s.stage >= Stage.Appearance { rollback(&s.core) }
+    if s.stage >= Stage.Programs {
+        // Leave the bus before waiting for the components. A component that is
+        // waiting for an answer from here then gets an error at once. Otherwise
+        // both sides would wait for each other.
+        dbus_connection_flush(s.bus)
+        close_bus(s.bus)
+        s.on_bus = false
+        shutdown(&s.shell)
+        od.shutdown_optional(&s.daemons)
+        shutdown(&s.optional.child)
+        shutdown(&s.wm)
+        shortcuts.finish()
+    }
+    if s.stage >= Stage.Lock { os_close(s.lock) }
+    if s.on_bus { close_bus(s.bus) }
+    if s.stage >= Stage.Display { disconnect(&s.display) }
+    if s.stage >= Stage.Signals { wait.close_signals() }
+}
+
+// LogOut is the clean-exit path: reply first, then set stopping so the
+// loop exits with status 0 and close() stops the shell, notifications,
+// daemons and WM, releases the bus name and lock, and leaves the
+// launcher to return. It is never a crash or restart.
+fn is_logout(m: *void) -> bool {
+    return dbus_message_has_path(m,OBJECT) != 0 &&
+        dbus_message_is_method_call(m,SERVICE,"LogOut") != 0 &&
+        dbus_message_has_signature(m,"") != 0
+}
+
+fn logout_reply(bus: *void, m: *void) -> bool {
+    let reply = dbus_message_new_method_return(m)
+    if reply == null { return false }
+    defer dbus_message_unref(reply)
+    if dbus_connection_send(bus,reply,null) == 0 { return false }
+    dbus_connection_flush(bus)
+    return true
+}
+
+// Programs hear about the appearance, and the pointer has the size they use.
+fn follow_appearance(s: *Services) {
+    let c = &s.core
+    sync_app_appearance(&s.app,&c.applied,&c.theme.saved,c.base_commit_seq,c.theme.commit_seq,c.reload_seq,access.large(&s.ease))
+    access.show_pointer(&s.ease,s.app.extras.cursor_size)
+}

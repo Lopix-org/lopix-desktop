@@ -1,355 +1,86 @@
-import session.accessibility as access
-import session.display as displays
-import std.env as env
-import session.clipboard as cb
-import session.notice as tell
-import session.notifications as notices
-import session.lock_guard
-import session.compositor as comp
-import session.optional_daemons as od
-import session.xdnd as xdnd
-import shared.notification_bus
-import session.workspaces
-import session.theme
-import session.app_appearance
-import session.customization as custom
-import session.setup_service as setups
+// The loop of the session. What it runs is in session.services.
+import session.programs as programs
+import session.services as services
 import session.shortcuts as shortcuts
-import std.io
-import std.mem
-import std.os
-import session.store
-import session.service
-import session.layout as taskbar
-import session.children
-import session.restart as restart
-import shared.appearance
 import shared.bus
 import shared.event_wait as wait
 import lopix.x11.core
 import lopix.x11.events
-import lopix.x11.properties
 
 extern "libdbus-1.so.3" fn dbus_connection_get_dispatch_status(c: *void) -> i32
-extern "libdbus-1.so.3" fn dbus_connection_get_unix_fd(c: *void, fd: *i32) -> i32
-extern "libdbus-1.so.3" fn dbus_connection_has_messages_to_send(c: *void) -> i32
 
-var stopping: i32
-fn stop(sig: i32) { @atomic_store(&stopping,1,relaxed); wait.wake() }
-fn child_changed(sig: i32) { wait.wake() }
-
-// Wait for a newly mapped panel. An exec failure or a WM that never
-// acquires its selection must leave the previous root snapshot intact.
-fn start(d: *Display, selection: u32, wm: *Child, shell: *Child, notifications: bool) -> i64 {
-    if !sibling(wm,"lopix-wm") || !sibling(shell,"lopix-shell") { return 1 }
-    if select_events(d,d.screen.root,SUBSTRUCTURE) != 0 { return 1 }
-    defer select_events(d,d.screen.root,0)
-    let deadline = os_clock_ns()+restart.START_NS
-    let strut = atom(d,"_NET_WM_STRUT_PARTIAL"[..])
-    while os_clock_ns() < deadline && @atomic_load(&stopping,relaxed) == 0 {
-        var id: u32
-        if !owner(d,selection,&id) { return 1 }
-        if id != 0 && wm.process == null { return 2 }
-        if !shortcuts.supervise(wm,true) { return 3 }
-        if id != 0 && wm.process != null {
-            if !panel_child(shell,notifications) { return 3 }
-            var event: Event
-            for i in 0..128 {
-                let result = next(d,false,&event)
-                if result < 0 { return 1 }
-                if result == 0 { break }
-                shortcuts.event(&event)
-                if event.kind != 19 || event.synthetic || shell.process == null { continue }
-                var name: [12]u8
-                var margins: [12]u32
-                if get8(d,event.window,39,31,name[..11]) == 11 && str_equal(&name,"Lopix Panel") &&
-                   get32(d,event.window,strut,6,margins[..]) == 12 &&
-                   (margins[0] | margins[1] | margins[2] | margins[3]) != 0 {
-                    return 0
-                }
-            }
-        }
-        os_sleep_ms(10)
-    }
-    return 3
-}
+fn stop(sig: i32) { @atomic_store(&programs.stopping,1,relaxed); wait.wake() }
 
 fn run(only: bool, timeout_ns: i64) -> i64 {
     return supervise_session(only,timeout_ns,false)
 }
 
-// LogOut is the clean-exit path: reply first, then set stopping so the
-// loop exits with status 0 and the registered defers stop the shell,
-// notifications, daemons and WM, release the bus name and lock, and
-// leave the launcher to return. It is never a crash or restart.
-fn is_logout(m: *void) -> bool {
-    return dbus_message_has_path(m,OBJECT) != 0 &&
-        dbus_message_is_method_call(m,SERVICE,"LogOut") != 0 &&
-        dbus_message_has_signature(m,"") != 0
-}
-
-fn logout_reply(bus: *void, m: *void) -> bool {
-    let reply = dbus_message_new_method_return(m)
-    if reply == null { return false }
-    defer dbus_message_unref(reply)
-    if dbus_connection_send(bus,reply,null) == 0 { return false }
-    dbus_connection_flush(bus)
-    return true
-}
-
-fn watch_child(child: *const Child, w: *wait.Wait) {
-    if child.process == null && !child.hold { wait.before(w,child.due) }
+struct Round {
+    // Nothing to do so far.
+    idle: bool,
+    // An event that was read just before the sleep, for the next round.
+    holding: bool, held: Event,
 }
 
 fn supervise_session(only: bool, timeout_ns: i64, notifications: bool) -> i64 {
-    if !wait.open_signals() { return 1 }
-    defer wait.close_signals()
-    signal(17,child_changed)
-    var d: Display
-    if !connect(null,&d) { return 1 }
-    defer disconnect(&d)
-    var selection: u32
-    if !only {
-        var name: [16]u8
-        mem_copy_bytes(&name,"WM_S",4)
-        let len = digits(&name[4],d.number as u32)
-        selection = atom(&d,name[..4+len])
-        var existing: u32
-        if !owner(&d,selection,&existing) || existing != 0 { return 2 }
-    }
-    let bus = open_bus()
-    if bus == null { return 1 }
-    var on_bus = true
-    defer { if on_bus { close_bus(bus) } }
-    // Observe loss even for clients that call immediately at name acquisition.
-    dbus_bus_add_match(bus,"type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged'",null)
-    if dbus_bus_request_name(bus,SERVICE,4,null) != 1 { return 2 }
-    var path: [4096]u8
-    if !config_path(path[..]) { return 1 }
-    var lock: [4102]u8
-    let n = str_len(&path)
-    mem_copy_bytes(&lock,&path,n)
-    mem_copy_bytes(&lock[n],".lock",6)
-    let fd = os_open(&lock,0xa0042,384)
-    if fd < 0 { return 1 }
-    defer os_close(fd)
-    if flock(fd as i32,6) != 0 { return 2 }
-    // First of all: an interrupted import goes back before anything reads.
-    var gate: setups.Gate
-    setups.open_gate(&gate,&path)
-    if gate.blocked { io_eprintln("lopix-session: an interrupted import cannot be taken back yet") }
-    var notice: taskbar.LayoutNotice
-    taskbar.announce_layout(&notice,taskbar.prepare_layout(&path))
-    shortcuts.initialize(&d,&path,only)
-    defer shortcuts.finish()
-    var wm: Child
-    var shell: Child
-    defer shutdown(&wm)
-    var optional: notices.Notifications
-    notices.init_dnd(&optional, &path)
-    defer shutdown(&optional.child)
-    var daemons: od.OptionalDaemons
-    if !only { od.init_optional(&daemons,&path) }
-    defer od.shutdown_optional(&daemons)
-    defer shutdown(&shell)
-    // Leave the bus before waiting for the components. A component that is
-    // waiting for an answer from here then gets an error at once. Otherwise
-    // both sides would wait for each other.
-    defer { dbus_connection_flush(bus); close_bus(bus); on_bus = false }
-    var no_auto: [8]u8
-    let na = env.env_get("LOPIX_NO_AUTO_DISPLAY",no_auto[..])
-    let auto_display = !only && !(na == 1 && no_auto[0] == '1')
-    if !only {
-        if auto_display { let _ = displays.restore_kept(&d) }
-        if notifications && sibling(&optional.child,"lopix-notifications") {
-            optional.child.supervisor = dbus_bus_get_unique_name(bus)
-            notices.tick(&optional,&shell,bus)
-        }
-        let status = start(&d,selection,&wm,&shell,notifications)
-        if @atomic_load(&stopping,relaxed) != 0 { return 0 }
-        if status != 0 { tell.send(bus, "Session startup failed", "Window manager or shell failed to start.", 2u8); return status }
-        od.tick_optional(&daemons,&d,bus)
-    }
-    var s = Service { display: &d, bus: bus, path: &path, applied: defaults(),
-        timeout_ns:timeout_ns, key: atom(&d,APPEARANCE_KEY[..]) }
-    load(&path,&s.applied)
-    var old: Snapshot
-    if read_appearance(&d,s.key,&old) { advance(&s.applied,old.words[1]) }
-    s.current = s.applied
-    if !publish(&s) { return 1 }
-    defer rollback(&s)
-    if !start_theme(&s.theme,&d,&path) { return 1 }
-    defer rollback_theme(&s.theme)
-    start_workspaces(&s.workspaces,&path,&d,only)
-    s.preview.auto.enabled = auto_display
-    defer displays.rollback_display(&s.preview,&d)
-    var ease: access.Access
-    access.open_access(&ease,&d,bus,&path)
-    defer access.close_access(&ease,@atomic_load(&stopping,relaxed) != 0)
-    var app_pub: AppAppearance
-    start_app_appearance(&app_pub,&path,bus,&s.applied,&s.theme.saved,s.base_commit_seq,s.theme.commit_seq,s.reload_seq,access.large(&ease))
-    defer stop_app_appearance(&app_pub)
-    access.show_pointer(&ease,app_pub.extras.cursor_size)
-    var cs: custom.CustomState
-    let _ = custom.init(&cs,&d,bus,&path[0])
-    defer custom.close(&cs)
-    var clip: cb.Manager
-    var clip_active = false
-    var dnd_tgt: xdnd.Target
-    var dnd_active = false
-    if !only && cb.init_manager(&clip,&d) {
-        clip_active = true
-        if xdnd.target_init(&dnd_tgt,&d,clip.win) { dnd_active = true }
-    }
-    defer {
-        if dnd_active { xdnd.close_target(&dnd_tgt) }
-        if clip_active { cb.close_manager(&clip) }
-    }
-    displays.follow(&s.preview,&d,bus)
-    var guard: LockGuard
-    if !only && !guard_open(&guard,&d) { io_println("lopix-session: cannot watch the lock screen") }
-    defer guard_close(&guard)
-    var bus_fd: i32
-    if dbus_connection_get_unix_fd(bus,&bus_fd) == 0 { return 1 }
-    var held: Event
-    var holding = false
-    while @atomic_load(&stopping,relaxed) == 0 {
+    var s: services.Services
+    defer services.close(&s)
+    let status = services.open(&s,only,timeout_ns,notifications)
+    if status != services.OPENED { return status }
+    var r: Round
+    while @atomic_load(&programs.stopping,relaxed) == 0 {
+        r.idle = true
+        if !services.tend(&s) { return 3 }
+        if dbus_connection_read_write(s.bus,0) == 0 { return 1 }
+        if !take_events(&r,&s) { return 1 }
+        services.tick(&s)
+        if !take_messages(&r,&s) { return 1 }
         // Sleep only after a round that found nothing to do.
-        var idle = true
-        if !only {
-            // A panel that opens while the screen is locked would show for a
-            // moment. It comes back when the screen is open.
-            shell.hold = guard.locked
-            let shown = shell.started_ns
-            let up = shell.process != null
-            if !shortcuts.supervise(&wm,true) || !panel_child(&shell,notifications) {
-                tell.send(bus, "Session stopped", "A required desktop component stopped restarting.", 2u8)
-                return 3
-            }
-            if up && (shell.process == null || shell.started_ns != shown) { displays.shell_ended(&s.preview,&d) }
-            notices.tick(&optional,&shell,bus)
-            comp.follow(&daemons.compositor,&s.current)
-            od.tick_optional(&daemons,&d,bus)
-        }
-        taskbar.tick_layout_notice(&notice,bus)
-        if dbus_connection_read_write(bus,0) == 0 { return 1 }
-        var event: Event
-        for j in 0..128 {
-            if holding { event = held; holding = false }
-            else {
-                let n = next(&d,false,&event)
-                if n < 0 { return 1 }
-                if n == 0 { break }
-            }
-            idle = false
-            displays.event(&s.preview,&event)
-            access.event(&ease,&event,s.preview.event_base)
-            shortcuts.event(&event)
-            if guard.on { guard_event(&guard,&event) }
-            if clip_active { let _ = cb.handle_event(&clip,&event) }
-            if dnd_active { let _ = xdnd.target_handle_event(&dnd_tgt,&event) }
-        }
-        shortcuts.tick()
-        guard_tick(&guard)
-        comp.speak(&daemons.compositor,bus,guard.locked)
-        if clip_active {
-            let _ = cb.tick(&clip,cb.now_ms())
-            if clip.lost {
-                if dnd_active { xdnd.close_target(&dnd_tgt); dnd_active = false }
-                cb.close_manager(&clip)
-                clip_active = false
-            }
-        }
-        if dnd_active { let _ = xdnd.tick_target(&dnd_tgt,xdnd.now_ms()) }
-        access.tick(&ease)
-        tick_app_appearance(&app_pub)
-        custom.tick_custom(&cs,os_clock_ns())
-        for i in 0..64 {
-            displays.tick(&s.preview,&d,false)
-            if s.theme.editor[0] != 0 && os_clock_ns() >= s.theme.deadline && !rollback_theme(&s.theme) { return 1 }
-            if s.editor[0] != 0 && os_clock_ns() >= s.deadline && !rollback(&s) { return 1 }
-            let m = dbus_connection_pop_message(bus)
-            if m == null { break }
-            defer dbus_message_unref(m)
-            idle = false
-            taskbar.follow_layout_notice(&notice,m)
-            if notifications && dbus_message_has_path(m,OBJECT) != 0 && dbus_message_is_method_call(m,SERVICE,REGISTER) != 0 {
-                notices.register(&optional,&shell,bus,m)
-                continue
-            }
-            if notices.handle_control(&optional,bus,m) { continue }
-            if od.handle_health(&daemons,bus,m) { continue }
-            if dispatch_app_portal(&app_pub,m) { continue }
-            let taken = setups.take_setup(&gate,&s,&cs,m)
-            if taken == setups.Taken.Failed { return 1 }
-            if taken == setups.Taken.Yes {
-                follow_appearance(&app_pub,&s,&ease)
-                continue
-            }
-            if custom.dispatch_custom(&cs,m,&s.reload_seq) {
-                follow_appearance(&app_pub,&s,&ease)
-                continue
-            }
-            if access.handle(&ease,m) { follow_appearance(&app_pub,&s,&ease); continue }
-            if is_logout(m) {
-                if !logout_reply(bus,m) {
-                    io_println("lopix-session: LogOut reply failed; stopping cleanly anyway")
-                }
-                @atomic_store(&stopping,1,relaxed)
-                continue
-            }
-            if !dispatch(&s,m) { return 1 }
-            follow_appearance(&app_pub,&s,&ease)
-        }
-        if !idle { continue }
-        // Requests made in this round may have brought events with their
-        // answers. Look into every queue after the last request on it.
-        xcb_flush(d.conn)
-        let n = next(&d,false,&held)
-        if n < 0 { return 1 }
-        if n > 0 { holding = true; continue }
-        if dbus_connection_get_dispatch_status(bus) == 0 { continue }
-        var w: wait.Wait
-        wait.begin(&w)
-        if watch_app_appearance(&app_pub,&w) || custom.watch(&cs,&w) { continue }
-        wait.add(&w,xcb_get_file_descriptor(d.conn),wait.READ)
-        var bus_events = wait.READ
-        if dbus_connection_has_messages_to_send(bus) != 0 { bus_events |= wait.WRITE }
-        wait.add(&w,bus_fd,bus_events)
-        if !only {
-            watch_child(&wm,&w)
-            watch_child(&shell,&w)
-            if optional.child.supervisor != null { watch_child(&optional.child,&w) }
-            od.watch(&daemons,&w)
-        }
-        taskbar.watch_layout_notice(&notice,&w)
-        shortcuts.watch(&w)
-        guard_watch(&guard,&w)
-        if clip_active { cb.watch(&clip,&w) }
-        if dnd_active { xdnd.watch_target(&dnd_tgt,&w) }
-        displays.watch(&s.preview,&w)
-        access.watch(&ease,&w)
-        if s.theme.editor[0] != 0 { wait.before(&w,s.theme.deadline) }
-        if s.editor[0] != 0 { wait.before(&w,s.deadline) }
-        if !wait.block(&w) { return 1 }
-        shortcuts.resend(&w)
+        if r.idle && !rest(&r,&s) { return 1 }
     }
     return 0
 }
 
-// Programs hear about the appearance, and the pointer has the size they use.
-fn follow_appearance(app: *AppAppearance, s: *const Service, ease: *access.Access) {
-    sync_app_appearance(app,&s.applied,&s.theme.saved,s.base_commit_seq,s.theme.commit_seq,s.reload_seq,access.large(ease))
-    access.show_pointer(ease,app.extras.cursor_size)
+// These three return false when a connection is lost or the session cannot go on.
+fn take_events(r: *Round, s: *services.Services) -> bool {
+    var event: Event
+    for j in 0..128 {
+        if r.holding { event = r.held; r.holding = false }
+        else {
+            let n = next(&s.display,false,&event)
+            if n < 0 { return false }
+            if n == 0 { break }
+        }
+        r.idle = false
+        services.event(s,&event)
+    }
+    return true
 }
 
-// Only a newly launched supervised Shell inherits the opt-in marker. It may be
-// launched in the same call that notices the end of the one before.
-fn panel_child(shell: *Child, notifications: bool) -> bool {
-    env.env_unset("LOPIX_NOTIFICATION_PANEL")
-    if notifications && env.env_set("LOPIX_NOTIFICATION_PANEL","1") != 0 {
-        io_eprintln("lopix-session: this Shell starts without notifications, cannot set its environment")
+fn take_messages(r: *Round, s: *services.Services) -> bool {
+    for i in 0..64 {
+        if !services.expire(s) { return false }
+        let m = dbus_connection_pop_message(s.bus)
+        if m == null { break }
+        defer dbus_message_unref(m)
+        r.idle = false
+        if !services.message(s,m) { return false }
     }
-    defer env.env_unset("LOPIX_NOTIFICATION_PANEL")
-    return shortcuts.supervise(shell,false)
+    return true
+}
+
+fn rest(r: *Round, s: *services.Services) -> bool {
+    // Requests made in this round may have brought events with their
+    // answers. Look into every queue after the last request on it.
+    xcb_flush(s.display.conn)
+    let n = next(&s.display,false,&r.held)
+    if n < 0 { return false }
+    if n > 0 { r.holding = true; return true }
+    if dbus_connection_get_dispatch_status(s.bus) == 0 { return true }
+    var w: wait.Wait
+    wait.begin(&w)
+    if !services.watch(s,&w) { return true }
+    if !wait.block(&w) { return false }
+    shortcuts.resend(&w)
+    return true
 }

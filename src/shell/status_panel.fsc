@@ -1,0 +1,582 @@
+// The window that the status icons open, one panel at a time, beside the icon
+// on whichever edge the taskbar is.
+//
+// A panel is one value of Panel. The window, the title, the footer, scrolling,
+// the pointer, the keys, the focus and the screen reader are done here.
+//   arrange  size: place everything from this point in this width, call add or
+//            add_level for each control in reading order, return the height.
+//            It runs again after every change and must not keep names.
+//   paint    draw what arrange placed. look(object) tells hover, press, focus.
+//   use      input: the button or row with this object was used.
+//   slide    input: the level with this object goes to this percentage.
+//   scroll   input: the wheel turned up (true) or down over the panel's own icon.
+//   changed  once per turn of the Shell's loop: is there something new to show?
+//   shown    the panel opens (true) or has closed (false).
+// An object is a number that stays with its control while the panel is open. The
+// controls for the screen reader are the ones that arrange adds. When a control
+// goes away through its own use, focus(object) says where the keyboard goes.
+import lopix.access.bridge as at
+import lopix.draw.canvas as canvas
+import lopix.draw.icons as icons
+import lopix.draw.text
+import lopix.theme.index
+import lopix.ui.layout
+import lopix.ui.paint
+import lopix.ui.popup
+import lopix.ui.slider
+import lopix.ui.state
+import lopix.x11.core as x
+import lopix.x11.events as ev
+import lopix.x11.grabs
+import lopix.x11.keyboard as kb
+import lopix.x11.properties as prop
+import lopix.x11.windows as win
+import settings.popup_surface as surface
+import shared.catalog as catalog
+import shared.popup_menu as menus
+import shell.platform as libc
+import shell.status_parts as parts
+import std.math
+import std.mem
+
+struct Panel {
+    kind: i64, title: *const u8, window: *const u8,
+    // The page of Settings in the footer: its words, and its name in the catalog.
+    settings: *const u8, settings_id: *const u8,
+    // The level or button that has the keyboard first.
+    first: i64,
+    arrange: fn(*const Canvas, *const Theme, Box) -> i64,
+    paint: fn(*const Canvas, *const Theme),
+    use: fn(i64), slide: fn(i64,i64), scroll: fn(bool),
+    changed: fn() -> bool, shown: fn(bool),
+}
+
+// Root pixels. Owner is the taskbar, which gets the grabbed input. Icon_at says
+// which icon of that taskbar is at a point of the screen, -1 for none.
+struct Place { owner: u32, anchor: Box, room: Box, edge: i64, bar: i64, icon_at: fn(i64,i64,i64) -> i64 }
+
+const SURFACE = 13
+const DIALOG = 1
+const FOOTER = 2
+const FIRST_OBJECT = 16 // Below are the host's own.
+const WIDTH = 372
+const PAD = 14
+const MARGIN = 8 // To the edges of the screen, and to the taskbar.
+const HEAD_TOP = 10
+const HEAD = 32
+const HEAD_GAP = 6
+const FOOT_PAD = 9
+const FOOT_BUTTON = 36
+const SCROLL_STEP = 42
+const KEY_STEP = 5
+const SPOTS = 72
+const NAME = 192
+
+struct Spot {
+    object: i64, role: at.NativeRole, box: Box, name: *const u8, value: *const u8,
+    disabled: bool, checked: bool, expandable: bool, expanded: bool, primary: bool,
+    level: bool, rail: SliderFrame,
+}
+// Words that a reader was given. The bridge keeps the pointer and compares it
+// with the next one, so new words go into the other half.
+struct Said { text: [2][NAME]u8, turn: i64 }
+struct Told { object: i64, name: Said, value: Said, here: bool, published: bool }
+
+struct Showing {
+    display: *const x.Display, theme: Theme, percent: i64,
+    open: bool, panel: Panel, place: Place, sheet: surface.PopupSurface, named: u32, at: Box,
+    grabs: ActiveGrabs, watched: u32,
+    // The button that closed the panel by a press elsewhere. Its release still
+    // comes here, or the window below would get half a click.
+    drain: u8,
+    // The icon that this press was on, and the one that it opens at the end.
+    aimed: i64, next: i64,
+    held: [256]bool, input: InputState, drag: SliderDrag, px: i64, py: i64, pointer: bool,
+    spots: [SPOTS]Spot, count: i64, nodes: [SPOTS]InputNode, node_count: i64,
+    told: [SPOTS*2]Told,
+    // The part that scrolls, in the panel, and how far it has.
+    view: Box, high: i64, offset: i64, reveal: bool, foot: Box, line: i64,
+    footer: *const u8, page: *const u8, asked: bool, wanted: i64, dirty: bool, epoch: i64,
+    bridge: *at.Bridge, published: i64,
+}
+var P: Showing
+
+fn shown() -> bool { return P.open }
+fn shown_for(bar: i64) -> bool { return P.open && P.place.bar == bar }
+fn kind() -> i64 { if P.open { return P.panel.kind } return -1 }
+fn all() -> []const InputNode { return P.nodes[..P.node_count] }
+fn key_of(object: i64) -> ControlKey { return ControlKey { surface:SURFACE,page:1,object:object,generation:P.epoch,name:1 } }
+fn look(object: i64) -> InputSemantics { return describe_input(&P.input,all(),key_of(object)) }
+
+fn focus(object: i64) { P.wanted = object; P.reveal = true }
+// The footer was used. The page is null when Settings has none for this yet.
+fn take_settings(page: **const u8) -> bool {
+    let want = P.asked
+    P.asked = false
+    *page = P.page
+    return want
+}
+// The icon to open next, once. -1 for none.
+fn take_next() -> i64 { let next = P.next; P.next = -1; return next }
+
+// ---- Controls ---------------------------------------------------------------
+
+fn say(s: *Said, words: *const u8) -> *const u8 {
+    if !str_equal(&s.text[s.turn],words) {
+        s.turn = 1-s.turn
+        let list = [words]
+        parts.join(s.text[s.turn][..],list[..])
+    }
+    return &s.text[s.turn]
+}
+fn told_of(object: i64) -> *Told {
+    var free: *Told = null
+    for &one in P.told {
+        if one.object == object { return one }
+        if free == null && (one.object == 0 || (!one.here && !one.published)) { free = one }
+    }
+    if free != null { *free = Told { object:object } }
+    return free
+}
+fn add(spot: Spot) {
+    if P.count >= SPOTS { return }
+    let told = told_of(spot.object)
+    if told == null { return }
+    told.here = true
+    var s = spot
+    s.name = say(&told.name,spot.name)
+    if spot.value != null { s.value = say(&told.value,spot.value) }
+    P.spots[P.count] = s
+    P.count += 1
+}
+// A slider in this row. Now is a percentage, and value says it in words.
+fn add_level(c: *const Canvas, t: *const Theme, object: i64, row: Box, name: *const u8, now: i64, value: *const u8) {
+    let rail = parts.level_rail(c,t,row,P.view,key_of(object),name,now)
+    if rail.track.w <= 0 { return }
+    add(Spot { object:object,role:at.NativeRole.Slider,box:rail.outer.logical,name:name,value:value,level:true,rail:rail })
+}
+fn level_of(object: i64) -> *const SliderFrame {
+    let s = spot_of(object)
+    if s == null || !s.level { return null }
+    return &s.rail
+}
+fn spot_of(object: i64) -> *Spot {
+    for &s in P.spots[..P.count] { if s.object == object { return s } }
+    return null
+}
+fn silent(role: at.NativeRole) -> bool { return role == at.NativeRole.Label || role == at.NativeRole.Heading }
+
+// What can be seen of a control, in device pixels of the panel.
+fn seen(s: *const Spot) -> Box {
+    if s.object == FOOTER { return snapped(s.box,P.percent) }
+    return intersect_device(snapped(s.box,P.percent),snapped(P.view,P.percent))
+}
+fn hit(px: i64, py: i64) -> *Spot {
+    for &s in P.spots[..P.count] {
+        if silent(s.role) { continue }
+        let b = seen(s)
+        if px >= b.x && px < b.x+b.w && py >= b.y && py < b.y+b.h { return s }
+    }
+    return null
+}
+fn hit_key(px: i64, py: i64) -> ControlKey {
+    let s = hit(px,py)
+    if s == null { return ControlKey {} }
+    return key_of(s.object)
+}
+
+// Settings gets its pages one after the other. Without this one, the footer
+// leads to Settings itself, and without Settings there is no footer.
+fn find_page() {
+    P.footer = null; P.page = null
+    if !libc.settings(false) { return }
+    P.footer = "Settings"
+    let rows = catalog.destinations()
+    if catalog.lookup(rows[..],P.panel.settings_id) >= 0 { P.footer = P.panel.settings; P.page = P.panel.settings_id }
+}
+
+// ---- Layout -----------------------------------------------------------------
+
+fn arrange(c: *const Canvas, width: i64, tall: i64) -> i64 {
+    let t = &P.theme
+    let edge = max_i64(1,t.border)
+    let head = max_i64(HEAD,parts.high(c,parts.style(t,1,700))+8)
+    let top = edge+HEAD_TOP+head+HEAD_GAP
+    let inner = Box { x:edge+PAD,y:top,w:width-2*(edge+PAD) }
+    let button = max_i64(FOOT_BUTTON,parts.high(c,parts.style(t,0,400))+12)
+    var below = PAD+edge
+    if P.footer != null { below = PAD-4+1+2*FOOT_PAD+button+edge }
+    // Once to learn the height, once with it, and once more after a jump to the
+    // control that has the keyboard.
+    P.view = Box { x:edge,y:top,w:width-2*edge,h:max_i64(1,tall-top-below) }
+    if P.wanted != 0 { P.input.focus = key_of(P.wanted); P.wanted = 0 }
+    for pass in 0..3 {
+        P.count = 0
+        for &one in P.told { one.here = false }
+        P.high = P.panel.arrange(c,t,Box { x:inner.x,y:inner.y-P.offset,w:inner.w })
+        // One that scrolls goes on to the line of the footer.
+        let room = tall-top-below
+        P.line = top+min_i64(P.high,room)+PAD-4
+        P.view.h = max_i64(1,min_i64(P.high,room))
+        if P.high > room { P.view.h = max_i64(1,min_i64(P.high,room+PAD-4)) }
+        var offset = P.offset
+        if P.reveal && pass > 0 {
+            P.reveal = false
+            let s = spot_of(P.input.focus.object)
+            if s != null {
+                offset = max_i64(offset,s.box.y+s.box.h+offset-P.view.y-P.view.h)
+                offset = min_i64(offset,s.box.y+P.offset-P.view.y)
+            }
+        }
+        offset = layout_clamp(offset,0,P.high-P.view.h)
+        // A longer view shows more of a level, so always go twice.
+        if offset == P.offset && pass > 0 { break }
+        P.offset = offset
+    }
+    if P.footer != null {
+        let words = parts.wide(c,parts.style(t,0,400),P.footer)
+        P.foot = Box { x:edge+PAD-10,y:P.line+1+FOOT_PAD,w:min_i64(10+parts.ICON+10+words+10,width-2*edge-8),h:button }
+        add(Spot { object:FOOTER,role:at.NativeRole.Command,box:P.foot,name:P.footer })
+    }
+    return P.line-PAD+4+below
+}
+
+// After every change, and before the next event.
+fn refresh() -> bool {
+    var c: canvas.Canvas
+    if !canvas.image(1,1,P.theme.scale,&c) { return false }
+    defer canvas.finish(&c)
+    let margin = snap_edge(MARGIN,P.percent)
+    let room = P.place.room
+    var a = P.place.anchor
+    // The room beside the taskbar, so that the panel never covers its icon.
+    var free = room.h-2*margin
+    if P.place.edge == PopupEdge.Above { free = a.y-room.y-2*margin }
+    if P.place.edge == PopupEdge.Below { free = room.y+room.h-a.y-a.h-2*margin }
+    let wide = min_i64(WIDTH,popup_extent(room.w-2*margin,P.percent))
+    let tall = popup_extent(max_i64(free,1),P.percent)
+    let high = arrange(&c,wide,tall)
+    P.node_count = 0
+    for &s in P.spots[..P.count] {
+        if silent(s.role) { continue }
+        P.nodes[P.node_count] = InputNode { key:key_of(s.object),scope:1,space:!s.level,enter:!s.level,disabled:s.disabled,checked:s.checked }
+        P.node_count += 1
+    }
+    reconcile_input(&P.input,all())
+    // A control that went away cannot keep the keyboard.
+    if !valid_key(P.input.focus) && !focus_input(&P.input,all(),key_of(P.panel.first)) { traverse_input(&P.input,all(),false) }
+    // Something else can be below the pointer now.
+    if P.pointer && !valid_key(P.input.capture) { P.input.hover = hit_key(P.px-P.at.x,P.py-P.at.y) }
+    // The middle of the icon is the middle of the panel, where there is room.
+    let w = snap_edge(wide,P.percent)
+    let h = snap_edge(high,P.percent)
+    if P.place.edge >= PopupEdge.Trailing { a.y += (a.h-h)/2; a.h = h }
+    else { a.x += (a.w-w)/2; a.w = w }
+    let placed = place_popup(PopupMeasure { monitor:1,topology:1,work:room,anchor:a,width:w,height:h,
+        edge:P.place.edge,margin:margin,gap:margin,shift:true })
+    if !placed.ok { return false }
+    let before = P.at
+    P.at = Box { x:placed.bounds.x,y:placed.bounds.y,w:w,h:h }
+    P.dirty = true
+    if P.sheet.window == 0 || (before.x == P.at.x && before.y == P.at.y && before.w == w && before.h == h) { return true }
+    if P.pointer && !valid_key(P.input.capture) { P.input.hover = hit_key(P.px-P.at.x,P.py-P.at.y) }
+    P.sheet.bounds = P.at
+    let b = popup_window(P.at,P.percent,P.sheet.composited)
+    return win.configure(P.display,P.sheet.window,win.POSITION | win.SIZE,win.Changes {
+        x:b.x as i16,y:b.y as i16,width:b.w as u16,height:b.h as u16 }) == 0
+}
+
+fn draw() -> bool {
+    var p: surface.Picture
+    if !surface.begin(&P.sheet,P.display,&P.theme,&p) { return false }
+    if P.sheet.window != P.named {
+        // Also after a compositor came or went, which makes another window.
+        P.named = P.sheet.window
+        prop.put8(P.display,P.named,39,31,P.panel.window[..str_len(P.panel.window)])
+    }
+    let c = &p.canvas
+    let t = &P.theme
+    let edge = max_i64(1,t.border)
+    popup_begin(c,t,P.at,P.sheet.composited,t.base)
+    let head = Box { x:edge+PAD+parts.PAD,y:edge+HEAD_TOP,w:P.view.w-2*(PAD+parts.PAD),h:P.view.y-HEAD_GAP-edge-HEAD_TOP }
+    paint_text_centered(c,head,head.x,P.panel.title,parts.style(t,1,700),TextOptions { width:head.w },t.ink)
+    device_clip(c,snapped(P.view,P.percent),P.percent)
+    P.panel.paint(c,t)
+    canvas.restore(c)
+    if P.high > P.view.h {
+        let size = max_i64(24,P.view.h*P.view.h/P.high)
+        let from = P.view.y+(P.view.h-size)*P.offset/(P.high-P.view.h)
+        popup_thumb(c,t,snapped(Box { x:P.view.x+P.view.w-10,y:from,w:8,h:size },P.percent),4,false,t.base)
+    }
+    if P.footer != null {
+        parts.paint_line(c,t,edge,P.line,P.view.w)
+        parts.paint_back(c,t,P.foot,look(FOOTER),t.base)
+        parts.glyph(c,t,icons.Icon.Settings,Box { x:P.foot.x+10,y:P.foot.y+(P.foot.h-parts.ICON)/2,w:parts.ICON,h:parts.ICON },t.ink)
+        let words = Box { x:P.foot.x+20+parts.ICON,y:P.foot.y,w:P.foot.w-30-parts.ICON,h:P.foot.h }
+        parts.paint_words(c,t,words,P.footer,400,null,t.ink)
+    }
+    popup_end(c)
+    return surface.end(P.display,&p)
+}
+
+// ---- Window -----------------------------------------------------------------
+
+fn open(d: *const x.Display, theme: *const Theme, panel: Panel, place: Place) -> bool {
+    close()
+    finish_drain()
+    if d == null || place.owner == 0 || place.room.w <= 0 || place.room.h <= 0 || place.anchor.w <= 0 ||
+       !menus.popup_viewable(d,place.owner) { return false }
+    P.display = d
+    P.theme = *theme
+    P.percent = theme_percent(theme)
+    P.panel = panel
+    P.place = place
+    P.epoch += 1
+    P.offset = 0; P.reveal = false; P.pointer = false; P.next = -1; P.aimed = -1; P.asked = false; P.wanted = 0
+    find_page()
+    P.input = InputState { scope:1 }
+    P.drag = SliderDrag {}
+    for i in 0..256 { P.held[i] = false }
+    // Grab before the window shows, so that a refused one never flashes.
+    if !menus.popup_watch(d,&P.watched,true) { return false }
+    if !acquire_grabs(d,&P.grabs,place.owner,0) { menus.popup_watch(d,&P.watched,false); return false }
+    P.open = true
+    P.panel.shown(true)
+    if !refresh() || !surface.open(&P.sheet,d,&P.theme,P.at,false) || !draw() { close(); return false }
+    P.dirty = true
+    return true
+}
+
+fn hide() {
+    if !P.open { return }
+    surface.close(&P.sheet,P.display)
+    P.named = 0
+    P.open = false
+    P.dirty = true
+    P.panel.shown(false)
+}
+fn finish_drain() {
+    if P.grabs.connection == null { return }
+    P.drain = 0
+    release_grabs(P.display,&P.grabs)
+    menus.popup_watch(P.display,&P.watched,false)
+}
+// Everything goes. The window from before still has the keyboard, because the
+// panel only borrows it.
+fn close() {
+    if !P.open { return }
+    hide()
+    finish_drain()
+}
+fn shutdown() { close(); finish_drain() }
+
+// Another theme while open. Another size moves the icons, so then it closes.
+fn restyle(theme: *const Theme) {
+    if !P.open { return }
+    if theme_percent(theme) != P.percent { close(); return }
+    P.theme = *theme
+    if !refresh() { close() }
+}
+// The icons moved. The panel stays where it is when its own icon went away.
+fn move(anchor: Box, room: Box, edge: i64) {
+    let a = P.place.anchor
+    if !P.open || (a.x == anchor.x && a.y == anchor.y && a.w == anchor.w && a.h == anchor.h && P.place.edge == edge) { return }
+    P.place.anchor = anchor; P.place.room = room; P.place.edge = edge
+    if !refresh() { close() }
+}
+
+// ---- Events -----------------------------------------------------------------
+
+// Before anything else sees it. True when the event was for this panel.
+fn event(e: *const ev.Event, keys: *kb.Keyboard) -> bool {
+    if P.grabs.connection == null { return false }
+    if P.open && surface.changed(e) { P.dirty = true; return false }
+    let root = P.display.screen.root
+    if e.kind >= 16 && e.kind <= 28 {
+        if e.window == P.sheet.window && P.sheet.window != 0 {
+            if e.kind == 17 { P.sheet.window = 0; close() }
+            return true
+        }
+        let cover = e.kind == 19 && e.parent == root && e.override_redirect && menus.popup_covered(P.display,P.place.room,e.window)
+        let resized = e.kind == 22 && e.window == root
+        let gone = (e.kind == 17 || e.kind == 18) && !menus.popup_viewable(P.display,P.place.owner)
+        // Only events nobody asked for before stay here.
+        let extra = e.parent == root && e.window != root && (P.watched & ev.SUBSTRUCTURE) != 0
+        if cover || resized || gone { close(); finish_drain() }
+        return extra
+    }
+    if P.open && e.window == P.sheet.window && e.kind == 12 { P.dirty = true; return true }
+    if (e.window != P.place.owner && e.window != P.sheet.window) || e.kind < 2 || e.kind > 8 || e.kind == 7 { return false }
+    if P.drain != 0 {
+        if e.kind == 5 && e.detail == P.drain {
+            finish_drain()
+            if P.aimed >= 0 && P.place.icon_at(P.place.bar,e.root_x as i64,e.root_y as i64) == P.aimed { P.next = P.aimed }
+        }
+        return true
+    }
+    if e.kind == 2 || e.kind == 3 { typed(e,keys) } else { pointed(e) }
+    if P.open && !refresh() { close() }
+    return true
+}
+
+fn use(object: i64) {
+    if object == FOOTER { P.asked = true; close(); return }
+    P.panel.use(object)
+}
+fn follow(intent: SliderIntent) {
+    if intent.action != SliderAction.None { P.panel.slide(intent.key.object,intent.value) }
+}
+
+fn typed(e: *const ev.Event, keys: *kb.Keyboard) {
+    var key: kb.Key
+    if !kb.resolve(keys,e,&key) { return }
+    let down = e.kind == 2
+    let repeat = down && P.held[e.detail]
+    P.held[e.detail] = down
+    var sym = key.sym
+    if sym == 0xfe20 { sym = 0xff09 } // ISO_Left_Tab
+    if sym >= 0xff95 && sym <= 0xff9c { // The arrows of the number pad.
+        let plain = [0xff50u32,0xff51,0xff52,0xff53,0xff54,0xff55,0xff56,0xff57]
+        sym = plain[sym-0xff95]
+    }
+    if down && (key.mods & (4u8 | 8 | 64)) == 0 {
+        let f = level_of(P.input.focus.object)
+        if f != null {
+            var wide = *f
+            wide.spec.step = KEY_STEP
+            let intent = slider_key(&wide,&P.input,all(),sym)
+            if intent.handled { follow(intent); P.reveal = true; return }
+        } else if sym == 0xff52 || sym == 0xff54 {
+            traverse_input(&P.input,all(),sym == 0xff52)
+            P.reveal = true
+            return
+        }
+    }
+    var step = InputEvent { kind:InputKind.KeyUp,sym:sym,backwards:(key.mods & 1) != 0 }
+    if down { step.kind = InputKind.KeyDown; step.repeat = repeat }
+    if down && sym == 0xff09 { P.reveal = true }
+    let intent = dispatch_input(&P.input,all(),step)
+    if intent.kind == IntentKind.Cancel { close() }
+    else if intent.kind == IntentKind.Invoke { use(intent.target.object); P.reveal = true }
+}
+
+fn pointed(e: *const ev.Event) {
+    P.px = e.root_x as i64; P.py = e.root_y as i64; P.pointer = true
+    let px = P.px-P.at.x
+    let py = P.py-P.at.y
+    let inside = px >= 0 && py >= 0 && px < P.at.w && py < P.at.h
+    if e.kind == 4 && !inside && e.detail <= 3 {
+        P.aimed = -1
+        if e.detail == 1 { P.aimed = P.place.icon_at(P.place.bar,P.px,P.py) }
+        if P.aimed == P.panel.kind { P.aimed = -1 }
+        hide()
+        P.drain = e.detail
+        return
+    }
+    if e.detail >= 4 && e.kind == 4 {
+        if e.detail > 5 { return }
+        if inside { wheel(px,py,e.detail == 4) }
+        else if P.place.icon_at(P.place.bar,P.px,P.py) == P.panel.kind { P.panel.scroll(e.detail == 4) }
+        return
+    }
+    var step = InputEvent { kind:InputKind.Move }
+    if e.kind == 4 || e.kind == 5 {
+        if e.detail != 1 { return }
+        step.kind = InputKind.Up
+        if e.kind == 4 { step.kind = InputKind.Down }
+    }
+    // The level that is held, else the one below the pointer.
+    var f = level_of(P.input.capture.object)
+    if f == null && !valid_key(P.input.capture) {
+        let s = hit(px,py)
+        if inside && s != null && s.level { f = &s.rail }
+    }
+    if f != null && e.kind != 8 {
+        let intent = slider_drag(f,&P.drag,&P.input,all(),step.kind,px,py,true)
+        if intent.handled { follow(intent); return }
+    }
+    if inside && e.kind != 8 { step.target = hit_key(px,py) }
+    let intent = dispatch_input(&P.input,all(),step)
+    if intent.kind == IntentKind.Invoke { use(intent.target.object) }
+}
+
+// A panel that is too high scrolls. Otherwise the wheel turns a level.
+fn wheel(px: i64, py: i64, up: bool) {
+    if valid_key(P.input.capture) { return }
+    if P.high > P.view.h {
+        if up { P.offset -= SCROLL_STEP } else { P.offset += SCROLL_STEP }
+        P.offset = layout_clamp(P.offset,0,P.high-P.view.h)
+        return
+    }
+    let s = hit(px,py)
+    if s == null || !s.level || s.disabled { return }
+    var spec = s.rail.spec
+    spec.step = KEY_STEP
+    let next = slider_step(spec,up)
+    if next != spec.value { P.panel.slide(s.object,next) }
+}
+
+// Once per turn of the Shell's loop. True when something changed.
+fn service() -> bool {
+    if P.open && P.panel.changed() && !refresh() { close() }
+    if !P.dirty { return false }
+    P.dirty = false
+    if P.open && !draw() { close(); P.dirty = false }
+    return true
+}
+
+// ---- Screen reader ----------------------------------------------------------
+
+fn ours(key: ControlKey) -> bool { return P.open && key.surface == SURFACE && key.generation == P.epoch }
+
+fn access_key(key: ControlKey, request: at.Request) -> bool {
+    if !ours(key) || input_target(&P.input,all(),key) < 0 { return false }
+    if request == at.Request.Focus {
+        P.reveal = true
+        return focus_input(&P.input,all(),key) && refresh()
+    }
+    let s = spot_of(key.object)
+    if request != at.Request.Activate || s == null || s.level { return false }
+    use(key.object)
+    if P.open && !refresh() { close() }
+    return true
+}
+fn access_value(context: *void, key: ControlKey, revision: i64, value: i64) -> bool {
+    if !ours(key) || level_of(key.object) == null || value < 0 || value > parts.FULL { return false }
+    P.panel.slide(key.object,value)
+    if !refresh() { close() }
+    return true
+}
+
+fn rooted(b: Box) -> Box { return Box { x:b.x+P.at.x,y:b.y+P.at.y,w:b.w,h:b.h } }
+
+fn access_sync(b: *at.Bridge) -> bool {
+    if b == null || b.bus == null || b.failed { return true }
+    if P.bridge != b { P.bridge = b; P.published = 0; for &one in P.told { one.published = false } }
+    let root = ControlKey { surface:SURFACE,page:1,object:DIALOG,generation:P.published,name:1 }
+    if P.published != 0 && (!P.open || P.published != P.epoch) {
+        // The panel's node takes everything in it along.
+        at.remove_key(b,root)
+        P.published = 0
+        for &one in P.told { one.published = false }
+    }
+    if !P.open { return true }
+    P.published = P.epoch
+    let quiet = InputSemantics { visible:true,enabled:true }
+    if !at.publish_key(b,at.Publication { key:key_of(DIALOG),role:at.NativeRole.Dialog,name:P.panel.title,device:P.at,state:quiet }) { return false }
+    for &one in P.told {
+        if one.published && !one.here { at.remove_key(b,key_of(one.object)); one.published = false }
+    }
+    for &s in P.spots[..P.count] {
+        var p = at.Publication { key:key_of(s.object),parent:key_of(DIALOG),role:s.role,name:s.name,value:s.value,
+            device:rooted(seen(s)),state:quiet,expandable:s.expandable,expanded:s.expanded }
+        if !silent(s.role) { p.state = look(s.object) }
+        if s.level {
+            p.adjustment = at.Adjustment { maximum:parts.FULL,current:s.rail.spec.value,step:KEY_STEP,unit:"%",revision:1,dispatch:access_value }
+        }
+        if !at.publish_key(b,p) { return false }
+        let told = told_of(s.object)
+        if told != null { told.published = true }
+    }
+    return true
+}

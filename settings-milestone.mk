@@ -50,7 +50,7 @@ focused-flows := flow-routes flow-graphite-100-plain flow-silver-125-cm \
                  flow-loss flow-late flow-compete flow-expiry
 focused-host := host-model fresh-graphite fresh-silver
 focused-live-scale := live-silver-tile-cm-combo live-graphite-normal-cm-filter
-focused-input := input-text-graphite input-map-silver-cm input-listpaste-graphite
+focused-input := input-text-graphite input-text-silver-cm
 focused-fit := fit-silver-36-125-cm
 focused-validation := validation-graphite-125-plain
 focused-control-voice := control-silver-cm control-off

@@ -9,13 +9,13 @@ LIVE_STAGE := build/live-stage
 LIVE_CAPTURES := build/live-captures
 LIVE_STAMP := build/live-stage/.flags
 
-.PHONY: live-session-check live-session-test live-session-scale-test live-session-stale-test live-idle-test live-logout-test live-show-desktop-test FORCE
+.PHONY: live-session-check live-session-test live-session-scale-test live-session-stale-test live-idle-test live-logout-test live-show-desktop-test live-power-test FORCE
 
 # Mirror notifications.mk and power-daemon.mk (not included here, to
 # avoid duplicate Makefile includes). Keep $(LIB_INPUTS) explicit on
 # every staged target below.
 NOTIFICATION_INPUTS = $(wildcard src/notifications/*.fsc) $(SHARED_INPUTS) notifications.mk
-POWER_DAEMON_INPUTS = src/session/power_daemon.fsc src/session/power_coordinator.fsc src/session/idle_source.fsc src/session/power_idle.fsc src/shared/idle_preferences.fsc src/shared/power_inhibitors.fsc src/shared/brightness.fsc src/shared/backlight.fsc src/session/autostart.fsc src/session/children.fsc power-daemon.mk $(SHARED_INPUTS)
+POWER_DAEMON_INPUTS = src/session/power_daemon.fsc src/session/power_coordinator.fsc src/session/idle_source.fsc src/session/power_idle.fsc src/session/idle_settings.fsc src/session/idle_sleep.fsc src/session/idle_preferences.fsc src/session/notice.fsc src/session/lock_ctl.fsc src/session/lock_coordinator.fsc src/shared/idle_preferences.fsc src/shared/power_inhibitors.fsc src/shared/brightness.fsc src/shared/backlight.fsc src/session/autostart.fsc src/session/children.fsc power-daemon.mk $(SHARED_INPUTS)
 
 # Rebuild staged binaries when FLAGS, the compiler, or the composite
 # changes. FORCE makes the recipe run every time; cmp keeps the
@@ -32,6 +32,7 @@ live-session-check: $(LIB_INPUTS)
 	$(COMPILE) -I tests --check tests/live/idle.fsc
 	$(COMPILE) -I tests --check tests/live/logout.fsc
 	$(COMPILE) -I tests --check tests/live/show_desktop.fsc
+	$(COMPILE) -I tests --check tests/live/power.fsc
 
 $(LIVE_STAGE) $(LIVE_CAPTURES):
 	mkdir -p $@
@@ -98,6 +99,31 @@ live-logout-test: live-session-check $(LIVE_STAGE)/lopix-wm $(LIVE_STAGE)/lopix-
 live-show-desktop-test: PRIVATE_EXTRA = --bind "$(CURDIR)/build/live-stage" /opt/lopix/bin
 live-show-desktop-test: live-session-check $(LIVE_STAGE)/lopix-wm $(LIVE_STAGE)/lopix-session $(LIVE_STAGE)/lopix-shell $(LIVE_STAGE)/lopix-notifications $(LIVE_STAGE)/lopix-powerd $(LIVE_STAGE)/lopix-composite build/live-show-desktop
 	$(PRIVATE) timeout 90 dbus-run-session -- /build/live-show-desktop
+
+# Saved idle times, the lock screen and logind. The password is "right".
+$(LIVE_STAGE)/power/.ready: $(LIVE_STAGE)/lopix-wm $(LIVE_STAGE)/lopix-session $(LIVE_STAGE)/lopix-shell $(LIVE_STAGE)/lopix-notifications $(LIVE_STAGE)/lopix-powerd $(LIVE_STAGE)/lopix-composite build/live-locker
+	mkdir -p $(@D)
+	cp $(filter $(LIVE_STAGE)/%,$^) $(@D)/
+	cp build/live-locker $(@D)/lopix-locker
+	touch $@
+
+build/live-locker: src/session/locker.fsc $(wildcard src/session/*.fsc) $(SHARED_INPUTS) $(LIVE_STAMP) $(LIB_INPUTS) | build
+	$(COMPILE) $< -o $@
+
+build/live-lock-check: tests/lock_screen/check.fsc $(LIVE_STAMP) $(LIB_INPUTS) | build
+	$(COMPILE) $< -o $@
+
+build/live-power-logind: tests/power_inhibitors/fixture.fsc $(SHARED_INPUTS) $(LIVE_STAMP) $(LIB_INPUTS) | build
+	$(COMPILE) -I tests $< -o $@
+
+build/live-power: tests/live/power.fsc $(wildcard tests/live/*.fsc tests/integration/*.fsc) live-session.mk $(SHARED_INPUTS) $(LIVE_STAMP) $(LIB_INPUTS) | build
+	$(COMPILE) -I tests $< -o $@
+
+live-power-test: PRIVATE_EXTRA = --ro-bind "$(CURDIR)/$(LIVE_STAGE)/power" /opt/lopix/bin --bind "$(CURDIR)/$(LIVE_CAPTURES)" /captures \
+	--ro-bind tests/power_inhibitors/bus.conf /tmp/power-bus.conf --ro-bind build/live-lock-check /tmp/lock-check \
+	--ro-bind tests/live/etc/pam.d /etc/pam.d --ro-bind tests/lock_screen/etc/passwd /etc/passwd
+live-power-test: live-session-check $(LIVE_STAGE)/power/.ready build/live-lock-check build/live-power-logind build/live-power | $(LIVE_CAPTURES)
+	$(PRIVATE) timeout 110 dbus-run-session -- /build/live-power
 
 # Prove stale rebuilds: copy the checkout (no build/) into a mktemp
 # dir under build/ (trap-cleaned, parallel-safe), build fast, switch

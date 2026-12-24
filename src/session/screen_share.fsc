@@ -1,7 +1,7 @@
-import lopix.draw.canvas as draw
 import lopix.x11.core as x
 import lopix.x11.monitors as mon
 import lopix.x11.windows as win
+import session.screen_share_window as follow
 import shared.on_screen as screen
 import std.env as env
 import std.fs
@@ -11,14 +11,16 @@ import std.os
 import std.process
 
 // Window and screen sharing controller + CLI .
-// Uses the supported X11 capture path (ffmpeg x11grab over XCB + optional audio
-// stream) with explicit consent gating, single-window vs full-screen targeting,
+// Uses the supported X11 capture path (ffmpeg x11grab over XCB for a screen, the
+// pictures of screen_share_window.fsc for a window, + optional audio stream) with
+// explicit consent gating, single-window vs full-screen targeting,
 // instant revocation (stops capture process & invalidates session token), and
 // clean MPEG-TS muxing for a second endpoint receiver.
 // Note: Arch's xdg-desktop-portal-gtk does not implement ScreenCast; this module
 // provides the clean-room X11 capture backend and CLI until a compositor/portal
 // ScreenCast backend is added.
 
+extern "libc.so.6" fn kill(pid: i32, sig: i32) -> i32
 extern "libc.so.6" fn signal(sig: i32, handler: extern fn(i32)) -> *void
 extern "libc.so.6" fn prctl(op: i32, a: u64, b: u64, c: u64, d: u64) -> i32
 extern "libc.so.6" fn getpid() -> i32
@@ -107,27 +109,15 @@ fn resolve_target(d: *const x.Display, mode: i64, window_id: u32, display_idx: i
     if d == null || out == null { return false }
     if mode == ShareMode.Window {
         if window_id == 0 { return false }
-        // Only a window that is on the screen now. The picture is of its place, so
-        // for any other one it would show something else.
+        // Only a window that is on the screen now: the user has to see what is chosen.
         var a: win.Attributes
-        var b: draw.Box
+        var g: win.Geometry
+        var gw: i64
+        var gh: i64
         if win.attributes(d, window_id, &a) != 0 || a.map_state != 2 ||
-           !screen.outer_box(d, screen.frame_of(d, window_id), &b) { return false }
-        var gx = b.x
-        var gy = b.y
-        var gw = b.w
-        var gh = b.h
-        let sw = d.screen.width as i64
-        let sh = d.screen.height as i64
-        if gx < 0 { gw += gx; gx = 0 }
-        if gy < 0 { gh += gy; gy = 0 }
-        if gx + gw > sw { gw = sw - gx }
-        if gy + gh > sh { gh = sh - gy }
-        // yuv420p encoders require even dimensions >= 2.
-        gw = gw & ~1i64
-        gh = gh & ~1i64
-        if gw < 2 || gh < 2 { return false }
-        *out = TargetRect { mode: ShareMode.Window, window_id: window_id, x: gx, y: gy, w: gw, h: gh }
+           win.geometry(d, screen.frame_of(d, window_id), &g) != 0 ||
+           !follow.agreed(g.width as i64, g.height as i64, &gw, &gh) { return false }
+        *out = TargetRect { mode: ShareMode.Window, window_id: window_id, w: gw, h: gh }
         return true
     }
     if mode == ShareMode.Screen {
@@ -282,13 +272,24 @@ fn start_capture(s: *ShareState, tok: u64, ffmpeg_bin: *const u8, display_str: *
     argv[argc] = &own_pid[0]; argc += 1
     argv[argc] = ffmpeg_bin; argc += 1
     argv[argc] = "-hide_banner"; argc += 1
+    argv[argc] = "-nostdin"; argc += 1
     argv[argc] = "-loglevel"; argc += 1
     argv[argc] = "error"; argc += 1
     argv[argc] = "-y"; argc += 1
+    let window = s.target.mode == ShareMode.Window
     argv[argc] = "-f"; argc += 1
-    argv[argc] = "x11grab"; argc += 1
-    argv[argc] = "-draw_mouse"; argc += 1
-    argv[argc] = "0"; argc += 1
+    if window {
+        // Pictures come through its input, with the time they arrive.
+        argv[argc] = "rawvideo"; argc += 1
+        argv[argc] = "-pixel_format"; argc += 1
+        argv[argc] = "bgr0"; argc += 1
+        argv[argc] = "-use_wallclock_as_timestamps"; argc += 1
+        argv[argc] = "1"; argc += 1
+    } else {
+        argv[argc] = "x11grab"; argc += 1
+        argv[argc] = "-draw_mouse"; argc += 1
+        argv[argc] = "0"; argc += 1
+    }
     argv[argc] = "-framerate"; argc += 1
     argv[argc] = &fps_buf[0]; argc += 1
     argv[argc] = "-video_size"; argc += 1
@@ -296,7 +297,8 @@ fn start_capture(s: *ShareState, tok: u64, ffmpeg_bin: *const u8, display_str: *
     argv[argc] = "-t"; argc += 1
     argv[argc] = &dur_buf[0]; argc += 1
     argv[argc] = "-i"; argc += 1
-    argv[argc] = &src_buf[0]; argc += 1
+    if window { argv[argc] = "pipe:0" } else { argv[argc] = &src_buf[0] }
+    argc += 1
     if s.audio_enabled && audio_lavfi != null && audio_lavfi[0] != 0 {
         if !is_safe_audio_lavfi(audio_lavfi) { s.phase = SharePhase.Failed; return false }
         argv[argc] = "-f"; argc += 1
@@ -329,6 +331,7 @@ fn start_capture(s: *ShareState, tok: u64, ffmpeg_bin: *const u8, display_str: *
         stderr_mode: PROC_STDIO_NULL,
         stdin_mode: PROC_STDIO_NULL,
     }
+    if window { opts.stdin_mode = PROC_STDIO_PIPE }
     let child = proc_spawn(argv[..argc], &opts)
     if child == null {
         s.phase = SharePhase.Failed
@@ -350,6 +353,14 @@ fn revoke(s: *ShareState) {
     }
     s.token = 0
     s.phase = SharePhase.Revoked
+}
+
+// Lets ffmpeg write the end of the stream. EOF alone would leave the sound running, and
+// -shortest holds back the pictures of a live stream for seconds.
+fn finish(s: *ShareState) {
+    if s == null || !s.has_child { return }
+    kill(proc_pid(s.child) as i32, 15)
+    proc_close_stdin(s.child)
 }
 
 fn poll_finished(s: *ShareState, exit_code_out: *i64) -> bool {

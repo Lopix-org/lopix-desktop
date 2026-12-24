@@ -1,8 +1,8 @@
 include ux-review.mk
 
-SIGN_RUNS := use ends reader hidden
+SIGN_RUNS := use ends reader hidden full
 SIGN_TESTS := $(addprefix screen-share-sign-,$(SIGN_RUNS))
-.PHONY: screen-share-check screen-share-capture-test screen-share-question-test screen-share-test $(SIGN_TESTS)
+.PHONY: screen-share-check screen-share-capture-test screen-share-question-test screen-share-window-test screen-share-test $(SIGN_TESTS)
 build/lopix-screen-share: src/session/screen_share_cli.fsc $(wildcard src/session/screen_share*.fsc) src/settings/placement.fsc screen-share.mk $(SHARED_INPUTS) | build
 	$(COMPILE) --check src/session/screen_share.fsc
 	$(COMPILE) --check $<
@@ -14,6 +14,14 @@ build/screen-share-test: tests/screen_share/run.fsc src/session/screen_share.fsc
 
 build/screen-share-question-test: tests/screen_share/question.fsc tests/reader/reader.fsc $(wildcard tests/integration/*.fsc) screen-share.mk $(SHARED_INPUTS) | build
 	$(COMPILE) -I tests -I tests/reader $< -o $@
+
+build/screen-share-window-test: tests/screen_share/window.fsc $(wildcard tests/integration/*.fsc) screen-share.mk $(SHARED_INPUTS) | build
+	$(COMPILE) -I tests $< -o $@
+
+# The picture of one window: without a manager, without a compositor and with one.
+screen-share-window-test: PRIVATE_EXTRA = --ro-bind "$(abspath $(COMPOSITE))" /composite
+screen-share-window-test: build/lopix-screen-share build/screen-share-window-test build/lopix-wm
+	set -e; for run in bare plain composite; do echo "$$run"; $(PRIVATE) timeout 90 dbus-run-session -- /build/screen-share-window-test $$run; done
 
 ASK_RUNS := plain large small reader
 screen-share-check: build/lopix-screen-share build/screen-share-test build/screen-share-question-test
@@ -31,4 +39,4 @@ $(SIGN_TESTS): $(UX_DESKTOP) $(UX_BIN)/screen-share-sign
 	rm -f build/$@/failed.png
 	$(PRIVATE) timeout 150 dbus-run-session -- $(call UX_RUN,screen-share-sign $(patsubst screen-share-sign-%,%,$@))
 
-screen-share-test: screen-share-capture-test screen-share-question-test $(SIGN_TESTS)
+screen-share-test: screen-share-capture-test screen-share-question-test screen-share-window-test $(SIGN_TESTS)

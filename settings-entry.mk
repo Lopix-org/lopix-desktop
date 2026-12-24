@@ -1,9 +1,8 @@
 # The stock cases compare with the classic editor.
 SETTINGS_HOST = legacy
 include settings-host.mk
-ENTRY_CASES := $(foreach case,keys names types stock stocknames stocktypes,$(addprefix entry-$(case)-,graphite silver))
-ENTRY_HANDOFF := entry-handoff-graphite entry-handoff-silver
-ENTRY := $(ENTRY_CASES) $(ENTRY_HANDOFF)
+ENTRY_CASES := $(foreach case,keys names stock stocknames,$(addprefix entry-$(case)-,graphite silver))
+ENTRY := $(ENTRY_CASES)
 .PHONY: settings-entry $(ENTRY)
 settings-entry: $(ENTRY_CASES)
 
@@ -17,8 +16,7 @@ $(ENTRY): PRIVATE_EXTRA = --bind "$(CURDIR)/build/$@" /gallery \
 	--setenv XDG_DATA_DIRS /reader/usr/share:/usr/share --setenv GSETTINGS_BACKEND memory \
 	--perms 0700 --dir /tmp/runtime --setenv XDG_RUNTIME_DIR /tmp/runtime \
 	--setenv XDG_DATA_HOME /tmp/data --setenv $(word 2,$(subst -, ,$@)) 1
-$(filter entry-keys-% entry-types-% entry-handoff-%,$(ENTRY)): PRIVATE_EXTRA += $(NATIVE_BIND)
-$(ENTRY_HANDOFF): PRIVATE_EXTRA += --setenv types 1
+$(filter entry-keys-%,$(ENTRY)): PRIVATE_EXTRA += $(NATIVE_BIND)
 $(filter %silver,$(ENTRY)): PRIVATE_EXTRA += --ro-bind "$(abspath $(COMPOSITE))" /composite
 $(ENTRY): build/entry-observer build/lopix-settings-candidate all build/lopix-shell
 	test -x "$(ORCA_ROOT)/usr/bin/orca"

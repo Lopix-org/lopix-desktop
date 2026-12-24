@@ -1,6 +1,6 @@
 include Makefile
 # The pages of Settings that show a service, each on its stand-in.
-LIVE_PAGES := sound power network effects
+LIVE_PAGES := sound power network effects date-region
 .PHONY: settings-live $(LIVE_PAGES:%=settings-live-%)
 settings-live: $(LIVE_PAGES:%=settings-live-%)
 build/settings-live-%: tests/settings_live/%.fsc tests/settings_live/stage.fsc $(wildcard tests/displays/page.fsc tests/integration/*.fsc tests/response/*.fsc tests/settings_flows/native.fsc tests/settings_frame_access/reader.fsc tests/settings_collection_parity/ui.fsc tests/shortcuts/product.fsc) $(SHARED_INPUTS) settings-live.mk | build
@@ -41,3 +41,13 @@ build/live-page-effects/composite: tests/session_effects/fake.fsc settings-live.
 	$(COMPILE) -I tests $< -o $@
 settings-live-effects: build/live-page-effects/composite
 settings-live-effects: private PRIVATE_EXTRA += --overlay-src "$(CURDIR)/build" --tmp-overlay /build
+# The locales are made here, so that the test does not depend on those of the host.
+LIVE_LOCALES := en_US en_GB de_DE ja_JP
+build/live-page-date-region/clock: tests/settings_live/clock_service.fsc settings-live.mk $(LIB_INPUTS) | build
+	mkdir -p $(@D)
+	$(COMPILE) -I tests $< -o $@
+build/live-page-date-region/locale/%.utf8/LC_TIME: settings-live.mk | build
+	mkdir -p build/live-page-date-region/locale
+	localedef -i $* -f UTF-8 $(CURDIR)/$(@D)
+settings-live-date-region: build/live-page-date-region/clock $(LIVE_LOCALES:%=build/live-page-date-region/locale/%.utf8/LC_TIME)
+settings-live-date-region: private PRIVATE_EXTRA += --overlay-src /etc --tmp-overlay /etc --setenv LOCPATH /build/live-page-date-region/locale --setenv LANG en_US.UTF-8

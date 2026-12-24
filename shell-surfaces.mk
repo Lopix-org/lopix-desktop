@@ -1,6 +1,6 @@
 include Makefile
 
-SS_INPUTS = src/shell/shell_surfaces.fsc src/shell/main.fsc src/wm/overview_ctl.fsc src/shared/overview_plan.fsc src/shell/removable_media_ctl.fsc src/shared/removable_media.fsc src/shell/bluetooth_ctl.fsc src/shared/bluetooth.fsc tests/shell_surfaces/run.fsc shell-surfaces.mk $(SHARED_INPUTS)
+SS_INPUTS = src/shell/shell_surfaces.fsc src/shell/main.fsc src/shell/removable_media_ctl.fsc src/shared/removable_media.fsc src/shell/bluetooth_ctl.fsc src/shared/bluetooth.fsc tests/shell_surfaces/run.fsc shell-surfaces.mk $(SHARED_INPUTS)
 
 .PHONY: shell-surfaces-check shell-surfaces-test
 shell-surfaces-check: $(LIB_INPUTS)

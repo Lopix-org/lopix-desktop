@@ -1,7 +1,7 @@
 include Makefile
 
 PICKER_VIEW_SRC = src/shell/task_picker.fsc src/shell/task_picker_paint.fsc \
-                  src/shell/task_picker_x11.fsc
+                  src/shell/task_picker_x11.fsc src/settings/popup_surface.fsc
 PICKER_VIEW_PREVIEW = src/shared/window_capture.fsc src/shell/task_preview.fsc src/shell/task_preview_x11.fsc \
                       src/shell/task_preview_paint.fsc
 PICKER_VIEW_FILTER = src/shell/task_filter.fsc src/shared/task_groups.fsc \

@@ -4,16 +4,22 @@
 // proposals. The host owns the shared event loop, model refresh, activation
 // commit and public wiring. Passive hover never grabs the keyboard or changes
 // X input focus.
+import lopix.draw.canvas
 import lopix.x11.core as x
 import lopix.x11.events as ev
 import lopix.x11.windows as win
 import lopix.x11.grabs
 import lopix.x11.keyboard as kb
-import lopix.draw.canvas as canvas
-import lopix.draw.xcb as render
+import lopix.x11.pixmap
+import lopix.x11.properties as prop
+import lopix.x11.shape
 import lopix.theme.index
+import lopix.ui.layout
+import lopix.ui.paint as ui
 import lopix.ui.state
 import lopix.ui.popup
+import settings.popup_surface as surface
+import lopix.ui.cue
 import shell.task_picker as pick
 import shell.task_picker_paint as paint
 import shell.task_preview as tp
@@ -23,12 +29,7 @@ import shell.task_filter as tf
 import shared.task_groups as groups
 import std.mem
 
-extern "libcairo.so.2" fn cairo_surface_create_similar(surface: *void, content: i32, w: i32, h: i32) -> *void
-extern "libcairo.so.2" fn cairo_identity_matrix(cr: *void)
-extern "libcairo.so.2" fn cairo_set_source_surface(cr: *void, surface: *void, x: f64, y: f64)
-extern "libcairo.so.2" fn cairo_set_operator(cr: *void, op: i32)
-extern "libcairo.so.2" fn cairo_paint(cr: *void)
-
+const NAME = "Lopix Task Preview"
 const PV_EVENTS = ev.EXPOSURE | ev.STRUCTURE | ev.KEYBOARD | ev.POINTER
 const MAX_SLOTS = 8
 const MAX_OVERRIDES = 32
@@ -45,6 +46,8 @@ struct PickerViewConfig {
     theme: Theme,
     percent: i64,
     compact: bool,
+    icon: paint.AppIcon,
+    media: bool,
 }
 
 struct TitleOverride {
@@ -61,7 +64,10 @@ struct PickerView {
     initialized: bool,
     live: bool,
     open: bool,
+    // The window of the sheet, zero while nothing shows.
     window: u32,
+    sheet: surface.PopupSurface,
+    media: paint.Media,
     keys: kb.Keyboard,
     keys_ready: bool,
     grabs: ActiveGrabs,
@@ -126,7 +132,7 @@ fn pv_config_ok(cfg: *const PickerViewConfig) -> bool {
 
 fn pv_layout_config(cfg: *const PickerViewConfig) -> pick.LayoutConfig {
     return pick.LayoutConfig { measure: cfg.measure, percent: cfg.percent,
-        compact: cfg.compact }
+        compact: cfg.compact, media: cfg.media }
 }
 
 // Host-supplied client title override keyed by the WM frame target id. This
@@ -195,54 +201,93 @@ fn pv_refresh_titles(pv: *PickerView, view: *const tf.View, model: *const groups
 }
 
 
+struct PointerAt { head: [8]u8, root: u32, child: u32, x: i16, y: i16 }
+extern "libxcb.so.1" fn xcb_query_pointer(c: *void, id: u32) -> u32
+extern "libxcb.so.1" fn xcb_query_pointer_reply(c: *void, seq: u32, error: **void) -> *PointerAt
+fn pointer(d: *const x.Display, out: *PointerAt) -> bool {
+    let p = xcb_query_pointer_reply(d.conn,xcb_query_pointer(d.conn,d.screen.root),null)
+    if p == null { return false }
+    *out = *p
+    d.release(p as *void)
+    return true
+}
+
+// The name is for the reader of a window list. The shadow takes no clicks, so
+// that the taskbar below it stays usable.
+fn pv_dress(pv: *PickerView) -> bool {
+    let d = pv.display
+    let id = pv.sheet.window
+    pv.window = id
+    prop.put8(d,id,39,31,NAME[..])
+    if x.select_events(d,id,PV_EVENTS) != 0 { return false }
+    if !pv.sheet.composited || !shape_supported(d) { return true }
+    let m = snap_edge(POPUP_MARGIN,pv.config.percent)
+    let b = pv.sheet.bounds
+    let seen = [Rectangle { x:m as i16,y:m as i16,w:b.w as u16,h:b.h as u16 }]
+    return input_region(d,id,seen[..]) == 0
+}
+
+fn pv_show(pv: *PickerView) -> bool {
+    if !surface.open(&pv.sheet,pv.display,&pv.config.theme,pv.picker.layout.bounds,false) || !pv_dress(pv) {
+        surface.close(&pv.sheet,pv.display)
+        pv.window = 0
+        return false
+    }
+    // It can come up under a pointer that rests, which sends nothing.
+    var at: PointerAt
+    if pointer(pv.display,&at) {
+        let b = pv.picker.layout.bounds
+        pick.move_pointer(&pv.picker,at.x as i64-b.x,at.y as i64-b.y)
+    }
+    return true
+}
+
+// A window more or less makes another size. The new popup is up before the old
+// one goes.
+fn pv_resize(pv: *PickerView) -> bool {
+    let a = pv.sheet.bounds
+    let b = pv.picker.layout.bounds
+    if a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h { return true }
+    if pv.grabs.pointer || pv.grabs.keyboard { release_grabs(pv.display,&pv.grabs) }
+    var old = pv.sheet
+    pv.sheet = surface.PopupSurface {}
+    let ok = pv_show(pv) && pv_grab(pv)
+    surface.close(&old,pv.display)
+    return ok
+}
+
+fn pv_grab(pv: *PickerView) -> bool {
+    if pv.picker.mode != pick.Mode.Keyboard { return true }
+    if !pv.keys_ready { pv.keys_ready = kb.open(pv.display,null,&pv.keys) }
+    return acquire_grabs(pv.display,&pv.grabs,pv.window,0)
+}
+
 fn pv_paint(pv: *PickerView) -> bool {
     if pv == null || pv.display == null || !pv.open || pv.window == 0 { return false }
     let l = &pv.picker.layout
-    if !l.ok || l.bounds.w <= 0 || l.bounds.h <= 0 { return false }
-    var c: Canvas
-    if !render.target(pv.display,pv.window,l.bounds.w as i32,l.bounds.h as i32,
-        pv.config.theme.scale,&c) { return false }
-    defer finish(&c)
-    // Draw beside the window and replace every pixel at once. A compositor
-    // would otherwise show the cleared cards before their images return.
-    var whole: Canvas
-    if !canvas.begin(cairo_surface_create_similar(c.surface,0x1000,l.bounds.w as i32,l.bounds.h as i32),
-        pv.config.theme.scale,&whole) { return false }
-    defer finish(&whole)
-    var pixels: [MAX_SLOTS]*const u8
-    var widths: [MAX_SLOTS]i64
-    var heights: [MAX_SLOTS]i64
-    var usable: [MAX_SLOTS]bool
-    var fallback: [MAX_SLOTS]bool
-    for j in 0..MAX_SLOTS {
-        pixels[j] = null
-        widths[j] = 0
-        heights[j] = 0
-        usable[j] = false
-        fallback[j] = false
-    }
+    if !l.ok || l.bounds.w <= 0 || l.bounds.h <= 0 || !pv_resize(pv) { return false }
+    var scene = paint.Scene { icon:pv.config.icon,media:pv.media }
     for j in 0..l.visible {
         let index = l.scroll + j
         if index < 0 || index >= pv.picker.count { continue }
-        let s = index % MAX_SLOTS
-        if tp.has_image(&pv.previews[s]) && pv.captures[s].valid &&
-           pv.captures[s].pixels != null {
-            pixels[j] = pv.captures[s].pixels
-            widths[j] = pv.captures[s].width
-            heights[j] = pv.captures[s].height
-            usable[j] = true
+        let cap = &pv.captures[index % MAX_SLOTS]
+        if tp.has_image(&pv.previews[index % MAX_SLOTS]) && cap.valid && cap.pixels != null {
+            scene.shots[j] = paint.Shot { pixels:cap.pixels,width:cap.width,height:cap.height }
         }
-        fallback[j] = tp.shows_fallback(&pv.previews[s])
     }
-    paint.paint_picker(&whole,&pv.config.theme,&pv.picker,
-        &pixels[0] as *const *const u8,&widths[0] as *const i64,
-        &heights[0] as *const i64,&usable[0] as *const bool,
-        &fallback[0] as *const bool)
-    cairo_identity_matrix(c.cr)
-    cairo_set_source_surface(c.cr,whole.surface,0.0,0.0)
-    cairo_set_operator(c.cr,1)
-    cairo_paint(c.cr)
-    if !render.present(pv.display,&c) { return false }
+    var p: surface.Picture
+    if !surface.begin(&pv.sheet,pv.display,&pv.config.theme,&p) { return false }
+    // A compositor came or went, and the popup has another window now.
+    let moved = pv.sheet.window != pv.window
+    let c = &p.canvas
+    ui.popup_begin(c,&pv.config.theme,l.bounds,pv.sheet.composited,pv.config.theme.base)
+    paint.paint_picker(c,&pv.config.theme,&pv.picker,&scene)
+    ui.popup_end(c)
+    if !surface.end(pv.display,&p) { return false }
+    if moved {
+        if pv.grabs.pointer || pv.grabs.keyboard { release_grabs(pv.display,&pv.grabs) }
+        if !pv_dress(pv) || !pv_grab(pv) { return false }
+    }
     pv.paints += 1
     pv.dirty = false
     return true
@@ -276,8 +321,7 @@ fn pv_abort(pv: *PickerView) {
         release_grabs(pv.display,&pv.grabs)
     }
     if pv.window != 0 {
-        win.unmap(pv.display,pv.window)
-        x.destroy(pv.display,pv.window)
+        surface.close(&pv.sheet,pv.display)
         pv.window = 0
     }
     if pv.initialized { pv_cancel_previews(pv) }
@@ -296,8 +340,7 @@ fn pv_finish(pv: *PickerView) {
         release_grabs(pv.display,&pv.grabs)
     }
     if pv.window != 0 {
-        win.unmap(pv.display,pv.window)
-        x.destroy(pv.display,pv.window)
+        surface.close(&pv.sheet,pv.display)
         pv.window = 0
     }
     if pv.initialized { pv_cancel_previews(pv) }
@@ -312,28 +355,13 @@ fn pv_open_window(pv: *PickerView) -> bool {
     let b = l.bounds
     if b.w <= 0 || b.h <= 0 || b.w > 32767 || b.h > 32767 ||
        b.x < -32768 || b.y < -32768 || b.x > 32767 || b.y > 32767 { return false }
-    let id = x.window(pv.display,pv.display.screen.root,b.x as i16,b.y as i16,
-        b.w as u16,b.h as u16,pv.config.theme.face,PV_EVENTS,true)
-    if id == 0 { return false }
-    pv.window = id
+    if !pv_show(pv) { return false }
     pv.open = true
-    if !x.map_window(pv.display,id) {
-        x.destroy(pv.display,id)
+    if !pv_grab(pv) {
+        surface.close(&pv.sheet,pv.display)
         pv.window = 0
         pv.open = false
         return false
-    }
-    if pv.picker.mode == pick.Mode.Keyboard {
-        if !pv.keys_ready {
-            pv.keys_ready = kb.open(pv.display,null,&pv.keys)
-        }
-        if !acquire_grabs(pv.display,&pv.grabs,id,0) {
-            win.unmap(pv.display,id)
-            x.destroy(pv.display,id)
-            pv.window = 0
-            pv.open = false
-            return false
-        }
     }
     pv.dirty = true
     if !pv_paint(pv) { return false }
@@ -420,12 +448,13 @@ fn pv_preview_advance(pv: *PickerView, view: *const tf.View, model: *const group
         if (pv.damaged_mask & dmask) != 0 {
             pv.damaged_mask &= ~dmask
             tp.damage(pv_p,view,model,target,&card_env,now_ms)
-            wc.invalidate(pv.display,cap)
         }
         var out: tp.Decision
         if tp.tick(pv_p,view,model,target,&card_env,now_ms,&out) {
             if out.action == tp.Action.RequestImage {
                 var res: wc.CaptureResult
+                cap.box_w = snap_edge(l.image_w,l.percent)
+                cap.box_h = snap_edge(l.image_h,l.percent)
                 let ok = wc.acquire(pv.display,cap,out.target,out.source,&res)
                 let accepted = tp.image_result(pv_p,out.generation,
                     ok && res.ok,res.width,res.height,now_ms)
@@ -542,7 +571,7 @@ fn task_picker_view_timeout(pv: *const PickerView, now_ms: i64) -> i32 {
             let idx = l.scroll + j
             if idx < 0 || idx >= pv.picker.count { continue }
             let s = idx % MAX_SLOTS
-            if pv.previews[s].phase == tp.Phase.Waiting && pv.previews[s].due_ms > 0 {
+            if tp.due(&pv.previews[s]) {
                 let left = pv.previews[s].due_ms - now_ms
                 if left <= 0 { return 0 }
                 if best < 0 || left < best { best = left }
@@ -586,6 +615,50 @@ fn task_picker_view_tick(pv: *PickerView, view: *const tf.View,
         return true
     }
     return false
+}
+
+// The windows of the app changed. False when the previews had to go.
+fn task_picker_view_follow(pv: *PickerView, view: *const tf.View, model: *const groups.Model) -> bool {
+    if pv == null || !pv.live { return false }
+    if pick.validate(&pv.picker,view,model) { return true }
+    if view.generation == 0 || view.generation > 9007199254740991u64 ||
+       !pick.follow(&pv.picker,view,model,view.generation as i64) { pv_abort(pv); return false }
+    pv_refresh_titles(pv,view,model)
+    pv.dirty = true
+    return true
+}
+
+// The buttons of the player of this app. They come and go with the player.
+fn task_picker_view_media(pv: *PickerView, shown: bool, m: paint.Media) {
+    if !pv.live { return }
+    var same = pv.config.media == shown && pv.media.playing == m.playing
+    for k in 0..3 { if pv.media.can[k] != m.can[k] { same = false } }
+    if same { return }
+    pv.media = m
+    pv.config.media = shown
+    if pv.picker.config.media != shown {
+        pv.picker.config.media = shown
+        pick.unpoint(&pv.picker)
+        pick.refresh_layout(&pv.picker)
+        // No room for them on this screen.
+        if !pv.picker.layout.ok {
+            pv.picker.config.media = false
+            pick.refresh_layout(&pv.picker)
+        }
+    }
+    pv.dirty = true
+}
+
+// The close button that was used, once, and the button of the player from 1.
+fn task_picker_view_take_close(pv: *PickerView, out: *pick.Proposal) -> bool {
+    *out = pv.picker.close_request
+    pv.picker.close_request = pick.Proposal {}
+    return out.valid
+}
+fn task_picker_view_take_media(pv: *PickerView) -> i64 {
+    let n = pv.picker.media_request
+    pv.picker.media_request = 0
+    return n
 }
 
 fn pv_key_fallback(pv: *PickerView, e: *const ev.Event, out: *u32) -> bool {
@@ -686,6 +759,7 @@ fn task_picker_view_handle(pv: *PickerView, e: *const ev.Event,
         if sym == 0 {
             if !pv_key_fallback(pv,e,&sym) { return true }
         }
+        cue_key(sym)
         // Menu or Shift+F10 requests the selected card's command surface.
         if sym == 0xffc7 && (e.state & 1) != 0 { sym = 0xff67 }
         if !pick.key(&pv.picker,sym,true,repeat,e.time) { return true }
@@ -711,6 +785,7 @@ fn task_picker_view_handle(pv: *PickerView, e: *const ev.Event,
         if e.detail != 1 && e.detail != 3 { return true }
         let lx = (e.root_x as i64) - l.bounds.x
         let ly = (e.root_y as i64) - l.bounds.y
+        cue_pointer()
         if !pick.press(&pv.picker,lx,ly,e.detail as u8,e.time) { return true }
         if pv.picker.phase == pick.Phase.Idle {
             pv_finish(pv)
@@ -737,16 +812,10 @@ fn task_picker_view_handle(pv: *PickerView, e: *const ev.Event,
     if e.kind == 6 || e.kind == 7 {
         let lx = (e.root_x as i64) - l.bounds.x
         let ly = (e.root_y as i64) - l.bounds.y
-        let before = pick.selected(&pv.picker)
         if !pick.move_pointer(&pv.picker,lx,ly) { return true }
-        if pick.selected(&pv.picker) != before {
-            if pv_preview_advance(pv,view,model,env,now_ms) { pv.dirty = true }
-            pv.dirty = true
-            if !pv_paint(pv) { pv_abort(pv) }
-        } else {
-            pv.dirty = true
-            if !pv_paint(pv) { pv_abort(pv) }
-        }
+        if pv_preview_advance(pv,view,model,env,now_ms) { pv.dirty = true }
+        pv.dirty = true
+        if !pv_paint(pv) { pv_abort(pv) }
         return true
     }
     return true

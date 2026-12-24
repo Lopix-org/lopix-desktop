@@ -1,0 +1,507 @@
+import shared.desktop_setup as ds
+import shared.layout as l
+import shared.pins as pins
+import shared.text_sink
+import shared.theme as theme
+import shared.wallpaper_prefs as wp
+import shared.widgets as w
+import shared.xsettings_wire as xw
+import lopix.config.file as config
+import lopix.theme.layers as layers
+import lopix.x11.core as x
+import lopix.x11.monitors as screens
+import std.dynlib
+import std.env
+import std.fs
+import std.mem
+import std.os
+
+// The names in a setup: monitors, apps, themes and pictures. A name can tell
+// who somebody is or where they work. So a setup only carries names that
+// many computers have. Any other name leaves as hidden-<16 digits>, made with
+// a secret that stays here. This computer finds the name again, nobody else can.
+
+struct Node { data: *void, next: *Node, prev: *Node }
+extern "libgio-2.0.so.0" fn g_app_info_get_all() -> *Node
+extern "libgio-2.0.so.0" fn g_app_info_get_id(app: *void) -> *const u8
+extern "libgio-2.0.so.0" fn g_desktop_app_info_get_filename(app: *void) -> *const u8
+extern "libgobject-2.0.so.0" fn g_object_unref(obj: *void)
+extern "libglib-2.0.so.0" fn g_list_free(items: *Node)
+extern "libglib-2.0.so.0" fn g_free(data: *void)
+extern "libglib-2.0.so.0" fn g_compute_hmac_for_string(kind: i32, key: *const u8, key_len: u64, text: *const u8, n: i64) -> *u8
+extern "libglib-2.0.so.0" fn g_compute_checksum_for_data(kind: i32, data: *const u8, n: u64) -> *u8
+extern "libc.so.6" fn getrandom(out: *void, size: u64, flags: u32) -> i64
+extern "libc.so.6" fn gethostname(out: *u8, size: u64) -> i32
+extern "libc.so.6" fn getuid() -> u32
+struct Account { name: *const u8, password: *const u8, uid: u32, gid: u32, real: *const u8, home: *const u8, shell: *const u8 }
+extern "libc.so.6" fn getpwuid(uid: u32) -> *const Account
+extern "libdbus-1.so.3" fn dbus_validate_utf8(value: *const u8, err: *void) -> i32
+const SHA256 = 2
+
+const KEY = "/desktop-setup.key"
+const KEY_LEN = 64
+const HIDDEN = "hidden-"
+const HIDDEN_LEN = 23
+const MAX_DIRS = 24
+const MAX_WORDS = 16
+const MAX_APPS = 8192
+
+enum Found { Missing, Private, Public }
+enum Theme { Icons, Cursors, Widgets }
+
+struct Path { text: [4096]u8, len: i64 }
+struct Word { text: [64]u8, len: i64 }
+struct App { id: [256]u8, found: i64 }
+struct Names {
+    dir: Path, home: Path, data_home: Path,
+    dirs: [MAX_DIRS]Path, dir_count: i64,
+    words: [MAX_WORDS]Word, word_count: i64,
+    key: [KEY_LEN+1]u8, has_key: bool,
+    apps: *App, app_count: i64,
+    monitors: screens.Layout,
+}
+
+fn set_path(p: *Path, a: []const u8, b: *const u8) -> bool {
+    let n = str_len(b)
+    if a.len+n >= 4096 { *p = Path {}; return false }
+    mem_copy_bytes(&p.text,a.ptr,a.len)
+    mem_copy_bytes(&p.text[a.len],b,n)
+    p.len = a.len+n
+    p.text[p.len] = 0
+    return true
+}
+
+fn inside(path: *const u8, dir: *const Path) -> bool {
+    return dir.len > 1 && str_len(path) >= dir.len && mem_cmp_bytes(path,&dir.text,dir.len) == 0 &&
+        (path[dir.len] == 0 || path[dir.len] == '/')
+}
+
+// ---- Words that point at a person or a computer ----
+
+fn letter(c: u8) -> bool {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c >= 128
+}
+fn lower(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { return c+32 }
+    return c
+}
+
+fn add_words(n: *Names, text: *const u8) {
+    if text == null { return }
+    var i: i64
+    while text[i] != 0 && n.word_count < MAX_WORDS {
+        while text[i] != 0 && !letter(text[i]) { i += 1 }
+        let start = i
+        while letter(text[i]) { i += 1 }
+        if i-start < 3 || i-start > 63 { continue }
+        let word = &n.words[n.word_count]
+        for k in start..i { word.text[k-start] = lower(text[k]) }
+        word.len = i-start
+        n.word_count += 1
+    }
+}
+
+fn personal(n: *const Names, text: []const u8) -> bool {
+    var i: i64
+    while i < text.len {
+        while i < text.len && !letter(text[i]) { i += 1 }
+        let start = i
+        while i < text.len && letter(text[i]) { i += 1 }
+        for &word in n.words[..n.word_count] {
+            if word.len != i-start { continue }
+            var same = true
+            for k in 0..word.len { if lower(text[start+k]) != word.text[k] { same = false; break } }
+            if same { return true }
+        }
+    }
+    return false
+}
+
+// ---- What this computer has ----
+
+fn open_names(n: *Names, d: *const x.Display, desktop: *const u8) -> bool {
+    *n = Names {}
+    let dir = str_len(desktop)-str_len("/desktop.conf")
+    if dir < 1 || !set_path(&n.dir,desktop[..dir],"") { return false }
+    var text: [4096]u8
+    var got = env_get("HOME",text[..])
+    if got > 0 && got < 4096 { set_path(&n.home,text[..got],"") }
+    got = env_get("XDG_DATA_HOME",text[..])
+    if got > 0 && got < 4096 && text[0] == '/' { set_path(&n.data_home,text[..got],"") }
+    else if n.home.len > 0 { set_path(&n.data_home,n.home.text[..n.home.len],"/.local/share") }
+    got = env_get("XDG_DATA_DIRS",text[..])
+    let usual = "/usr/local/share:/usr/share"
+    if got <= 0 || got >= 4096 { got = str_len(usual); mem_copy_bytes(&text,usual,got) }
+    var start: i64
+    for i in 0..got+1 {
+        if i < got && text[i] != ':' { continue }
+        var end = i
+        while end > start+1 && text[end-1] == '/' { end -= 1 }
+        if end > start && text[start] == '/' && n.dir_count < MAX_DIRS {
+            let p = &n.dirs[n.dir_count]
+            // Some programs install for one user and add that folder here.
+            if set_path(p,text[start..end],"") && !inside(&p.text,&n.home) && !inside(&p.text,&n.data_home) { n.dir_count += 1 }
+        }
+        start = i+1
+    }
+    let account = getpwuid(getuid())
+    if account != null { add_words(n,account.name); add_words(n,account.real) }
+    got = env_get("USER",text[..])
+    if got > 0 && got < 4096 { text[got] = 0; add_words(n,&text) }
+    var host: [256]u8
+    if gethostname(&host,255) == 0 {
+        host[255] = 0
+        for &c in host { if *c == '.' { *c = 0; break } }
+        // One word of a longer name says little, but cheap to hide as well.
+        add_words(n,&host)
+    }
+    if d != null && !screens.query_monitors(d,&n.monitors) { n.monitors = screens.Layout {} }
+    read_key(n)
+    list_apps(n)
+    return true
+}
+
+fn close_names(n: *Names) {
+    if n.apps != null { heap_free(n.apps as *u8); n.apps = null }
+    n.app_count = 0
+}
+
+fn read_key(n: *Names) {
+    var path: Path
+    if !set_path(&path,n.dir.text[..n.dir.len],KEY) || config.read_file(&path.text,n.key[..KEY_LEN]) != KEY_LEN { return }
+    n.has_key = true
+}
+
+fn need_key(n: *Names) -> bool {
+    if n.has_key { return true }
+    var path: Path
+    var raw: [KEY_LEN/2]u8
+    if getrandom(&raw as *void,(KEY_LEN/2) as u64,0) != KEY_LEN/2 || !set_path(&path,n.dir.text[..n.dir.len],KEY) { return false }
+    for i, b in raw { n.key[i*2] = HEX[(b >> 4) as i64]; n.key[i*2+1] = HEX[(b & 15) as i64] }
+    n.has_key = config.atomic_write(&path.text,n.key[..KEY_LEN])
+    return n.has_key
+}
+
+fn list_apps(n: *Names) {
+    let all = g_app_info_get_all()
+    if all == null { return }
+    n.apps = heap_alloc_zeroed(MAX_APPS*sizeof(App)) as *App
+    var node = all
+    while node != null {
+        let id = g_app_info_get_id(node.data)
+        let file = g_desktop_app_info_get_filename(node.data)
+        if n.apps != null && id != null && file != null && str_len(id) < 256 && n.app_count < MAX_APPS {
+            let app = &n.apps[n.app_count]
+            mem_copy_bytes(&app.id,id,str_len(id)+1)
+            app.found = Found.Private
+            if shared_file(n,file) { app.found = Found.Public }
+            n.app_count += 1
+        }
+        g_object_unref(node.data)
+        node = node.next
+    }
+    g_list_free(all)
+}
+
+// A changed copy in the home folder still belongs to an app of the system.
+fn shared_file(n: *const Names, file: *const u8) -> bool {
+    for &dir in n.dirs[..n.dir_count] { if inside(file,dir) { return true } }
+    if !inside(file,&n.data_home) { return false }
+    for &dir in n.dirs[..n.dir_count] {
+        var path: Path
+        if set_path(&path,dir.text[..dir.len],file+n.data_home.len) && fs_exists(&path.text) { return true }
+    }
+    return false
+}
+
+fn app(n: *const Names, id: *const u8) -> i64 {
+    for i in 0..n.app_count { if str_equal(&n.apps[i].id,id) { return n.apps[i].found } }
+    return Found.Missing
+}
+
+fn theme_in(dir: *const Path, dot: bool, kind: i64, name: *const u8) -> bool {
+    var path: Path
+    var folder: *const u8 = "/icons/"
+    if kind == Theme.Widgets { folder = "/themes/" }
+    if dot { folder = "/.icons/"; if kind == Theme.Widgets { folder = "/.themes/" } }
+    var ends = ["/index.theme","/index.theme","/index.theme"]
+    if kind == Theme.Cursors { ends = ["/cursors","/cursors","/cursors"] }
+    if kind == Theme.Widgets { ends = ["/index.theme","/gtk-3.0","/gtk-4.0"] }
+    if dir.len == 0 || !set_path(&path,dir.text[..dir.len],folder) || !set_path(&path,path.text[..path.len],name) { return false }
+    let base = path.len
+    for end in ends { if set_path(&path,path.text[..base],end) && fs_exists(&path.text) { return true } }
+    return false
+}
+
+fn find_theme(n: *const Names, kind: i64, name: *const u8) -> i64 {
+    if name[0] == 0 || name[0] == '.' { return Found.Missing }
+    if kind == Theme.Widgets {
+        for built in ["Adwaita","Adwaita-dark","HighContrast","HighContrastInverse","Default"] {
+            if str_equal(name,built) { return Found.Public }
+        }
+    }
+    for &dir in n.dirs[..n.dir_count] { if theme_in(dir,false,kind,name) { return Found.Public } }
+    if theme_in(&n.data_home,false,kind,name) || theme_in(&n.home,true,kind,name) { return Found.Private }
+    return Found.Missing
+}
+
+// ---- Names that many computers have ----
+
+// eDP-1, HDMI-A-1, DP-1-2, DisplayPort-0, Virtual1 and the like.
+fn plain_monitor(name: []const u8) -> bool {
+    if name.len > 31 { return false }
+    for kind in ["eDP","DP","HDMI","DVI","VGA","LVDS","DSI","DisplayPort","Virtual","VIRTUAL","HEADLESS","XWAYLAND","Lopix","DUMMY"] {
+        let n = str_len(kind)
+        if name.len <= n || mem_cmp_bytes(name.ptr,kind,n) != 0 { continue }
+        var good = true
+        var letters: i64
+        for c in name[n..] {
+            if c == '-' { letters = 0; continue }
+            if c >= '0' && c <= '9' { continue }
+            letters += 1
+            if letters > 1 || c < 'A' || c > 'Z' { good = false }
+        }
+        if good { return true }
+    }
+    return false
+}
+
+fn plain_name(n: *const Names, name: []const u8) -> bool {
+    if name.len == 0 || name[0] == '.' || is_hidden(name) { return false }
+    for c in name {
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+             c == '-' || c == '_' || c == '.' || c == '+' || c == ' ') { return false }
+    }
+    return !personal(n,name)
+}
+
+fn is_hidden(name: []const u8) -> bool {
+    return name.len >= HIDDEN_LEN && mem_cmp_bytes(name.ptr,HIDDEN,str_len(HIDDEN)) == 0
+}
+
+// The same name in two places of a setup gets the same digits, a monitor and
+// an app of the same name do not.
+struct Tag { text: [40]u8 }
+fn hide(n: *const Names, kind: *const u8, name: []const u8, out: *Tag) -> bool {
+    *out = Tag {}
+    if !n.has_key { return false }
+    var t: Sink
+    defer close_sink(&t)
+    say(&t,kind); say(&t,":"); put(&t,name)
+    if t.failed { return false }
+    let digest = g_compute_hmac_for_string(SHA256,&n.key,KEY_LEN as u64,t.data,t.len)
+    if digest == null { return false }
+    mem_copy_bytes(&out.text,HIDDEN,7)
+    mem_copy_bytes(&out.text[7],digest,16)
+    g_free(digest as *void)
+    return true
+}
+
+fn matches(n: *const Names, kind: *const u8, name: []const u8, tag: []const u8) -> bool {
+    var mine: Tag
+    return hide(n,kind,name,&mine) && w.same(mine.text[..HIDDEN_LEN],tag)
+}
+
+// ---- Finding a hidden name again ----
+// Names in use count too: the app may be gone and the monitor unplugged.
+
+fn find_monitor(n: *const Names, now: *const ds.Setup, tag: []const u8, out: *l.LayoutName) -> bool {
+    for &m in n.monitors.items[..n.monitors.count] {
+        if matches(n,"monitor",m.name[..m.length],tag) {
+            *out = l.LayoutName { length:m.length }
+            mem_copy_bytes(&out.bytes,&m.name,m.length)
+            return true
+        }
+    }
+    for i in 0..now.bars.view.source.count {
+        let used = &l.panel_at(&now.bars.view.source,i).monitor
+        if matches(n,"monitor",used.bytes[..used.length],tag) { *out = *used; return true }
+    }
+    for &rule in now.wall.rules[..now.wall.count] {
+        if matches(n,"monitor",rule.display[..rule.display_len],tag) {
+            *out = l.LayoutName { length:rule.display_len }
+            mem_copy_bytes(&out.bytes,&rule.display,rule.display_len)
+            return true
+        }
+    }
+    return false
+}
+
+fn find_app(n: *const Names, now: *const ds.Setup, tag: []const u8, out: *pins.DesktopId) -> bool {
+    for i in 0..n.app_count {
+        let id = &n.apps[i].id
+        if matches(n,"app",id[0..str_len(id)],tag) { mem_copy_bytes(&out.text,id,str_len(id)+1); return true }
+    }
+    for k in 0..now.own_count+1 {
+        var list = &now.pins
+        if k > 0 { list = &now.own[k-1].pins }
+        for &id in list.ids[..list.size] {
+            if matches(n,"app",id.text[..str_len(&id.text)],tag) { *out = *id; return true }
+        }
+    }
+    return false
+}
+
+fn find_hidden_theme(n: *const Names, kind: i64, tag: []const u8, out: *u8) -> bool {
+    var folder: *const u8 = "/icons"
+    var dotted: *const u8 = "/.icons"
+    if kind == Theme.Widgets { folder = "/themes"; dotted = "/.themes" }
+    for place in 0..n.dir_count+2 {
+        var path: Path
+        var good = false
+        if place == 0 { good = set_path(&path,n.home.text[..n.home.len],dotted) }
+        else if place == 1 { good = set_path(&path,n.data_home.text[..n.data_home.len],folder) }
+        else { good = set_path(&path,n.dirs[place-2].text[..n.dirs[place-2].len],folder) }
+        if !good { continue }
+        let dir = fs_dir_open(&path.text)
+        if dir == null { continue }
+        defer fs_dir_close(dir)
+        var e: FsDirEntry
+        while fs_dir_next(dir,&e) {
+            if e.name_len > 31 || !xw.extra_name_valid(&e.name,e.name_len) || find_theme(n,kind,&e.name) == Found.Missing ||
+               !matches(n,"theme",e.name[..e.name_len],tag) { continue }
+            mem_copy_bytes(out,&e.name,e.name_len+1)
+            return true
+        }
+    }
+    return false
+}
+
+// ---- Pictures ----
+// A setup holds no picture and no file name, only what tells whether a
+// picture here is the same one: its size and a checksum of both ends.
+
+const IMAGE = "image-"
+const EDGE = 65536
+
+fn picture_path(n: *const Names, name: []const u8, out: *Path) -> bool {
+    if !wp.valid_image_name(name.ptr,name.len) || !set_path(out,n.dir.text[..n.dir.len],"/wallpapers/") ||
+       out.len+name.len >= 4096 { return false }
+    mem_copy_bytes(&out.text[out.len],name.ptr,name.len)
+    out.len += name.len
+    out.text[out.len] = 0
+    return true
+}
+
+fn picture_size(n: *const Names, name: []const u8) -> i64 {
+    var path: Path
+    var st: FsStat
+    if !picture_path(n,name,&path) || fs_lstat(&path.text,&st) != 0 || st.kind != FS_KIND_FILE { return -1 }
+    return st.size
+}
+
+fn read_at(fd: i64, dst: *u8, n: i64) -> bool {
+    var pos: i64
+    while pos < n {
+        let got = os_read(fd,dst+pos,n-pos)
+        if got == -4 { continue }
+        if got <= 0 { return false }
+        pos += got
+    }
+    return true
+}
+
+fn picture_tag(n: *const Names, name: []const u8, out: *Sink) -> bool {
+    var path: Path
+    let size = picture_size(n,name)
+    if size < 1 || !picture_path(n,name,&path) { return false }
+    let fd = os_open(&path.text,0xa0800,0)
+    if fd < 0 { return false }
+    defer os_close(fd)
+    let data = heap_alloc(EDGE*2)
+    if data == null { return false }
+    defer heap_free(data)
+    var head = size
+    if head > EDGE { head = EDGE }
+    var used = head
+    if !read_at(fd,data,head) { return false }
+    if size > EDGE {
+        var tail = size-EDGE
+        if tail > EDGE { tail = EDGE }
+        if fs_lseek(fd,size-tail,0) != size-tail || !read_at(fd,data+head,tail) { return false }
+        used += tail
+    }
+    let digest = g_compute_checksum_for_data(SHA256,data,used as u64)
+    if digest == null { return false }
+    say(out,IMAGE); say_number(out,size); say(out,"-"); put(out,digest[0..16])
+    g_free(digest as *void)
+    return !out.failed
+}
+
+fn same_picture(n: *const Names, name: []const u8, tag: []const u8, size: i64) -> bool {
+    if picture_size(n,name) != size { return false }
+    var mine: Sink
+    defer close_sink(&mine)
+    return picture_tag(n,name,&mine) && w.same(mine.data[..mine.len],tag)
+}
+
+// The name in use wins, then the first one in the alphabet.
+fn find_picture(n: *const Names, now: *const ds.Setup, tag: []const u8, out: *u8) -> i64 {
+    var pos = str_len(IMAGE)
+    var size: i64
+    if tag.len <= pos+17 || mem_cmp_bytes(tag.ptr,IMAGE,pos) != 0 { return 0 }
+    while pos < tag.len && tag[pos] >= '0' && tag[pos] <= '9' && size < 1000000000000 { size = size*10+(tag[pos] as i64-48); pos += 1 }
+    if size < 1 || pos >= tag.len || tag[pos] != '-' { return 0 }
+    for &rule in now.wall.rules[..now.wall.count] {
+        if rule.file_len > 0 && same_picture(n,rule.file[..rule.file_len],tag,size) {
+            mem_copy_bytes(out,&rule.file,rule.file_len+1)
+            return rule.file_len
+        }
+        for i in 0..rule.slide_count {
+            if !same_picture(n,rule.slides[i][..rule.slide_lens[i]],tag,size) { continue }
+            mem_copy_bytes(out,&rule.slides[i],rule.slide_lens[i]+1)
+            return rule.slide_lens[i]
+        }
+    }
+    var path: Path
+    if !set_path(&path,n.dir.text[..n.dir.len],"/wallpapers") { return 0 }
+    let dir = fs_dir_open(&path.text)
+    if dir == null { return 0 }
+    defer fs_dir_close(dir)
+    var best: i64
+    var e: FsDirEntry
+    while fs_dir_next(dir,&e) {
+        if e.name[0] == '.' || e.name_len > wp.MAX_FILE_LEN || !same_picture(n,e.name[..e.name_len],tag,size) { continue }
+        if best > 0 && !w.before(e.name[..e.name_len],out[0..best]) { continue }
+        mem_copy_bytes(out,&e.name,e.name_len+1)
+        best = e.name_len
+    }
+    return best
+}
+
+// ---- Fonts ----
+
+// Ask fontconfig, which every program here uses in the end. Without it there
+// is nothing to say about a font, so none counts as missing.
+type Take = extern fn(*void) -> *void
+type Substitute = extern fn(*void, *void, i32) -> i32
+type Match = extern fn(*void, *void, *i32) -> *void
+type Get = extern fn(*void, *const u8, i32, **const u8) -> i32
+type Done = extern fn(*void)
+
+fn font_here(typeface: i64) -> bool {
+    var family: *const u8 = "DejaVu Sans"
+    if typeface == layers.Typeface.Mono { family = "DejaVu Sans Mono" }
+    else if typeface != layers.Typeface.Sans { return true }
+    let lib = dynlib_open_pinned("libfontconfig.so.1",2)
+    if lib == null { return true }
+    let parse = dynlib_sym(lib,"FcNameParse")
+    let config_step = dynlib_sym(lib,"FcConfigSubstitute")
+    let default_step = dynlib_sym(lib,"FcDefaultSubstitute")
+    let choose = dynlib_sym(lib,"FcFontMatch")
+    let get = dynlib_sym(lib,"FcPatternGetString")
+    let destroy = dynlib_sym(lib,"FcPatternDestroy")
+    if parse == null || config_step == null || default_step == null || choose == null || get == null || destroy == null { return true }
+    let pattern = (parse as Take)(family as *void)
+    if pattern == null { return true }
+    (config_step as Substitute)(null,pattern,0)
+    (default_step as Done)(pattern)
+    var status: i32
+    let best = (choose as Match)(null,pattern,&status)
+    (destroy as Done)(pattern)
+    if best == null { return false }
+    var name: *const u8
+    let same = (get as Get)(best,"family",0,&name) == 0 && name != null && str_equal(name,family)
+    (destroy as Done)(best)
+    return same
+}

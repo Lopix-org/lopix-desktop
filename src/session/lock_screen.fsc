@@ -30,6 +30,7 @@ import lopix.x11.properties
 import lopix.x11.windows as win
 import session.desktop_look
 import session.lock_covers
+import session.lock_mark
 import session.lock_view
 import session.secret_input
 import shared.popup_menu
@@ -57,9 +58,8 @@ extern "libcairo.so.2" fn cairo_surface_set_device_offset(surface: *void, x: f64
 struct PollFd { fd: i32, events: i16, revents: i16 }
 
 // What the program ends with. The one that started it decides what is next.
-enum LockEnd { Unlocked = 0, Bad = 1, NoScreen = 2, NoGrab = 3, Lost = 4, Replaced = 5, NoServer = 6 }
+enum LockEnd { Unlocked = 0, Bad = 1, NoScreen = 2, NoGrab = 3, Lost = 4, Replaced = 5, NoServer = 6, Open = 7 }
 
-const LOCK_PROPERTY = "_LOPIX_LOCK"
 const GRAB_MS = 3000
 const GRAB_STEP_MS = 25
 // A check that hangs longer than any fingerprint reader waits.
@@ -73,7 +73,7 @@ const CHECKING = "Checking…"
 
 struct LockRequest {
     service: *const u8, user: *const u8, name: *const u8, ready_fd: i32,
-    again: bool, stamp: u32,
+    again: bool, resume: bool, stamp: u32, keeper: u32,
 }
 
 struct LockScreen {
@@ -597,13 +597,13 @@ fn lock_event(s: *LockScreen, raw: *const ev.Event) {
 
 // --- start and end
 
-fn hold_input(s: *LockScreen) -> bool {
+fn hold_input(s: *LockScreen, locked: bool) -> bool {
     let until = lock_now()+GRAB_MS
     loop {
         if acquire_grabs(&s.d,&s.grabs,s.d.screen.root,0) { return true }
         // An open menu closes when it sees the covers. One that has covered
         // the screen before never gives it back.
-        if !s.r.again && lock_now() >= until { return false }
+        if !locked && lock_now() >= until { return false }
         os_sleep_ms(GRAB_STEP_MS as i64)
     }
     return false
@@ -629,15 +629,41 @@ fn read_locale(s: *LockScreen) {
     s.style = locale_style_for(&tag[0])
 }
 
+fn write_lock(s: *LockScreen) -> bool {
+    return write_lock_mark(&s.d,s.lock,LockMark { stamp:s.r.stamp,focus:s.focus,keeper:s.r.keeper }) && covers_keep(&s.d,true)
+}
+
+// Make a lock that is already there ours. Its lock screen is dead or is ended
+// here. The covers of this one are above everything by now. In one step for
+// the server, so that a password that is right at this moment either opens the
+// screen before, or does not count any more.
+fn take_over(s: *LockScreen, known: bool) -> i64 {
+    let d = &s.d
+    var now: LockMark
+    var end = LockEnd.Unlocked as i64
+    xcb_grab_server(d.conn)
+    let still = read_lock_mark(d,s.lock,&now)
+    if still && s.r.again && now.stamp != s.r.stamp { end = LockEnd.Replaced }
+    else if known && !still && s.r.resume { end = LockEnd.Open }
+    else if !write_lock(s) { end = LockEnd.NoScreen }
+    x.check(d,xcb_ungrab_server(d.conn))
+    if end == LockEnd.Unlocked { covers_clean(d,s.mark) }
+    return end
+}
+
 fn cover_all(s: *LockScreen) -> i64 {
     let d = &s.d
     s.mark = atom(d,COVER_MARK[..])
     s.lock = atom(d,LOCK_PROPERTY[..])
-    var words: [2]u32
-    let known = get32(d,d.screen.root,s.lock,COVER_KIND,words[..]) == 2
+    var before: LockMark
+    let known = read_lock_mark(d,s.lock,&before)
     // Somebody else has locked the screen since, and hides it already.
-    if s.r.again && known && words[0] != s.r.stamp { return LockEnd.Replaced }
-    // One that died before it had locked the screen starts from the beginning.
+    if s.r.again && known && before.stamp != s.r.stamp { return LockEnd.Replaced }
+    let left = covers_left(d,s.mark)
+    if s.r.resume && !known && !left { return LockEnd.Open }
+    // Somebody has to type a password already, so never give up from here on.
+    // Without a lock, one that died before it was ready starts from the beginning.
+    let locked = known || (s.r.resume && left)
     s.r.again = s.r.again && known
     if !read_look(s) || !mon.watch_monitors(d,&s.watch) { return LockEnd.NoScreen }
     var a: win.Attributes
@@ -655,30 +681,39 @@ fn cover_all(s: *LockScreen) -> i64 {
     var focus: win.Focus
     win.input_focus(d,&focus)
     s.focus = focus.window
-    if known { s.focus = words[1] }
-    if s.r.again && !covers_keep(d,true) { return LockEnd.NoScreen }
+    if known { s.focus = before.focus }
+    if locked {
+        let end = take_over(s,known)
+        if end != LockEnd.Unlocked { return end }
+    }
     win.set_input_focus(d,s.covers.items[s.covers.main].window,1,0)
-    if !hold_input(s) {
+    if !hold_input(s,locked) {
         win.set_input_focus(d,s.focus,1,0)
         return LockEnd.NoGrab
     }
-    words[0] = s.r.stamp
-    words[1] = s.focus
-    if !put32(d,d.screen.root,s.lock,COVER_KIND,words[..]) || !covers_keep(d,true) { return LockEnd.NoScreen }
+    if !locked && !write_lock(s) { return LockEnd.NoScreen }
     covers_clean(d,s.mark)
     return LockEnd.Unlocked
 }
 
-fn uncover(s: *LockScreen) {
+// False when another locker has taken over in the meantime: then the screen
+// stays locked, and only its own answer counts.
+fn uncover(s: *LockScreen) -> bool {
     let d = &s.d
     popup_menu_cancel(&s.menu)
     stop_reading(s)
     pa.close(&s.power)
+    xcb_grab_server(d.conn)
+    var now: LockMark
+    let ours = !read_lock_mark(d,s.lock,&now) || now.stamp == s.r.stamp
     covers_keep(d,false)
-    xcb_delete_property(d.conn,d.screen.root,s.lock)
+    if ours { xcb_delete_property(d.conn,d.screen.root,s.lock) }
+    x.check(d,xcb_ungrab_server(d.conn))
+    if !ours { return false }
     covers_remove(d,&s.covers)
     release_grabs(d,&s.grabs)
     if win.set_input_focus(d,s.focus,1,0) != 0 { win.set_input_focus(d,1,1,0) }
+    return true
 }
 
 fn sooner_ms(now_us: u64, due: u64, limit: i64) -> i64 {
@@ -775,7 +810,7 @@ fn run_lock(r: LockRequest) -> i64 {
         if more > 0 { lock_event(s,&e); continue }
         wait_turn(s)
     }
-    uncover(s)
+    if !uncover(s) { return LockEnd.Replaced }
     if r.ready_fd >= 0 { write(r.ready_fd,"U",1) }
     x.disconnect(&s.d)
     return LockEnd.Unlocked

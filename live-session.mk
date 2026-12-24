@@ -9,7 +9,7 @@ LIVE_STAGE := build/live-stage
 LIVE_CAPTURES := build/live-captures
 LIVE_STAMP := build/live-stage/.flags
 
-.PHONY: live-session-check live-session-test live-session-scale-test live-session-stale-test live-idle-test live-logout-test FORCE
+.PHONY: live-session-check live-session-test live-session-scale-test live-session-stale-test live-idle-test live-logout-test live-lock-test FORCE
 
 # Mirror notifications.mk and power-daemon.mk (not included here, to
 # avoid duplicate Makefile includes). Keep $(LIB_INPUTS) explicit on
@@ -89,6 +89,25 @@ live-idle-test: live-session-check $(LIVE_STAGE)/lopix-wm $(LIVE_STAGE)/lopix-se
 live-logout-test: PRIVATE_EXTRA = --bind "$(CURDIR)/build/live-stage" /opt/lopix/bin
 live-logout-test: live-session-check $(LIVE_STAGE)/lopix-wm $(LIVE_STAGE)/lopix-session $(LIVE_STAGE)/lopix-shell $(LIVE_STAGE)/lopix-notifications $(LIVE_STAGE)/lopix-powerd $(LIVE_STAGE)/lopix-composite build/live-logind build/live-logout
 	$(PRIVATE) timeout 90 dbus-run-session -- /build/live-logout
+
+# The lock screen while the locker, its keeper and the Shell die.
+$(LIVE_STAGE)-lock/lopix-locker: src/session/locker.fsc $(wildcard src/session/*.fsc) $(SHARED_INPUTS) $(LIVE_STAMP) $(LIB_INPUTS)
+	mkdir -p $(dir $@)
+	$(COMPILE) $< -o $@
+build/lock-check: tests/lock_screen/check.fsc $(LIVE_STAMP) | build
+	$(COMPILE) $< -o $@
+build/live-lock: tests/live/lock.fsc $(wildcard tests/live/*.fsc tests/integration/*.fsc tests/lock_screen/*.fsc) live-session.mk $(SHARED_INPUTS) $(LIVE_STAMP) $(LIB_INPUTS) | build
+	$(COMPILE) -I tests $< -o $@
+LIVE_LOCK_PARTS = orders-a orders-b owners missing
+.PHONY: $(addprefix live-lock-,$(LIVE_LOCK_PARTS))
+live-lock-test: $(addprefix live-lock-,$(LIVE_LOCK_PARTS))
+# The programs are copied, because one part takes the locker away.
+$(addprefix live-lock-,$(LIVE_LOCK_PARTS)): PRIVATE_EXTRA = --uid 1000 --gid 1000 --tmpfs /opt/lopix/bin \
+	--bind "$(CURDIR)/build/live-captures" /captures \
+	--ro-bind tests/live/lock-etc/pam.d /etc/pam.d --ro-bind tests/lock_screen/etc/passwd /etc/passwd
+$(addprefix live-lock-,$(LIVE_LOCK_PARTS)): live-lock-%: $(LIVE_STAGE)/lopix-wm $(LIVE_STAGE)/lopix-session $(LIVE_STAGE)/lopix-shell $(LIVE_STAGE)/lopix-notifications $(LIVE_STAGE)/lopix-powerd $(LIVE_STAGE)/lopix-composite $(LIVE_STAGE)-lock/lopix-locker build/lock-check build/live-logind build/live-lock
+	mkdir -p $(LIVE_CAPTURES)
+	$(PRIVATE) timeout 150 dbus-run-session -- sh -c 'cp /build/live-stage/lopix-* /build/live-stage-lock/lopix-locker /opt/lopix/bin && DBUS_SYSTEM_BUS_ADDRESS=$$DBUS_SESSION_BUS_ADDRESS exec /build/live-lock $*'
 
 # Prove stale rebuilds: copy the checkout (no build/) into a mktemp
 # dir under build/ (trap-cleaned, parallel-safe), build fast, switch

@@ -1,0 +1,176 @@
+// Keeps somebody asking for the password while the screen is locked. The covers
+// of a lock screen stay when everything that belongs to it dies, and lopix-shell
+// starts a new one only while it lives itself. The session outlives it, so it
+// watches the process that keeps the lock screen alive, whoever started that,
+// and starts another one when it is gone. Until that is ready it keeps the covers
+// above everything that opens. It never removes them.
+import lopix.x11.core
+import lopix.x11.events
+import lopix.x11.properties
+import lopix.x11.windows as win
+import session.children
+import session.lock_mark
+import session.store
+import shared.event_wait as wait
+import std.io
+import std.mem
+import std.os
+import std.process
+
+extern "libc.so.6" fn poll(fds: *wait.Slot, n: u64, timeout: i32) -> i32
+
+// lopix-shell replaces the locker that it started at once. Two would do no
+// harm, the later one takes over, but one is enough.
+const GUARD_GRACE = 500000000
+const GUARD_AGAIN = 250000000
+const GUARD_AGAIN_MAX = 4000000000
+// Without a descriptor for the process, look this often.
+const GUARD_LOOK = 1000000000
+const LOCKER_NAME = "lopix-locker"
+
+struct LockGuard {
+    d: *const Display, key: u32, mark_key: u32, events: u32, on: bool, changed: bool, raise: bool,
+    // The process that keeps the lock screen alive, and a descriptor that
+    // becomes readable at its end. 0 and -1 for none.
+    locked: bool, mark: LockMark, fd: i32, alive: bool,
+    due: i64, delay: i64, child: Child,
+}
+
+fn guard_open(g: *LockGuard, d: *const Display) -> bool {
+    *g = LockGuard { d:d, fd:-1, delay:GUARD_AGAIN }
+    if !sibling(&g.child,LOCKER_NAME) { return false }
+    g.key = atom(d,LOCK_PROPERTY[..])
+    g.mark_key = atom(d,COVER_MARK[..])
+    var a: win.Attributes
+    if g.key == 0 || g.mark_key == 0 || win.attributes(d,d.screen.root,&a) != 0 { return false }
+    g.events = a.your_events | PROPERTY
+    if select_events(d,d.screen.root,g.events) != 0 { return false }
+    g.on = true
+    g.changed = true
+    return true
+}
+
+// A locker that runs goes on without the session.
+fn guard_close(g: *LockGuard) {
+    guard_forget(g)
+    if g.child.process != null { proc_close(g.child.process); g.child.process = null }
+    g.on = false
+}
+
+fn guard_event(g: *LockGuard, e: *const Event) {
+    if e.kind == 28 && e.window == g.d.screen.root && e.atom == g.key { g.changed = true }
+    if (e.kind == 19 || e.kind == 22) && e.parent == g.d.screen.root { g.raise = true }
+}
+
+fn guard_forget(g: *LockGuard) {
+    if g.fd >= 0 { os_close(g.fd as i64) }
+    g.fd = -1
+}
+
+// The covers of a dead lock screen cannot come back above a new window by
+// themselves. Their order stays as it is.
+fn guard_raise(g: *LockGuard) {
+    var ids: [TREE_MAX]u32
+    var tree: win.Tree
+    if win.query_tree(g.d,g.d.screen.root,ids[..],&tree) != 0 { return }
+    var open = false
+    var seen = false
+    for i in 0..tree.count {
+        if cover_mark(g.d,ids[i],g.mark_key) { seen = true; continue }
+        var a: win.Attributes
+        if seen && win.attributes(g.d,ids[i],&a) == 0 && a.map_state != 0 { open = true }
+    }
+    if !open { return }
+    for i in 0..tree.count { if cover_mark(g.d,ids[i],g.mark_key) { win.stack(g.d,ids[i],0,0) } }
+}
+
+fn guard_mind(g: *LockGuard, alive: bool) {
+    g.alive = alive
+    var events = g.events
+    if g.locked && !alive { events |= SUBSTRUCTURE }
+    select_events(g.d,g.d.screen.root,events)
+    // Whatever opened before is not told.
+    g.raise = g.locked && !alive
+}
+
+// The number may belong to another program by now.
+fn guard_named(pid: i32) -> bool {
+    var path: [32]u8
+    var name: [32]u8
+    mem_copy_bytes(&path[0],"/proc/",6)
+    let n = 6+digits(&path[6],pid as u32)
+    mem_copy_bytes(&path[n],"/comm",6)
+    let fd = os_open(&path[0],0x80000,0)
+    // It may be hidden from us, and is there all the same.
+    if fd < 0 { return kill(pid,0) == 0 }
+    defer os_close(fd)
+    let got = os_read(fd,&name[0],31)
+    if got <= 0 { return false }
+    return got == str_len(LOCKER_NAME)+1 && mem_cmp_bytes(&name[0],LOCKER_NAME,got-1) == 0
+}
+
+fn guard_ended(g: *LockGuard) -> bool {
+    if g.fd < 0 { return !guard_named(g.mark.keeper as i32) }
+    var slot = wait.Slot { fd:g.fd,events:wait.READ }
+    return poll(&slot,1,0) > 0
+}
+
+// Who keeps the lock now?
+fn guard_look(g: *LockGuard, now: i64) {
+    var m: LockMark
+    let locked = read_lock_mark(g.d,g.key,&m)
+    if locked && g.locked && m.stamp == g.mark.stamp && m.keeper == g.mark.keeper { return }
+    guard_forget(g)
+    g.locked = locked
+    guard_mind(g,false)
+    if !locked { g.delay = GUARD_AGAIN; return }
+    g.mark = m
+    g.due = now+GUARD_GRACE
+    let pid = m.keeper as i32
+    if pid <= 0 { return }
+    g.fd = @syscall(434,pid,0) as i32 // pidfd_open
+    if g.fd < 0 { g.fd = -1 }
+    if guard_named(pid) && !guard_ended(g) { guard_mind(g,true) }
+    if g.alive { g.delay = GUARD_AGAIN } else { guard_forget(g) }
+}
+
+fn guard_tick(g: *LockGuard) {
+    if !g.on { return }
+    let now = os_clock_ns()
+    if g.child.process != null && proc_try_wait(g.child.process,null) != 0 {
+        proc_close(g.child.process)
+        g.child.process = null
+        g.changed = true
+    }
+    if g.changed { g.changed = false; guard_look(g,now) }
+    if !g.locked { return }
+    if g.alive {
+        if !guard_ended(g) { return }
+        // It may have opened the screen just before.
+        guard_forget(g)
+        guard_mind(g,false)
+        g.due = now+GUARD_GRACE
+        guard_look(g,now)
+        if !g.locked || g.alive { return }
+    }
+    if g.raise { g.raise = false; guard_raise(g) }
+    if g.child.process != null || now < g.due { return }
+    io_println("lopix-session: nobody asks for the password; starting the lock screen again")
+    let args = [&g.child.path as *const u8,"--resume" as *const u8]
+    let how = ProcOpts { stdin_mode:PROC_STDIO_NULL }
+    g.child.process = proc_spawn(args[..],&how)
+    // Never give up: the desktop stays hidden, and only this opens it again.
+    g.due = now+g.delay
+    g.delay *= 2
+    if g.delay > GUARD_AGAIN_MAX { g.delay = GUARD_AGAIN_MAX }
+}
+
+fn guard_watch(g: *const LockGuard, w: *wait.Wait) {
+    if !g.on || !g.locked { return }
+    if g.alive {
+        if g.fd < 0 || wait.add(w,g.fd,wait.READ) < 0 { wait.before(w,os_clock_ns()+GUARD_LOOK) }
+        return
+    }
+    // The end of a child wakes the session.
+    if g.child.process == null { wait.before(w,g.due) }
+}

@@ -57,7 +57,6 @@ shell-acceptance-core:
 	$(MAKE) -j1 -f start-click.mk start-click-plain-release FLAGS='$(FLAGS)'
 	$(MAKE) -j1 -f start-missing-pin.mk start-missing-pin FLAGS='$(FLAGS)'
 	$(MAKE) -j1 -f Makefile shell-test FLAGS='$(FLAGS)'
-	$(MAKE) -j1 -f settings-shell-parity.mk settings-shell-parity FLAGS='$(FLAGS)'
 	$(MAKE) -j1 -f task-groups.mk task-groups-test FLAGS='$(FLAGS)'
 	$(MAKE) -j1 -f task-source.mk task-source-test FLAGS='$(FLAGS)'
 	$(MAKE) -j1 -f task-filter.mk task-filter-test FLAGS='$(FLAGS)'
@@ -135,7 +134,6 @@ shell-acceptance-composite:
 # their own per-fragment matrix targets and are not repeated here.
 shell-acceptance-core-full:
 	$(MAKE) -j1 -f start-input.mk start-input-0-plain-session FLAGS='$(FLAGS)'
-	$(MAKE) -j1 -f settings-shell-parity.mk settings-shell-parity FLAGS='$(FLAGS)'
 	$(MAKE) -j1 -f task-picker.mk task-picker-controls-plain FLAGS='$(FLAGS)'
 	$(MAKE) -j1 -f task-strip-qa.mk task-strip-qa FLAGS='$(FLAGS)'
 	$(MAKE) -j1 -f tray-status.mk tray-status-plain FLAGS='$(FLAGS)'

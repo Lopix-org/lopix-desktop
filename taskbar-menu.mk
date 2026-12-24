@@ -1,7 +1,7 @@
 include ux-review.mk
 
 # The menu of the taskbar in the real desktop.
-TASKBAR_MENU_CASES := taskbar-menu-mouse taskbar-menu-place taskbar-menu-start taskbar-menu-keys taskbar-menu-reader
+TASKBAR_MENU_CASES := taskbar-menu-mouse taskbar-menu-place taskbar-menu-hide taskbar-menu-start taskbar-menu-keys taskbar-menu-reader
 .PHONY: taskbar-menu-test $(TASKBAR_MENU_CASES)
 taskbar-menu-test: $(TASKBAR_MENU_CASES)
 

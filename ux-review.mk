@@ -79,6 +79,8 @@ $(UX_BIN)/sound-player: tests/mpris/player.fsc ux-review.mk $(LIB_INPUTS) $(LIVE
 	$(COMPILE) $< -o $@
 $(UX_BIN)/tray-sound $(UX_BIN)/tray-sound-output $(UX_BIN)/tray-power: tests/ux/sounds.fsc | $(UX_BIN)/sound-player
 $(UX_BIN)/settings-sound: tests/ux/sounds.fsc
+$(UX_BIN)/now-playing: tests/ux/sounds.fsc tests/ux/named.fsc tests/settings_frame_access/reader.fsc | $(UX_BIN)/sound-player
+$(UX_BIN)/system-load: tests/ux/named.fsc tests/settings_frame_access/reader.fsc
 $(UX_BIN)/desktop-icons $(UX_BIN)/desktop-icons-drive $(UX_BIN)/desktop-icons-menu $(UX_BIN)/desktop-icons-rename $(UX_BIN)/start-drives: tests/desktop_icons/home.fsc src/shared/icon_places.fsc
 
 # The apps in the scene with their icons on the taskbar.

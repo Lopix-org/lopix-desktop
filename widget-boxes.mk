@@ -2,7 +2,7 @@ include ux-review.mk
 
 # The widgets that open a box, in the real desktop. SCALE=200 and THEME=silver
 # work too.
-WIDGET_BOXES_CASES := widget-boxes-playing
+WIDGET_BOXES_CASES := widget-boxes-playing widget-boxes-load
 .PHONY: widget-boxes-test $(WIDGET_BOXES_CASES)
 widget-boxes-test: $(WIDGET_BOXES_CASES)
 

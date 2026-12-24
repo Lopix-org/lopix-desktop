@@ -2,7 +2,7 @@ include desktop-keys.mk
 
 # The Run dialog: the typed line without a screen, then the dialog in the real
 # desktop with real keys, clicks and a screen reader.
-RUN_CASES := run-dialog-keys run-dialog-fault run-dialog-targets run-dialog-mouse run-dialog-reader run-dialog-terminal run-dialog-windows
+RUN_CASES := run-dialog-keys run-dialog-fault run-dialog-targets run-dialog-mouse run-dialog-reader run-dialog-terminal run-dialog-windows run-dialog-start
 .PHONY: run-dialog-check run-dialog-test run-dialog-command $(RUN_CASES)
 run-dialog-test: run-dialog-check run-dialog-command $(RUN_CASES)
 run-dialog-check: $(LIB_INPUTS)
@@ -12,7 +12,7 @@ run-dialog-check: $(LIB_INPUTS)
 $(UX_BIN)/run-command: tests/run_dialog/command.fsc src/shell/run_command.fsc src/shell/catalog.fsc $(SHARED_INPUTS) run-dialog.mk $(LIVE_STAMP) | $(UX_BIN)
 	$(COMPILE) -I tests $< -o $@
 
-$(UX_BIN)/run-dialog: tests/run_dialog/run.fsc tests/settings_frame_access/reader.fsc tests/ux/stage.fsc tests/live/harness.fsc $(wildcard tests/integration/*.fsc) $(SHARED_INPUTS) run-dialog.mk $(LIVE_STAMP) | $(UX_BIN)
+$(UX_BIN)/run-dialog: tests/run_dialog/run.fsc tests/settings_frame_access/reader.fsc tests/ux/stage.fsc tests/ux/named.fsc tests/live/harness.fsc $(wildcard tests/integration/*.fsc) $(SHARED_INPUTS) run-dialog.mk $(LIVE_STAMP) | $(UX_BIN)
 	$(COMPILE) -I tests $< -o $@
 
 run-dialog-command: private PRIVATE_EXTRA = --ro-bind "$(CURDIR)/$(UX_BIN)" /opt/ux

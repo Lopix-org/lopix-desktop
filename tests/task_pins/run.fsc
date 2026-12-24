@@ -1,0 +1,490 @@
+// Taskbar pins from end to end: the list rules, the match with windows, and
+// the client of Shell against a real private Session with two taskbars.
+import shell.task_pins as bar
+import shell.catalog as catalog
+import shell.tasks as tasks
+import shared.bus as bus
+import shared.layout as l
+import shared.pins as contract
+import shared.task_groups as groups
+import shared.task_pins as api
+import shared.task_preferences as prefs
+import shared.widget_file as widget_file
+import shared.widget_layout as codec
+import shared.widgets as w
+import std.env
+import std.fs
+import std.io
+import std.mem
+import std.os as os
+import std.process
+import std.testing
+
+extern "libglib-2.0.so.0" fn g_file_set_contents(path: *const u8, data: *const u8, size: i64, error: **void) -> i32
+extern "libglib-2.0.so.0" fn g_file_get_contents(path: *const u8, contents: **u8, length: *i64, error: **void) -> i32
+extern "libglib-2.0.so.0" fn g_free(p: *void)
+extern "libglib-2.0.so.0" fn g_mkdir_with_parents(path: *const u8, mode: i32) -> i32
+extern "libglib-2.0.so.0" fn g_main_context_iteration(c: *void, block: i32) -> i32
+extern "libglib-2.0.so.0" fn g_timeout_add(ms: u32, cb: fn(*void) -> i32, data: *void) -> u32
+extern "libgio-2.0.so.0" fn g_app_info_monitor_get() -> *void
+extern "libgobject-2.0.so.0" fn g_signal_connect_data(o: *void, name: *const u8, cb: fn(*void,*void), data: *void, destroy: *void, flags: i32) -> u64
+extern "libdbus-1.so.3" fn dbus_bus_name_has_owner(c: *void, name: *const u8, err: *void) -> i32
+extern "libc.so.6" fn kill(pid: i32, sig: i32) -> i32
+extern "libc.so.6" fn chmod(path: *const u8, mode: u32) -> i32
+
+const DIR = "/tmp/config/lopix"
+const LAYOUT = "/tmp/config/lopix/layout.conf"
+const SHARED = "/tmp/config/lopix/task-pins.conf"
+const MAIL = "/tmp/catalog/applications/mail.desktop"
+const DEFAULTS = "files web mail term lopix-settings"
+const OLD_LAYOUT = "version=1\nrevision=3\npanel=1\ndisplay=-\nmonitor=-\nlength_percent=100\nthickness=0\nedge=1\nalignment=1\nwidgets=1234\nend\n"
+
+var session: *Process
+var layout: codec.State
+var second: i64
+var stuck: i64
+var news: bool
+
+fn tick(data: *void) -> i32 { return 1 }
+
+fn put(path: *const u8, text: *const u8) -> bool {
+    return g_file_set_contents(path,text,-1,null) != 0
+}
+
+fn holds(path: *const u8, want: *const u8) -> bool {
+    var p: *u8
+    if g_file_get_contents(path,&p,null,null) == 0 { return false }
+    defer g_free(p as *void)
+    return str_equal(p,want)
+}
+
+fn entry(path: *const u8, name: *const u8, rest: *const u8) -> bool {
+    var data: [512]u8
+    var pos: i64
+    let parts: [4]*const u8 = ["[Desktop Entry]\nType=Application\nExec=/usr/bin/true\nName=",name,"\n",rest]
+    for part in parts { mem_copy_bytes(&data[pos],part,str_len(part)+1); pos += str_len(part) }
+    return put(path,&data)
+}
+
+// The stems of a list, separated by spaces.
+fn list_is(list: *const contract.Pins, want: *const u8) -> bool {
+    var at: i64
+    for i in 0..list.size {
+        let id = &list.ids[i].text
+        let n = str_len(id)-8
+        if i > 0 { if want[at] != ' ' { return false }; at += 1 }
+        for j in 0..n { if want[at] != id[j] { return false }; at += 1 }
+    }
+    return want[at] == 0
+}
+
+fn shows(item: i64, want: *const u8) -> bool {
+    let list = bar.pins(item)
+    return list != null && list_is(list,want)
+}
+
+fn until_shown(item: i64, state: i64, want: *const u8) -> bool {
+    // After three lost waits the rest only costs time.
+    if stuck == 3 { return false }
+    let end = os.os_clock_ns()+5000000000
+    loop {
+        let at = bar.find(item)
+        if at != null && at.state == state && at.writing == 0 && at.reading == 0 && shows(item,want) { return true }
+        if os.os_clock_ns() > end {
+            stuck += 1
+            io_print("still: state ")
+            if at != null { io_print_i64(at.state); for i in 0..at.order.size { io_print(" "); io_print(&at.order.ids[i].text) } }
+            io_println("")
+            return false
+        }
+        g_main_context_iteration(null,1)
+    }
+}
+
+fn start_session() -> bool {
+    let args: [2]*const u8 = ["/build/lopix-session","--preferences-only"]
+    session = proc_spawn(args[..],null)
+    return session != null
+}
+
+fn end_session(signal: i32) {
+    kill(proc_pid(session) as i32,signal)
+    proc_wait(session,null)
+}
+
+// Another program changes the same list. Session may answer later.
+fn other_sends(c: *void, list: i64, expected: *const u8, value: *const u8) -> bool {
+    let m = bus.session_call(c,api.SET)
+    if m == null { return false }
+    defer bus.dbus_message_unref(m)
+    var it: bus.Iter
+    bus.dbus_message_iter_init_append(m,&it)
+    if !api.append_list(&it,list) || !contract.pin_string(&it,expected) || !contract.pin_string(&it,value) ||
+       bus.dbus_connection_send(c,m,null) == 0 { return false }
+    bus.dbus_connection_flush(c)
+    // The bus works in order, so its answer proves that it has the message.
+    return dbus_bus_name_has_owner(c,bus.SERVICE,null) != 0
+}
+
+// An error for a request that Session must refuse.
+fn refused(c: *void, list: *const u8, expected: *const u8, value: *const u8) -> bool {
+    let m = bus.session_call(c,api.SET)
+    if m == null { return false }
+    defer bus.dbus_message_unref(m)
+    var it: bus.Iter
+    bus.dbus_message_iter_init_append(m,&it)
+    if !contract.pin_string(&it,list) || !contract.pin_string(&it,expected) || !contract.pin_string(&it,value) { return false }
+    let reply = bus.session_reply(c,m)
+    if reply == null { return true }
+    bus.dbus_message_unref(reply)
+    return false
+}
+
+fn make(list: *contract.Pins, names: *const u8) -> bool {
+    *list = contract.Pins {}
+    var from = 0
+    for i in 0..str_len(names)+1 {
+        if names[i] != ' ' && names[i] != 0 { continue }
+        var id: [64]u8
+        mem_copy_bytes(&id,names+from,i-from)
+        mem_copy_bytes(&id[i-from],".desktop",9)
+        if !contract.append_id(list,id[0..str_len(&id)]) { return false }
+        from = i+1
+    }
+    return true
+}
+
+fn rules() {
+    var list: contract.Pins
+    test_expect(make(&list,"a b c"),"make a list")
+    test_expect(api.place(&list,"d.desktop","b.desktop") && list_is(&list,"a d b c"),"add in the middle")
+    test_expect(api.place(&list,"e.desktop",null) && list_is(&list,"a d b c e"),"add at the end")
+    test_expect(api.place(&list,"e.desktop","a.desktop") && list_is(&list,"e a d b c"),"move to the front")
+    test_expect(api.place(&list,"e.desktop","c.desktop") && list_is(&list,"a d b e c"),"move back")
+    test_expect(api.place(&list,"a.desktop",null) && list_is(&list,"d b e c a"),"move to the end")
+    test_expect(!api.place(&list,"a.desktop","gone.desktop") && !api.place(&list,"a.desktop","a.desktop") &&
+        !api.place(&list,"no/path.desktop",null) && !api.place(&list,"name",null) &&
+        list_is(&list,"d b e c a"),"a refused change leaves the list alone")
+    test_expect(api.remove(&list,"d.desktop") && api.remove(&list,"a.desktop") && !api.remove(&list,"a.desktop") &&
+        list_is(&list,"b e c"),"remove")
+    for i in 0..125 {
+        var name: [16]u8
+        mem_copy_bytes(&name,"x000.desktop",13)
+        name[1] = (48+i/100) as u8; name[2] = (48+i/10%10) as u8; name[3] = (48+i%10) as u8
+        api.place(&list,&name,null)
+    }
+    test_expect(list.size == 128 && !api.place(&list,"over.desktop",null) &&
+        api.place(&list,"c.desktop","b.desktop") && list.size == 128,"a full list can still be sorted")
+}
+
+fn item_with(options: *const u8) -> w.Instance {
+    var item = w.Instance { kind:l.WidgetId.Tasks }
+    let n = str_len(options)
+    mem_copy_bytes(&item.options.data,options,n)
+    item.options.len = n
+    return item
+}
+
+fn option_is(item: *const w.Instance, name: *const u8, value: *const u8) -> bool {
+    return w.same(w.option(item,name[0..str_len(name)]),value[0..str_len(value)])
+}
+
+// The choice of a widget. Whatever is missing or damaged means sync.
+fn choice() {
+    let on: [8]*const u8 = ["","sync_pins:no","own_pins:5","own_pins:5,sync_pins:maybe","own_pins:x,sync_pins:no",
+        "own_pins:0,sync_pins:no","own_pins:1000000000000,sync_pins:no","own_pins:05,sync_pins:no"]
+    for text in on { var item = item_with(text); test_expect(api.synced(&item) && api.list_of(&item) == api.SHARED,"sync is on") }
+    var item = item_with("own_pins:5,sync_pins:no")
+    test_expect(!api.synced(&item) && api.list_of(&item) == 5,"sync is off")
+    item = item_with("")
+    test_expect(api.set_synced(&item,false) && !api.synced(&item) && api.own_list(&item) > 0,"switch off")
+    let own = api.own_list(&item)
+    test_expect(api.set_synced(&item,true) && api.synced(&item) && api.own_list(&item) == own &&
+        option_is(&item,"sync_pins",""),"on keeps the number")
+    test_expect(api.set_synced(&item,false) && api.list_of(&item) == own,"off finds it again")
+    var other = item_with("own_pins:x")
+    test_expect(api.set_synced(&other,false) && api.own_list(&other) != own && !api.synced(&other),"a damaged number is replaced")
+}
+
+// Windows go through the same two steps as in the bar: name, then group.
+fn matching() {
+    var list: contract.Pins
+    make(&list,"gone web files")
+    let classes = ["web\0Web\0"[..],"files\0org.files\0"[..],"x\0Unknown\0"[..],"web\0python\0"[..],"web2\0WEB\0"[..],""[..]]
+    let want = [1,2,-1,-1,1,-1]
+    var windows: [6]groups.Client
+    for i in 0..6 {
+        windows[i].id = (i+1) as u32
+        tasks.identify_client(&windows[i],classes[i])
+        test_expect(api.pin_of(&list,&windows[i]) == want[i],"window finds its pin")
+    }
+    var model: groups.Model
+    var unsure = groups.Client { id:7,desktop:"web.desktop"[..],ambiguous:true }
+    test_expect(api.pin_of(&list,&unsure) == -1,"an uncertain window has no pin")
+    test_expect(groups.rebuild(&model,windows[..],0,groups.Options { grouped:true }) && model.count == 5,"groups")
+    for i in 0..model.size {
+        let member = &model.members[i]
+        let first = &model.members[model.groups[member.group].first]
+        test_expect(api.pin_of(&list,&windows[member.source]) == api.pin_of(&list,&windows[first.source]),
+            "a group has one pin")
+    }
+}
+
+fn fixtures() -> bool {
+    if env_set("HOME","/tmp/home") != 0 || env_set("XDG_CONFIG_HOME","/tmp/config") != 0 ||
+       env_set("XDG_DATA_HOME","/tmp/user-data") != 0 || env_set("XDG_DATA_DIRS","/tmp/catalog") != 0 ||
+       g_mkdir_with_parents("/tmp/catalog/applications",448) != 0 || g_mkdir_with_parents(DIR,448) != 0 { return false }
+    // Aardvark is first by name and has no place in the first list. The
+    // default browser wins over the first one, and a hidden app is no app.
+    return entry("/tmp/catalog/applications/aardvark.desktop","Aardvark","Categories=Graphics;\n") &&
+        entry("/tmp/catalog/applications/files.desktop","Files","Categories=FileManager;\nStartupWMClass=org.files\n") &&
+        entry("/tmp/catalog/applications/abrowser.desktop","A Browser","Categories=WebBrowser;\n") &&
+        entry("/tmp/catalog/applications/web.desktop","Web","Categories=WebBrowser;\nMimeType=x-scheme-handler/https;\n") &&
+        entry(MAIL,"Mail","Categories=Email;\n") &&
+        entry("/tmp/catalog/applications/aterm.desktop","A Terminal","Categories=TerminalEmulator;\nNoDisplay=true\n") &&
+        entry("/tmp/catalog/applications/term.desktop","Terminal","Categories=TerminalEmulator;\n") &&
+        entry("/tmp/catalog/applications/lopix-settings.desktop","Settings","Categories=Settings;\n") &&
+        put("/tmp/catalog/applications/mimeapps.list","[Default Applications]\nx-scheme-handler/https=web.desktop\n")
+}
+
+fn save_layout() -> bool {
+    var doc: codec.Document
+    return codec.encode(&layout,&doc) && g_file_set_contents(LAYOUT,&doc.data,doc.len,null) != 0
+}
+
+// What a new Shell reads.
+fn load_layout() -> bool { return widget_file.stored_widgets(LAYOUT,&layout) == widget_file.Origin.Saved }
+
+fn tasks_on(panel: i64) -> i64 {
+    let i = w.first_of(&layout.view,panel,l.WidgetId.Tasks)
+    if i < 0 { return 0 }
+    return layout.view.items[i].id
+}
+
+// The same step as in edit mode: the draft changes, and the bar follows it.
+fn switch(item: i64, on: bool) -> bool {
+    let i = w.find(&layout.view,item)
+    if i < 0 || !api.set_synced(&layout.view.items[i],on) { return false }
+    bar.follow(&layout.view)
+    return true
+}
+
+fn own_file(item: i64, out: *u8) -> bool {
+    let i = w.find(&layout.view,item)
+    var pos: i64
+    let dst = out[0..79]
+    if !prefs.append_text(dst,&pos,"/tmp/config/lopix/task-pins-") ||
+       !prefs.append_number(dst,&pos,api.own_list(&layout.view.items[i])) || !prefs.append_text(dst,&pos,".conf") { return false }
+    out[pos] = 0
+    return true
+}
+
+fn apps_changed(monitor: *void, data: *void) { news = true }
+
+// GLib tells the running Shell when an app came or went, sometimes more than
+// once for one file. Read the catalog each time, as Shell does.
+fn catalog_has(id: *const u8, there: bool) -> bool {
+    let end = os.os_clock_ns()+10000000000
+    loop {
+        if news {
+            news = false
+            let old = catalog.reload_catalog()
+            catalog.release_list(old)
+            if (bar.app(id) >= 0) == there { return true }
+        }
+        if os.os_clock_ns() > end { return false }
+        g_main_context_iteration(null,1)
+    }
+}
+
+fn both(want: *const u8) -> bool { return until_shown(6,bar.State.Ready,want) && until_shown(second,bar.State.Ready,want) }
+
+// Session and Shell both start again from what is saved.
+fn restart() -> bool {
+    bar.close()
+    end_session(15)
+    if !start_session() || !load_layout() || !bar.open() { return false }
+    bar.follow(&layout.view)
+    return true
+}
+
+fn lasts(first: *const u8, other: *const u8) -> bool {
+    return save_layout() && restart() && until_shown(6,bar.State.Ready,first) && until_shown(second,bar.State.Ready,other)
+}
+
+fn main() -> i64 {
+    rules()
+    choice()
+    if !fixtures() { return 1 }
+    let server_args: [9]*const u8 = ["/server",":91","--headless","--width","420","--height","480","--auth-out","/tmp/auth"]
+    let server = proc_spawn(server_args[..],null)
+    if server == null { return 1 }
+    defer { proc_kill(server); proc_wait(server,null) }
+    for i in 0..500 {
+        if fs_exists("/tmp/auth") { break }
+        os.os_sleep_ms(10)
+    }
+    g_timeout_add(100,tick,null)
+    g_signal_connect_data(g_app_info_monitor_get(),"changed",apps_changed,null,null,0)
+    catalog.load_catalog(true)
+    matching()
+
+    // A configuration from the first version, and no Session yet.
+    test_expect(put(LAYOUT,OLD_LAYOUT) && widget_file.stored_widgets(LAYOUT,&layout) == widget_file.Origin.Older,"old layout")
+    test_expect(tasks_on(1) == 6 && bar.open(),"open")
+    bar.follow(&layout.view)
+    test_expect(until_shown(6,bar.State.Away,DEFAULTS),"first list without Session")
+    test_expect(!bar.add(6,"aardvark.desktop",null) && shows(6,DEFAULTS),"nothing changes without Session")
+    if !start_session() { return 1 }
+    test_expect(until_shown(6,bar.State.Ready,DEFAULTS) && !fs_exists(SHARED),"first list from an old configuration")
+
+    // A new taskbar on a second monitor shows the same pins at once, before
+    // the layout is saved.
+    if !load_layout() { test_expect(false,"converted layout"); return test_finish() }
+    var panel = *l.panel_at(&layout.view.source,0)
+    panel.id = 2
+    mem_copy_bytes(&panel.display.bytes,"HDMI-2",6)
+    panel.display.length = 6
+    panel.monitor = panel.display
+    layout.view.source.extra[0] = panel
+    layout.view.source.count = 2
+    test_expect(codec.add_defaults(&layout,2),"second taskbar")
+    second = tasks_on(2)
+    bar.follow(&layout.view)
+    test_expect(second > 6 && shows(second,DEFAULTS),"the same pins on a new taskbar")
+    test_expect(save_layout(),"save the layout")
+
+    // Every change on one bar is on the other at once, before Session answers.
+    bar.take()
+    test_expect(bar.add(6,"aardvark.desktop","web.desktop") && shows(6,"files aardvark web mail term lopix-settings") &&
+        shows(second,"files aardvark web mail term lopix-settings") && bar.take(),"add on one, see it on both")
+    test_expect(bar.move(second,"term.desktop","files.desktop") && bar.remove(6,"lopix-settings.desktop"),
+        "both bars right after each other")
+    test_expect(both("term files aardvark web mail"),"none is lost")
+    let five = "version=1\nterm.desktop\nfiles.desktop\naardvark.desktop\nweb.desktop\nmail.desktop\nend\n"
+    test_expect(holds(SHARED,five),"file")
+    test_expect(!bar.add(6,"web.desktop",null) && !bar.move(6,"nothing.desktop",null) &&
+        !bar.remove(6,"nothing.desktop") && !bar.add(77,"web.desktop",null) && both("term files aardvark web mail"),"no change")
+    test_expect(lasts("term files aardvark web mail","term files aardvark web mail"),"restart with sync on")
+
+    // Off: nothing moves. Then each goes its own way.
+    var own: [80]u8
+    let before = layout
+    test_expect(switch(second,false) && shows(second,"term files aardvark web mail"),"off moves nothing")
+    test_expect(bar.remove(6,"term.desktop") && shows(6,"files aardvark web mail") && shows(second,"term files aardvark web mail"),
+        "not even while Session makes the copy")
+    test_expect(until_shown(second,bar.State.Ready,"term files aardvark web mail") && own_file(second,&own) && holds(&own,five),"copy is saved")
+    test_expect(bar.remove(second,"aardvark.desktop") && until_shown(second,bar.State.Ready,"term files web mail") &&
+        until_shown(6,bar.State.Ready,"files aardvark web mail"),"its own changes stay")
+    test_expect(bar.move(6,"mail.desktop","files.desktop") && until_shown(6,bar.State.Ready,"mail files aardvark web") &&
+        shows(second,"term files web mail"),"changes elsewhere do not reach it")
+    test_expect(lasts("mail files aardvark web","term files web mail"),"restart with sync off")
+
+    // On: the shared list, untouched. Off again: the own list, not a copy.
+    let off = layout
+    test_expect(switch(second,true) && shows(second,"mail files aardvark web"),"on shows the shared pins")
+    test_expect(both("mail files aardvark web") && holds(SHARED,"version=1\nmail.desktop\nfiles.desktop\naardvark.desktop\nweb.desktop\nend\n") &&
+        holds(&own,"version=1\nterm.desktop\nfiles.desktop\nweb.desktop\nmail.desktop\nend\n"),"no list changes the other")
+    let on = layout
+    layout = off
+    bar.follow(&layout.view)
+    test_expect(until_shown(second,bar.State.Ready,"term files web mail") && shows(6,"mail files aardvark web"),"undo of on gives the own pins back")
+    layout = on
+    bar.follow(&layout.view)
+    test_expect(lasts("mail files aardvark web","mail files aardvark web"),"restart with sync on again")
+    test_expect(bar.remove(second,"aardvark.desktop") && both("mail files web"),"shared again")
+    test_expect(switch(second,false) && until_shown(second,bar.State.Ready,"term files web mail") && shows(6,"mail files web"),"off again")
+    test_expect(lasts("mail files web","term files web mail"),"restart with sync off again")
+
+    // Undo takes back the switch together with its list. A new off is a copy.
+    let undone = layout
+    layout = before
+    bar.follow(&layout.view)
+    test_expect(shows(second,"mail files web") && switch(second,false) &&
+        until_shown(second,bar.State.Ready,"mail files web"),"a copy after undo")
+    test_expect(bar.remove(second,"web.desktop") && until_shown(second,bar.State.Ready,"mail files"),"a list of its own")
+    layout = undone
+    bar.follow(&layout.view)
+    test_expect(until_shown(second,bar.State.Ready,"term files web mail") && shows(6,"mail files web"),"redo finds the first list")
+
+    // The monitor goes and comes back, in both states. The layout keeps the
+    // taskbar. The bars that are left may also be all that Shell passes on.
+    for step in 0..2 {
+        let whole = layout
+        var want: *const u8 = "term files web mail"
+        if step == 1 { want = "mail files web" }
+        test_expect(codec.remove_panel(&layout,2),"unplug")
+        bar.follow(&layout.view)
+        test_expect(bar.pins(second) == null && until_shown(6,bar.State.Ready,"mail files web"),"the shared list stays")
+        layout = whole
+        bar.follow(&layout.view)
+        test_expect(until_shown(second,bar.State.Ready,want) && shows(6,"mail files web"),"plugged in again")
+        if step == 0 { test_expect(switch(second,true),"now with sync on") }
+    }
+    test_expect(save_layout(),"save")
+
+    // Another program.
+    let c = bus.open_bus()
+    if c == null { return 1 }
+    defer bus.close_bus(c)
+    let mfw = "version=1\nmail.desktop\nfiles.desktop\nweb.desktop\nend\n"
+    let three = "version=1\nmail.desktop\nweb.desktop\nterm.desktop\nend\n"
+    test_expect(other_sends(c,api.SHARED,mfw,three) && both("mail web term"),"live change")
+    test_expect(refused(c,"shared",mfw,mfw) && refused(c,"shared",three,"version=1\nbad\nend\n") &&
+        refused(c,"1000000000000","",three) && refused(c,"0","",three) && refused(c,"../start","",three) && refused(c,"","",three) && holds(SHARED,three),"Session refuses")
+
+    // Somebody else is first: ours shows, then goes back to theirs.
+    var pid = proc_pid(session) as i32
+    kill(pid,19)
+    test_expect(other_sends(c,api.SHARED,three,"version=1\nweb.desktop\nend\n") && bar.add(6,"files.desktop",null) &&
+        shows(6,"mail web term files"),"shown before the answer")
+    kill(pid,18)
+    test_expect(both("web") && bar.take_refused(6) && !bar.take_refused(6),"rolled back to theirs")
+
+    // A disk that cannot be written. A bar without a saved copy goes on with
+    // the shared pins and gets its own list with its next change.
+    test_expect(chmod(DIR,365) == 0 && bar.add(6,"files.desktop",null) && shows(second,"web files"),"shown")
+    test_expect(both("web") && bar.take_refused(6),"rolled back")
+    test_expect(holds(SHARED,"version=1\nweb.desktop\nend\n"),"file is as before")
+    layout = before
+    test_expect(switch(second,false) && until_shown(second,bar.State.Ready,"web") && own_file(second,&own) && !fs_exists(&own),"no copy")
+    test_expect(chmod(DIR,448) == 0 && bar.add(second,"term.desktop",null) && until_shown(second,bar.State.Ready,"web term") &&
+        shows(6,"web") && holds(&own,"version=1\nweb.desktop\nterm.desktop\nend\n"),"own list with the next change")
+
+    // Session dies with a change on its way, and comes back.
+    kill(pid,19)
+    test_expect(bar.add(6,"mail.desktop","web.desktop"),"on its way")
+    end_session(9)
+    test_expect(until_shown(6,bar.State.Away,"web") && bar.take_refused(6),"lost with Session")
+    if !start_session() { return 1 }
+    test_expect(until_shown(6,bar.State.Ready,"web") && until_shown(second,bar.State.Ready,"web term"),"Session is back")
+    test_expect(bar.add(6,"mail.desktop","web.desktop") && until_shown(6,bar.State.Ready,"mail web"),"works again")
+
+    // An app goes and comes back. Neighbors move around it.
+    test_expect(bar.app("mail.desktop") >= 0 && fs_unlink(MAIL) == 0,"uninstall")
+    test_expect(catalog_has("mail.desktop",false) && bar.app("web.desktop") >= 0 && shows(6,"mail web"),"hidden, not lost")
+    test_expect(bar.add(6,"files.desktop","web.desktop") && until_shown(6,bar.State.Ready,"mail files web") &&
+        entry(MAIL,"Mail","Categories=Email;\n"),"install")
+    test_expect(catalog_has("mail.desktop",true) && shows(6,"mail files web"),"back in its place")
+
+    // An empty list is a choice. It is not the first list.
+    test_expect(bar.remove(6,"mail.desktop") && bar.remove(6,"files.desktop") && bar.remove(6,"web.desktop") &&
+        until_shown(6,bar.State.Ready,"") && holds(SHARED,"version=1\nend\n"),"empty")
+
+    // A damaged file stays as it is, and only its own list stops.
+    test_expect(save_layout() && put(SHARED,"version=1\nweb.desk") && restart(),"damage")
+    test_expect(until_shown(6,bar.State.Damaged,DEFAULTS) && until_shown(second,bar.State.Ready,"web term"),"damaged")
+    test_expect(!bar.add(6,"web.desktop",null) && until_shown(6,bar.State.Damaged,DEFAULTS),"still damaged")
+    test_expect(refused(c,"shared","","version=1\nend\n") && holds(SHARED,"version=1\nweb.desk"),"nobody replaces it")
+    test_expect(put(SHARED,"version=1\nterm.desktop\nend\n") && !bar.add(6,"web.desktop",null) &&
+        until_shown(6,bar.State.Ready,"term") && bar.add(6,"web.desktop",null) &&
+        until_shown(6,bar.State.Ready,"term web"),"repaired")
+
+    // Removing a taskbar for good leaves the shared list alone.
+    test_expect(codec.remove_panel(&layout,2) && save_layout() && restart(),"remove the second taskbar")
+    test_expect(until_shown(6,bar.State.Ready,"term web") && holds(SHARED,"version=1\nterm.desktop\nweb.desktop\nend\n") &&
+        holds(&own,"version=1\nweb.desktop\nterm.desktop\nend\n"),"both lists are kept")
+    bar.close()
+    end_session(15)
+    return test_finish()
+}

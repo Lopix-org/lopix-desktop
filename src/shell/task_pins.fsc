@@ -1,0 +1,424 @@
+// The pinned apps of the taskbars, as Session keeps them. pins() is the one
+// question a bar asks. It gives the shared list, or the own list of a widget
+// with sync off. Nothing here waits for Session: GLib wakes the loop when an
+// answer or a change arrives.
+//
+// A change shows at once and goes back when Session refuses it. Writes go to
+// the owner that sent the list, so a new Session never gets an older one.
+//
+// Call open() after the catalog is loaded, follow() with every new layout,
+// also with the draft while editing, and draw again when take() says so.
+import shared.bus as bus
+import shared.layout as layout
+import shared.pins as contract
+import shared.task_pins as api
+import shared.widgets as widgets
+import shell.art as art
+import shell.catalog as catalog
+import std.mem
+
+extern "libglib-2.0.so.0" fn g_unix_fd_add(fd: i32, events: i32, cb: fn(i32,i32,*void) -> i32, data: *void) -> u32
+extern "libglib-2.0.so.0" fn g_idle_add(cb: fn(*void) -> i32, data: *void) -> u32
+extern "libglib-2.0.so.0" fn g_source_remove(id: u32) -> i32
+extern "libgobject-2.0.so.0" fn g_object_unref(p: *void)
+extern "libdbus-1.so.3" fn dbus_connection_get_unix_fd(c: *void, fd: *i32) -> i32
+extern "libdbus-1.so.3" fn dbus_message_get_reply_serial(m: *void) -> u32
+
+const OWNER_MATCH = "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.lopix.Session1'"
+const CHANGE_MATCH = "type='signal',sender='org.lopix.Session1',interface='org.lopix.Session1',member='TaskPinsChanged'"
+// Settings brings its own entry when it is installed as an app.
+const SETTINGS = "lopix-settings.desktop"
+const EVENTS = 25 // G_IO_IN, G_IO_ERR, G_IO_HUP
+
+// Only a Ready list takes changes. The others show the last known pins.
+enum State { Waiting, Ready, Damaged, Away }
+struct List {
+    number: i64, state: i64, refused: bool,
+    // An own list that Session does not have yet starts as a copy of the
+    // shared one. Until copied is set it shows whatever the shared one shows.
+    copied: bool, tried: bool,
+    order: contract.Pins, saved: contract.PinDocument,
+    reading: u32, writing: u32, // Serial of the request on its way.
+}
+// One open-apps widget. off: it shows the own list, not only remembers it.
+struct Strip { item: i64, own: i64, off: bool }
+
+// The first list is the shared one. Unused own lists stay until their place
+// is needed, so a change on its way is finished.
+const LISTS = widgets.CAPACITY+1
+var lists: [LISTS]List
+var strips: [widgets.CAPACITY]Strip
+var strip_count: i64
+var defaults: contract.Pins
+var connection: *void
+var source: u32
+var idle: u32
+var owner: [256]u8
+var changed: bool
+
+// ---- What the bar asks ----
+
+fn list_at(number: i64) -> *List {
+    if number == api.SHARED { return &lists[0] }
+    for &l in lists[1..] { if l.number == number { return l } }
+    return null
+}
+
+fn find(item: i64) -> *List {
+    for &s in strips[..strip_count] {
+        if s.item != item { continue }
+        if s.off { return list_at(s.own) }
+        return &lists[0]
+    }
+    return null
+}
+
+fn shown(l: *const List) -> *const contract.Pins {
+    if l.number != api.SHARED && l.saved.data[0] == 0 && !l.copied { return &lists[0].order }
+    return &l.order
+}
+
+// All pins of a widget in order, also of apps that are not installed. Null
+// for a widget that follow() has not seen.
+fn pins(item: i64) -> *const contract.Pins {
+    let l = find(item)
+    if l == null { return null }
+    return shown(l)
+}
+
+// The app of a pin in the catalog. -1 hides the pin until the app is back.
+fn app(id: *const u8) -> i64 {
+    for i in 0..catalog.installed { if str_equal(catalog.apps[i].id,id) { return i } }
+    return -1
+}
+
+// True once after each change to a list or its state.
+fn take() -> bool {
+    let seen = changed
+    changed = false
+    return seen
+}
+
+// True once after Session refused a change to the list of this widget.
+fn take_refused(item: i64) -> bool {
+    let l = find(item)
+    if l == null || !l.refused { return false }
+    l.refused = false
+    return true
+}
+
+fn add(item: i64, id: *const u8, before: *const u8) -> bool {
+    let l = editable(item)
+    if l == null || contract.position(shown(l),id) >= 0 { return false }
+    var next = *shown(l)
+    return api.place(&next,id,before) && commit(l,&next)
+}
+
+fn move(item: i64, id: *const u8, before: *const u8) -> bool {
+    let l = editable(item)
+    if l == null || contract.position(shown(l),id) < 0 { return false }
+    var next = *shown(l)
+    return api.place(&next,id,before) && commit(l,&next)
+}
+
+fn remove(item: i64, id: *const u8) -> bool {
+    let l = editable(item)
+    if l == null { return false }
+    var next = *shown(l)
+    return api.remove(&next,id) && commit(l,&next)
+}
+
+// ---- First run ----
+
+fn handler(kind: *const u8, glyph: i64) -> i64 {
+    if kind != null {
+        let info = catalog.g_app_info_get_default_for_type(kind,0)
+        if info != null {
+            defer g_object_unref(info)
+            let id = catalog.g_app_info_get_id(info)
+            if id != null {
+                let i = app(id)
+                if i >= 0 { return i }
+            }
+        }
+    }
+    for i in 0..catalog.installed { if catalog.apps[i].glyph as i64 == glyph { return i } }
+    return -1
+}
+
+// Files, browser, mail, terminal and Settings, as far as they are installed.
+// Taken once, so a list that was never changed stays the same while Shell runs.
+fn first_run(out: *contract.Pins) {
+    *out = contract.Pins {}
+    let kinds: [4]*const u8 = ["inode/directory","x-scheme-handler/https","x-scheme-handler/mailto",null]
+    let glyphs = [art.Glyph.Folder,art.Glyph.Browser,art.Glyph.Mail,art.Glyph.Terminal]
+    for i in 0..5 {
+        var found = -1
+        if i < 4 { found = handler(kinds[i],glyphs[i] as i64) } else { found = app(SETTINGS) }
+        if found < 0 { continue }
+        let id = catalog.apps[found].id
+        contract.append_id(out,id[0..str_len(id)])
+    }
+}
+
+// ---- Session ----
+
+fn open() -> bool {
+    first_run(&defaults)
+    lists[0] = List { state:State.Away,order:defaults }
+    return connect()
+}
+
+fn connect() -> bool {
+    if connection != null { return true }
+    let c = bus.open_bus()
+    if c == null { return false }
+    var fd: i32
+    if dbus_connection_get_unix_fd(c,&fd) == 0 { bus.close_bus(c); return false }
+    bus.dbus_bus_add_match(c,OWNER_MATCH,null)
+    bus.dbus_bus_add_match(c,CHANGE_MATCH,null)
+    connection = c
+    source = g_unix_fd_add(fd,EVENTS,readable,null)
+    read(&lists[0])
+    return true
+}
+
+fn close() {
+    disconnect()
+    for &l in lists[1..] { l.number = 0 }
+    strip_count = 0
+    changed = false
+}
+
+fn disconnect() {
+    if source != 0 { g_source_remove(source); source = 0 }
+    if idle != 0 { g_source_remove(idle); idle = 0 }
+    if connection != null { bus.close_bus(connection); connection = null }
+    owner[0] = 0
+    for &l in lists { if used(l) { lose(l) } }
+}
+
+fn used(l: *const List) -> bool { return l == &lists[0] || l.number != 0 }
+
+fn wanted(number: i64) -> bool {
+    for &s in strips[..strip_count] { if s.own == number { return true } }
+    return false
+}
+
+// Learn which widget shows which list. Removing one changes no list.
+fn follow(view: *const widgets.Snapshot) {
+    connect()
+    if lists[0].state == State.Away { read(&lists[0]) }
+    strip_count = 0
+    for &item in view.items[..view.count] {
+        if item.kind != layout.WidgetId.Tasks { continue }
+        strips[strip_count] = Strip { item:item.id,own:api.own_list(item),off:!api.synced(item) }
+        strip_count += 1
+    }
+    for &s in strips[..strip_count] {
+        if s.own == api.SHARED { continue }
+        var l = list_at(s.own)
+        if l == null {
+            for &old in lists[1..] { if (old.number == api.SHARED || !wanted(old.number)) && old.writing == 0 { l = old; break } }
+            if l == null { continue }
+            *l = List { number:s.own,state:State.Away }
+        }
+        if l.state == State.Away { read(l) }
+        if s.off { start_copy(l) }
+    }
+    changed = true
+}
+
+// Freeze what the bar shows when sync goes off, and save it as the own list
+// when Session says that there is none. One try: a full disk must not keep
+// both busy. The next change of the pins or the next Session tries again.
+fn start_copy(l: *List) {
+    if l.saved.data[0] != 0 || l.tried || lists[0].state != State.Ready || l.state == State.Damaged { return }
+    if !l.copied { l.order = lists[0].order; l.copied = true; changed = true }
+    if l.state != State.Ready || l.writing != 0 { return }
+    l.tried = true
+    if !write(l) { l.copied = false }
+}
+
+fn start_copies() {
+    for &s in strips[..strip_count] {
+        if !s.off { continue }
+        let l = list_at(s.own)
+        if l != null { start_copy(l) }
+    }
+}
+
+// Sending may read answers ahead. The descriptor stays quiet about those, so
+// look once more before the loop sleeps.
+fn soon() { if idle == 0 { idle = g_idle_add(later,null) } }
+fn later(data: *void) -> i32 { idle = 0; pump(); return 0 }
+fn readable(fd: i32, events: i32, data: *void) -> i32 {
+    pump()
+    if connection != null { return 1 }
+    return 0
+}
+
+fn pump() {
+    if connection == null { return }
+    let alive = bus.dbus_connection_read_write(connection,0) != 0
+    loop {
+        let m = bus.dbus_connection_pop_message(connection)
+        if m == null { break }
+        receive(m)
+        bus.dbus_message_unref(m)
+    }
+    if !alive { disconnect() }
+}
+
+fn send(m: *void) -> u32 {
+    var serial: u32
+    if bus.dbus_connection_send(connection,m,&serial) == 0 { return 0 }
+    bus.dbus_connection_flush(connection)
+    soon()
+    return serial
+}
+
+fn read(l: *List) {
+    if connection == null { return }
+    let m = bus.dbus_message_new_method_call(bus.SERVICE,bus.OBJECT,bus.SERVICE,api.GET)
+    if m == null { return }
+    defer bus.dbus_message_unref(m)
+    var it: bus.Iter
+    bus.dbus_message_iter_init_append(m,&it)
+    if !api.append_list(&it,l.number) { return }
+    l.reading = send(m)
+    if l.reading != 0 { l.state = State.Waiting }
+}
+
+fn write(l: *List) -> bool {
+    if connection == null || owner[0] == 0 { return false }
+    var doc: contract.PinDocument
+    contract.format_pins(&l.order,&doc)
+    if str_equal(&doc.data,&l.saved.data) { return true }
+    let m = bus.dbus_message_new_method_call(&owner,bus.OBJECT,bus.SERVICE,api.SET)
+    if m == null { return false }
+    defer bus.dbus_message_unref(m)
+    var it: bus.Iter
+    bus.dbus_message_iter_init_append(m,&it)
+    if !api.append_list(&it,l.number) || !contract.pin_string(&it,&l.saved.data) ||
+       !contract.pin_string(&it,&doc.data) { return false }
+    l.writing = send(m)
+    return l.writing != 0
+}
+
+fn editable(item: i64) -> *List {
+    let l = find(item)
+    if l == null || l.state == State.Ready { return l }
+    // The file may be repaired by now. The next try then works.
+    if l.state != State.Waiting { read(l) }
+    return null
+}
+
+fn commit(l: *List, next: *const contract.Pins) -> bool {
+    if api.same(shown(l),next) { return true }
+    l.order = *next
+    l.copied = true
+    l.refused = false
+    changed = true
+    // A change made meanwhile follows the answer to the first.
+    if l.writing != 0 || write(l) { return true }
+    restore(l)
+    return false
+}
+
+// Back to what Session last said.
+fn restore(l: *List) {
+    if l.saved.data[0] == 0 { l.order = defaults; l.copied = false }
+    else { contract.parse_pins(&l.saved.data,&l.order) }
+    changed = true
+}
+
+fn lose(l: *List) {
+    if l.writing != 0 { restore(l); l.refused = true }
+    l.reading = 0
+    l.writing = 0
+    l.state = State.Away
+    l.tried = false
+    changed = true
+}
+
+fn adopt(l: *List, data: *const u8) {
+    if l.state == State.Ready && str_equal(data,&l.saved.data) { return }
+    changed = true
+    var list: contract.Pins
+    if data[0] == 0 {
+        list = defaults
+        // Keep the frozen copy until it is saved.
+        if l.number != api.SHARED && l.copied { list = l.order }
+    } else if !contract.parse_pins(data,&list) { l.state = State.Damaged; return }
+    l.order = list
+    mem_copy_bytes(&l.saved.data,data,str_len(data)+1)
+    l.state = State.Ready
+    start_copies()
+}
+
+fn text(it: *bus.Iter) -> *const u8 {
+    var value: *const u8
+    bus.dbus_message_iter_get_basic(it,&value as *void)
+    bus.dbus_message_iter_next(it)
+    return value
+}
+
+fn receive(m: *void) {
+    let kind = bus.dbus_message_get_type(m)
+    let sender = bus.dbus_message_get_sender(m)
+    if sender == null { return }
+    var it: bus.Iter
+    if kind == 4 {
+        if bus.dbus_message_iter_init(m,&it) == 0 { return }
+        if str_equal(sender,bus.OWNER_CHANGE) {
+            if bus.dbus_message_is_signal(m,bus.OWNER_CHANGE,"NameOwnerChanged") == 0 ||
+               bus.dbus_message_has_signature(m,"sss") == 0 || !str_equal(text(&it),bus.SERVICE) { return }
+            text(&it)
+            owner[0] = 0
+            let there = text(&it)[0] != 0
+            for &l in lists {
+                if !used(l) { continue }
+                lose(l)
+                if there { read(l) }
+            }
+        } else if str_equal(sender,&owner) && bus.dbus_message_is_signal(m,bus.SERVICE,api.CHANGED) != 0 &&
+                  bus.dbus_message_has_signature(m,"ss") != 0 {
+            let number = api.parse_list(text(&it))
+            if number < 0 { return }
+            let l = list_at(number)
+            // An answer on its way is newer than this, or refuses our change.
+            if l != null && l.reading == 0 && l.writing == 0 { adopt(l,text(&it)) }
+        }
+        return
+    }
+    if kind != 2 && kind != 3 { return }
+    let serial = dbus_message_get_reply_serial(m)
+    if serial == 0 { return }
+    let good = kind == 2 && bus.dbus_message_has_signature(m,"s") != 0 && bus.dbus_message_iter_init(m,&it) != 0
+    for &l in lists {
+        if !used(l) { continue }
+        if l.reading == serial {
+            l.reading = 0
+            let n = str_len(sender)
+            if good && n < 256 {
+                mem_copy_bytes(&owner,sender,n+1)
+                adopt(l,text(&it))
+            } else { l.state = State.Away; changed = true }
+            return
+        }
+        if l.writing == serial {
+            l.writing = 0
+            if good && str_equal(sender,&owner) {
+                let data = text(&it)
+                mem_copy_bytes(&l.saved.data,data,str_len(data)+1)
+                if write(l) { return }
+            }
+            // Refused, perhaps because somebody else was first.
+            restore(l)
+            l.refused = true
+            read(l)
+            return
+        }
+    }
+}

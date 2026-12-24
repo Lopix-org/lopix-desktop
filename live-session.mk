@@ -9,7 +9,7 @@ LIVE_STAGE := build/live-stage
 LIVE_CAPTURES := build/live-captures
 LIVE_STAMP := build/live-stage/.flags
 
-.PHONY: live-session-check live-session-test live-session-scale-test live-session-stale-test FORCE
+.PHONY: live-session-check live-session-test live-session-scale-test live-session-stale-test live-idle-test live-logout-test FORCE
 
 # Mirror notifications.mk and power-daemon.mk (not included here, to
 # avoid duplicate Makefile includes). Keep $(LIB_INPUTS) explicit on
@@ -29,6 +29,8 @@ live-session-check: $(LIB_INPUTS)
 	$(COMPILE) -I tests --check tests/live/logind.fsc
 	$(COMPILE) -I tests --check tests/live/harness.fsc
 	$(COMPILE) -I tests --check tests/live/run.fsc
+	$(COMPILE) -I tests --check tests/live/idle.fsc
+	$(COMPILE) -I tests --check tests/live/logout.fsc
 
 $(LIVE_STAGE) $(LIVE_CAPTURES):
 	mkdir -p $@
@@ -61,6 +63,12 @@ build/live-logind: tests/live/logind.fsc tests/backlight/login.fsc live-session.
 build/live-run: tests/live/run.fsc $(wildcard tests/live/*.fsc tests/integration/*.fsc) live-session.mk $(SHARED_INPUTS) $(LIVE_STAMP) $(LIB_INPUTS) | build
 	$(COMPILE) -I tests $< -o $@
 
+build/live-idle: tests/live/idle.fsc $(wildcard tests/live/*.fsc tests/integration/*.fsc) live-session.mk $(SHARED_INPUTS) $(LIVE_STAMP) $(LIB_INPUTS) | build
+	$(COMPILE) -I tests $< -o $@
+
+build/live-logout: tests/live/logout.fsc $(wildcard tests/live/*.fsc tests/integration/*.fsc) live-session.mk $(SHARED_INPUTS) $(LIVE_STAMP) $(LIB_INPUTS) | build
+	$(COMPILE) -I tests $< -o $@
+
 live-session-test: PRIVATE_EXTRA = --bind "$(CURDIR)/build/live-stage" /opt/lopix/bin --bind "$(CURDIR)/build/live-captures" /captures --setenv LIVE_WIDTH $(LIVE_WIDTH) --setenv LIVE_HEIGHT $(LIVE_HEIGHT) --setenv LIVE_SCALE $(LIVE_SCALE) --setenv LIVE_LIGHT $(LIVE_LIGHT)
 live-session-test: live-session-check $(LIVE_STAGE)/lopix-wm $(LIVE_STAGE)/lopix-session $(LIVE_STAGE)/lopix-shell $(LIVE_STAGE)/lopix-settings $(LIVE_STAGE)/lopix-notifications $(LIVE_STAGE)/lopix-powerd $(LIVE_STAGE)/lopix-composite build/live-logind build/live-run
 	mkdir -p $(LIVE_CAPTURES)
@@ -71,6 +79,16 @@ live-session-scale-test: PRIVATE_EXTRA = --bind "$(CURDIR)/build/live-stage" /op
 live-session-scale-test: live-session-check $(LIVE_STAGE)/lopix-wm $(LIVE_STAGE)/lopix-session $(LIVE_STAGE)/lopix-shell $(LIVE_STAGE)/lopix-settings $(LIVE_STAGE)/lopix-notifications $(LIVE_STAGE)/lopix-powerd $(LIVE_STAGE)/lopix-composite build/live-logind build/live-run
 	mkdir -p $(LIVE_CAPTURES)
 	$(PRIVATE) timeout 90 dbus-run-session -- /build/live-run
+
+# Wakeups and answer times of the idle desktop. Runs for about a minute.
+live-idle-test: PRIVATE_EXTRA = --bind "$(CURDIR)/build/live-stage" /opt/lopix/bin
+live-idle-test: live-session-check $(LIVE_STAGE)/lopix-wm $(LIVE_STAGE)/lopix-session $(LIVE_STAGE)/lopix-shell $(LIVE_STAGE)/lopix-notifications $(LIVE_STAGE)/lopix-powerd $(LIVE_STAGE)/lopix-composite build/live-logind build/live-idle
+	$(PRIVATE) timeout 90 dbus-run-session -- /build/live-idle
+
+# Logging out while Shell waits for an answer from Session.
+live-logout-test: PRIVATE_EXTRA = --bind "$(CURDIR)/build/live-stage" /opt/lopix/bin
+live-logout-test: live-session-check $(LIVE_STAGE)/lopix-wm $(LIVE_STAGE)/lopix-session $(LIVE_STAGE)/lopix-shell $(LIVE_STAGE)/lopix-notifications $(LIVE_STAGE)/lopix-powerd $(LIVE_STAGE)/lopix-composite build/live-logind build/live-logout
+	$(PRIVATE) timeout 90 dbus-run-session -- /build/live-logout
 
 # Prove stale rebuilds: copy the checkout (no build/) into a mktemp
 # dir under build/ (trap-cleaned, parallel-safe), build fast, switch

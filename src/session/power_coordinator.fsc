@@ -18,6 +18,7 @@ import lopix.x11.events
 import lopix.x11.sync as sync
 import session.idle_source as src
 import session.power_idle as idle
+import shared.event_wait as wait
 import shared.idle_preferences as ip
 import shared.power_inhibitors as pi
 import shared.brightness as br
@@ -26,6 +27,9 @@ import std.os
 
 extern "libc.so.6" fn poll(fds: *Poll, n: u64, ms: i32) -> i32
 struct Poll { fd: i32, events: i16, returned: i16 }
+
+// A refused or failed request is not repeated sooner than this.
+const RETRY_MS = 1000
 
 type ActionSink = fn(idle.Kind, bool, *void) -> bool
 
@@ -43,6 +47,11 @@ struct Coordinator {
     // Set by the first wake. Idle time from before open does not count.
     woken: bool,
     display: *Display,
+    // The last dispatch_services did something, so there may be more.
+    more: bool,
+    refresh_after: i64,
+    // Time of the last tick, and when it wants another look, or 0.
+    looked_ms: u64, look_ms: u64,
 }
 
 fn now_ms() -> u64 { return (os_clock_ns() / 1000000) as u64 }
@@ -94,29 +103,53 @@ fn set_action_sink(c: *Coordinator, sink: ActionSink, ctx: *void) {
 }
 fn brightness_controller(c: *Coordinator) -> *br.Controller { return &c.brightness }
 
+fn step_inhibitors(c: *Coordinator) -> i32 {
+    let a = &c.inhibitors
+    let generation = a.client.generation
+    let rc = pi.dispatch(a)
+    if rc < 0 { return rc }
+    if a.client.generation != generation { c.refresh_after = 0 }
+    if pi.pending(a) && a.client.state == svc.State.Complete {
+        pi.complete(a)
+        if a.error != pi.Err.None { c.refresh_after = os_clock_ns() + RETRY_MS * 1000000 }
+    }
+    if a.need_refresh && !pi.pending(a) && os_clock_ns() >= c.refresh_after && !pi.refresh(a) {
+        c.refresh_after = os_clock_ns() + RETRY_MS * 1000000
+    }
+    return rc
+}
+
 fn dispatch_services(c: *Coordinator) -> bool {
     var ok = true
+    c.more = false
     if c.inhibitors_open {
-        if pi.dispatch(&c.inhibitors) < 0 { ok = false }
-        if pi.pending(&c.inhibitors) && c.inhibitors.client.state == svc.State.Complete { pi.complete(&c.inhibitors) }
-        if c.inhibitors.need_refresh && !pi.pending(&c.inhibitors) { pi.refresh(&c.inhibitors) }
+        let rc = step_inhibitors(c)
+        if rc < 0 { ok = false }
+        if rc > 0 { c.more = true }
     }
-    if c.brightness_open { br.dispatch(&c.brightness) }
+    if c.brightness_open && br.dispatch(&c.brightness) > 0 { c.more = true }
     return ok
 }
 
 fn wait_current(c: *Coordinator, snap: *pi.Snapshot, ms: i64) -> bool {
     let end = os_clock_ns() + ms * 1000000
     loop {
-        if pi.dispatch(&c.inhibitors) < 0 { return false }
-        if pi.pending(&c.inhibitors) && c.inhibitors.client.state == svc.State.Complete { pi.complete(&c.inhibitors) }
+        let rc = step_inhibitors(c)
+        if rc < 0 { return false }
         if pi.current(&c.inhibitors, &c.inhibitors.snapshot) { *snap = c.inhibitors.snapshot; return true }
-        if os_clock_ns() > end { return false }
-        if c.inhibitors.need_refresh && !pi.pending(&c.inhibitors) { pi.refresh(&c.inhibitors) }
+        let now = os_clock_ns()
+        if now > end { return false }
+        if rc > 0 { continue }
         var w: svc.Interest
         if !pi.interest(&c.inhibitors, &w) { return false }
+        var until = end
+        if w.deadline_us < (until / 1000) as u64 { until = w.deadline_us as i64 * 1000 }
+        if c.inhibitors.need_refresh && c.refresh_after < until { until = c.refresh_after }
+        var ms: i64
+        if until > now { ms = (until - now + 999999) / 1000000 }
         var fds = [Poll { fd: w.fd, events: w.events, returned: 0 }]
-        if poll(&fds, 1, 10) < 0 { return false }
+        // A signal ends the wait, so that powerd can stop at once.
+        if poll(&fds, 1, ms as i32) < 0 { return false }
     }
 }
 
@@ -166,21 +199,87 @@ fn handle_x_event(c: *Coordinator, ev: *const events.Event) -> bool {
     return true
 }
 
-fn tick(c: *Coordinator) -> bool {
-    if !c.source.available || c.display == null { return false }
-    var fresh: i64
-    if sync.query_counter(c.display, c.source.counter, &fresh) != 0 { return false }
-    let now = now_ms()
-    var idle_now = idle.idle_ms(&c.tracker, now)
-    if idle_now < 0 { return false }
-    // Rounding can put this clock a millisecond ahead of the server's.
-    // Nothing is due before the server says so.
-    if fresh < idle_now { idle_now = fresh }
-    if c.tracker.policy.display_enabled && !c.tracker.display_consumed && idle_now >= c.tracker.policy.display_ms as i64 {
-        return attempt(c, idle.Kind.DisplaySleep)
-    }
-    if c.tracker.policy.system_enabled && !c.tracker.system_consumed && idle_now >= c.tracker.policy.system_ms as i64 {
-        return attempt(c, idle.Kind.SystemSleep)
+fn enabled(c: *const Coordinator, kind: idle.Kind) -> bool {
+    let t = &c.tracker
+    if t.system_consumed { return false }
+    if kind == idle.Kind.DisplaySleep { return t.policy.display_enabled && !t.display_consumed }
+    return t.policy.system_enabled
+}
+
+fn threshold_ms(c: *const Coordinator, kind: idle.Kind) -> u64 {
+    if kind == idle.Kind.DisplaySleep { return c.tracker.policy.display_ms }
+    return c.tracker.policy.system_ms
+}
+
+// The action that is due after this much idle time.
+fn due(c: *const Coordinator, idle_ms: i64, out: *idle.Kind) -> bool {
+    for kind in [idle.Kind.DisplaySleep, idle.Kind.SystemSleep] {
+        if enabled(c, kind) && idle_ms >= threshold_ms(c, kind) as i64 { *out = kind; return true }
     }
     return false
+}
+
+// Only set_inputs changes these.
+fn possible(c: *const Coordinator, kind: idle.Kind) -> bool {
+    if !c.inputs.active { return false }
+    if kind == idle.Kind.DisplaySleep { return c.inputs.display_capable }
+    return c.inputs.system_capable && c.inputs.lock_ready
+}
+
+// Try a due action that its alarm could not start. The server is asked only
+// when everything else allows the action.
+fn tick(c: *Coordinator) -> bool {
+    let now = now_ms()
+    c.looked_ms = now
+    c.look_ms = 0
+    if !c.source.available || c.display == null { return false }
+    let idle_now = idle.idle_ms(&c.tracker, now)
+    var kind: idle.Kind
+    if idle_now < 0 || !due(c, idle_now, &kind) || !possible(c, kind) || !c.inhibitors_open { return false }
+    let snapshot = &c.inhibitors.snapshot
+    if !pi.current(&c.inhibitors, snapshot) || !idle.allowed(kind, snapshot) { return false }
+    c.look_ms = now + RETRY_MS
+    var fresh: i64
+    if sync.query_counter(c.display, c.source.counter, &fresh) != 0 || fresh < 0 { return false }
+    // This clock runs from the last activity heard of. The server knows of
+    // later input, and rounding can put it a millisecond behind. Nothing is
+    // due before the server says so.
+    if fresh < idle_now {
+        let expected = threshold_ms(c, kind)
+        if !due(c, fresh, &kind) { c.look_ms = now + expected - fresh as u64; return false }
+    }
+    return attempt(c, kind)
+}
+
+fn add_service(w: *wait.Wait, i: *const svc.Interest) {
+    wait.add(w, i.fd, i.events)
+    // 0 means that there is work already.
+    if i.deadline_us < 0x20000000000000u64 { wait.before(w, i.deadline_us as i64 * 1000 | 1) }
+}
+
+// What to wait for after dispatch_services and tick.
+fn watch(c: *Coordinator, w: *wait.Wait) {
+    var blocked = false
+    if c.source.available && c.tracker.has_activity {
+        for kind in [idle.Kind.DisplaySleep, idle.Kind.SystemSleep] {
+            if !enabled(c, kind) { continue }
+            let at = c.tracker.last_activity_ms + threshold_ms(c, kind)
+            if at > c.looked_ms { wait.before(w, at as i64 * 1000000) }
+            else if possible(c, kind) { blocked = true }
+        }
+        wait.before(w, c.look_ms as i64 * 1000000)
+    }
+    var i: svc.Interest
+    if c.inhibitors_open && pi.interest(&c.inhibitors, &i) {
+        // Only an action that is held back needs a fresh list all the time.
+        // Any other asks for one when it is due.
+        if blocked { if c.inhibitors.need_refresh { wait.before(w, c.refresh_after) } }
+        else { svc.interest(&c.inhibitors.client, &i) }
+        add_service(w, &i)
+    }
+    if c.brightness_open && br.interest(&c.brightness, &i) {
+        // Nobody reads the level here, so only a change under way has a deadline.
+        if !c.brightness.pending_active { svc.interest(&c.brightness.adapter.client, &i) }
+        add_service(w, &i)
+    }
 }

@@ -20,14 +20,14 @@ stock_rank = e.results = finder.ranked(index_fields[..],needle)
 stock_editor = $(call after,$(stock_rank),stamp.mark(3),$(call before,$(stock_rank),stamp.rank_first(e.length == 1),$(call overlay,editor)))
 
 host_key = let ok = event(&e)
-host_draw = let c = win.begin_paint(&s)
+host_draw = let c = win.begin_paint(&h.s)
 host_body = sheets.paint(c)
-host_flush = return win.end_paint(&s) && pane.paint(&a)
-host_done = stamp.mark(9); let submitted = win.end_paint(&s); stamp.flush_first(&d); return submitted && pane.paint(&a)
-host_a = $(call before,$(host_key),if e.kind == 2 { stamp.receive_first() },$(call overlay,host))
-host_b = $(call before,$(host_draw),stamp.mark(6),$(host_a))
+host_flush = return win.end_paint(&h.s) && pane.paint(&h.a)
+host_done = stamp.mark(9); let submitted = win.end_paint(&h.s); stamp.flush_first(&h.d); return submitted && pane.paint(&h.a)
+native_events = $(call before,$(host_key),if e.kind == 2 { stamp.receive_first() },$(call overlay,host_events))
+host_b = $(call before,$(host_draw),stamp.mark(6),$(call overlay,host_publish))
 host_c = $(call before,$(host_body),stamp.mark(8),$(host_b))
-host_base = $(subst $(host_flush),$(host_done),$(host_c))
+native_publish = $(subst $(host_flush),$(host_done),$(host_c))
 pane_start = p.area = place_box(v,area)
 pane_rank = let hits = rank.ranked(m.index,needle)
 pane_tree = let tree = Box { x:area.x,y:area.y+top.h,w:area.w,h:area.h-top.h-bottom.h }
@@ -47,7 +47,9 @@ $(PROBE_DIR)/.ready: tests/settings_firstresult/probes.mk tests/settings_firstre
 	$(file >$(PROBE_DIR)/settings/main.fsc,$(stock_main))
 	$(file >$(PROBE_DIR)/settings/editor.fsc,$(stock_editor))
 	$(file >$(PROBE_DIR)/settings/frame.fsc,$(native_frame))
-	$(file >$(PROBE_DIR)/settings/host.fsc,$(native_host))
+	$(file >$(PROBE_DIR)/settings/host_events.fsc,$(native_events))
+	$(file >$(PROBE_DIR)/settings/host_publish.fsc,$(native_publish))
+	$(file >$(PROBE_DIR)/settings/host_input.fsc,$(native_input))
 	cp tests/settings_firstresult/stamps.fsc $(PROBE_DIR)/first_stamps.fsc
 	cp src/settings/candidate.fsc $(PROBE_DIR)/settings/
 	touch $@
@@ -82,4 +84,4 @@ if e.kind == 4 && e.detail == 1 && x == 787 && y == 218 {
         io_eprintln("enabled Leaf press from Follow Amber")
     }
 endef
-native_host = $(call after,$(host_hit),$(check_leaf),$(host_base))
+native_input = import std.io$(newline)import std.os$(newline)import std.mem$(newline)import shared.theme$(newline)$(call after,$(host_hit),$(check_leaf),$(call overlay,host_input))

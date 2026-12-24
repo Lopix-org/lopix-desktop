@@ -51,7 +51,7 @@ ux-shot: $(UX_BIN)/fake-locker
 ux-shot: private PRIVATE_EXTRA += --overlay-src "$(CURDIR)/$(LIVE_STAGE)" --tmp-overlay /opt/lopix/bin --ro-bind "$(CURDIR)/$(UX_BIN)/fake-locker" /opt/lopix/bin/lopix-locker
 endif
 # The system's time service, and two languages that are installed.
-ifeq ($(SCENE),settings-date-region)
+ifneq ($(filter settings-date-region settings-cities settings-cities-add settings-cities-change,$(SCENE)),)
 UX_LOCALES := $(addprefix $(UX_BIN)/locale/,en_US.utf8 en_GB.utf8)
 ux-shot: $(UX_BIN)/fake-timedate $(UX_LOCALES:%=%/LC_TIME)
 ux-shot: private PRIVATE_EXTRA += --setenv LOCPATH /opt/ux/locale

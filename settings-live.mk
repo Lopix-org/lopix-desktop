@@ -54,6 +54,7 @@ build/live-page-effects/composite: tests/session_effects/fake.fsc settings-live.
 	$(COMPILE) -I tests $< -o $@
 settings-live-effects: build/live-page-effects/composite
 settings-live-effects: private PRIVATE_EXTRA += --overlay-src "$(CURDIR)/build" --tmp-overlay /build
+build/settings-live-date-region: tests/settings_live/cities.fsc $(addprefix src/shell/,desktop_host.fsc desktop_ctl.fsc status_widgets_ctl.fsc)
 # The locales are made here, so that the test does not depend on those of the host.
 LIVE_LOCALES := en_US en_GB de_DE ja_JP
 build/live-page-date-region/clock: tests/settings_live/clock_service.fsc settings-live.mk $(LIB_INPUTS) | build

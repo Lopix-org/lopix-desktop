@@ -95,7 +95,7 @@ $(SETTINGS_STAMP): | build
 	rm -f build/.settings-native build/.settings-legacy
 	touch $@
 
-SETTINGS_INPUTS := $(wildcard src/settings/*.fsc src/settings/modules/*.fsc) $(addprefix src/shell/,art.fsc quick_audio.fsc quick_power.fsc edit_launcher_icon.fsc bluetooth_agent.fsc bluetooth_live.fsc bluetooth_words.fsc quick_bluetooth.fsc status_parts.fsc platform.fsc) $(SHARED_INPUTS)
+SETTINGS_INPUTS := $(wildcard src/settings/*.fsc src/settings/modules/*.fsc) $(addprefix src/shell/,art.fsc quick_audio.fsc quick_power.fsc edit_launcher_icon.fsc bluetooth_agent.fsc bluetooth_live.fsc bluetooth_words.fsc quick_bluetooth.fsc status_parts.fsc platform.fsc desktop_host.fsc desktop_ctl.fsc status_widgets_ctl.fsc) $(SHARED_INPUTS)
 build/lopix-settings: $(SETTINGS_ENTRY) $(SETTINGS_INPUTS) $(SETTINGS_STAMP) | build
 	$(COMPILE) $< -o $@
 

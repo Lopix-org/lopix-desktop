@@ -52,6 +52,7 @@ const MANAGER_IFACE = "org.bluez.AgentManager1"
 const CTRL = "org.lopix.BluetoothFixture"
 const MANAGER_PATH = "/org/bluez"
 const MAX_DYN = 96
+const MAX_AGENTS = 4
 
 struct DynDev {
     present: bool, paired: bool, connected: bool, trusted: bool,
@@ -71,8 +72,15 @@ struct Second {
     powered_count: u32, start_count: u32, stop_count: u32, remove_count: u32,
 }
 
+// Every program can have one. The default ones are asked, the newest first, and
+// when a program leaves, the one before it is asked again.
+struct Agent { sender: [256]u8, path: [256]u8, rank: i64 }
+
 struct Fixture {
     second: Second,
+    agents: [MAX_AGENTS]Agent, ranks: i64,
+    // Who scans on each adapter.
+    scanner: [2][256]u8,
     headset_name: [64]u8,
     bus: *void, adapter_present: bool, powered: bool, discovering: bool,
     // Who scans on hci0. A program can only end its own scan.
@@ -85,7 +93,8 @@ struct Fixture {
     delay_next_ms: u32,
     powered_count: u32, start_count: u32, stop_count: u32,
     pair_count: u32, connect_count: u32, disconnect_count: u32, remove_count: u32, gmo_count: u32,
-    agent_sender: [256]u8, agent_path: [256]u8, has_agent: bool, capability: [64]u8,
+    // The default agent.
+    agent_sender: [256]u8, agent_path: [256]u8, has_agent: bool,
     register_count: u32, default_count: u32,
     prompt_kind: u32, prompt_value: u32, prompt_entered: u16, prompt_text: [96]u8,
     pair_pending: bool, pair_msg: *void, pair_kind: u32, pair_value: u32,
@@ -504,6 +513,9 @@ fn apply_action(f: *Fixture, m: *void, kind: i64, powered: bool) -> bool {
         return send_empty(f, m) && emit_adapter_changed(f, at)
     }
     if kind == 2 || kind == 3 {
+        let who = &f.scanner[two as i64]
+        who[0] = 0
+        if kind == 2 { copy_to(&who[0], 256, sd_bus_message_get_sender(m)) }
         if kind == 2 { f.start_count += 1 } else { f.stop_count += 1 }
         if two {
             if kind == 2 { f.second.start_count += 1 } else { f.second.stop_count += 1 }
@@ -623,6 +635,16 @@ fn cancel_reply_cb(m: *void, data: *void, error: *void) -> i32 {
     if f == null { return 0 }
     f.cancel_slot = sd_bus_slot_unref(f.cancel_slot)
     return 1
+}
+
+// The question that is open has no more use.
+fn tell_cancel(f: *Fixture) {
+    if (!f.pair_pending && f.agent_slot == null) || !f.has_agent { return }
+    var cm: *void
+    if sd_bus_message_new_method_call(f.bus, &cm, &f.agent_sender[0], &f.agent_path[0], AGENT_IFACE, "Cancel") < 0 { return }
+    if f.cancel_slot != null { f.cancel_slot = sd_bus_slot_unref(f.cancel_slot) }
+    let _ = sd_bus_call_async(f.bus, &f.cancel_slot, cm, cancel_reply_cb, f as *void, 2000000)
+    let _ = sd_bus_message_unref(cm)
 }
 
 fn start_agent_call(f: *Fixture, kind: u32) -> bool {
@@ -823,15 +845,17 @@ fn handle_control(f: *Fixture, m: *void) -> bool {
         return send_empty(f, m)
     }
     if sd_bus_message_is_method_call(m, CTRL, "CancelAgentPrompt") > 0 {
-        if (f.pair_pending || f.agent_slot != null) && f.has_agent && f.agent_sender[0] != 0 {
-            var cm: *void
-            if sd_bus_message_new_method_call(f.bus, &cm, &f.agent_sender[0], &f.agent_path[0], AGENT_IFACE, "Cancel") >= 0 {
-                if f.cancel_slot != null { f.cancel_slot = sd_bus_slot_unref(f.cancel_slot) }
-                let _ = sd_bus_call_async(f.bus, &f.cancel_slot, cm, cancel_reply_cb, f as *void, 2000000)
-                let _ = sd_bus_message_unref(cm)
-            }
-        }
+        tell_cancel(f)
         return send_empty(f, m)
+    }
+    // The adapters that scan now: 1 for hci0, 2 for hci1.
+    if sd_bus_message_is_method_call(m, CTRL, "Scanning") > 0 {
+        var reply: *void
+        if sd_bus_message_new_method_return(m, &reply) < 0 { return false }
+        defer sd_bus_message_unref(reply)
+        var scans = f.discovering as u32
+        if f.second.present && f.second.discovering { scans += 2 }
+        return sd_bus_message_append_basic(reply, 'u', &scans) >= 0 && sd_bus_send(f.bus, reply, null) >= 0
     }
     if sd_bus_message_is_method_call(m, CTRL, "Probe") > 0 {
         var reply: *void
@@ -1061,48 +1085,83 @@ fn handle_control(f: *Fixture, m: *void) -> bool {
     return reply_error(m, "org.freedesktop.DBus.Error.UnknownMethod", "unknown control")
 }
 
+fn find_agent(f: *Fixture, sender: *const u8) -> *Agent {
+    for &a in f.agents { if a.sender[0] != 0 && str_equal(&a.sender[0], sender) { return a } }
+    return null
+}
+fn choose_agent(f: *Fixture) {
+    var best: *Agent = null
+    for &a in f.agents { if a.sender[0] != 0 && a.rank > 0 && (best == null || a.rank > best.rank) { best = a } }
+    f.has_agent = best != null
+    if best == null { return }
+    copy_to(&f.agent_sender[0], 256, &best.sender[0])
+    copy_to(&f.agent_path[0], 256, &best.path[0])
+}
+// A program left the bus: its agent, its scan and its pairing end.
+fn left(m: *void, data: *void, error: *void) -> i32 {
+    let f = data as *Fixture
+    var name: *const u8
+    var old: *const u8
+    var new: *const u8
+    if sd_bus_message_read_basic(m, 's', &name) <= 0 || sd_bus_message_read_basic(m, 's', &old) <= 0 ||
+       sd_bus_message_read_basic(m, 's', &new) <= 0 || new[0] != 0 || name[0] != ':' { return 0 }
+    if f.pair_msg != null && str_equal(sd_bus_message_get_sender(f.pair_msg), name) {
+        tell_cancel(f)
+        let _ = complete_pair(f, false, "org.bluez.Error.AuthenticationCanceled", "Its program left")
+    }
+    let a = find_agent(f, name)
+    if a != null { *a = Agent {}; choose_agent(f) }
+    if str_equal(&f.scanner[0][0], name) {
+        f.scanner[0][0] = 0
+        f.client_scan = false
+        f.discovering = f.foreign_scan
+        let _ = emit_adapter_changed(f, ADAPTER)
+    }
+    if str_equal(&f.scanner[1][0], name) {
+        f.scanner[1][0] = 0
+        f.second.discovering = false
+        if f.second.present { let _ = emit_adapter_changed(f, SECOND) }
+    }
+    return 0
+}
+
 fn handle_manager(f: *Fixture, m: *void) -> bool {
     let member = sd_bus_message_get_member(m)
+    let sender = sd_bus_message_get_sender(m)
+    var path: *const u8
+    if sender == null || sd_bus_message_read_basic(m, 'o', &path) <= 0 || path == null {
+        return reply_error(m, "org.freedesktop.DBus.Error.InvalidArgs", "an agent has a path")
+    }
+    let own = find_agent(f, sender)
     if str_equal(member, "RegisterAgent") {
-        var path: *const u8
         var cap: *const u8
-        if sd_bus_message_read_basic(m, 'o', &path) <= 0 || sd_bus_message_read_basic(m, 's', &cap) <= 0 ||
-           path == null || cap == null {
+        if sd_bus_message_read_basic(m, 's', &cap) <= 0 || cap == null {
             return reply_error(m, "org.freedesktop.DBus.Error.InvalidArgs", "RegisterAgent expects os")
         }
-        let sender = sd_bus_message_get_sender(m)
-        if sender == null { return reply_error(m, "org.freedesktop.DBus.Error.InvalidArgs", "no sender") }
-        if f.has_agent && str_equal(&f.agent_sender[0], sender) && str_equal(&f.agent_path[0], path) {
-            return reply_error(m, "org.bluez.Error.AlreadyExists", "Agent already registered")
-        }
-        copy_to(&f.agent_sender[0], 256, sender)
-        copy_to(&f.agent_path[0], 256, path)
-        copy_to(&f.capability[0], 64, cap)
-        f.has_agent = true
+        if own != null { return reply_error(m, "org.bluez.Error.AlreadyExists", "Agent already registered") }
+        var free: *Agent = null
+        for &a in f.agents { if a.sender[0] == 0 { free = a } }
+        if free == null { return reply_error(m, "org.bluez.Error.Failed", "too many agents") }
+        copy_to(&free.sender[0], 256, sender)
+        copy_to(&free.path[0], 256, path)
         f.register_count += 1
         // As while bluetoothd is still starting: done, but answered too late.
         if f.late_agent { f.late_agent = false; return true }
         return send_empty(f, m)
     }
+    if own == null || !str_equal(&own.path[0], path) {
+        return reply_error(m, "org.bluez.Error.DoesNotExist", "Agent not registered")
+    }
     if str_equal(member, "RequestDefaultAgent") {
-        var path: *const u8
-        if sd_bus_message_read_basic(m, 'o', &path) <= 0 || path == null {
-            return reply_error(m, "org.freedesktop.DBus.Error.InvalidArgs", "RequestDefaultAgent expects o")
-        }
-        let sender = sd_bus_message_get_sender(m)
-        if !f.has_agent || sender == null || !str_equal(&f.agent_sender[0], sender) ||
-           !str_equal(&f.agent_path[0], path) {
-            return reply_error(m, "org.bluez.Error.DoesNotExist", "Agent not registered")
-        }
+        f.ranks += 1
+        own.rank = f.ranks
         f.default_count += 1
+        choose_agent(f)
         return send_empty(f, m)
     }
     if str_equal(member, "UnregisterAgent") {
-        var path: *const u8
-        if sd_bus_message_read_basic(m, 'o', &path) <= 0 || path == null {
-            return reply_error(m, "org.freedesktop.DBus.Error.InvalidArgs", "UnregisterAgent expects o")
-        }
-        if f.has_agent && str_equal(&f.agent_path[0], path) { f.has_agent = false }
+        *own = Agent {}
+        choose_agent(f)
         return send_empty(f, m)
     }
     return reply_error(m, "org.freedesktop.DBus.Error.UnknownMember", "unknown AgentManager method")
@@ -1122,6 +1181,9 @@ fn main() -> i64 {
     defer sd_bus_close_unref(f.bus)
     let _ = sd_bus_set_method_call_timeout(f.bus, 2000000)
     if sd_bus_request_name(f.bus, SERVICE, 2) <= 0 { return 3 }
+    var gone: *void
+    if sd_bus_add_match_async(f.bus, &gone, "type='signal',sender='org.freedesktop.DBus',member='NameOwnerChanged'",
+        left, null, &f) < 0 { return 5 }
     let limit = os_clock_ns() + 300000000000
     loop {
         if f.stopping { return 0 }

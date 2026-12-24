@@ -9,7 +9,7 @@ run-dialog-check: $(LIB_INPUTS)
 	$(COMPILE) -I tests --check tests/run_dialog/command.fsc
 	$(COMPILE) -I tests --check tests/run_dialog/run.fsc
 
-$(UX_BIN)/run-command: tests/run_dialog/command.fsc src/shell/run_command.fsc $(SHARED_INPUTS) run-dialog.mk $(LIVE_STAMP) | $(UX_BIN)
+$(UX_BIN)/run-command: tests/run_dialog/command.fsc src/shell/run_command.fsc src/shell/catalog.fsc $(SHARED_INPUTS) run-dialog.mk $(LIVE_STAMP) | $(UX_BIN)
 	$(COMPILE) -I tests $< -o $@
 
 $(UX_BIN)/run-dialog: tests/run_dialog/run.fsc tests/settings_frame_access/reader.fsc tests/ux/stage.fsc tests/live/harness.fsc $(wildcard tests/integration/*.fsc) $(SHARED_INPUTS) run-dialog.mk $(LIVE_STAMP) | $(UX_BIN)

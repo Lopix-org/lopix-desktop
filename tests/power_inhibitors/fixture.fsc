@@ -6,13 +6,21 @@
 // REPLACE_EXISTING|ALLOW_REPLACEMENT (3) so a live owner can be
 // replaced directly. Entries are stored verbatim, including malformed
 // what/mode values, so the driver can exercise adapter validation.
+// It also has logind's delay locks: Inhibit gives out a descriptor, and
+// going to sleep (Suspend, or Sleep on the control interface for a closed lid)
+// says PrepareForSleep and waits until each one is closed, or DELAY_MS.
+// After Sleep it is asleep until Wake. SLEEP_LOG has a line for each step.
+// It never runs on a bus that the test did not start itself.
 import lopix.service.bus
 import std.env
+import std.fs
 import std.mem
 import std.os
 
 extern "libsystemd.so.0" fn sd_bus_request_name(bus: *void, name: *const u8, flags: u64) -> i32
-extern "libsystemd.so.0" fn sd_bus_wait(bus: *void, us: u64) -> i32
+extern "libc.so.6" fn pipe2(fds: *i32, flags: i32) -> i32
+extern "libc.so.6" fn poll(fds: *Poll, n: u64, ms: i32) -> i32
+struct Poll { fd: i32, events: i16, returned: i16 }
 extern "libsystemd.so.0" fn sd_bus_message_is_method_call(m: *void, interface: *const u8, member: *const u8) -> i32
 extern "libsystemd.so.0" fn sd_bus_message_new_method_return(m: *void, reply: **void) -> i32
 extern "libsystemd.so.0" fn sd_bus_send(bus: *void, m: *void, cookie: *u64) -> i32
@@ -37,6 +45,12 @@ struct Entry {
 }
 
 const POWER_CALLS_FILE = "/tmp/power-calls"
+const SLEEP_LOG = "/tmp/sleep-log"
+// InhibitDelayMaxSec of logind.
+const DELAY_MS = 5000
+const MAX_HOLDS = 8
+
+enum Sleep { Awake, Waiting, Asleep }
 
 struct Fixture {
     bus: *void, entries: [80]Entry, count: i64,
@@ -44,6 +58,91 @@ struct Fixture {
     held: *void, held_entries: [80]Entry, held_count: i64,
     lists: i64, stopping: bool,
     power_mode: [32]u8, held_power: *void,
+    // The read ends. The other end of each belongs to its owner.
+    holds: [MAX_HOLDS]i32, hold_count: i64,
+    sleep: Sleep, wakes_itself: bool, limit_ns: i64, refuse_holds: bool,
+}
+
+fn note(line: *const u8) -> bool {
+    let fd = os_open(SLEEP_LOG, OS_O_WRONLY | OS_O_CREAT | OS_O_APPEND, 384)
+    if fd < 0 { return false }
+    defer os_close(fd)
+    return os_write(fd, line, str_len(line)) == str_len(line) && os_write(fd, "\n", 1) == 1
+}
+
+fn emit_prepare(f: *Fixture, starts: bool) -> bool {
+    var m: *void
+    if sd_bus_message_new_signal(f.bus, &m, PATH, MANAGER, "PrepareForSleep") < 0 { return false }
+    defer sd_bus_message_unref(m)
+    var v: i32
+    if starts { v = 1 }
+    return sd_bus_message_append_basic(m, 'b', &v) >= 0 && sd_bus_send(f.bus, m, null) >= 0
+}
+
+fn go_to_sleep(f: *Fixture, wakes_itself: bool) -> bool {
+    f.sleep = Sleep.Waiting
+    f.wakes_itself = wakes_itself
+    f.limit_ns = os_clock_ns() + DELAY_MS * 1000000
+    return note("prepare") && emit_prepare(f, true)
+}
+
+fn wake_up(f: *Fixture) -> bool {
+    f.sleep = Sleep.Awake
+    return note("wake") && emit_prepare(f, false)
+}
+
+fn step_sleep(f: *Fixture) -> bool {
+    if f.sleep != Sleep.Waiting { return true }
+    if f.hold_count == 0 { if !note("asleep") { return false } }
+    else if os_clock_ns() < f.limit_ns { return true }
+    else if !note("asleep too late") { return false }
+    f.sleep = Sleep.Asleep
+    return !f.wakes_itself || wake_up(f)
+}
+
+fn handle_inhibit(f: *Fixture, m: *void) -> bool {
+    var words: [4]*const u8
+    for i in 0..4 { if sd_bus_message_read_basic(m, 's', &words[i]) <= 0 { return false } }
+    if !str_equal(words[0], "sleep") || !str_equal(words[3], "delay") || words[1][0] == 0 || words[2][0] == 0 {
+        return reply_error(m, "org.freedesktop.DBus.Error.InvalidArgs", "Only delay for sleep")
+    }
+    if f.refuse_holds { return note("refuse") && deny(m) }
+    if f.sleep != Sleep.Awake || f.hold_count == MAX_HOLDS {
+        return reply_error(m, "org.freedesktop.login1.OperationInProgress", "Already going to sleep")
+    }
+    var ends: [2]i32
+    if pipe2(&ends[0], 0x80000) != 0 { return false }
+    var reply: *void
+    if sd_bus_message_new_method_return(m, &reply) < 0 { return false }
+    // The message has a copy of the descriptor.
+    let ok = sd_bus_message_append_basic(reply, 'h', &ends[1]) >= 0 && sd_bus_send(f.bus, reply, null) >= 0
+    sd_bus_message_unref(reply)
+    os_close(ends[1] as i64)
+    f.holds[f.hold_count] = ends[0]
+    f.hold_count += 1
+    return ok && note("take") && emit_props(f)
+}
+
+// Sleeps until the bus or an owner of a delay lock does something.
+fn wait_for_news(f: *Fixture, limit: i64) -> bool {
+    var fds: [MAX_HOLDS+1]Poll
+    fds[0] = Poll { fd: sd_bus_get_fd(f.bus), events: sd_bus_get_events(f.bus) as i16 }
+    for i in 0..f.hold_count { fds[i+1] = Poll { fd: f.holds[i] } }
+    var until = limit
+    if f.sleep == Sleep.Waiting && f.limit_ns < until { until = f.limit_ns }
+    let left = until - os_clock_ns()
+    var ms: i64
+    if left > 0 { ms = left / 1000000 + 1 }
+    if poll(&fds[0], (f.hold_count + 1) as u64, ms as i32) < 0 { return false }
+    var kept: i64
+    let count = f.hold_count
+    for i in 0..count {
+        if fds[i+1].returned == 0 { f.holds[kept] = f.holds[i]; kept += 1; continue }
+        os_close(f.holds[i] as i64)
+        if !note("let go") { return false }
+    }
+    f.hold_count = kept
+    return kept == count || emit_props(f)
 }
 
 fn record_power(member: *const u8, interactive: bool) -> bool {
@@ -73,6 +172,12 @@ fn handle_power(f: *Fixture, m: *void, member: *const u8) -> bool {
     if str_equal(&f.power_mode[0], "hold") {
         f.held_power = sd_bus_message_ref(m)
         return true
+    }
+    if str_equal(member, "Suspend") {
+        if f.sleep != Sleep.Awake {
+            return reply_error(m, "org.freedesktop.login1.OperationInProgress", "Already going to sleep")
+        }
+        return go_to_sleep(f, true) && reply_empty(f, m)
     }
     return reply_empty(f, m)
 }
@@ -157,6 +262,11 @@ fn answer_list(f: *Fixture, m: *void, entries: [80]Entry, count: i64) -> bool {
     var ok = true
     for i in 0..count {
         if !append_entry(reply, &entries[i]) { ok = false; break }
+    }
+    for _ in 0..f.hold_count {
+        var e = Entry { uid: 1000, pid: 45 }
+        if !copy_text(&e.what, "sleep") || !copy_text(&e.who, "hold") || !copy_text(&e.why, "hold") ||
+            !copy_text(&e.mode, "delay") || !append_entry(reply, &e) { ok = false; break }
     }
     if ok && sd_bus_message_close_container(reply) < 0 { ok = false }
     if !ok { sd_bus_message_unref(reply); return false }
@@ -294,6 +404,16 @@ fn handle_control(f: *Fixture, m: *void) -> bool {
         }
         return reply_empty(f, m)
     }
+    if sd_bus_message_is_method_call(m, CONTROL, "Sleep") > 0 {
+        return f.sleep == Sleep.Awake && go_to_sleep(f, false) && reply_empty(f, m)
+    }
+    if sd_bus_message_is_method_call(m, CONTROL, "Wake") > 0 {
+        return f.sleep != Sleep.Awake && wake_up(f) && reply_empty(f, m)
+    }
+    if sd_bus_message_is_method_call(m, CONTROL, "RefuseHolds") > 0 {
+        f.refuse_holds = !f.refuse_holds
+        return reply_empty(f, m)
+    }
     if sd_bus_message_is_method_call(m, CONTROL, "Stop") > 0 {
         f.stopping = true
         return reply_empty(f, m)
@@ -302,7 +422,9 @@ fn handle_control(f: *Fixture, m: *void) -> bool {
 }
 
 fn main() -> i64 {
-    if !env_has("DBUS_SYSTEM_BUS_ADDRESS") { return 1 }
+    var address: [512]u8
+    if env_get("DBUS_SYSTEM_BUS_ADDRESS", address[..]) <= 0 || mem_cmp_bytes(&address[0], "unix:path=/tmp/", 15) != 0 ||
+        fs_exists("/run/dbus/system_bus_socket") { return 1 }
     var f = Fixture {}
     mem_copy_bytes(&f.power_mode[0], "accept", 7)
     if sd_bus_open_system(&f.bus) < 0 { return 2 }
@@ -323,7 +445,7 @@ fn main() -> i64 {
     f.entries[2].uid = 1000
     f.entries[2].pid = 44
     f.count = 3
-    let limit = os_clock_ns() + 60000000000
+    let limit = os_clock_ns() + 120000000000
     loop {
         if f.stopping { return 0 }
         let left = limit - os_clock_ns()
@@ -331,8 +453,9 @@ fn main() -> i64 {
         var m: *void
         let rc = sd_bus_process(f.bus, &m)
         if rc < 0 { return 6 }
+        if !step_sleep(&f) { return 9 }
         if rc == 0 {
-            if sd_bus_wait(f.bus, (left / 1000) as u64) < 0 { return 7 }
+            if !wait_for_news(&f, limit) || !step_sleep(&f) { return 7 }
             continue
         }
         if m == null { continue }
@@ -354,6 +477,7 @@ fn main() -> i64 {
         else if str_equal(iface, CONTROL) && member != null &&
             (str_equal(member, "SetEntries") || str_equal(member, "SetEntriesSilent")) { expected = "a(ssssuu)" }
         else if str_equal(iface, CONTROL) && member != null && str_equal(member, "SetPowerMode") { expected = "s" }
+        else if str_equal(iface, MANAGER) && member != null && str_equal(member, "Inhibit") { expected = "ssss" }
         if sd_bus_message_has_signature(m, expected) <= 0 {
             reply_error(m, "org.freedesktop.DBus.Error.InvalidArgs", "Bad signature")
             sd_bus_message_unref(m)
@@ -364,6 +488,8 @@ fn main() -> i64 {
             (str_equal(member, "Reboot") || str_equal(member, "PowerOff") || str_equal(member, "Suspend") ||
              str_equal(member, "Hibernate") || str_equal(member, "PrepareForShutdown") || str_equal(member, "PrepareForSleep")) {
             ok = handle_power(&f, m, member)
+        } else if sd_bus_message_is_method_call(m, MANAGER, "Inhibit") > 0 {
+            ok = handle_inhibit(&f, m)
         } else if sd_bus_message_is_method_call(m, MANAGER, "ListInhibitors") > 0 {
             ok = handle_list(&f, m)
         } else if str_equal(iface, CONTROL) {

@@ -1,3 +1,5 @@
+# The classic editor. The shipped one has its own suites.
+SETTINGS_HOST = legacy
 include Makefile
 
 CASES := $(foreach size,1024 1920,$(foreach theme,graphite silver,$(foreach mode,normal large scale,$(foreach layout,classic compact dual,qa-$(size)-$(theme)-$(mode)-$(layout)))))

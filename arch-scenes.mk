@@ -1,3 +1,5 @@
+# This suite drives the classic editor.
+SETTINGS_HOST = legacy
 include Makefile
 
 # Even parity over scheme, thickness, scale and compositor.

@@ -1,3 +1,5 @@
+# The stock cases compare with the classic editor.
+SETTINGS_HOST = legacy
 include settings-host.mk
 ENTRY_CASES := $(foreach case,keys names types stock stocknames stocktypes,$(addprefix entry-$(case)-,graphite silver))
 ENTRY_HANDOFF := entry-handoff-graphite entry-handoff-silver

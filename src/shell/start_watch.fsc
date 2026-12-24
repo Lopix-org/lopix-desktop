@@ -1,0 +1,242 @@
+// Tells the Start host when the Start preferences may have changed, so that
+// it does not have to ask Session again and again. The signs are a new or
+// lost owner of the Session name, and any change to the saved document, also
+// one made by hand. One thread sleeps on both until something happens.
+// While a sign cannot be watched, the thread reports one every half second.
+import shared.bus as bus
+import std.mem
+import std.os as os
+import std.sync
+
+extern "libglib-2.0.so.0" fn g_idle_add(cb: fn(*void) -> i32, data: *void) -> u32
+extern "libglib-2.0.so.0" fn g_get_user_config_dir() -> *const u8
+extern "libc.so.6" fn eventfd(initial: u32, flags: i32) -> i32
+extern "libc.so.6" fn close(fd: i32) -> i32
+extern "libc.so.6" fn poll(fds: *PollFd, n: i64, timeout: i32) -> i32
+extern "libc.so.6" fn inotify_init1(flags: i32) -> i32
+extern "libc.so.6" fn inotify_add_watch(fd: i32, path: *const u8, mask: u32) -> i32
+extern "libdbus-1.so.3" fn dbus_connection_get_unix_fd(c: *void, fd: *i32) -> i32
+
+struct PollFd { fd: i32, events: i16, ready: i16 }
+
+const MATCH = "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.lopix.Session1'"
+const DOCUMENT = "start-preferences.conf"
+const BROKEN = 0x38             // POLLERR, POLLHUP, POLLNVAL
+const WRITING = 0x102           // IN_MODIFY, IN_CREATE
+const GONE = 0xac00             // IN_DELETE_SELF, IN_MOVE_SELF, IN_UNMOUNT, IN_IGNORED
+const OVERFLOW = 0x4000
+const MASK = 0xfce              // both kinds above, and written, moved, deleted, mode
+const RETRY_MS = 500
+const SETTLE_MS = 250           // for a writer that has not closed the file yet
+
+struct Watch { bus: *void, bus_fd: i32, files: i32, parent: bool }
+
+var lock: Mutex
+var wake: i32 = -1
+var worker: Thread
+var token: i64
+var stopping: bool
+var changed: bool
+var gone: bool
+
+fn wake_main(data: *void) -> i32 { return 0 }
+
+fn report() {
+    mutex_lock(&lock)
+    changed = true
+    mutex_unlock(&lock)
+    g_idle_add(wake_main,null)
+}
+
+fn open_name(w: *Watch) -> bool {
+    w.bus = bus.open_bus()
+    if w.bus == null { return false }
+    bus.dbus_bus_add_match(w.bus,MATCH,null)
+    bus.dbus_connection_flush(w.bus)
+    if bus.dbus_connection_read_write(w.bus,0) == 0 || dbus_connection_get_unix_fd(w.bus,&w.bus_fd) == 0 {
+        close_name(w)
+        return false
+    }
+    return true
+}
+
+fn close_name(w: *Watch) {
+    if w.bus != null { bus.close_bus(w.bus) }
+    w.bus = null
+    w.bus_fd = -1
+    // Without the signal nobody can know that Session is away.
+    mutex_lock(&lock)
+    gone = false
+    mutex_unlock(&lock)
+}
+
+// Watch the directory of the document, or its parent until it exists.
+fn open_files(w: *Watch) -> bool {
+    let base = g_get_user_config_dir()
+    if base == null { return false }
+    var path: [4096]u8
+    let n = str_len(base)
+    if n + 7 > 4096 { return false }
+    mem_copy_bytes(&path,base,n)
+    mem_copy_bytes(&path[n],"/lopix",7)
+    w.files = inotify_init1(0x80800)
+    if w.files < 0 { return false }
+    w.parent = false
+    if inotify_add_watch(w.files,&path,MASK as u32) >= 0 { return true }
+    path[n] = 0
+    w.parent = true
+    if inotify_add_watch(w.files,&path,MASK as u32) >= 0 {
+        // It may have appeared just now.
+        path[n] = '/'
+        w.parent = inotify_add_watch(w.files,&path,MASK as u32) < 0
+        return true
+    }
+    close_files(w)
+    return false
+}
+
+fn close_files(w: *Watch) {
+    if w.files >= 0 { close(w.files) }
+    w.files = -1
+}
+
+// True when the owner changed.
+fn read_name(w: *Watch) -> bool {
+    var found = false
+    let alive = bus.dbus_connection_read_write(w.bus,0) != 0
+    loop {
+        let m = bus.dbus_connection_pop_message(w.bus)
+        if m == null { break }
+        defer bus.dbus_message_unref(m)
+        var it: bus.Iter
+        if bus.dbus_message_is_signal(m,bus.OWNER_CHANGE,"NameOwnerChanged") == 0 ||
+           bus.dbus_message_has_signature(m,"sss") == 0 || bus.dbus_message_iter_init(m,&it) == 0 { continue }
+        bus.dbus_message_iter_next(&it)
+        bus.dbus_message_iter_next(&it)
+        var owner: *const u8
+        bus.dbus_message_iter_get_basic(&it,&owner as *void)
+        mutex_lock(&lock)
+        gone = owner[0] == 0
+        mutex_unlock(&lock)
+        found = true
+    }
+    if !alive { close_name(w); return true }
+    return found
+}
+
+enum Files { Same, Writing, Changed }
+
+fn read_files(w: *Watch) -> i64 {
+    var data: [4096]u8
+    var found: i64 = Files.Same
+    loop {
+        let n = os.os_read(w.files as i64,&data,4096)
+        if n <= 0 { return found }
+        var at: i64
+        while at + 16 <= n {
+            var head: [4]u32
+            mem_copy_bytes(&head as *u8,&data[at],16)
+            let mask = head[1] as i64
+            let named = head[3] == 0 || str_equal(&data[at+16],DOCUMENT)
+            at += 16 + head[3] as i64
+            if w.parent || (mask & (GONE | OVERFLOW)) != 0 {
+                // Look for the right directory again.
+                close_files(w)
+                return Files.Changed
+            }
+            if !named { continue }
+            if (mask & WRITING) == 0 { found = Files.Changed }
+            else if found == Files.Same { found = Files.Writing }
+        }
+    }
+}
+
+fn run(data: *i64) {
+    var w = Watch { bus_fd: -1, files: -1 }
+    var settle: i64
+    mutex_lock(&lock)
+    let stop_fd = wake
+    mutex_unlock(&lock)
+    loop {
+        // A change before the watch began has left no sign.
+        var fresh = false
+        if w.bus == null && open_name(&w) { fresh = true }
+        if w.files < 0 && open_files(&w) { fresh = true }
+        let blind = w.bus == null || w.files < 0
+        if fresh || blind { report() }
+        var wait = -1
+        if blind { wait = RETRY_MS }
+        if settle != 0 {
+            let left = (settle-os.os_clock_ns())/1000000+1
+            if left <= 0 { wait = 0 } else if wait < 0 || left < wait { wait = left }
+        }
+        // A negative descriptor is ignored.
+        var fds = [PollFd { fd:stop_fd, events:1 }, PollFd { fd:w.bus_fd, events:1 }, PollFd { fd:w.files, events:1 }]
+        let ready = poll(&fds[0],3,wait as i32)
+        mutex_lock(&lock)
+        let stop = stopping
+        mutex_unlock(&lock)
+        if stop { break }
+        if ready < 0 { continue }
+        if settle != 0 && os.os_clock_ns() >= settle { settle = 0; report() }
+        if fds[1].ready != 0 {
+            if read_name(&w) { report() }
+            if w.bus != null && (fds[1].ready as i64 & BROKEN) != 0 { close_name(&w); report() }
+        }
+        if fds[2].ready != 0 {
+            let seen = read_files(&w)
+            if seen == Files.Changed { settle = 0; report() }
+            else if seen == Files.Writing && settle == 0 { settle = os.os_clock_ns()+SETTLE_MS*1000000 }
+        }
+    }
+    close_name(&w)
+    close_files(&w)
+}
+
+fn start() -> bool {
+    let fd = eventfd(0,0x80800)
+    if fd < 0 { return false }
+    mutex_lock(&lock)
+    wake = fd
+    stopping = false
+    changed = false
+    gone = false
+    mutex_unlock(&lock)
+    worker = thread_spawn(run,&token)
+    if thread_valid(worker) { return true }
+    mutex_lock(&lock)
+    wake = -1
+    mutex_unlock(&lock)
+    close(fd)
+    return false
+}
+
+fn stop() {
+    mutex_lock(&lock)
+    let fd = wake
+    wake = -1
+    stopping = true
+    mutex_unlock(&lock)
+    if fd < 0 { return }
+    let one = 1i64
+    os.os_write(fd as i64,&one as *const u8,8)
+    thread_join(&worker)
+    close(fd)
+}
+
+// True once after each sign of a change.
+fn take() -> bool {
+    mutex_lock(&lock)
+    let seen = changed
+    changed = false
+    mutex_unlock(&lock)
+    return seen
+}
+
+// The bus said that nobody owns the Session name.
+fn away() -> bool {
+    mutex_lock(&lock)
+    let value = gone
+    mutex_unlock(&lock)
+    return value
+}

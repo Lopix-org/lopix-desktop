@@ -26,3 +26,11 @@ restart-real-test: restart-policy-check build/lopix-session-short build/lopix-wm
 		echo "restart-real-test refuses fake build/lopix-powerd" >&2; exit 1; fi
 	cp -f "$(COMPOSITE)" build/lopix-composite
 	$(PRIVATE) timeout 240 dbus-run-session -- /build/session-restart-real-test; status=$$?; rm -f build/lopix-composite; exit $$status
+
+build/restart-channel-test: tests/session_restart/channels.fsc $(wildcard tests/live/*.fsc tests/integration/*.fsc) $(SHARED_INPUTS) restart-policy.mk | build
+	$(COMPILE) -I tests $< -o $@
+
+.PHONY: restart-channel-test
+restart-channel-test: restart-policy-check build/lopix-session-short build/lopix-wm build/lopix-shell build/lopix-notifications build/restart-channel-test
+	$(COMPILE) -I tests --check tests/session_restart/channels.fsc
+	$(PRIVATE) timeout 80 dbus-run-session -- /build/restart-channel-test

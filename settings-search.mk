@@ -1,3 +1,5 @@
+# This suite drives the classic editor.
+SETTINGS_HOST = legacy
 include Makefile
 
 SEARCH_INPUTS = $(wildcard tests/settings_search/*.fsc src/settings/*.fsc tests/arch_routes/*.fsc) \

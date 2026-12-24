@@ -2,6 +2,9 @@ import lopix.x11.core as x
 import lopix.x11.events as ev
 import session.autostart as auto
 import session.children as ch
+import session.idle_settings as times
+import session.idle_sleep as sleep
+import session.notice as tell
 import session.power_coordinator as pc
 import session.power_idle as idle
 import shared.bus as bus
@@ -14,24 +17,24 @@ import std.io
 import std.mem
 import std.os
 
-// Clean-room session power daemon .
-// Wires session.power_coordinator (XSync IDLETIME alarms, typed once-only
-// power_idle proposals, fresh power_inhibitors snapshots, idle_preferences
-// policy, and isolated brightness/backlight controller) into a standalone
-// event-loop binary with single-instance flock locking and graceful SIGTERM
-// shutdown. Default idle policy is OFF (display_ms=0, system_ms=0) and
-// lock_ready defaults false (fail closed for SystemSleep until  wires
-// a locker). No shell exec, no real DPMS/logind power execution: the default
-// sink emits typed events only.
+// lopix-powerd: turns the screen off and suspends after the saved idle times.
+// session.power_coordinator decides when, session.idle_settings has the times,
+// and session.idle_sleep locks the screen and asks logind, or locks it while
+// logind waits when something else starts the sleep. One instance per session,
+// held by a lock file. Without saved times nothing turns off or sleeps.
+// Session starts it with --act. Without that it only writes down what it would
+// do, so that nobody's computer goes to sleep by trying it out.
 
 const DEFAULT_BACKLIGHT = "/sys/class/backlight"
 
 var pd_stopping: i32
 var pd_event_log: [4096]u8
 var pd_has_event_log: bool
-var pd_use_dpms: bool
-var pd_use_logind_session: bool
+var pd_act: bool
 var pd_xlib_dpy: *void
+var pd_sleep: sleep.IdleSleep
+// The last reason that the user was told, so that it is told once.
+var pd_told: *const u8
 
 extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
 extern "libX11.so.6" fn XCloseDisplay(d: *void) -> i32
@@ -40,6 +43,8 @@ fn pd_on_sig(sig: i32) {
     @atomic_store(&pd_stopping, 1, relaxed)
     wait.wake()
 }
+
+fn pd_on_child(sig: i32) { wait.wake() }
 
 fn pd_copy(dst: *u8, cap: i64, src: *const u8) -> bool {
     if dst == null || src == null || cap <= 0 { return false }
@@ -65,57 +70,60 @@ fn pd_emit_line(line: *const u8) {
 
 fn pd_sink(kind: idle.Kind, delay_present: bool, ctx: *void) -> bool {
     if kind == idle.Kind.DisplaySleep {
-        if pd_use_dpms && pd_xlib_dpy != null {
-            let ok = rb.apply_dpms_level(pd_xlib_dpy, rb.DPMS_MODE_OFF)
-            if ok { pd_emit_line("DISPLAY_SLEEP dpms=applied") }
-            else { pd_emit_line("DISPLAY_SLEEP dpms=unsupported") }
-        }
         if delay_present { pd_emit_line("DISPLAY_SLEEP delay=1") }
         else { pd_emit_line("DISPLAY_SLEEP delay=0") }
-    } else {
-        if pd_use_logind_session {
-            let b = bus.open_bus()
-            if b != null {
-                let ok = rb.logind_call_dbus(b, rb.PowerOp.Suspend)
-                bus.close_bus(b)
-                if ok { pd_emit_line("SYSTEM_SLEEP logind=ok") }
-                else { pd_emit_line("SYSTEM_SLEEP logind=failed") }
+        if pd_act {
+            match rb.screen_off(pd_xlib_dpy) {
+                rb.ScreenOff.Dpms => { pd_emit_line("SCREEN off") }
+                rb.ScreenOff.Black => { pd_emit_line("SCREEN black") }
+                _ => { pd_emit_line("SCREEN failed") }
             }
         }
-        if delay_present { pd_emit_line("SYSTEM_SLEEP delay=1") }
-        else { pd_emit_line("SYSTEM_SLEEP delay=0") }
+        return true
     }
-    return true
+    if delay_present { pd_emit_line("SYSTEM_SLEEP delay=1") }
+    else { pd_emit_line("SYSTEM_SLEEP delay=0") }
+    return !pd_act || sleep.begin(&pd_sleep)
 }
 
-fn pd_load_idle_config(path: *const u8, out: *ip.IdlePreferences) -> bool {
-    *out = ip.defaults()
-    if path == null || path[0] == 0 { return true }
-    let fd = os_open(path, 0xa0800, 0)
-    if fd < 0 { return false }
-    var st: FsStat
-    if fs_fstat(fd, &st) != 0 || st.kind != FS_KIND_FILE || st.size <= 0 || st.size > ip.MAX_DOCUMENT {
-        let _ = os_close(fd)
-        return false
+fn pd_tell(why: *const u8) {
+    if pd_told != null && str_equal(pd_told, why) { return }
+    pd_told = why
+    pd_notice("The computer stayed awake", why)
+}
+
+fn pd_notice(summary: *const u8, body: *const u8) {
+    let b = bus.open_bus()
+    tell.keep(b, summary, body)
+    if b != null { bus.close_bus(b) }
+}
+
+// True when there was something.
+fn pd_sleep_turn(coord: *pc.Coordinator) -> bool {
+    match sleep.turn(&pd_sleep, coord) {
+        sleep.News.None => { return false }
+        sleep.News.Suspended => { pd_told = null; pd_emit_line("SUSPEND done") }
+        sleep.News.Withdrawn => { pd_emit_line("SUSPEND withdrawn") }
+        sleep.News.Unlockable => {
+            pd_emit_line("SUSPEND not locked")
+            pd_tell("It could not go to sleep because the screen could not be locked.")
+        }
+        sleep.News.Refused => {
+            pd_emit_line("SUSPEND refused")
+            pd_tell(sleep.refusal(&pd_sleep))
+        }
+        sleep.News.Covered => { pd_emit_line("HOLD over covered") }
+        sleep.News.Bare => { pd_emit_line("HOLD over not covered") }
+        sleep.News.SleptBare => {
+            pd_emit_line("AWAKE not covered")
+            pd_notice("The screen was not locked", "The computer went to sleep, but the lock screen did not come up.")
+        }
     }
-    var buf: [257]u8
-    var total: i64 = 0
-    while total < ip.MAX_DOCUMENT {
-        let nr = os_read(fd, &buf[total], ip.MAX_DOCUMENT - total)
-        if nr < 0 { let _ = os_close(fd); return false }
-        if nr == 0 { break }
-        total += nr
-    }
-    let _ = os_close(fd)
-    if total != st.size { return false }
-    var parsed: ip.IdlePreferences
-    if !ip.decode_document(buf[..total], &parsed) { return false }
-    *out = parsed
     return true
 }
 
 fn pd_usage() {
-    io_println("usage: lopix-powerd [--backlight-root PATH] [--idle-config PATH] [--lock-path PATH] [--event-log PATH] [--lock-ready] [--once-ms MS]")
+    io_println("usage: lopix-powerd [--backlight-root PATH] [--idle-config PATH] [--lock-path PATH] [--event-log PATH] [--act | --lock-ready] [--once-ms MS]")
 }
 
 fn pd_parse_ms(s: *const u8, out: *i64) -> bool {
@@ -161,10 +169,8 @@ fn main(argc: i64, argv: **u8) -> i64 {
             pd_has_event_log = true; i += 2
         } else if str_equal(a, "--lock-ready") {
             lock_ready = true; i += 1
-        } else if str_equal(a, "--dpms") {
-            pd_use_dpms = true; i += 1
-        } else if str_equal(a, "--logind-session") {
-            pd_use_logind_session = true; i += 1
+        } else if str_equal(a, "--act") {
+            pd_act = true; i += 1
         } else if str_equal(a, "--once-ms") && i + 1 < argc {
             if !pd_parse_ms(argv[i + 1], &once_ms) || once_ms <= 0 { return 1 }
             i += 2
@@ -177,6 +183,8 @@ fn main(argc: i64, argv: **u8) -> i64 {
     defer wait.close_signals()
     let _ = ch.signal(15, pd_on_sig)
     let _ = ch.signal(2, pd_on_sig)
+    // The lock screen has ended.
+    let _ = ch.signal(17, pd_on_child)
 
     // Optional single-instance lock (defaults to $XDG_RUNTIME_DIR/lopix-powerd.lock).
     var lock: auto.SessionLock
@@ -199,11 +207,11 @@ fn main(argc: i64, argv: **u8) -> i64 {
     }
     defer auto.release_session_lock(&lock)
 
-    var prefs = ip.defaults()
-    if has_cfg && !pd_load_idle_config(&cfg_path[0], &prefs) {
+    var settings = times.IdleSettings { now: ip.defaults() }
+    if has_cfg && !times.open(&settings, &cfg_path[0]) {
         io_println("lopix-powerd: invalid idle config; keeping timers OFF")
-        prefs = ip.defaults()
     }
+    defer times.close(&settings)
 
     var d: x.Display
     if !x.connect(null, &d) {
@@ -211,7 +219,7 @@ fn main(argc: i64, argv: **u8) -> i64 {
         return 1
     }
     defer x.disconnect(&d)
-    if pd_use_dpms { pd_xlib_dpy = XOpenDisplay(null) }
+    if pd_act { pd_xlib_dpy = XOpenDisplay(null) }
     defer { if pd_xlib_dpy != null { let _ = XCloseDisplay(pd_xlib_dpy); pd_xlib_dpy = null } }
 
     var bl_arg: *const u8 = null
@@ -227,6 +235,15 @@ fn main(argc: i64, argv: **u8) -> i64 {
     }
     defer pc.close(&coord)
 
+    if pd_act {
+        var locker: ch.Child
+        if !ch.sibling(&locker, "lopix-locker") { return 1 }
+        if !sleep.open(&pd_sleep, &d, &locker.path[0]) { io_println("lopix-powerd: no system bus") }
+        lock_ready = pd_sleep.can_lock
+        if !lock_ready { io_println("lopix-powerd: no lock screen; the computer will not go to sleep") }
+    }
+    defer { if pd_act { sleep.close(&pd_sleep) } }
+
     pc.set_inputs(&coord, idle.Inputs {
         active: true,
         display_capable: true,
@@ -234,7 +251,7 @@ fn main(argc: i64, argv: **u8) -> i64 {
         lock_ready: lock_ready,
     })
     pc.set_action_sink(&coord, pd_sink, null)
-    if !pc.apply_preferences(&coord, &prefs) {
+    if !pc.apply_preferences(&coord, &settings.now) {
         io_println("lopix-powerd: failed to apply idle policy")
         return 1
     }
@@ -262,7 +279,12 @@ fn main(argc: i64, argv: **u8) -> i64 {
             quiet = false
             let _ = pc.handle_x_event(&coord, &event)
         }
+        if times.changed(&settings) {
+            if !pc.apply_preferences(&coord, &settings.now) { return 1 }
+            pd_emit_line("IDLE_TIMES changed")
+        }
         let _ = pc.tick(&coord)
+        if pd_act && pd_sleep_turn(&coord) { continue }
         if !quiet { continue }
         // The answers to this round's requests may have brought events.
         x.xcb_flush(d.conn)
@@ -273,6 +295,8 @@ fn main(argc: i64, argv: **u8) -> i64 {
         wait.begin(&w)
         wait.add(&w, x.xcb_get_file_descriptor(d.conn), wait.READ)
         pc.watch(&coord, &w)
+        times.watch(&settings, &w)
+        if pd_act { sleep.watch(&pd_sleep, &w) }
         wait.before(&w, deadline)
         if !wait.block(&w) { return 1 }
     }

@@ -1,0 +1,201 @@
+// lopix-keys: does what the sound, media, brightness, screenshot and command
+// keys ask for, and says so in a small message. lopix-session starts it with
+// the first such key and tells it which keys go down and up.
+//   lopix-keys --command N 'PROGRAM ARGUMENTS'   set custom command N
+//   lopix-keys --command N ''                    remove it
+//   lopix-keys --commands                        list them
+import keys.lanes as lanes
+import keys.start as start
+import keys.words
+import settings.placement
+import shared.appearance as look
+import shared.command_line as line
+import shared.custom_commands as commands
+import shared.key_channel as channel
+import shared.popup_message
+import shared.process_gate as gate
+import shared.shortcuts
+import shared.theme
+import lopix.draw.canvas
+import lopix.x11.core
+import lopix.x11.events
+import lopix.x11.keyboard as kb
+import lopix.x11.properties
+import std.env
+import std.fs
+import std.io
+import std.mem
+import std.os
+
+struct Poll { fd: i32, events: i16, seen: i16 }
+extern "libc.so.6" fn poll(fds: *Poll, n: u64, ms: i32) -> i32
+extern "libc.so.6" fn fcntl(fd: i32, op: i32, arg: i32) -> i32
+extern "libxcb.so.1" fn xcb_get_file_descriptor(c: *void) -> i32
+extern "libxcb.so.1" fn xcb_flush(c: *void) -> i32
+
+// A held key waits a moment and then repeats. It ends by itself when the
+// release got lost: by then every value has reached its end.
+const FIRST_NS = 400000000
+const NEXT_NS = 90000000
+const REPEATS = 60
+struct Hold { slot: i64, due: i64, left: i64 }
+
+var display: Display
+var keys: kb.Keyboard
+var message: PopupMessage
+
+fn show(text: *const u8) {
+    let d = &display
+    var base = look.defaults()
+    var styles = ThemeSnapshot { revision:1 }
+    var theme: DesktopTheme
+    look.read_appearance(d,atom(d,look.APPEARANCE_KEY[..]),&base)
+    read_theme(d,atom(d,THEME_KEY[..]),&styles)
+    if !resolve_theme(&base,&styles,&theme) { return }
+    let space = available(d,look.to_appearance(&base))
+    let work = Box { x:space.x,y:space.y,w:space.w,h:space.h }
+    if popup_message_show(&message,d,text,null,work,&theme.application,false,null,null) == 0 { return }
+    // For programs that list windows. A person sees the message itself.
+    put8(d,message.host.window,atom(d,"_NET_WM_NAME"[..]),atom(d,"UTF8_STRING"[..]),text[..str_len(text)])
+}
+
+fn repeats(slot: i64) -> bool {
+    return slot == Action.VolumeUp || slot == Action.VolumeDown || slot == Action.Brighter || slot == Action.Darker
+}
+
+fn stroke(s: *const channel.Stroke, hold: *Hold) {
+    let slot = s.action as i64
+    if !keys_slot(slot) { return }
+    if s.phase == channel.UP { hold.slot = -1; return }
+    if lock_safe(slot) {
+        hold.slot = -1
+        lanes.ask(slot)
+        if s.phase == channel.DOWN && repeats(slot) { *hold = Hold { slot:slot,due:os_clock_ns()+FIRST_NS,left:REPEATS } }
+        return
+    }
+    if s.phase != channel.ONCE { return }
+    var text: [lanes.TEXT]u8
+    if command_slot(slot) { start.command(slot-Action.Command1,text[..]) }
+    else { start.screenshot(&display,slot,text[..]) }
+    if text[0] != 0 { show(&text) }
+}
+
+fn serve(fd: i32) -> i64 {
+    let d = &display
+    if !connect(null,d) { return 1 }
+    defer disconnect(d)
+    if !kb.open(d,null,&keys) { return 1 }
+    defer kb.close(&keys)
+    defer popup_message_dispose(&message)
+    if !lanes.open() { return 1 }
+    var hold = Hold { slot:-1 }
+    loop {
+        for i in 0..64 {
+            var s: channel.Stroke
+            let n = os_read(fd as i64,&s as *u8,sizeof(channel.Stroke))
+            if n == -11 || n == -4 { break }
+            if n != sizeof(channel.Stroke) { return 0 } // Session is gone.
+            stroke(&s,&hold)
+        }
+        var now = os_clock_ns()
+        if hold.slot >= 0 && now >= hold.due {
+            lanes.ask(hold.slot)
+            hold.left -= 1
+            hold.due = now+NEXT_NS
+            if hold.left == 0 { hold.slot = -1 }
+        }
+        var text: [lanes.TEXT]u8
+        if lanes.collect(text[..]) { show(&text) }
+        text[0] = 0
+        if start.finished(text[..]) { show(&text) }
+        gate.clear_ended()
+        var e: Event
+        loop {
+            let r = next(d,false,&e)
+            if r < 0 { return 1 }
+            if r == 0 { break }
+            kb.observe(&keys,&e)
+            popup_message_event(&message,&keys,&e)
+        }
+        var wait = popup_message_turn(&message) as i64
+        if start.waiting() && (wait < 0 || wait > 50) { wait = 50 }
+        if gate.left_count > 0 && (wait < 0 || wait > 1000) { wait = 1000 }
+        if hold.slot >= 0 {
+            now = (hold.due-os_clock_ns())/1000000+1
+            if now < 0 { now = 0 }
+            if wait < 0 || wait > now { wait = now }
+        }
+        xcb_flush(d.conn)
+        // The turn above may have read events that belong to this queue.
+        var fds: [3]Poll = [Poll { fd:fd,events:1 },Poll { fd:lanes.shared.wake,events:1 },Poll { fd:xcb_get_file_descriptor(d.conn),events:1 }]
+        let r = next(d,false,&e)
+        if r < 0 { return 1 }
+        if r > 0 {
+            kb.observe(&keys,&e)
+            popup_message_event(&message,&keys,&e)
+            continue
+        }
+        poll(&fds[0],3,wait as i32)
+    }
+}
+
+fn usage() -> i64 {
+    io_println("usage: lopix-keys --command 1-8 'PROGRAM ARGUMENTS'")
+    io_println("       lopix-keys --command 1-8 ''")
+    io_println("       lopix-keys --commands")
+    return 2
+}
+
+fn refuse(why: *const u8, more: *const u8) -> i64 {
+    io_eprint(why); io_eprint(more); io_eprint("\n")
+    return 1
+}
+
+fn set_command(number: *const u8, text: *const u8) -> i64 {
+    let i = number[0] as i64-49
+    if number[0] == 0 || number[1] != 0 || i < 0 || i >= COMMANDS { return usage() }
+    var all: commands.Commands
+    if !commands.load(&all) { return refuse("The saved commands cannot be read. Check commands.conf.","") }
+    var n: i64
+    if text[0] != 0 {
+        n = str_len(text)
+        var parts: line.Command
+        let broken = line.split(text[..n],&parts)
+        if broken != line.Broken.None { return refuse(line.explain(broken)," Nothing was changed.") }
+        var path: [4096]u8
+        if !commands.find_program(line.argument(&parts,0),path[..]) { return refuse("Program not found: ",line.argument(&parts,0)) }
+    }
+    mem_copy_bytes(&all.text[i],text,n+1)
+    if !commands.save(&all) { return refuse("The command could not be saved.","") }
+    return 0
+}
+
+fn list() -> i64 {
+    var all: commands.Commands
+    if !commands.load(&all) { return refuse("The saved commands cannot be read. Check commands.conf.","") }
+    for i in 0..COMMANDS {
+        let text = &all.text[i][0]
+        if text[0] == 0 { continue }
+        io_print_i64(i+1); io_print("  "); io_println(text)
+    }
+    return 0
+}
+
+fn main(argc: i64, argv: **u8) -> i64 {
+    if argc == 4 && str_equal(argv[1],"--command") { return set_command(argv[2],argv[3]) }
+    if argc == 2 && str_equal(argv[1],"--commands") { return list() }
+    var value: [16]u8
+    let n = env_get(channel.NAME,value[..])
+    if argc != 1 || n <= 0 || n > 9 { return usage() }
+    var fd: i32
+    for c in value[..n] {
+        if c < '0' || c > '9' { return usage() }
+        fd = fd*10+(c-'0') as i32
+    }
+    // The programs started from here inherit neither.
+    env_unset(channel.NAME)
+    if fcntl(fd,2,1) != 0 { return usage() }
+    // Threads may be waiting for a service. Do not wait for them.
+    os_exit(serve(fd))
+    return 0
+}

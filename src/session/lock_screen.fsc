@@ -29,14 +29,18 @@ import lopix.x11.pixmap
 import lopix.x11.properties
 import lopix.x11.windows as win
 import session.asked_words
+import session.date_words
 import session.desktop_look
 import session.lock_covers
 import session.lock_mark
 import session.lock_view
 import session.secret_input
 import session.user_picture
+import shared.appearance as app
 import shared.popup_menu
 import shared.power_actions as pa
+import shared.theme as th
+import shared.wallpaper_prefs as wp
 import std.env
 import std.math
 import std.mem
@@ -47,7 +51,6 @@ extern "libc.so.6" fn poll(fds: *PollFd, n: u64, timeout: i32) -> i32
 extern "libc.so.6" fn write(fd: i32, buf: *const u8, count: u64) -> i64
 extern "libc.so.6" fn time(out: *i64) -> i64
 extern "libc.so.6" fn localtime_r(seconds: *const i64, tm: *i32) -> *i32
-extern "libc.so.6" fn strftime(out: *u8, size: u64, format: *const u8, tm: *const i32) -> u64
 extern "libxcb.so.1" fn xcb_get_file_descriptor(c: *void) -> i32
 extern "libxcb-xkb.so.1" fn xcb_xkb_latch_lock_state(c: *void, device: u16, affect: u8, mods: u8,
     lock_group: u8, group: u8, affect_latch: u8, latch_group: u8, latch: u16) -> u32
@@ -76,6 +79,8 @@ const WORDS_MAX = 240
 // So long the words of PAM stay after a right password, unless a key or a click
 // ends them earlier.
 const READ_MS = 6000
+// So long after its first property a change of the look is complete.
+const LOOK_MS = 50
 
 struct LockRequest {
     service: *const u8, user: *const u8, name: *const u8, ready_fd: i32,
@@ -86,9 +91,11 @@ struct LockScreen {
     r: LockRequest, d: x.Display, watch: mon.Watch, covers: CoverSet, grabs: ActiveGrabs,
     mark: u32, lock: u32, focus: u32,
     percent: i64, compact: bool, t: theme.Theme, wall: Wallpaper,
+    // One change of the look is several properties. 0 when there is none.
+    look: LockLook, look_keys: [4]u32, look_due: i64,
     keys: kb.Keyboard, down: [256]bool, up_key: u8, up_time: u32, input: InputState, nodes: [LOCK_CONTROLS]InputNode,
     secret: Secret, model: LockModel, view: LockLayout, dirty: bool, raise: bool,
-    clock: [32]u8, clock_said: [32]u8, date: [64]u8, layout: [64]u8, minute: i64, style: LocaleStyle,
+    clock: [32]u8, clock_said: [32]u8, date: [DATE_MAX]u8, layout: [64]u8, minute: i64, words_of_day: DateWords,
     check: *Process, check_due: i64, verdict: u8, open: bool,
     heard: [WORDS_MAX+1]u8, heard_len: i64, words: [WORDS_MAX+1]u8,
     // The password was right, and the screen opens at this time.
@@ -114,14 +121,39 @@ fn power_question(i: i64) -> *const u8 {
 
 // --- appearance
 
-fn read_look(s: *LockScreen) -> bool {
+struct LockLook { t: theme.Theme, percent: i64, compact: bool, wall: Wallpaper }
+
+fn read_look(s: *LockScreen, out: *LockLook) -> bool {
     let d = &s.d
     var look: theme.Appearance
-    if !read_desktop_look(d,0,&s.t,&look) { return false }
-    s.percent = theme_percent(&s.t)
-    s.compact = look.compact
-    read_lock_wallpaper(d,look.light,&s.wall)
+    *out = LockLook {}
+    if !read_desktop_look(d,0,&out.t,&look) { return false }
+    out.percent = theme_percent(&out.t)
+    out.compact = look.compact
+    read_lock_wallpaper(d,look.light,&out.wall)
     return true
+}
+
+fn use_look(s: *LockScreen, look: *const LockLook) {
+    s.t = look.t
+    s.percent = look.percent
+    s.compact = look.compact
+    s.wall = look.wall
+}
+
+fn same_look(a: *const LockLook, b: *const LockLook) -> bool {
+    return mem_cmp_bytes(a as *const u8,b as *const u8,sizeof(LockLook)) == 0
+}
+
+// The desktop has another look: new covers above the old ones, like for another
+// monitor. What was typed stays. Without them the old look stays, complete.
+fn follow_look(s: *LockScreen) {
+    s.look_due = 0
+    var next: LockLook
+    if !read_look(s,&next) || same_look(&next,&s.look) { return }
+    let before = s.look
+    use_look(s,&next)
+    if cover_again(s) { s.look = next } else { use_look(s,&before); s.dirty = true }
 }
 
 fn read_clock(s: *LockScreen) -> bool {
@@ -130,14 +162,12 @@ fn read_clock(s: *LockScreen) -> bool {
     time(&now)
     if now/60 == s.minute || localtime_r(&now,&tm[0]) == null { return false }
     s.minute = now/60
-    format_time(&s.style,tm[2] as i64,tm[1] as i64,s.clock_said[..])
+    format_time(&s.words_of_day.style,tm[2] as i64,tm[1] as i64,s.clock_said[..])
     // The large one has no room for AM and PM.
     var n: i64
     while s.clock_said[n] != 0 && s.clock_said[n] != ' ' { s.clock[n] = s.clock_said[n]; n += 1 }
     s.clock[n] = 0
-    var form: *const u8 = "%A, %-d %B"
-    if s.style.date_order == DateOrder.MDY { form = "%A, %B %-d" }
-    strftime(&s.date[0],64,form,&tm[0])
+    day_in_words(&s.words_of_day,&tm[0],s.date[..])
     s.dirty = true
     return true
 }
@@ -577,6 +607,9 @@ fn cover_again(s: *LockScreen) -> bool {
 
 fn screen_changed(s: *LockScreen, e: *const ev.Event) {
     let root = s.d.screen.root
+    if e.kind == 28 && e.window == root && s.look_due == 0 {
+        for key in s.look_keys { if key == e.atom { s.look_due = lock_now()+LOOK_MS } }
+    }
     if (e.kind == 19 || e.kind == 22) && e.window != root && !own_window(&s.d,e.window) { s.raise = true }
     // A refused request keeps the old layout, and the next event asks again.
     if mon.update_monitors(&s.d,&s.watch,e) == 1 { cover_again(s) }
@@ -665,16 +698,6 @@ fn open_reader(s: *LockScreen) {
 
 fn stop_reading(s: *LockScreen) { if s.reading { at.close(&s.bridge); s.reading = false } }
 
-fn read_locale(s: *LockScreen) {
-    var tag: [64]u8
-    for name in ["LC_ALL" as *const u8,"LC_TIME" as *const u8,"LANG" as *const u8] {
-        let n = env_get(name,tag[..])
-        if n > 0 && n < 64 { break }
-        tag[0] = 0
-    }
-    s.style = locale_style_for(&tag[0])
-}
-
 fn write_lock(s: *LockScreen) -> bool {
     return write_lock_mark(&s.d,s.lock,LockMark { stamp:s.r.stamp,focus:s.focus,keeper:s.r.keeper }) && covers_keep(&s.d,true)
 }
@@ -711,12 +734,16 @@ fn cover_all(s: *LockScreen) -> i64 {
     // Without a lock, one that died before it was ready starts from the beginning.
     let locked = known || (s.r.resume && left)
     s.r.again = s.r.again && known
-    if !read_look(s) || !mon.watch_monitors(d,&s.watch) { return LockEnd.NoScreen }
+    s.look_keys = [atom(d,app.APPEARANCE_KEY[..]),atom(d,th.THEME_KEY[..]),atom(d,wp.LIVE_KEY[..]),atom(d,wp.LIVE_PATH_KEY[..])]
+    if !mon.watch_monitors(d,&s.watch) { return LockEnd.NoScreen }
     var a: win.Attributes
     if win.attributes(d,d.screen.root,&a) != 0 ||
-       x.select_events(d,d.screen.root,a.your_events | ev.SUBSTRUCTURE | ev.STRUCTURE) != 0 { return LockEnd.NoScreen }
+       x.select_events(d,d.screen.root,a.your_events | ev.SUBSTRUCTURE | ev.STRUCTURE | ev.PROPERTY) != 0 { return LockEnd.NoScreen }
+    // After that, so that no change is missed.
+    if !read_look(s,&s.look) { return LockEnd.NoScreen }
+    use_look(s,&s.look)
     kb.open(d,null,&s.keys)
-    read_locale(s)
+    read_date_words(&s.words_of_day)
     read_clock(s)
     read_keys(s)
     s.input = InputState { scope:1 }
@@ -806,6 +833,7 @@ fn wait_turn(s: *LockScreen) {
         n += 1
         limit = min_i64(limit,picture_wait(&s.picture))
     }
+    if s.look_due != 0 { limit = min_i64(limit,max_i64(0,s.look_due-lock_now())) }
     if s.leaving != 0 { limit = min_i64(limit,max_i64(0,s.leaving-lock_now())) }
     let menu = popup_menu_timeout(&s.menu,lock_now())
     if menu >= 0 { limit = min_i64(limit,menu as i64) }
@@ -852,6 +880,7 @@ fn run_lock(r: LockRequest) -> i64 {
         if s.leaving != 0 && lock_now() >= s.leaving { s.open = true }
         if s.open { break }
         if picture_turn(&s.picture) { s.dirty = true }
+        if s.look_due != 0 && lock_now() >= s.look_due { follow_look(s) }
         read_clock(s)
         if popup_menu_tick(&s.menu,lock_now()) { s.dirty = true }
         if s.dirty {

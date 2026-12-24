@@ -1,6 +1,8 @@
 // What powerd does when it is time to sleep: lock the screen, wait until the
 // lock screen says that it covers every monitor, look again whether sleep is
-// still wanted, and only then ask logind. Nothing here waits for an answer.
+// still wanted, and only then ask logind. When something else puts the computer
+// to sleep, logind waits for the same lock, but never longer than LIMIT_MS.
+// Nothing here waits for an answer.
 import lopix.service.client as svc
 import lopix.x11.core as x
 import lopix.x11.properties
@@ -8,6 +10,7 @@ import session.lock_coordinator as lc
 import session.lock_ctl as lct
 import session.power_coordinator as pc
 import session.power_idle as idle
+import session.sleep_hold as sh
 import shared.event_wait as wait
 import shared.power_actions as pa
 import std.fs
@@ -15,16 +18,22 @@ import std.os
 
 enum Step { None, Locking, Asking }
 // What came of a turn, for the log of powerd and its notice.
-enum News { None, Suspended, Withdrawn, Unlockable, Refused }
+enum News { None, Suspended, Withdrawn, Unlockable, Refused, Covered, Bare, SleptBare }
 
 const ASK_MS = 60000
 // How often a lock screen that is not up yet is looked at.
 const LOOK_MS = 250
+// logind itself goes on after 5 seconds, unless it is set up differently.
+const LIMIT_MS = 4000u64
 const CARDINAL = 6u32
 
 struct IdleSleep {
     step: Step, d: *const x.Display, covered: u32,
     lock: lct.Controller, can_lock: bool, power: pa.Adapter,
+    // logind waits for the lock until then. 0 when it does not wait.
+    hold: sh.Hold, until_ms: u64,
+    // The last sleep began before the screen was covered.
+    bare: bool,
 }
 
 fn now_ms() -> u64 { return (os_clock_ns() / 1000000) as u64 }
@@ -34,30 +43,70 @@ fn open(s: *IdleSleep, d: *const x.Display, locker: *const u8) -> bool {
     *s = IdleSleep { d: d, covered: atom(d, "_LOPIX_LOCK"[..]) }
     var cfg = lct.default_config()
     s.can_lock = fs_exists(locker) && lct.lct_copy(&cfg.locker[0], 256, locker) && lct.init(&s.lock, &cfg)
+    sh.open(&s.hold)
     return pa.open(&s.power, true)
 }
 
 // A screen that is locked stays locked.
 fn close(s: *IdleSleep) {
+    sh.close(&s.hold)
     if s.can_lock { lct.close(&s.lock) }
     pa.close(&s.power)
 }
 
-// The lock screen has this on the root window for as long as it covers all.
-// The Shell, or a powerd before this one, may have started it.
+// Our own lock screen says so itself. Any other, started by the Shell or by a
+// powerd before this one, has the property on the root window for as long as it
+// covers all.
 fn is_covered(s: *const IdleSleep) -> bool {
+    if s.can_lock && lct.can_sleep(&s.lock) && !s.lock.auth_unlocked { return true }
     var words: [2]u32
     return get32(s.d, s.d.screen.root, s.covered, CARDINAL, words[..]) == 2
 }
 
 fn begin(s: *IdleSleep) -> bool {
-    if s.step != Step.None || !s.can_lock { return false }
+    // Somebody else has seen to it already.
+    if s.step != Step.None || !s.can_lock || s.hold.sleeping { return false }
     s.step = Step.Locking
-    if is_covered(s) { return true }
+    if !is_covered(s) { lock(s) }
+    return true
+}
+
+// Does nothing while a lock screen is on its way.
+fn lock(s: *IdleSleep) {
     lct.sync_monitors_from_x11(&s.lock, s.d)
     var token: u64
     lct.request_lock(&s.lock, now_ms(), &token)
-    return true
+}
+
+fn let_sleep(s: *IdleSleep, bare: bool) -> News {
+    s.until_ms = 0
+    s.bare = bare
+    sh.let_go(&s.hold)
+    if bare { return News.Bare }
+    return News.Covered
+}
+
+// logind is about to sleep and waits for us, or has woken up. powerd's own
+// Suspend comes here too, with a screen that is covered already.
+fn turn_hold(s: *IdleSleep) -> News {
+    match sh.turn(&s.hold) {
+        sh.Word.Sleeping => {
+            s.until_ms = now_ms()+LIMIT_MS
+            if s.can_lock && !is_covered(s) { lock(s) }
+        }
+        sh.Word.Awake => {
+            // It may not have waited for as long as we would have.
+            let bare = s.bare || s.until_ms != 0
+            s.bare = false
+            s.until_ms = 0
+            if bare && !is_covered(s) { return News.SleptBare }
+        }
+        _ => {}
+    }
+    if s.until_ms == 0 { return News.None }
+    if is_covered(s) { return let_sleep(s, false) }
+    if !s.can_lock || s.lock.coord.state != lc.LockState.Locking || now_ms() >= s.until_ms { return let_sleep(s, true) }
+    return News.None
 }
 
 fn ask(s: *IdleSleep, c: *pc.Coordinator) -> News {
@@ -72,11 +121,13 @@ fn ask(s: *IdleSleep, c: *pc.Coordinator) -> News {
 
 fn turn(s: *IdleSleep, c: *pc.Coordinator) -> News {
     if s.can_lock { lct.poll_locker(&s.lock, now_ms()) }
+    let news = turn_hold(s)
+    if news != News.None { return news }
     let alive = pa.dispatch(&s.power)
     if s.step == Step.Locking {
-        if lct.can_sleep(&s.lock) { return ask(s, c) }
-        if s.lock.coord.state == lc.LockState.Locking { return News.None }
+        if s.hold.sleeping { s.step = Step.None; return News.Withdrawn }
         if is_covered(s) { return ask(s, c) }
+        if s.lock.coord.state == lc.LockState.Locking { return News.None }
         s.step = Step.None
         if s.lock.coord.state == lc.LockState.Failed { return News.Unlockable }
         return News.Withdrawn
@@ -97,6 +148,8 @@ fn watch(s: *IdleSleep, w: *wait.Wait) {
         if s.lock.has_status_fd { wait.add(w, s.lock.status_fd, wait.READ) }
         if s.lock.coord.state == lc.LockState.Locking { wait.before(w, os_clock_ns()+LOOK_MS*1000000) }
     }
+    wait.before(w, s.until_ms as i64 * 1000000)
+    sh.watch(&s.hold, w)
     var i: svc.Interest
     if pa.interest(&s.power, &i) { pc.add_service(w, &i) }
 }

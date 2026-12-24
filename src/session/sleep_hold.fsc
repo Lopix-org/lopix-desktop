@@ -1,0 +1,142 @@
+// logind's word that the computer is about to sleep, whoever asked for it, and
+// a hold that makes logind wait until the screen is locked. The hold is a
+// descriptor from logind: closing it lets go, and it closes with the program.
+// Nothing here waits for an answer, and nothing here locks.
+import lopix.service.bus as sd
+import lopix.service.client as svc
+import session.power_coordinator as pc
+import shared.event_wait as wait
+import std.mem
+import std.os
+
+extern "libc.so.6" fn fcntl(fd: i32, cmd: i32, arg: i32) -> i32
+
+const SERVICE = "org.freedesktop.login1"
+const PATH = "/org/freedesktop/login1"
+const MANAGER = "org.freedesktop.login1.Manager"
+const SIGNAL_RULE = "type='signal',sender='org.freedesktop.login1',path='/org/freedesktop/login1',interface='org.freedesktop.login1.Manager',member='PrepareForSleep'"
+const F_DUPFD_CLOEXEC = 1030
+const ANSWER_MS = 5000
+// After a refusal, or without a system bus.
+const RETRY_MS = 30000
+
+enum Word { None, Sleeping, Awake }
+
+struct Hold {
+    client: svc.Client, signals: *void, no_signals: bool,
+    // held and fd: logind waits for us.
+    held: bool, fd: i32,
+    // Between the two signals of logind. Nothing is taken then.
+    sleeping: bool, word: Word,
+    generation: u64, retry_ns: i64,
+}
+
+fn prepares(m: *void, data: *void, err: *void) -> i32 {
+    let h = data as *Hold
+    let sender = sd.sd_bus_message_get_sender(m)
+    if sender == null || !str_equal(sender, &h.client.owner) { return 0 }
+    var starts: i32
+    if sd.sd_bus_message_read_basic(m, 'b', &starts) <= 0 { return 0 }
+    if starts == 0 { h.retry_ns = 0 }
+    if (starts != 0) == h.sleeping { return 0 }
+    h.sleeping = starts != 0
+    h.word = Word.Awake
+    if h.sleeping { h.word = Word.Sleeping }
+    return 0
+}
+
+fn listening(m: *void, data: *void, err: *void) -> i32 {
+    if sd.sd_bus_message_get_error(m) != null { (data as *Hold).no_signals = true }
+    return 1
+}
+
+fn connect(h: *Hold) {
+    h.no_signals = false
+    if svc.open(&h.client, SERVICE, true) != svc.Error.None ||
+       sd.sd_bus_add_match_async(h.client.bus, &h.signals, SIGNAL_RULE, prepares, listening, h) < 0 { disconnect(h) }
+}
+
+fn disconnect(h: *Hold) {
+    let_go(h)
+    h.signals = sd.sd_bus_slot_unref(h.signals)
+    svc.close(&h.client)
+    h.generation = 0
+    h.retry_ns = os_clock_ns()+RETRY_MS*1000000
+}
+
+fn open(h: *Hold) {
+    *h = Hold {}
+    connect(h)
+}
+
+fn close(h: *Hold) { disconnect(h) }
+
+fn let_go(h: *Hold) {
+    if h.held { os_close(h.fd as i64); h.held = false }
+}
+
+fn encode_hold(m: *void, data: *void) -> bool {
+    for text in ["sleep" as *const u8, "Lopix" as *const u8, "Lock the screen" as *const u8, "delay" as *const u8] {
+        if sd.sd_bus_message_append_basic(m, 's', text) < 0 { return false }
+    }
+    return true
+}
+
+fn take(h: *Hold) {
+    let method = svc.Method { path: PATH, interface: MANAGER, member: "Inhibit", signature: "h", encode: encode_hold, data: null }
+    if svc.request(&h.client, method, ANSWER_MS) != svc.Error.None { h.retry_ns = os_clock_ns()+RETRY_MS*1000000 }
+}
+
+fn taken(h: *Hold) {
+    var fd: i32
+    // The descriptor in the answer closes with the answer.
+    if h.client.error == svc.Error.None && sd.sd_bus_message_read_basic(h.client.reply, 'h', &fd) > 0 {
+        h.fd = fcntl(fd, F_DUPFD_CLOEXEC, 3)
+        h.held = h.fd >= 0
+    }
+    svc.discard(&h.client)
+    h.client.state = svc.State.Ready
+    // Too late for a sleep that has begun: logind does not count it any more,
+    // or nobody would let go of it.
+    if h.sleeping { let_go(h) }
+    if !h.held { h.retry_ns = os_clock_ns()+RETRY_MS*1000000 }
+}
+
+// The next word of logind, one for each call. None when there is no more.
+fn turn(h: *Hold) -> Word {
+    if h.client.bus == null {
+        if os_clock_ns() < h.retry_ns { return Word.None }
+        connect(h)
+        if h.client.bus == null { return Word.None }
+    }
+    loop {
+        let more = svc.dispatch(&h.client)
+        // Another logind knows neither our hold nor the sleep of the old one.
+        if more < 0 || h.no_signals || h.client.generation != h.generation {
+            let_go(h)
+            h.generation = h.client.generation
+            h.retry_ns = 0
+            if more < 0 || h.no_signals { disconnect(h) }
+            if h.sleeping { h.sleeping = false; return Word.Awake }
+            if h.client.bus == null { return Word.None }
+        }
+        if h.word != Word.None {
+            let word = h.word
+            h.word = Word.None
+            return word
+        }
+        if h.client.state == svc.State.Complete { taken(h) }
+        if more == 0 { break }
+    }
+    if !h.held && !h.sleeping && h.client.state == svc.State.Ready && os_clock_ns() >= h.retry_ns { take(h) }
+    return Word.None
+}
+
+fn watch(h: *Hold, w: *wait.Wait) {
+    var i: svc.Interest
+    if h.client.bus != null && svc.interest(&h.client, &i) { pc.add_service(w, &i) }
+    if h.client.bus == null || (h.client.state == svc.State.Ready && !h.held && !h.sleeping) {
+        // 0 is at once here, and never there.
+        wait.before(w, h.retry_ns | 1)
+    }
+}

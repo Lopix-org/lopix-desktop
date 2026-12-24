@@ -1,148 +1,506 @@
-import shell.notice_bus
-import shell.notices
-import shell.notices_layout
-import shell.notices_paint
-import shared.lock_mark as lock
-import shell.art
+// The pop-ups of new notifications: at most three, in the corner of the area
+// that is nearest to the clock, the newest farthest from the taskbar. The rest
+// are only in the panel. One gets the keyboard only by a press in its field for
+// an answer. Suspended while a panel or menu is open, away while the screen is
+// locked. How one looks is notice_card.
 import lopix.draw.canvas
 import lopix.theme.index
-import lopix.ui.control
-import lopix.x11.core
-import lopix.x11.events
-import lopix.x11.properties
+import lopix.ui.edit
+import lopix.ui.fields
+import lopix.ui.layout
+import lopix.ui.paint
+import lopix.ui.popup
+import lopix.ui.state
+import lopix.x11.core as x
+import lopix.x11.events as ev
+import lopix.x11.keyboard as kb
+import lopix.x11.pixmap
+import lopix.x11.properties as prop
+import lopix.x11.shape
+import lopix.x11.windows as win
+import notifications.model
+import settings.popup_surface as surface
+import shared.lock_mark as lock
+import shell.notice_bus
+import shell.notice_card
+import shell.notice_reply as reply
+import shell.notices
+import std.math
+import std.mem
+import std.os
 
-// The popup of the newest notification, in the corner of the area. It never
-// takes the keyboard. Suspended while the panel with all of them, a menu or
-// another popup is open.
+const STACK = 3
+const GONE = 8
+const GAP = 8
+const FOCUS_CHANGE = 0x200000u32
+// A press this soon after a pop-up came to stand somewhere else, or says
+// something else, was meant for what was there before.
+const SETTLE_MS = 300
+const SHOWN_PROPERTY = "_LOPIX_NOTICES_SEEN"
+
+// What the user has typed in a pop-up that went away or was replaced.
+struct Draft { id: u32, title: [260]u8, line: EditLine }
+
 struct NoticeWindows {
-    bus: NoticeBus, view: NoticeView, revision: u64,
+    bus: NoticeBus, revision: u64,
     area: Box, theme: Theme, zoom: i64,
-    id: u32, bounds: Box, suspended: bool,
-    seen: u64, // The newest generation that was in the open panel.
+    top: bool, left: bool, // The corner. Without both it is the bottom right one.
+    cards: [STACK]Card, epoch: i64,
+    suspended: bool,
+    // A full-screen window is over the area. Asked anew after look.
+    covered: bool, look: bool, cover: fn(*const x.Display) -> bool,
+    // The newest generation that need not show any more, and the newest that did.
+    seen: u64, shown: u64, shown_key: u32,
+    keys: *kb.Keyboard,
+    // The window that has the keyboard, and who had it before.
+    typing: u32, back: win.Focus, draft: Draft,
+    // Windows that are gone. Their last events can still be on the way.
+    gone: [GONE]u32, next_gone: i64,
+    changed: bool, // For the screen reader.
+}
+var scratch: Card
+
+fn now_ms() -> i64 { return os_clock_ns()/1000000 }
+
+fn card_of(h: *NoticeWindows, id: u32) -> *Card {
+    if id == 0 { return null }
+    for &k in h.cards { if k.id == id { return k } }
+    return null
+}
+fn card_at(h: *NoticeWindows, window: u32) -> *Card {
+    if window == 0 { return null }
+    for &k in h.cards { if k.id != 0 && k.sheet.window == window { return k } }
+    return null
+}
+fn showing(h: *const NoticeWindows) -> bool {
+    for &k in h.cards { if k.id != 0 { return true } }
+    return false
+}
+// The user looks at it, or writes in it.
+fn used(h: *const NoticeWindows, k: *const Card) -> bool {
+    return k.id != 0 && (k.over || valid_key(k.input.capture) || (h.typing != 0 && h.typing == k.sheet.window))
 }
 
-fn retire(d: *const Display, h: *NoticeWindows) {
-    if h.id != 0 { discard_notice(d,h.id); h.id = 0 }
-    h.bounds = Box {}
-    notice_reset(&h.view)
+// ---- Windows ----------------------------------------------------------------
+
+fn drop_window(d: *const x.Display, h: *NoticeWindows, s: *surface.PopupSurface) {
+    if s.window == 0 { return }
+    h.gone[h.next_gone] = s.window
+    h.next_gone = (h.next_gone+1)%GONE
+    // Its end is no news.
+    x.select_events(d,s.window,0)
+    surface.close(s,d)
+}
+// Only what can be seen takes the pointer, not the shadow.
+fn adopt(d: *const x.Display, s: *const surface.PopupSurface) -> bool {
+    let outside = popup_window(s.bounds,s.percent,s.composited)
+    let b = s.bounds
+    let part = [Rectangle { x:(b.x-outside.x) as i16,y:(b.y-outside.y) as i16,w:b.w as u16,h:b.h as u16 }]
+    return prop.put8(d,s.window,39,31,"Lopix Notification"[..]) &&
+        x.select_events(d,s.window,ev.EXPOSURE | ev.STRUCTURE | ev.POINTER | ev.KEYBOARD | FOCUS_CHANGE) == 0 &&
+        (!s.composited || input_region(d,s.window,part[..]) == 0)
 }
 
-fn notice_shutdown(d: *const Display, h: *NoticeWindows) {
-    notice_detach(&h.bus)
-    retire(d,h)
-}
-
-fn draw_notice(d: *const Display, h: *NoticeWindows, id: u32, b: Box) -> bool {
-    var c: Canvas
-    if !image(b.w as i32,b.h as i32,h.theme.scale,&c) { return false }
-    defer finish(&c)
-    clear(&c,h.theme.base)
-    notice_paint(&h.view,&c,&h.theme)
-    return blit(d,id,b.w,b.h,&c)
-}
-
-fn present_notice(d: *const Display, h: *NoticeWindows) -> bool {
-    if h.suspended || !h.bus.available || h.zoom < 75 || h.zoom > 400 { return false }
-    // Asked each time, so it is right after a crash of anybody. The list goes on.
-    if lock.screen_is_locked(d) { return false }
-    var c: Canvas
-    if !image(1,1,h.theme.scale,&c) { return false }
-    defer finish(&c)
-    let room = Box { w: h.area.w*100/h.zoom,h: h.area.h*100/h.zoom }
-    if !notice_layout(&h.view,&c,&h.theme,room,h.bus.quiet,h.seen,h.bus.rows[..h.bus.count]) { return false }
-    // In device space, to keep the rounding of a fractional scale inside.
-    let w = (h.view.frame.w*h.zoom+99)/100
-    let height = (h.view.frame.h*h.zoom+99)/100
-    let b = Box { x: h.area.x+h.area.w-w,y: h.area.y+h.area.h-height,w: w,h: height }
-    if b.x < -32768 || b.y < -32768 || b.x > 32767 || b.y > 32767 || b.w > 65535 || b.h > 65535 { return false }
-
-    // A fresh XID fences even a whole click queued against the old layout.
-    let id = window(d,d.screen.root,b.x as i16,b.y as i16,b.w as u16,b.h as u16,h.theme.base,POINTER | EXPOSURE | STRUCTURE,true)
-    if id == 0 { return false }
-    if !put8(d,id,39,31,"Lopix Notification"[..]) || !map_window(d,id) {
-        discard_notice(d,id)
-        return false
-    }
-    if h.id != 0 { discard_notice(d,h.id) }
-    h.id = id
-    h.bounds = b
-    return draw_notice(d,h,id,b)
-}
-
-fn rebuild_notice(d: *const Display, h: *NoticeWindows) {
-    h.revision = h.bus.revision
-    if !present_notice(d,h) { retire(d,h) }
-}
-
-fn notice_environment(d: *const Display, h: *NoticeWindows, area: Box, t: *const Theme) {
-    h.area = area
-    h.theme = *t
-    h.zoom = (t.scale*100.0+0.5) as i64
-    rebuild_notice(d,h)
-}
-
-fn notice_tick(d: *const Display, h: *NoticeWindows) {
-    notice_pump(&h.bus)
-    if !h.bus.available {
-        if h.id != 0 { retire(d,h) }
-        h.seen = 0
-        h.revision = h.bus.revision
-    } else if h.revision != h.bus.revision { rebuild_notice(d,h) }
-}
-
-fn local_unit(px: i16, zoom: i64) -> i64 {
-    if px < 0 { return -1 }
-    return px as i64*100/zoom
-}
-
-fn notice_event(d: *const Display, h: *NoticeWindows, e: *const Event) -> bool {
-    if h.id == 0 || e.window != h.id { return false }
-    if e.synthetic { return true }
-    var r: NoticeRequest
-    let down = e.kind == 4
-    match e.kind {
-        17,18 => {
-            retire(d,h)
-            return true
-        }
-        4,5,6,8 => {
-            let x = local_unit(e.x,h.zoom)
-            let y = local_unit(e.y,h.zoom)
-            if down && (e.detail == 4 || e.detail == 5) {
-                var step = h.view.line*3
-                if e.detail == 4 { step = -step }
-                notice_scroll(&h.view,h.view.scroll+step)
-            } else {
-                var action = Pointer.Move
-                if e.kind == 8 { action = Pointer.Leave }
-                if down || e.kind == 5 {
-                    if e.detail != 1 { return true }
-                    action = Pointer.Up
-                    if down { action = Pointer.Down }
-                }
-                if action == Pointer.Move || action == Pointer.Leave {
-                    var changed = false
-                    for &item in h.view.items[..h.view.used] {
-                        let over = action == Pointer.Move && x >= 0 && x < h.view.frame.w && y >= 0 && y < h.view.frame.h &&
-                            enabled(item) && contains(item.bounds,x,y+h.view.scroll)
-                        if over != item.hovered { changed = true; break }
-                    }
-                    if !changed { return true }
-                }
-                r = notice_pointer(&h.view,action,x,y)
-            }
-        }
-        12 => {}
-        _ => { return true }
-    }
-    // It shows at once, so the popup goes or the next one comes.
-    if r.op != NoticeOp.None && notice_submit(&h.bus,&r) { rebuild_notice(d,h); return true }
-    if !draw_notice(d,h,h.id,h.bounds) { retire(d,h) }
+fn draw_card(d: *const x.Display, h: *NoticeWindows, k: *Card) -> bool {
+    let before = k.sheet.window
+    if !draw(k,d,&h.theme) { return false }
+    if k.sheet.window == before { return true }
+    // The compositor came or went, and with it came another window.
+    h.gone[h.next_gone] = before
+    h.next_gone = (h.next_gone+1)%GONE
+    if !adopt(d,&k.sheet) { return false }
+    if h.typing == before { h.typing = k.sheet.window; win.set_input_focus(d,h.typing,1,0) }
     return true
 }
 
-// Do not feed our own DestroyNotify back into the Shell task watcher.
-fn discard_notice(d: *const Display, id: u32) {
-    select_events(d,id,0)
-    destroy(d,id)
+fn close_card(d: *const x.Display, h: *NoticeWindows, k: *Card) {
+    if k.id == 0 { return }
+    keep_draft(h,k)
+    if h.typing != 0 && h.typing == k.sheet.window { let_go(d,h) }
+    drop_window(d,h,&k.sheet)
+    close_field(&k.frame)
+    *k = Card {}
+    h.changed = true
+}
+fn retire(d: *const x.Display, h: *NoticeWindows) {
+    for &k in h.cards { close_card(d,h,k) }
+    keep_time(h)
+}
+fn notice_shutdown(d: *const x.Display, h: *NoticeWindows) {
+    notice_detach(&h.bus)
+    retire(d,h)
+    reply.shutdown()
+}
+
+// ---- The keyboard -----------------------------------------------------------
+
+fn take_keyboard(d: *const x.Display, h: *NoticeWindows, k: *Card) {
+    if h.keys == null || h.typing == k.sheet.window { return }
+    if h.typing == 0 { win.input_focus(d,&h.back) }
+    else {
+        for &one in h.cards { if one != k { one.input.focus = ControlKey {}; if one.id != 0 { draw_card(d,h,one) } } }
+    }
+    if win.set_input_focus(d,k.sheet.window,1,0) == 0 { h.typing = k.sheet.window; h.changed = true }
+}
+// Back to who had it, unless somebody else has taken it since.
+fn let_go(d: *const x.Display, h: *NoticeWindows) {
+    if h.typing == 0 { return }
+    var current: win.Focus
+    if win.input_focus(d,&current) == 0 && current.window == h.typing &&
+       win.set_input_focus(d,h.back.window,h.back.revert,0) != 0 { win.set_input_focus(d,1,1,0) }
+    stopped(h)
+}
+fn stopped(h: *NoticeWindows) {
+    let k = card_at(h,h.typing)
+    if k != null { k.input.focus = ControlKey {}; cancel_input(&k.input) }
+    h.typing = 0
+    h.changed = true
+    reply.leave(h.keys)
+}
+fn keep_draft(h: *NoticeWindows, k: *const Card) {
+    if k.state.edit.line.text.len > 0 { h.draft = Draft { id:k.id,title:k.title,line:k.state.edit.line } }
+    else if h.draft.id == k.id { h.draft = Draft {} }
+}
+// Only for the same sender: another title can be somebody else.
+fn take_draft(h: *NoticeWindows, k: *Card) {
+    k.state = FieldState {}
+    if h.draft.id == k.id && str_equal(&h.draft.title,&k.title) { k.state.edit.line = h.draft.line }
+    if h.draft.id == k.id { h.draft = Draft {} }
+}
+
+// ---- Which ones -------------------------------------------------------------
+
+fn waits(n: *const Notice) -> bool { return n.popup && n.reason == 0 }
+fn wanted(h: *NoticeWindows, n: *const Notice) -> bool {
+    if !waits(n) { return false }
+    if n.urgency == 2 { return true }
+    return !h.covered && (n.generation > h.seen || card_of(h,n.id) != null)
+}
+// Which comes first when there is no room for all.
+fn rank(h: *NoticeWindows, n: *const Notice) -> i64 {
+    let k = card_of(h,n.id)
+    if k != null && used(h,k) { return 2 }
+    return (n.urgency == 2) as i64
+}
+
+struct Choice { rows: [STACK]i64, bare: [STACK]bool, count: i64 }
+fn choose(h: *NoticeWindows, c: *const Canvas) -> Choice {
+    var out: Choice
+    var room = h.area.h
+    let rows = h.bus.rows[..h.bus.count]
+    var taken: [LIMIT]bool
+    while out.count < STACK {
+        var best = -1
+        for i, &n in rows {
+            if taken[i] || !wanted(h,n) { continue }
+            if best >= 0 {
+                let a = rank(h,n)
+                let b = rank(h,&rows[best])
+                if a < b || (a == b && n.generation < rows[best].generation) { continue }
+            }
+            best = i
+        }
+        if best < 0 { break }
+        taken[best] = true
+        let bare = !fits(c,h,&rows[best],room,false)
+        // One without its buttons is better than none, but not than the others.
+        if bare && (out.count > 0 || !fits(c,h,&rows[best],room,true)) { taken[best] = false; break }
+        room -= snap_edge(scratch.high,h.zoom)+snap_edge(GAP,h.zoom)
+        out.rows[out.count] = best
+        out.bare[out.count] = bare
+        out.count += 1
+    }
+    // For these it is too late when there is room again.
+    for i, &n in rows {
+        if !taken[i] && wanted(h,n) && n.urgency != 2 && n.generation > h.seen { h.seen = n.generation }
+    }
+    return out
+}
+fn fits(c: *const Canvas, h: *NoticeWindows, n: *const Notice, room: i64, bare: bool) -> bool {
+    let wide = width_in(h.area.w,h.zoom)
+    if wide == 0 { return false }
+    fill_card(&scratch,n)
+    arrange(&scratch,c,&h.theme,wide,bare)
+    return snap_edge(scratch.high,h.zoom) <= room
+}
+
+fn can_show(d: *const x.Display, h: *const NoticeWindows) -> bool {
+    // The lock is asked each time, so it is right after a crash of anybody.
+    return !h.suspended && h.bus.available && h.zoom >= 75 && h.zoom <= 400 && !lock.screen_is_locked(d)
+}
+
+fn rebuild_notice(d: *const x.Display, h: *NoticeWindows) {
+    h.revision = h.bus.revision
+    var c: Canvas
+    if !can_show(d,h) || !image(1,1,h.theme.scale,&c) { retire(d,h); return }
+    defer finish(&c)
+    if h.look && h.cover != null {
+        for &n in h.bus.rows[..h.bus.count] {
+            if waits(n) { h.look = false; h.covered = h.cover(d); break }
+        }
+    }
+    let choice = choose(h,&c)
+    let rows = h.bus.rows[..h.bus.count]
+    for &k in h.cards {
+        var stays = false
+        for i in choice.rows[..choice.count] { if rows[i].id == k.id { stays = true } }
+        if !stays { close_card(d,h,k) }
+    }
+    var fresh: [STACK]bool
+    var dirty: [STACK]bool
+    for i in 0..choice.count {
+        let n = &rows[choice.rows[i]]
+        var k = card_of(h,n.id)
+        let known = k != null
+        if !known {
+            for &one in h.cards { if k == null && one.id == 0 { k = one } }
+            k.order = n.generation
+            k.announce = true
+        }
+        let at_slot = place_of(h,k)
+        if known && k.notice.generation == n.generation { continue }
+        h.changed = true
+        dirty[at_slot] = true
+        if known && goes_on(k,n) { fill_card(k,n); arrange(k,&c,&h.theme,width_in(h.area.w,h.zoom),choice.bare[i]); continue }
+        // Everything about it is new, also its window, so whatever is on the way
+        // to the old one stays without effect.
+        fresh[at_slot] = true
+        if known {
+            keep_draft(h,k)
+            if !str_equal(&k.notice.summary,&n.summary) { k.announce = true }
+            k.since = now_ms()
+        }
+        h.epoch += 1
+        k.epoch = h.epoch
+        k.input = InputState {}
+        k.over = false
+        fill_card(k,n)
+        take_draft(h,k)
+        arrange(k,&c,&h.theme,width_in(h.area.w,h.zoom),choice.bare[i])
+    }
+    place(d,h,fresh[..],dirty[..])
+    remember(d,h)
+    keep_time(h)
+}
+fn place_of(h: *NoticeWindows, k: *const Card) -> i64 {
+    for i, &one in h.cards { if one == k { return i } }
+    return 0
+}
+
+// ---- Where ------------------------------------------------------------------
+
+// The oldest is nearest to the taskbar, so a new one moves none of the others.
+fn place(d: *const x.Display, h: *NoticeWindows, fresh: []const bool, dirty: []const bool) {
+    let a = h.area
+    let w = snap_edge(width_in(h.area.w,h.zoom),h.zoom)
+    var used_up = 0
+    var last: u64
+    var below: u32
+    for step in 0..STACK {
+        var i = -1
+        for j, &k in h.cards { if k.id != 0 && k.order > last && (i < 0 || k.order < h.cards[i].order) { i = j } }
+        if i < 0 { break }
+        let k = &h.cards[i]
+        last = k.order
+        let high = snap_edge(k.high,h.zoom)
+        var b = Box { x:a.x+a.w-w,y:a.y+a.h-used_up-high,w:w,h:high }
+        if h.left { b.x = a.x }
+        if h.top { b.y = a.y+used_up }
+        if b.x < -32768 || b.y < -32768 || b.x > 32767 || b.y > 32767 { close_card(d,h,k); continue }
+        used_up += high+snap_edge(GAP,h.zoom)
+        let old = k.sheet.bounds
+        var ok = true
+        if fresh[i] {
+            ok = replace(d,h,k,b)
+            // A shadow falls down, so the lower one is above the other.
+            if ok && below != 0 && !h.top { win.stack(d,k.sheet.window,below,1) }
+        }
+        else if old.x != b.x || old.y != b.y || old.w != b.w || old.h != b.h {
+            if old.y+old.h != b.y+b.h && old.y != b.y { k.since = now_ms() }
+            k.sheet.bounds = b
+            let o = popup_window(b,k.sheet.percent,k.sheet.composited)
+            ok = win.configure(d,k.sheet.window,win.POSITION | win.SIZE,win.Changes { x:o.x as i16,y:o.y as i16,width:o.w as u16,height:o.h as u16 }) == 0 &&
+                adopt(d,&k.sheet) && draw_card(d,h,k)
+            h.changed = true
+        } else if dirty[i] { ok = draw_card(d,h,k) }
+        if !ok { close_card(d,h,k) } else { below = k.sheet.window }
+    }
+}
+// A new window for this one, there before the old one goes.
+fn replace(d: *const x.Display, h: *NoticeWindows, k: *Card, b: Box) -> bool {
+    var old = k.sheet
+    k.sheet = surface.PopupSurface {}
+    let had_keyboard = old.window != 0 && h.typing == old.window
+    var ok = surface.open(&k.sheet,d,&h.theme,b,false) && adopt(d,&k.sheet) && draw(k,d,&h.theme)
+    if had_keyboard {
+        if ok && k.field.w > 0 && k.state.edit.line.text.len > 0 && win.set_input_focus(d,k.sheet.window,1,0) == 0 {
+            h.typing = k.sheet.window
+            k.input.focus = card_key(k,CardSlot.Field)
+            ok = draw(k,d,&h.theme)
+        } else {
+            var current: win.Focus
+            if win.input_focus(d,&current) == 0 && current.window == old.window &&
+               win.set_input_focus(d,h.back.window,h.back.revert,0) != 0 { win.set_input_focus(d,1,1,0) }
+            h.typing = 0
+            reply.leave(h.keys)
+        }
+    }
+    drop_window(d,h,&old)
+    return ok
+}
+
+// A Shell that starts again does not show the same ones again. Only a time in
+// the past counts, as the service counts from the clock on.
+fn remember(d: *const x.Display, h: *NoticeWindows) {
+    var newest = h.shown
+    for &k in h.cards { if k.id != 0 && k.notice.generation > newest { newest = k.notice.generation } }
+    if newest == h.shown || h.shown_key == 0 { return }
+    h.shown = newest
+    let words: [2]u32 = [(newest & 0xffffffff) as u32,(newest >> 32) as u32]
+    prop.put32(d,d.screen.root,h.shown_key,6,words[..])
+}
+fn recall(d: *const x.Display, h: *NoticeWindows) {
+    if h.shown_key != 0 { return }
+    h.shown_key = prop.atom(d,SHOWN_PROPERTY[..])
+    var words: [2]u32
+    if prop.get32(d,d.screen.root,h.shown_key,6,words[..]) != 2 { return }
+    let was = words[0] as u64 | (words[1] as u64 << 32)
+    if was > os_clock_ns() as u64 { return }
+    h.shown = was
+    if was > h.seen { h.seen = was }
+}
+
+fn notice_environment(d: *const x.Display, h: *NoticeWindows, area: Box, t: *const Theme) {
+    recall(d,h)
+    // Another look or size: all of them are made again.
+    if mem_cmp_bytes(&h.theme as *const u8,t as *const u8,sizeof(Theme)) != 0 { retire(d,h) }
+    h.area = area
+    h.theme = *t
+    h.zoom = theme_percent(t)
+    h.look = true
+    rebuild_notice(d,h)
+}
+
+fn notice_tick(d: *const x.Display, h: *NoticeWindows) {
+    notice_pump(&h.bus)
+    if h.revision != h.bus.revision || (h.look && h.bus.available) { rebuild_notice(d,h) }
+    let k = card_at(h,h.typing)
+    if k != null && reply.service(k) { refresh(d,h,k) }
+}
+
+// The time of all of them stands still while the user looks at one.
+fn keep_time(h: *NoticeWindows) {
+    var on = false
+    for &k in h.cards { if used(h,k) { on = true } }
+    notice_hold(&h.bus,on)
+}
+
+// ---- Input ------------------------------------------------------------------
+
+fn refresh(d: *const x.Display, h: *NoticeWindows, k: *Card) {
+    h.changed = true
+    if k.id != 0 && !draw_card(d,h,k) { close_card(d,h,k) }
+}
+
+// One of its controls was used.
+fn use_card(d: *const x.Display, h: *NoticeWindows, k: *Card, slot: i64) {
+    var r = NoticeRequest { op:NoticeOp.Invoke,id:k.id,generation:k.notice.generation }
+    match slot {
+        CardSlot.Close => { r.op = NoticeOp.Dismiss }
+        CardSlot.Body => { if k.main < 0 { return }; r.key = k.notice.actions[k.main].key }
+        CardSlot.Field, CardSlot.Send => {
+            if k.answer < 0 || !reply.words(k,r.text[..]) { return }
+            r.op = NoticeOp.Reply
+            r.key = k.notice.actions[k.answer].key
+        }
+        _ => {
+            if slot < CardSlot.Action || slot-CardSlot.Action >= k.notice.count { return }
+            r.key = k.notice.actions[slot-CardSlot.Action].key
+        }
+    }
+    if !notice_submit(&h.bus,&r) { return }
+    if r.op == NoticeOp.Reply { k.state = FieldState {}; let_go(d,h) }
+    if r.op == NoticeOp.Dismiss { k.state = FieldState {} }
+    rebuild_notice(d,h)
+    // One that stays has to show that its button is up again.
+    if card_of(h,r.id) == k { refresh(d,h,k) }
+}
+
+fn notice_event(d: *const x.Display, h: *NoticeWindows, e: *const ev.Event) -> bool {
+    if e.kind >= 28 && e.kind <= 31 {
+        reply.clipboard_event(e)
+        let k = card_at(h,h.typing)
+        if k != null && reply.service(k) { refresh(d,h,k) }
+        return false
+    }
+    // Another compositor needs other windows.
+    if surface.changed(e) { for &k in h.cards { if k.id != 0 { refresh(d,h,k) } }; return false }
+    let k = card_at(h,e.window)
+    if k == null {
+        for id in h.gone { if id != 0 && id == e.window { return true } }
+        return false
+    }
+    if e.synthetic { return true }
+    match e.kind {
+        2,3 => { if h.typing == e.window { key(d,h,k,e) } }
+        4,5,6,7,8 => { pointed(d,h,k,e) }
+        // Another window has the keyboard now. A grab only borrows it.
+        10 => { if h.typing == e.window && e.detail < 5 && e.state != 1 && e.state != 2 { stopped(h); refresh(d,h,k) } }
+        12 => { refresh(d,h,k) }
+        17,18 => { close_card(d,h,k) }
+        _ => {}
+    }
+    keep_time(h)
+    return true
+}
+
+fn settled(k: *const Card) -> bool { return k.since == 0 || now_ms()-k.since >= SETTLE_MS }
+
+fn pointed(d: *const x.Display, h: *NoticeWindows, k: *Card, e: *const ev.Event) {
+    // One that came below a resting pointer hears of it only when that moves.
+    if e.kind == 6 || e.kind == 7 { k.over = true }
+    if e.kind == 8 { k.over = false }
+    let button = e.kind == 4 || e.kind == 5
+    if button && (e.detail != 1 || (e.kind == 4 && !settled(k))) { return }
+    var px = e.root_x as i64-k.sheet.bounds.x
+    let py = e.root_y as i64-k.sheet.bounds.y
+    if e.kind == 8 { px = -1 }
+    let there = hit(k,px,py)
+    let before = k.input
+    var step = InputEvent { kind:InputKind.Move,target:there }
+    if e.kind == 4 { step.kind = InputKind.Down }
+    if e.kind == 5 { step.kind = InputKind.Up }
+    if e.kind == 4 && slot_of(k,there) == CardSlot.Field { take_keyboard(d,h,k) }
+    let field = card_key(k,CardSlot.Field)
+    if same_key(k.input.capture,field) || (e.kind == 4 && same_key(there,field)) {
+        if h.typing == k.sheet.window { reply.pointed(k,step.kind,px,py) }
+        refresh(d,h,k)
+        return
+    }
+    let intent = dispatch_input(&k.input,all(k),step)
+    // Without the keyboard there is nothing to go on from.
+    if h.typing != k.sheet.window { k.input.focus = ControlKey {} }
+    if intent.kind == IntentKind.Invoke {
+        // The answer goes out from where it was typed.
+        use_card(d,h,k,slot_of(k,intent.target))
+        return
+    }
+    if !same_key(before.hover,k.input.hover) || !same_key(before.capture,k.input.capture) || !same_key(before.focus,k.input.focus) { refresh(d,h,k) }
+}
+
+fn key(d: *const x.Display, h: *NoticeWindows, k: *Card, e: *const ev.Event) {
+    if e.kind == 2 && same_key(k.input.focus,card_key(k,CardSlot.Field)) {
+        let what = reply.typed(k,e,h.keys,d)
+        if what == reply.Typed.Enter { if settled(k) { use_card(d,h,k,CardSlot.Send) }; return }
+        if what == reply.Typed.Taken { refresh(d,h,k); return }
+    }
+    var one: kb.Key
+    if !kb.resolve(h.keys,e,&one) { return }
+    let sym = reply.plain_key(one.sym)
+    if e.kind == 2 && sym == 0xff1b { let_go(d,h); refresh(d,h,k); return }
+    var step = InputEvent { kind:InputKind.KeyUp,sym:sym,backwards:(one.mods & 1) != 0 }
+    if e.kind == 2 { step.kind = InputKind.KeyDown }
+    let intent = dispatch_input(&k.input,all(k),step)
+    if intent.kind == IntentKind.Invoke { use_card(d,h,k,slot_of(k,intent.target)); return }
+    refresh(d,h,k)
 }

@@ -12,7 +12,7 @@ milestone-inputs:
 	test -n "$(ORCA_ROOT)" && test -n "$(DUMMY_DRIVERS)"
 	test -z "$(FICSHC)$(LOPIX_LIBS)$(SESSION_EDITOR)$(CANDIDATE_SCENES)$(PRIVATE_EXTRA)"
 	test -x "$(FICSH_ROOT)/build/ficshc" && test -d "$(FICSH_ROOT)/std"
-	"$(FICSH_ROOT)/build/ficshc" --version 2>&1 | grep -Fw 26.3.3.1
+	"$(FICSH_ROOT)/build/ficshc" --version 2>&1 | grep -Ew '26\.3\.(3\.1|4\.0)'
 	test -d "$(LOPIX_LIBS_REPO)" && test -s tests/arch_routes/settings-routes.tsv
 	test -x "$(SERVER)" && test -x "$(COMPOSITE)" && test -x "$(XCOMPMGR)"
 	test -x "$(ORCA_ROOT)/usr/bin/orca" && test -s "$(DUMMY_DRIVERS)/dummy_drv.so"

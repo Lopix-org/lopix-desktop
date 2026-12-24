@@ -58,7 +58,7 @@ $(UX_BIN)/clock.so $(UX_BIN)/moment.so: $(UX_BIN)/%.so: tests/ux/%.fsc ux-review
 $(UX_BIN)/sound-player: tests/mpris/player.fsc ux-review.mk $(LIB_INPUTS) $(LIVE_STAMP) | $(UX_BIN)
 	$(COMPILE) $< -o $@
 $(UX_BIN)/tray-sound $(UX_BIN)/tray-sound-output $(UX_BIN)/tray-power: tests/ux/sounds.fsc | $(UX_BIN)/sound-player
-$(UX_BIN)/desktop-icons $(UX_BIN)/desktop-icons-drive: tests/desktop_icons/home.fsc src/shared/icon_places.fsc
+$(UX_BIN)/desktop-icons $(UX_BIN)/desktop-icons-drive $(UX_BIN)/desktop-icons-menu $(UX_BIN)/desktop-icons-rename: tests/desktop_icons/home.fsc src/shared/icon_places.fsc
 
 # The apps in the scene with their icons on the taskbar.
 $(UX_BIN)/tray-app: tests/tray_icons/app.fsc tests/tray_icons/glyph.fsc ux-review.mk $(LIB_INPUTS) $(LIVE_STAMP) | $(UX_BIN)

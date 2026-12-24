@@ -1,0 +1,233 @@
+// Where the user wants the icon of each app: on the taskbar or behind the
+// arrow. Session keeps it, see shared.tray_choices. Nothing here waits: GLib
+// wakes the loop when an answer arrives, and pending() says that the place of
+// an icon is not known yet, so it never shows in the wrong one first.
+//
+// An app is its program and the id of its icon. The id alone is not enough,
+// because many programs use the one of their toolkit. The program comes from
+// the bus daemon and the kernel, not from the app.
+import shared.bus as bus
+import shared.tray_choices as api
+import shell.platform as libc
+import shell.tray_item as ti
+import std.mem
+import std.os
+
+extern "libdbus-1.so.3" fn dbus_connection_get_unix_fd(c: *void, fd: *i32) -> i32
+extern "libdbus-1.so.3" fn dbus_message_get_reply_serial(m: *void) -> u32
+
+const DAEMON = "org.freedesktop.DBus"
+const DAEMON_PATH = "/org/freedesktop/DBus"
+const SESSION_MATCH = "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.lopix.Session1'"
+const SLOTS = 32
+const PATIENCE = 1500 // Milliseconds, for a Session that hangs.
+
+struct Known { generation: u64, asked: u32, key: [api.KEY]u8, id: [api.KEY]u8, used: i64 }
+var known: [SLOTS]Known
+var all: api.Choices
+var connection: *void
+var source: u32
+var timer: u32
+var idle: u32
+var clock: i64
+var reading: u32
+var writing: u32
+var heard: bool
+var changed: bool
+var refused: bool
+var old_key: [api.KEY]u8
+var old: i64
+
+fn start() {
+    all = api.defaults()
+    heard = false
+    connection = bus.open_bus()
+    if connection == null { heard = true; return }
+    var fd: i32
+    if dbus_connection_get_unix_fd(connection,&fd) == 0 { stop(); heard = true; return }
+    bus.dbus_bus_add_match(connection,SESSION_MATCH,null)
+    source = libc.g_unix_fd_add(fd,25,readable,null)
+    timer = libc.g_timeout_add(PATIENCE,waited,null)
+    ask()
+}
+fn stop() {
+    if source != 0 { libc.g_source_remove(source); source = 0 }
+    if timer != 0 { libc.g_source_remove(timer); timer = 0 }
+    if idle != 0 { libc.g_source_remove(idle); idle = 0 }
+    if connection != null { bus.close_bus(connection); connection = null }
+    reading = 0; writing = 0
+    for &one in known { *one = Known {} }
+}
+// True once after something here changed the places.
+fn take_changed() -> bool { let was = changed; changed = false; return was }
+// True once when the last choice could not be saved.
+fn take_refused() -> bool { let was = refused; refused = false; return was }
+fn most() -> i64 { return all.limit }
+
+fn waited(data: *void) -> i32 { timer = 0; heard = true; changed = true; return 0 }
+fn later(data: *void) -> i32 { idle = 0; pump(); return 0 }
+fn readable(fd: i32, events: i32, data: *void) -> i32 {
+    pump()
+    if connection != null { return 1 }
+    return 0
+}
+
+// ---- Which app ----
+
+fn entry(s: *const ti.TraySnapshot) -> *Known {
+    clock += 1
+    var oldest = &known[0]
+    for &one in known {
+        if one.generation == s.generation { one.used = clock; return one }
+        if one.used < oldest.used { oldest = one }
+    }
+    *oldest = Known { generation:s.generation,used:clock }
+    let id = &s.id[0]
+    var n = str_len(id)
+    // Some toolkits end the id with the number of the process.
+    var digits = 0
+    while digits < n && id[n-1-digits] >= 48 && id[n-1-digits] <= 57 { digits += 1 }
+    if digits >= 4 { n -= digits }
+    if n > 78 { n = 78 }
+    for i in 0..n { oldest.id[i] = plain(id[i]) }
+    if connection != null {
+        let m = bus.dbus_message_new_method_call(DAEMON,DAEMON_PATH,DAEMON,"GetConnectionUnixProcessID")
+        if m != null {
+            var it: bus.Iter
+            let owner: *const u8 = &s.owner[0]
+            bus.dbus_message_iter_init_append(m,&it)
+            if bus.dbus_message_iter_append_basic(&it,115,&owner as *const void) != 0 { oldest.asked = send(m) }
+            bus.dbus_message_unref(m)
+        }
+    }
+    if oldest.asked == 0 { name(oldest,0) }
+    return oldest
+}
+fn plain(c: u8) -> u8 {
+    if c <= 32 || c >= 127 { return '_' }
+    return c
+}
+fn name(one: *Known, pid: u32) {
+    var at = 0
+    if pid != 0 {
+        var path: [40]u8
+        mem_copy_bytes(&path,"/proc/",6)
+        var digits: [12]u8
+        var n = 0
+        var left = pid
+        while left > 0 { digits[n] = (48+left%10) as u8; left /= 10; n += 1 }
+        for i in 0..n { path[6+i] = digits[n-1-i] }
+        mem_copy_bytes(&path[6+n],"/comm",6)
+        let file = os_open(&path,0x80000,0) // O_CLOEXEC, and only to read.
+        if file >= 0 {
+            var words: [16]u8
+            let got = os_read(file,&words,16)
+            os_close(file)
+            if got > 0 { for c in words[..got] { if c == 10 { break }; one.key[at] = plain(c); at += 1 } }
+        }
+    }
+    one.key[at] = ':'
+    mem_copy_bytes(&one.key[at+1],&one.id,str_len(&one.id)+1)
+    one.asked = 0
+}
+
+fn pending(s: *const ti.TraySnapshot) -> bool { return !heard || entry(s).asked != 0 }
+fn choice(s: *const ti.TraySnapshot) -> i64 { return api.choice(&all,&entry(s).key) }
+
+// ---- Session ----
+
+fn choose(s: *const ti.TraySnapshot, value: i64) {
+    let one = entry(s)
+    if one.asked != 0 { return }
+    old_key = one.key
+    old = api.choice(&all,&one.key)
+    put(&one.key,value)
+}
+// Takes the last choice back, also when the app is gone.
+fn back() { if old_key[0] != 0 { put(&old_key,old); old_key[0] = 0 } }
+
+fn put(key: *const u8, value: i64) {
+    if !api.choose(&all,key,value) { refused = true; return }
+    changed = true
+    writing = 0
+    if connection != null {
+        let m = bus.dbus_message_new_method_call(bus.SERVICE,bus.OBJECT,bus.SERVICE,api.SET)
+        if m != null {
+            if api.append_choice(m,key,value) { writing = send(m) }
+            bus.dbus_message_unref(m)
+        }
+    }
+    if writing == 0 { refused = true }
+}
+
+fn ask() {
+    let m = bus.dbus_message_new_method_call(bus.SERVICE,bus.OBJECT,bus.SERVICE,api.GET)
+    if m == null { return }
+    reading = send(m)
+    bus.dbus_message_unref(m)
+}
+
+fn send(m: *void) -> u32 {
+    var serial: u32
+    if bus.dbus_connection_send(connection,m,&serial) == 0 { return 0 }
+    bus.dbus_connection_flush(connection)
+    // Sending may read answers ahead, and the descriptor is quiet about those.
+    if idle == 0 { idle = libc.g_idle_add(later,null) }
+    return serial
+}
+
+fn pump() {
+    if connection == null { return }
+    let alive = bus.dbus_connection_read_write(connection,0) != 0
+    loop {
+        let m = bus.dbus_connection_pop_message(connection)
+        if m == null { break }
+        receive(m)
+        bus.dbus_message_unref(m)
+    }
+    if alive { return }
+    for &one in known { if one.asked != 0 { name(one,0) } }
+    if writing != 0 { refused = true }
+    if source != 0 { libc.g_source_remove(source); source = 0 }
+    bus.close_bus(connection)
+    connection = null
+    heard = true; changed = true
+}
+
+fn receive(m: *void) {
+    let kind = bus.dbus_message_get_type(m)
+    var it: bus.Iter
+    if kind == 4 {
+        let sender = bus.dbus_message_get_sender(m)
+        if sender == null || !str_equal(sender,DAEMON) || bus.dbus_message_is_signal(m,DAEMON,"NameOwnerChanged") == 0 ||
+           bus.dbus_message_has_signature(m,"sss") == 0 || bus.dbus_message_iter_init(m,&it) == 0 { return }
+        var word: *const u8
+        for i in 0..3 { bus.dbus_message_iter_get_basic(&it,&word as *void); if i < 2 { bus.dbus_message_iter_next(&it) } }
+        if word[0] != 0 && writing == 0 { ask() }
+        return
+    }
+    if kind != 2 && kind != 3 { return }
+    let serial = dbus_message_get_reply_serial(m)
+    if serial == 0 { return }
+    if serial == reading || serial == writing {
+        var next: api.Choices
+        let good = kind == 2 && api.take_choices(m,&next)
+        if serial == writing {
+            writing = 0
+            if !good { refused = true }
+        } else { reading = 0 }
+        // A choice made meanwhile is newer than this answer.
+        if good && writing == 0 { all = next }
+        heard = true; changed = true
+        return
+    }
+    for &one in known {
+        if one.asked != serial { continue }
+        var pid: u32
+        if kind == 2 && bus.dbus_message_has_signature(m,"u") != 0 && bus.dbus_message_iter_init(m,&it) != 0 {
+            bus.dbus_message_iter_get_basic(&it,&pid as *void)
+        }
+        name(one,pid)
+        changed = true
+    }
+}

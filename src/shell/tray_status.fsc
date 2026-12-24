@@ -1,9 +1,12 @@
-//  Shell integration for the live status notifier slice: owns the
-// private watcher, the public status strip, overflow popup, live actions,
-// DBusMenu popup presentation and keyed accessibility adapter.
+// The icons of apps on the taskbar: owns the private watcher, the strip, the
+// list behind the arrow, live actions, the menus of the apps and the keyed
+// accessibility adapter.
 import shell.access as ax
-import shell.art as art
+import shell.menus as menus
 import shell.platform as platform
+import shell.tray_drag as drag
+import shell.tray_keep as keep
+import shell.tray_list as tray_list
 import shell.tray_live as tl
 import shell.tray_item as ti
 import shell.tray_menu as tm
@@ -14,10 +17,9 @@ import shell.tray_space as ts
 import shell.tray_access as ta
 import shell.tray_status_layout as tsl
 import shared.layout
+import shared.tray_choices as choices
 import lopix.access.bridge as at
 import lopix.draw.canvas
-import lopix.draw.xcb as render
-import lopix.draw.text
 import lopix.theme.index
 import lopix.theme.metrics as thm
 import lopix.ui.control
@@ -25,15 +27,11 @@ import lopix.ui.state as st
 import lopix.ui.popup as popup_ui
 import lopix.x11.core
 import lopix.x11.events as ev
-import lopix.x11.grabs as xgrabs
-import lopix.x11.windows as win
+import std.mem
 import std.os
 
 
-const POPUP_W = 240
-const POPUP_H = 300
 const REVEAL_SETTLE_MS = 150
-const OV_EVENTS = ev.EXPOSURE | ev.POINTER
 
 struct TrayService { dirty: bool, layout: bool }
 
@@ -75,7 +73,7 @@ var cfg: tv.TrayConfig
 var cfg_valid: bool
 var seen_cat_gen: u64
 var seen_cat_rev: u64
-var last_sni: i64
+var last: ts.Demand
 var pending: PendingMenu
 var next_token: i64
 var needs_redraw: bool
@@ -94,16 +92,14 @@ const MAX_RELEASES = 8
 var rel_active: [MAX_RELEASES]bool
 var rel_gen: [MAX_RELEASES]u64
 var rel_since: [MAX_RELEASES]i64
-var ov_grabs: xgrabs.ActiveGrabs
 var input_blocked: bool
 var screen_box: Box
 
-var ov_win: u32
-var ov_visible: bool
-var ov_x: i64
-var ov_y: i64
-var ov_w: i64
-var ov_h: i64
+// The keyboard is on the icons, see shell.tray_keys. Without hooks nobody else
+// has to know.
+var bar_keys: bool
+var take_keys: fn() -> bool
+var drop_keys: fn()
 
 fn now_ms() -> i64 { return os_clock_ns() / 1000000 }
 
@@ -112,7 +108,7 @@ fn same_box(a: Box, b: Box) -> bool {
 }
 
 fn same_cfg(a: *const tv.TrayConfig, b: *const tv.TrayConfig) -> bool {
-    return a.orientation == b.orientation && a.thickness == b.thickness &&
+    return a.orientation == b.orientation && a.edge == b.edge && a.text == b.text && a.foot == b.foot &&
         a.scale == b.scale && same_box(a.strip,b.strip) && same_box(a.popup,b.popup)
 }
 
@@ -179,16 +175,6 @@ fn set_cfg_zero() {
     cfg_valid = false
 }
 
-fn close_overflow_window() {
-    if display_ptr != null && (ov_grabs.pointer || ov_grabs.keyboard) {
-        xgrabs.release_grabs(display_ptr,&ov_grabs)
-    }
-    if ov_win != 0 && ov_visible && display_ptr != null {
-        win.unmap(display_ptr, ov_win)
-    }
-    ov_visible = false
-}
-
 fn hide_popup() {
     tp.tray_popup_dispose(&popup)
     drop_pending()
@@ -199,6 +185,9 @@ fn tray_status_start(d: *const Display) {
     tv.tray_view_init(&view)
     ta.tray_access_init(&acc)
     metrics = thm.NativeMetrics { task_icon: 24 }
+    view.choice = keep.choice
+    view.waits = keep.pending
+    keep.start()
     next_token = 100000
     started = true
     attach_live()
@@ -230,11 +219,9 @@ fn tray_status_shutdown() {
     popup_wake_at = 0
     retry_pending = false
     hide_popup()
-    close_overflow_window()
-    if ov_win != 0 && display_ptr != null {
-        destroy(display_ptr, ov_win)
-        ov_win = 0
-    }
+    drag.stop()
+    tray_list.close()
+    keep.stop()
     tl.tray_live_cleanup(&live)
     started = false
 }
@@ -263,9 +250,9 @@ fn make_view_ctx(out: *ta.TrayAccessView) {
         cfg: &cfg,
         metrics: &metrics,
         overflow_separate: true,
-        overflow_mapped: ov_visible,
-        overflow_x: ov_x,
-        overflow_y: ov_y,
+        overflow_mapped: tray_list.shown(),
+        overflow_x: tray_list.at.x,
+        overflow_y: tray_list.at.y,
     }
 }
 
@@ -278,20 +265,20 @@ fn poison_access() {
 
 fn tray_status_access_sync() {
     if !ax.online || access_failed || !acc_ready { return }
-    if !input_blocked && display_ptr != null && host_panel != 0 { overflow_sync() }
+    if !input_blocked && display_ptr != null && host_panel != 0 { list_sync() }
     var ctx: ta.TrayAccessView
     make_view_ctx(&ctx)
     if !ta.tray_access_sync(&acc, &ctx, &popup) { poison_access() }
 }
 
 fn tray_status_popup_active() -> bool {
-    return tp.tray_popup_live(&popup) || ov_visible
+    return tp.tray_popup_live(&popup) || tray_list.shown() || drag.on()
 }
 
 fn tray_status_set_host(panel_id: i64) {
     if host_panel == panel_id { return }
     hide_popup()
-    close_overflow_window()
+    close_list(0)
     host_panel = panel_id
     host_xid = 0
     host_dock = Box {}
@@ -304,14 +291,19 @@ fn tray_status_set_host(panel_id: i64) {
 
 fn tray_status_host() -> i64 { return host_panel }
 
+// The keyboard has left the taskbar.
+fn tray_status_unfocus() {
+    if !bar_keys { return }
+    bar_keys = false
+    view.keys = false
+    needs_redraw = true
+}
+
 fn cancel_for_host_change() {
     if pending.active { drop_pending() }
     tp.tray_popup_dispose(&popup)
-    if tv.tray_view_overflow_open(&view) {
-        dismiss_overflow_only()
-    } else {
-        close_overflow_window()
-    }
+    drag_cancel()
+    close_list(0)
     needs_redraw = true
 }
 
@@ -320,35 +312,22 @@ fn tray_status_set_modal(blocked: bool) {
     input_blocked = blocked
 }
 
-fn sni_count() -> i64 {
-    let cat = tl.tray_live_catalog(&live)
-    if cat == null { return 0 }
-    return cat.count
+// Old icons that are windows of their own.
+fn embedded(panel_id: i64) -> i64 {
+    if !td.tray_dock_active() || td.tray_dock_host_panel() != panel_id { return 0 }
+    return td.tray_dock_count()
 }
 
-// Reserved SNI capacity includes bound items still fetching their snapshot so
-// existing cells do not shift when a newly registered item becomes available.
-fn sni_reserved() -> i64 {
-    var n = sni_count()
-    let hst = tl.tray_live_host(&live)
-    if hst != null && hst.slot_count > n { n = hst.slot_count }
-    return n
+// While an icon is dragged the arrow is there to drop it on.
+fn shown_icons() -> ts.Demand {
+    return tv.tray_view_demand(&view,tl.tray_live_catalog(&live),drag.on())
 }
 
-fn tray_status_demand(panel_id: i64) -> i64 {
-    if panel_id == 0 || panel_id != host_panel { return 0 }
-    var xc: i64 = 0
-    var active = false
-    if td.tray_dock_active() && td.tray_dock_host_panel() == panel_id {
-        active = true
-        xc = td.tray_dock_count()
-    }
-    let sn = sni_reserved()
-    return tsl.demand_items(xc, sn, active)
-}
-
-fn xembed_icon(depth: i64) -> i64 {
-    return td.tray_dock_icon_size(depth, host_scale)
+fn tray_status_demand(panel_id: i64) -> ts.Demand {
+    if panel_id == 0 || panel_id != host_panel { return ts.Demand {} }
+    var d = shown_icons()
+    d.items += embedded(panel_id)
+    return d
 }
 
 fn place_xembed(strip: Box, split: *const tsl.Slots) {
@@ -357,108 +336,197 @@ fn place_xembed(strip: Box, split: *const tsl.Slots) {
        td.tray_dock_surface_xid() != host_xid { return }
     var depth = strip.h
     if host_vertical { depth = strip.w }
-    let icon = xembed_icon(depth)
-    if icon <= 0 {
-        if td.tray_dock_count() > 0 { td.tray_dock_stop() }
-        return
-    }
-    var start: i64 = 0
-    var slots: i64 = split.xembed
-    if slots <= 0 {
+    let one = ts.step(depth,host_vertical)
+    var room = split.old
+    if split.xembed <= 0 {
         if td.tray_dock_count() > 0 { return }
-        // Idle manager: park on the trailing cell without claiming SNI space.
-        if split.actual <= 0 { return }
-        start = split.actual - 1
-        slots = 1
-    } else {
-        start = split.sni
+        // Idle manager: park on the last icon without claiming its place.
+        room = strip
+        if host_vertical { room.y += room.h-one; room.h = one }
+        else { room.x += room.w-one; room.w = one }
     }
-    let box = tsl.xembed_device(strip, host_vertical, split.thickness, start, slots,
-        host_scale, host_dock.w, host_dock.h, icon)
-    if box.w <= 0 || box.h <= 0 {
+    let icon = td.tray_dock_icon_size(depth,host_scale,host_vertical)
+    let box = td.tray_dock_content_box(room,host_scale,host_dock.w,host_dock.h,host_vertical)
+    if icon <= 0 || box.w <= 0 || box.h <= 0 {
         if td.tray_dock_count() > 0 { td.tray_dock_stop() }
         return
     }
-    td.tray_dock_place(host_xid, box, icon, host_vertical)
+    td.tray_dock_place(host_xid,box,icon,td.tray_dock_step(depth,host_scale,host_vertical),host_vertical)
 }
 
-fn overflow_sync() {
-    if input_blocked || display_ptr == null || host_panel == 0 || host_xid == 0 || !cfg_valid {
-        close_overflow_window()
+// ---- The list behind the arrow ----
+
+// The window follows what shell.tray_view says.
+fn list_sync() {
+    var arrow: Box
+    if input_blocked || display_ptr == null || host_panel == 0 || host_xid == 0 || !cfg_valid ||
+       !tv.tray_view_overflow_open(&view) || !tv.tray_view_overflow_box(&view,&arrow) || view.layout.popup.w <= 0 {
+        if tray_list.shown() { tray_list.close(); needs_redraw = true }
         return
     }
-    if !tv.tray_view_overflow_open(&view) {
-        close_overflow_window()
+    let was = tray_list.shown()
+    let at = tray_list.place(view.layout.popup,to_root(arrow,host_scale),root_work(),popup_edge(),sane_scale(host_scale))
+    if tray_list.open(display_ptr,&popup_theme,host_xid,at,screen_box) {
+        if !was { needs_redraw = true }
         return
     }
-    var ob: Box
-    if !tv.tray_view_overflow_box(&view, &ob) || ob.w <= 0 || ob.h <= 0 || cfg.popup.w <= 0 {
-        close_overflow_window()
-        return
-    }
-    var scale = host_scale
-    if scale < 75 || scale > 400 { scale = 100 }
-    let anchor = to_root(ob, scale)
-    let pw = (cfg.popup.w * scale + 99) / 100
-    let ph = (cfg.popup.h * scale + 99) / 100
-    if pw <= 0 || ph <= 0 { close_overflow_window(); return }
-    var work = root_work()
-    if work.w <= 0 || work.h <= 0 { close_overflow_window(); return }
-    let placement = popup_ui.place_popup(popup_ui.PopupMeasure {
-        monitor: 1, topology: 1, work: work, anchor: anchor,
-        width: pw, height: ph, edge: popup_edge(), rtl: false,
-    })
-    if !placement.ok || placement.bounds.w <= 0 || placement.bounds.h <= 0 {
-        close_overflow_window(); return
-    }
-    let b = placement.bounds
-    if ov_win == 0 {
-        ov_win = window(display_ptr, display_ptr.screen.root,
-            b.x as i16, b.y as i16, b.w as u16, b.h as u16, 0, OV_EVENTS, true)
-        if ov_win == 0 { close_overflow_window(); return }
-    }
-    if ov_x != b.x || ov_y != b.y || ov_w != b.w || ov_h != b.h {
-        if configure(display_ptr, ov_win, 15, Changes {
-            x: b.x as i16, y: b.y as i16, width: b.w as u16, height: b.h as u16 }) != 0 {
-            close_overflow_window(); return
+    // Never a list without its input.
+    view_escape()
+    tray_list.close()
+    needs_redraw = true
+}
+
+fn view_escape() {
+    if cfg_valid { tv.tray_view_key(&view,tl.tray_live_catalog(&live),&cfg,&metrics,0xff1b,true,false) }
+    if !bar_keys { view.keys = false }
+}
+
+// Button is the one whose press closes the list, 0 for none.
+fn close_list(button: u8) -> bool {
+    let was = tray_list.shown() || tv.tray_view_overflow_open(&view)
+    if tv.tray_view_overflow_open(&view) { view_escape() }
+    if button != 0 && tray_list.shown() { tray_list.hide(button) }
+    else if tray_list.shown() { tray_list.close() }
+    if was { hover_inside = false; needs_redraw = true }
+    return was
+}
+
+fn list_input(e: *const ev.Event) {
+    let x = e.root_x as i64; let y = e.root_y as i64
+    let scale = sane_scale(host_scale)
+    var action = Pointer.Move
+    if e.kind == 4 { action = Pointer.Down }
+    if e.kind == 5 { action = Pointer.Up }
+    if e.kind == 8 { action = Pointer.Leave }
+    let button = e.detail as i64
+    if tray_list.inside(x,y) && action != Pointer.Leave {
+        let lx = cfg.popup.x+(x-tray_list.at.x)*100/scale
+        let ly = cfg.popup.y+(y-tray_list.at.y)*100/scale
+        if action == Pointer.Move { list_pointer(action,0,lx,ly) }
+        else if button <= 3 || (button <= 5 && action == Pointer.Down) {
+            list_pointer(action,button,lx,ly)
+            if action == Pointer.Down && button == 1 { hold(x,y) }
         }
-        ov_x = b.x; ov_y = b.y; ov_w = b.w; ov_h = b.h
+        return
     }
-    if !ov_visible {
-        if !map_window(display_ptr, ov_win) { return }
-        ov_visible = true
-        ov_x = b.x; ov_y = b.y; ov_w = b.w; ov_h = b.h
-        if !(ov_grabs.pointer || ov_grabs.keyboard) &&
-           !xgrabs.acquire_grabs(display_ptr,&ov_grabs,ov_win,0) {
-            // Roll back this popup rather than leaving it without its bounded
-            // input lease; never release grabs owned by another surface.
-            if cfg_valid {
-                let cat = tl.tray_live_catalog(&live)
-                tv.tray_view_key(&view, cat, &cfg, &metrics, 0xff1b, true, false)
-            }
-            close_overflow_window()
-            needs_redraw = true
-            return
-        }
+    let bx = (x-host_dock.x)*100/scale; let by = (y-host_dock.y)*100/scale
+    if contains(host_dock,x,y) && contains(cfg.strip,bx,by) {
+        tray_status_mouse(host_panel,host_xid,action,button,bx,by,e.time)
+        return
+    }
+    if action == Pointer.Down && button <= 3 { drop_pending(); close_list(e.detail); return }
+    if view.hover_kind != tv.TrayViewFocus.None {
+        tv.tray_view_pointer(&view,tl.tray_live_catalog(&live),&cfg,&metrics,Pointer.Leave,0,0,0)
+        needs_redraw = true
     }
 }
 
-fn draw_overflow() {
-    if !ov_visible || ov_win == 0 || display_ptr == null || !cfg_valid { return }
-    var c: Canvas
-    var scale = host_scale
-    if scale < 75 || scale > 400 { return }
-    if !render.target(display_ptr, ov_win, ov_w as i32, ov_h as i32, scale as f64 / 100.0, &c) {
-        return
-    }
-    defer finish(&c)
-    art.cairo_translate(c.cr, -(cfg.popup.x as f64), -(cfg.popup.y as f64))
+fn list_pointer(action: i64, button: i64, x: i64, y: i64) {
     let cat = tl.tray_live_catalog(&live)
-    if cat != null {
-        tv.tray_view_paint(&c, &popup_theme, &view, cat, &cfg, &metrics)
+    var p = tv.tray_view_pointer(&view,cat,&cfg,&metrics,action,button,x,y)
+    if action == Pointer.Down && button == 3 {
+        // The release belongs to the menu that comes, not to the window below.
+        if menu_press(x,y) { tray_list.hide(3) }
     }
-    render.present(display_ptr, &c)
+    if action == Pointer.Up && p.action != tv.TrayViewAction.None { submit_proposal(&p,false) }
+    list_sync()
+    needs_redraw = true
 }
+
+fn tray_status_draw_overflow() {
+    if tray_list.shown() && cfg_valid {
+        tray_list.draw(&popup_theme,&view,tl.tray_live_catalog(&live),&cfg,&metrics)
+    }
+}
+
+// ---- Dragging an icon ----
+
+// After a press of the first button.
+fn hold(x: i64, y: i64) {
+    let p = &view.pointer_press
+    if !p.active || p.generation == 0 { return }
+    drag.hold(p.generation,p.kind == tv.TrayViewHit.OverflowItem,x,y)
+}
+
+fn drag_begin(e: *const ev.Event) {
+    let it = tl.tray_live_item(&live,drag.item)
+    if it == null || display_ptr == null || input_blocked || keep.pending(&it.snapshot) { drag.stop(); return }
+    tv.tv_cancel_presses(&view)
+    tv.tray_view_pointer(&view,tl.tray_live_catalog(&live),&cfg,&metrics,Pointer.Leave,0,0,0)
+    drag.start(display_ptr,&popup_theme,sane_scale(host_scale),&view,&it.snapshot,e,tray_list.shown())
+    needs_redraw = true
+}
+
+fn over_arrow(x: i64, y: i64) -> bool {
+    var arrow: Box
+    return tv.tray_view_overflow_box(&view,&arrow) && contains(to_root(arrow,host_scale),x,y)
+}
+
+fn drag_aim(x: i64, y: i64) {
+    var kind = tv.TrayViewFocus.None
+    if over_arrow(x,y) { kind = tv.TrayViewFocus.OverflowButton }
+    if view.hover_kind == kind { return }
+    view.hover_kind = kind; view.hover_generation = 0
+    needs_redraw = true
+}
+
+fn drag_cancel() {
+    if drag.item == 0 { return }
+    if drag.on() { view.hover_kind = tv.TrayViewFocus.None; needs_redraw = true }
+    drag.stop()
+}
+
+fn drag_drop(x: i64, y: i64) {
+    let it = tl.tray_live_item(&live,drag.item)
+    let listed = drag.hidden
+    let arrow = over_arrow(x,y)
+    drag_cancel()
+    if it == null { return }
+    if !listed && arrow {
+        keep.choose(&it.snapshot,choices.Choice.Hide)
+        say_hidden(tv.tv_item_name(&it.snapshot))
+    }
+    if listed && !arrow && contains(host_dock,x,y) {
+        keep.choose(&it.snapshot,choices.Choice.Show)
+        close_list(0)
+    }
+}
+
+// True when the drag used the event.
+fn drag_event(e: *const ev.Event) -> bool {
+    if drag.item == 0 { return false }
+    if !drag.on() {
+        if e.kind == 5 && e.detail == 1 { drag.stop() }
+        if !drag.begins(e,sane_scale(host_scale)) { return false }
+        drag_begin(e)
+        return drag.on()
+    }
+    if e.kind < 2 || e.kind > 8 { return false }
+    if e.kind == 2 && drag.escape(e) { drag_cancel() }
+    if e.kind == 4 && e.detail != 1 { drag_cancel() }
+    if e.kind == 6 {
+        // Somebody else took the pointer, and the release with it.
+        if (e.state & 256) == 0 { drag_cancel(); return true }
+        drag.move(e,sane_scale(host_scale))
+        drag_aim(e.root_x as i64,e.root_y as i64)
+    }
+    if e.kind == 5 && e.detail == 1 { drag_drop(e.root_x as i64,e.root_y as i64) }
+    return true
+}
+
+var words: [320]u8
+fn say_hidden(name: *const u8) {
+    var n = str_len(name)
+    if n > 255 { n = 255; while n > 0 && (name[n] & 0xc0) == 0x80 { n -= 1 } }
+    for i in 0..n {
+        words[i] = name[i]
+        if words[i] < 32 { words[i] = 32 }
+    }
+    let rest = " is behind the arrow on the taskbar"
+    mem_copy_bytes(&words[n],rest,str_len(rest)+1)
+    menus.say(&words,"Undo",root_work(),&popup_theme,undo_choice,null)
+}
+fn undo_choice(data: *void, token: i64) { keep.back(); needs_redraw = true }
 
 fn tray_status_place(panel_id: i64, xid: u32, dock: Box, strip: Box, scale: i64,
                      vertical: bool, edge: i64, work: Box, screen: Box,
@@ -486,84 +554,44 @@ fn tray_status_place(panel_id: i64, xid: u32, dock: Box, strip: Box, scale: i64,
         if host_changed || old_valid {
             cancel_for_host_change()
         } else {
-            close_overflow_window()
+            close_list(0)
         }
         return true
     }
-    var xc: i64 = 0
-    var active = false
-    if td.tray_dock_active() && td.tray_dock_host_panel() == panel_id {
-        active = true
-        xc = td.tray_dock_count()
-    }
-    let sn = sni_reserved()
-    let split = tsl.slot_split(strip, vertical, xc, sn, active)
-    if !split.valid {
-        set_cfg_zero()
-        tv.tray_view_sync(&view, tl.tray_live_catalog(&live), &cfg, &metrics)
-        if host_changed || old_valid {
-            cancel_for_host_change()
-        } else {
-            close_overflow_window()
-        }
-        return true
-    }
-    let sn_strip = tsl.sni_strip(strip, vertical, split.sni, split.thickness)
-    var popup_w = POPUP_W
-    var popup_h = POPUP_H
-    if scale >= 75 && scale <= 400 {
-        let wb = root_work()
-        if wb.w > 0 && wb.h > 0 {
-            let logical_w = wb.w * 100 / scale
-            let logical_h = wb.h * 100 / scale
-            if popup_w > logical_w - 8 { popup_w = logical_w - 8 }
-            if popup_w < 1 { popup_w = 1 }
-            if popup_h > logical_h - 8 { popup_h = logical_h - 8 }
-            if popup_h < 1 { popup_h = 1 }
-        }
-    }
-    if split.sni > 0 && sn_strip.w > 0 && sn_strip.h > 0 {
-        var pbox = tsl.popup_box(strip, vertical, popup_w, popup_h)
+    let demand = shown_icons()
+    let split = tsl.split(strip,vertical,&demand,embedded(panel_id))
+    if split.sni > 0 || (split.valid && split.lead.w > 0) {
         var orient = ti.TrayOrientation.Horizontal
         if vertical { orient = ti.TrayOrientation.Vertical }
-        var depth = sn_strip.h
-        if vertical { depth = sn_strip.w }
-        var popup_valid = false
-        if pbox.w > 0 && pbox.h > 0 { popup_valid = true }
-        if !popup_valid { pbox = Box {} }
-        var thickness = ts.nominal_thickness(depth)
-        if thickness <= 0 { thickness = 48 }
-        cfg = tv.TrayConfig {
-            orientation: orient,
-            thickness: thickness,
-            strip: sn_strip,
-            popup: pbox,
-            scale: scale,
-        }
+        // Away from the strip, so that one point is never in both.
+        var room = tray_list.room(to_root(strip,scale),root_work(),popup_edge(),sane_scale(scale))
+        if room.w > 0 && room.h > 0 { room.y = strip.y+strip.h+1000 } else { room = Box {} }
+        cfg = tv.TrayConfig { orientation:orient,strip:split.lead,popup:room,scale:scale,edge:edge,
+            text:popup_theme.text_size,foot:list_foot(),more:drag.on() }
         cfg_valid = true
-        let cat = tl.tray_live_catalog(&live)
-        tv.tray_view_sync(&view, cat, &cfg, &metrics)
-    } else {
-        set_cfg_zero()
-        let cat = tl.tray_live_catalog(&live)
-        tv.tray_view_sync(&view, cat, &cfg, &metrics)
-    }
+    } else { set_cfg_zero() }
+    tv.tray_view_sync(&view,tl.tray_live_catalog(&live),&cfg,&metrics)
     let cfg_changed = old_valid != cfg_valid || !same_cfg(&old_cfg,&cfg)
     if host_changed || cfg_changed { cancel_for_host_change() }
-    place_xembed(strip, &split)
-    overflow_sync()
+    if split.valid { place_xembed(strip,&split) }
+    list_sync()
     return true
 }
 
+fn list_foot() -> i64 {
+    var c: Canvas
+    if popup_theme.font == null || !image(1,1,popup_theme.scale,&c) { return 0 }
+    defer finish(&c)
+    return tv.tray_view_foot(&c,&popup_theme)
+}
+
 fn tray_status_paint(c: *const Canvas, panel_id: i64, t: *const Theme) {
-    if panel_id != host_panel || !cfg_valid || c == null || t == null { return }
+    if panel_id != host_panel || c == null || t == null { return }
+    td.tray_dock_theme(t)
+    if !cfg_valid { return }
     let cat = tl.tray_live_catalog(&live)
     if cat == null { return }
     tv.tray_view_paint(c, t, &view, cat, &cfg, &metrics)
-}
-
-fn tray_status_draw_overflow() {
-    draw_overflow()
 }
 
 // Deferred menu releases: at most one slot per live application generation,
@@ -621,11 +649,11 @@ fn request_menu(item: *const ti.TrayItem, anchor: Box, keyboard: bool) {
 fn proposal_anchor_root(p: *const tv.TrayProposal) -> Box {
     var scale = host_scale
     if scale < 75 || scale > 400 { scale = 100 }
-    if p.from_overflow && ov_visible {
+    if p.from_overflow && tray_list.shown() {
         let lx = p.box.x + p.box.w / 2 - cfg.popup.x
         let ly = p.box.y + p.box.h / 2 - cfg.popup.y
-        let x = ov_x + (lx * scale) / 100
-        let y = ov_y + (ly * scale) / 100
+        let x = tray_list.at.x + (lx * scale) / 100
+        let y = tray_list.at.y + (ly * scale) / 100
         return Box { x: x, y: y, w: 1, h: 1 }
     }
     var b = p.box
@@ -640,6 +668,8 @@ fn dispatch_proposal(p: *const tv.TrayProposal, keyboard: bool) {
     let rb = proposal_anchor_root(p)
     let cx = (rb.x + rb.w / 2) as i32
     let cy = (rb.y + rb.h / 2) as i32
+    // The app may want the keyboard for its window.
+    if keyboard && bar_keys && drop_keys != null && p.action != tv.TrayViewAction.Menu { drop_keys() }
     if p.action == tv.TrayViewAction.Activate {
         tl.tray_live_activate(&live, p.item_generation, p.item_revision, cx, cy)
     } else if p.action == tv.TrayViewAction.Secondary {
@@ -688,63 +718,6 @@ fn menu_press(x: i64, y: i64) -> bool {
     return true
 }
 
-fn overflow_pointer(action: i64, button: i64, lx: i64, ly: i64, keyboard: bool) -> bool {
-    if !cfg_valid { return false }
-    let cat = tl.tray_live_catalog(&live)
-    var p = tv.tray_view_pointer(&view, cat, &cfg, &metrics, action, button, lx, ly)
-    if action == Pointer.Down && button == 3 { menu_press(lx, ly) }
-    if action == Pointer.Up && p.action != tv.TrayViewAction.None {
-        submit_proposal(&p, keyboard)
-    }
-    overflow_sync()
-    needs_redraw = true
-    return true
-}
-
-fn overflow_local(e: *const ev.Event) -> Box {
-    var scale = host_scale
-    if scale < 75 || scale > 400 { scale = 100 }
-    return Box { x: cfg.popup.x + (e.x as i64 * 100) / scale,
-        y: cfg.popup.y + (e.y as i64 * 100) / scale, w: 0, h: 0 }
-}
-
-fn overflow_event(e: *const ev.Event) -> bool {
-    if ov_win == 0 || e.window != ov_win { return false }
-    if e.kind == 2 || e.kind == 3 { return false }
-    if e.kind == 12 { needs_redraw = true; return true }
-    if e.kind == 8 {
-        if cfg_valid {
-            let cat = tl.tray_live_catalog(&live)
-            tv.tray_view_pointer(&view, cat, &cfg, &metrics, Pointer.Leave, 0, 0, 0)
-        }
-        needs_redraw = true
-        return true
-    }
-    if e.kind != 4 && e.kind != 5 && e.kind != 6 { return true }
-    if !cfg_valid { return true }
-    let pt = overflow_local(e)
-    if e.kind == 4 && !contains(cfg.popup,pt.x,pt.y) {
-        tray_status_dismiss()
-        return true
-    }
-    var action = Pointer.Move
-    if e.kind == 4 { action = Pointer.Down }
-    if e.kind == 5 { action = Pointer.Up }
-    if e.kind == 6 { action = Pointer.Move }
-    if action == Pointer.Move {
-        overflow_pointer(action, 0, pt.x, pt.y, false)
-        return true
-    }
-    let button = e.detail as i64
-    if button == 4 || button == 5 {
-        if action == Pointer.Down { overflow_pointer(Pointer.Down, button, pt.x, pt.y, false) }
-        return true
-    }
-    if button < 1 || button > 3 { return true }
-    overflow_pointer(action, button, pt.x, pt.y, false)
-    return true
-}
-
 fn tray_status_event(e: *const ev.Event) -> bool {
     if e == null || input_blocked { return false }
     if e.kind == 5 && e.detail == 3 { menu_button = 0 }
@@ -763,21 +736,13 @@ fn tray_status_event(e: *const ev.Event) -> bool {
             return true
         }
     }
-    if overflow_event(e) { return true }
-    return false
-}
-
-fn dismiss_overflow_only() -> bool {
-    if !tv.tray_view_overflow_open(&view) {
-        close_overflow_window()
-        return false
+    if drag_event(e) { needs_redraw = true; return true }
+    let seen = tray_list.event(e)
+    if seen == tray_list.Seen.Other { return false }
+    if seen == tray_list.Seen.Closed { close_list(0); return false }
+    if seen == tray_list.Seen.Input {
+        if cfg_valid { list_input(e) } else { close_list(0) }
     }
-    if cfg_valid {
-        let cat = tl.tray_live_catalog(&live)
-        tv.tray_view_key(&view, cat, &cfg, &metrics, 0xff1b, true, false)
-    }
-    hover_inside = false
-    overflow_sync()
     needs_redraw = true
     return true
 }
@@ -785,7 +750,7 @@ fn dismiss_overflow_only() -> bool {
 fn tray_status_dismiss() -> bool {
     var had = false
     if pending.active { drop_pending(); had = true }
-    if dismiss_overflow_only() { had = true }
+    if close_list(0) { had = true }
     if had { needs_redraw = true }
     return had
 }
@@ -801,7 +766,7 @@ fn tray_status_mouse(panel_id: i64, xid: u32, action: i64, button: i64,
                      x: i64, y: i64, time: u32) -> bool {
     if input_blocked || panel_id != host_panel || xid == 0 || xid != host_xid { return false }
     if !cfg_valid {
-        if tv.tray_view_overflow_open(&view) { close_overflow_window() }
+        close_list(0)
         return false
     }
     let inside = contains(cfg.strip, x, y)
@@ -858,10 +823,7 @@ fn tray_status_mouse(panel_id: i64, xid: u32, action: i64, button: i64,
         var d: tv.TrayDesc
         let on_button = hit_desc(x, y, &d) && d.kind == tv.TrayViewFocus.OverflowButton
         if !on_button {
-            let cat = tl.tray_live_catalog(&live)
-            tv.tray_view_key(&view, cat, &cfg, &metrics, 0xff1b, true, false)
-            overflow_sync()
-            needs_redraw = true
+            close_list(button as u8)
             return true
         }
     }
@@ -869,19 +831,24 @@ fn tray_status_mouse(panel_id: i64, xid: u32, action: i64, button: i64,
     var p = tv.tray_view_pointer(&view, cat, &cfg, &metrics, action, button, x, y)
     let was_open = tv.tray_view_overflow_open(&view)
     if action == Pointer.Down && button == 3 { menu_press(x, y) }
+    if action == Pointer.Down && button == 1 {
+        hold(host_dock.x+x*sane_scale(host_scale)/100,host_dock.y+y*sane_scale(host_scale)/100)
+    }
     if action == Pointer.Up && p.action != tv.TrayViewAction.None {
         submit_proposal(&p, false)
     }
     if action == Pointer.Up || was_open != tv.tray_view_overflow_open(&view) {
-        overflow_sync()
+        list_sync()
     }
     needs_redraw = true
     return true
 }
 
 fn tray_status_key(sym: u32, down: bool, shift: bool, time: u32) -> bool {
-    if input_blocked || !tv.tray_view_overflow_open(&view) { return false }
-    if !cfg_valid { return false }
+    let open = tv.tray_view_overflow_open(&view)
+    if input_blocked || !cfg_valid || (!open && !bar_keys) { return false }
+    // Escape in the list goes to the arrow, and there it leaves the taskbar.
+    if !open && sym == 0xff1b { return false }
     let cat = tl.tray_live_catalog(&live)
     var key = sym
     if key == 0xffc7 && shift { key = 0xff67 } // Shift+F10 is the Menu key.
@@ -889,7 +856,7 @@ fn tray_status_key(sym: u32, down: bool, shift: bool, time: u32) -> bool {
     if p.action != tv.TrayViewAction.None {
         submit_proposal(&p, true)
     }
-    overflow_sync()
+    list_sync()
     needs_redraw = true
     return true
 }
@@ -910,15 +877,20 @@ fn access_key(context: *void, key: ControlKey, req: at.Request) -> bool {
     if access_failed || !ax.online || !acc_ready { return false }
     if input_blocked { return false }
     let tray_menu_open = tp.tray_popup_live(&popup)
-    if !tray_menu_open && display_ptr != null && host_panel != 0 { overflow_sync() }
+    if !tray_menu_open && display_ptr != null && host_panel != 0 { list_sync() }
     var ctx: ta.TrayAccessView
     make_view_ctx(&ctx)
     if !ta.tray_access_sync(&acc, &ctx, &popup) { poison_access(); return false }
     var ref = ta.TrayAccessRef {}
     if !ta.tray_access_lookup(&acc, key, &ref) { return false }
     if req == at.Request.Focus {
+        let list = tv.tray_view_overflow_open(&view)
+        if ref.kind != ta.TrayAccessKind.PopupRow && !list && !bar_keys {
+            if tray_menu_open || (take_keys != null && !take_keys()) { return false }
+            bar_keys = true
+        }
         let ok = ta.tray_access_focus(&acc, &ctx, &popup, &ref)
-        if ok { needs_redraw = true }
+        needs_redraw = true
         return ok
     }
     if req != at.Request.Activate && req != at.Request.Select { return false }
@@ -950,11 +922,11 @@ fn access_key(context: *void, key: ControlKey, req: at.Request) -> bool {
                     committed = false
                 }
             }
-            overflow_sync()
+            list_sync()
             let now_open = tv.tray_view_overflow_open(&view)
             if !committed { ok = false }
             else if was_open { ok = !now_open }
-            else { ok = now_open && ov_visible }
+            else { ok = now_open && tray_list.shown() }
         } else if action.kind == ta.TrayAccessActionKind.PopupRow {
             if !tray_menu_open { return false }
             ok = popup_click(&action)
@@ -1030,7 +1002,8 @@ fn service_pending_menu(out: *TrayService) {
         monitor: screen_box,
         button: menu_button,
     }
-    if tv.tray_view_overflow_open(&view) || ov_visible { dismiss_overflow_only() }
+    close_list(0)
+    tray_list.finish_drain()
     if tp.tray_popup_open(&popup, menu, it, &pcfg, pending.keyboard) {
         open_menu_gen = pending.generation
         popup_was_live = true
@@ -1049,7 +1022,7 @@ fn tray_status_service() -> TrayService {
     if tl.tray_live_active(&live) && tl.tray_live_failed(&live) {
         tl.tray_live_cleanup(&live)
         hide_popup()
-        close_overflow_window()
+        close_list(0)
         set_cfg_zero()
         tv.tray_view_sync(&view, tl.tray_live_catalog(&live), &cfg, &metrics)
         need_refill = false
@@ -1074,7 +1047,9 @@ fn tray_status_service() -> TrayService {
     if tl.tray_live_changed(&live) { changed = true }
     if tl.tray_live_active(&live) && (need_refill || changed) {
         need_refill = false
-        if tl.tray_live_refill(&live, 4) > 0 { changed = true; out.dirty = true }
+        let opened = tl.tray_live_refill(&live, 4)
+        if opened > 0 { changed = true; out.dirty = true }
+        need_refill = opened >= 4
         if tl.tray_live_changed(&live) { changed = true }
     }
     if changed { out.dirty = true }
@@ -1086,15 +1061,22 @@ fn tray_status_service() -> TrayService {
             out.dirty = true
         }
     }
-    let reserved = sni_reserved()
-    if reserved != 1 && reserved != 0 { reveal_ready = true }
-    if reserved == 0 { reveal_ready = false }
-    if reserved == 1 && !reveal_ready {
+    if keep.take_changed() { view.limit = keep.most(); out.dirty = true }
+    if keep.take_refused() { menus.say("The place of the icon could not be saved",null,root_work(),&popup_theme,null,null) }
+    // An app that crashed takes its icon off the pointer too.
+    if drag.item != 0 && tl.tray_live_item(&live,drag.item) == null { drag_cancel() }
+    if !bar_keys && !tray_list.shown() { view.keys = false }
+    let demand = shown_icons()
+    var total = demand.items
+    if demand.more { total += 1 }
+    if total > 1 { reveal_ready = true }
+    if total == 0 { reveal_ready = false }
+    if total == 1 && !reveal_ready {
         if reveal_timer == 0 { reveal_timer = platform.g_timeout_add(REVEAL_SETTLE_MS, reveal_due, null) }
         return finish_service(TrayService { dirty: false, layout: false })
     }
-    if reserved != last_sni {
-        last_sni = reserved
+    if demand.items != last.items || demand.more != last.more {
+        last = demand
         out.layout = true
     }
     let nowp = now_ms()
@@ -1170,9 +1152,9 @@ fn tray_status_service() -> TrayService {
         service_pending_menu(&out)
     }
     if display_ptr != null && host_panel != 0 {
-        let was = ov_visible
-        overflow_sync()
-        if was != ov_visible { out.dirty = true }
+        let was = tray_list.shown()
+        list_sync()
+        if was != tray_list.shown() { out.dirty = true }
     }
     return finish_service(out)
 }

@@ -38,6 +38,9 @@ $(foreach h,$(QUICK_HELPERS),$(eval $(call QUICK_HELPER,$(firstword $(subst =, ,
 .PHONY: $(QUICK_TESTS:%=quick-run/%)
 # It reads the texts in the source.
 quick-run/words/run: private PRIVATE_EXTRA = --ro-bind "$(CURDIR)/src" /src
+# It reads the imports in the source and the list of packaged programs.
+quick-run/reachable/run: private PRIVATE_EXTRA = --ro-bind "$(CURDIR)/src" /tree/src \
+	--ro-bind "$(CURDIR)/tools" /tree/tools --ro-bind "$(CURDIR)/tests" /tree/tests
 $(QUICK_TESTS:%=quick-run/%): quick-run/%:
 	@log=build/quick/$*.log; from=$$(date +%s%3N); \
 	$(PRIVATE) timeout 30 dbus-run-session -- /build/quick/$* >$$log 2>&1; code=$$?; \

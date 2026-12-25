@@ -67,7 +67,7 @@ tar -xzf "$OUT/$COMP_TAR" -C "$STAGE"
 tar -xzf "$OUT/$DESKTOP_TAR" -C "$STAGE"
 
 # --- Expected file set (zero colliding paths across packages) ----------------
-DESKTOP_BINS="bin/lopix-wm bin/lopix-session bin/lopix-settings bin/lopix-shell bin/lopix-open-with bin/lopix-notifications bin/lopix-session-launcher bin/lopix-powerd bin/lopix-screenshot bin/lopix-locker bin/lopix-polkit-agent bin/lopix-screenshot-overlay bin/lopix-screen-share bin/lopix-keys"
+DESKTOP_BINS="bin/lopix-wm bin/lopix-session bin/lopix-settings bin/lopix-shell bin/lopix-open-with bin/lopix-notifications bin/lopix-session-launcher bin/lopix-powerd bin/lopix-screenshot bin/lopix-locker bin/lopix-polkit-agent bin/lopix-screenshot-overlay bin/lopix-screen-share bin/lopix-keys bin/lopix-finder"
 for f in share/lopix-libs/src share/lopix-libs/VERSION share/lopix-libs/manifest.toml \
          share/lopix-libs/README.md bin/lopix-composite $DESKTOP_BINS \
          share/lopix-composite/VERSION share/lopix-composite/manifest.toml share/lopix-composite/README.md \

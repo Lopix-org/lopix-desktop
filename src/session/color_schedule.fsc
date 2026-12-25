@@ -1,0 +1,149 @@
+// Changes the color scheme by itself. Asleep until the next change: the clock
+// wakes it then, after a sleep and when it was set, and the folder of the time
+// zone when that is another. While it is off there is nothing to wake for.
+import session.idle_preferences as beside
+import session.idle_settings as watched
+import session.night_light as night
+import session.service
+import session.store as files
+import shared.appearance
+import shared.bus
+import shared.color_schedule as plan
+import shared.event_wait as wait
+import shared.preferences as pref
+import shared.sun_times as sun
+import lopix.config.file
+import std.fs
+import std.mem
+import std.os
+
+extern "libc.so.6" fn time(out: *i64) -> i64
+extern "libc.so.6" fn tzset()
+
+const FILE = "color-schedule.conf"
+// The time zone is a link that is replaced.
+const ZONE = "/etc/localtime"
+
+struct Scheme {
+    path: [4096]u8, doc: plan.Document, writable: bool,
+    timer: i32, folder: i32, due: bool,
+}
+
+fn load_document(path: *const u8, out: *plan.Document) -> bool {
+    *out = plan.Document { schedule:plan.defaults() }
+    var st: FsStat
+    let status = fs_lstat(path,&st)
+    if status == -2 { return true }
+    if status != 0 || st.kind != FS_KIND_FILE || st.size > plan.MAX_DOCUMENT { return false }
+    var data: [plan.MAX_DOCUMENT]u8
+    let n = read_file(path,data[..])
+    return n > 0 && plan.decode_file(data[..n],out)
+}
+fn store_document(s: *const Scheme) -> bool {
+    var data: [plan.MAX_DOCUMENT]u8
+    let n = plan.encode_file(&s.doc,data[..])
+    return s.writable && n > 0 && atomic_write(&s.path[0],data[..n])
+}
+fn on(s: *const Scheme) -> bool { return s.doc.schedule.words[plan.Word.Mode] != plan.Mode.Off as u32 }
+
+fn open_scheme(s: *Scheme, desktop: *const u8) {
+    *s = Scheme { timer:-1, folder:-1, due:true }
+    // A damaged file is not written over, until the user chooses again.
+    s.writable = beside.sibling_path(desktop,FILE,&s.path[0]) && load_document(&s.path[0],&s.doc)
+}
+fn close_scheme(s: *Scheme) {
+    if s.timer >= 0 { os_close(s.timer as i64) }
+    if s.folder >= 0 { os_close(s.folder as i64) }
+    s.timer = -1
+    s.folder = -1
+}
+
+// What the scheme has to become at that time, if anything: 1 light, 0 dark.
+fn look(s: *Scheme, now: i64) -> i64 {
+    s.due = false
+    if !on(s) {
+        if s.folder >= 0 { os_close(s.folder as i64); s.folder = -1 }
+        night.arm(&s.timer,0)
+        return -1
+    }
+    // Watch first: a zone set between the two would be missed otherwise.
+    if s.folder < 0 { s.folder = watched.watch_folder(ZONE) }
+    tzset()
+    var place: sun.Place
+    if s.doc.schedule.words[plan.Word.Mode] == plan.Mode.Sun as u32 { sun.place_here(&place) }
+    let t = plan.turn(&s.doc.schedule,&place,now)
+    night.arm(&s.timer,t.next)
+    let before = s.doc
+    let due = plan.pass(&s.doc,&t,now)
+    if s.doc.side != before.side || s.doc.until != before.until { store_document(s) }
+    if !due { return -1 }
+    return t.light as i64
+}
+
+// Before anything is shown at the start of the session.
+fn begin(s: *Scheme, base: *Snapshot, desktop: *const u8) {
+    let light = look(s,time(null))
+    if light < 0 || base.words[pref.Word.Light] == light as u32 { return }
+    base.words[pref.Word.Light] = light as u32
+    files.save(desktop,base)
+}
+
+// The same as when a program applies the other scheme. When it cannot be saved it
+// still shows, and the next start does it again.
+fn change(c: *Service, light: i64) -> bool {
+    if c.applied.words[pref.Word.Light] == light as u32 { return true }
+    var next = c.applied
+    next.words[pref.Word.Light] = light as u32
+    advance(&next,c.current.words[pref.Word.Revision])
+    files.save(c.path,&next)
+    c.applied = next
+    c.current = next
+    c.base_commit_seq += 1
+    return publish(c)
+}
+
+// False when the session cannot go on. While another program tries a look, or an
+// interrupted import waits, the change waits too.
+fn tick_scheme(s: *Scheme, c: *Service, blocked: bool) -> bool {
+    var count: [8]u8
+    // A clock that was set shows as an error here. It counts as well.
+    if s.timer >= 0 && os_read(s.timer as i64,&count[0],8) != -11 { s.due = true }
+    if s.folder >= 0 && watched.folder_changed(s.folder) { s.due = true }
+    if !s.due || blocked || c.editor[0] != 0 { return true }
+    let light = look(s,time(null))
+    return light < 0 || change(c,light)
+}
+
+fn watch_scheme(s: *const Scheme, w: *wait.Wait) {
+    if s.timer >= 0 { wait.add(w,s.timer,wait.READ) }
+    if s.folder >= 0 { wait.add(w,s.folder,wait.READ) }
+}
+
+fn set(s: *Scheme, m: *void) -> bool {
+    var next: plan.Schedule
+    let old = s.doc
+    if !plan.unpack_schedule(m,&next) || next.words[plan.Word.Revision] != old.schedule.words[plan.Word.Revision] || s.path[0] == 0 { return false }
+    // Other times count at once, over a scheme chosen by hand.
+    for i in plan.Word.Mode as i64..plan.Word.Count { if next.words[i] != old.schedule.words[i] { s.doc.side = plan.Side.None as u32 } }
+    next.words[plan.Word.Revision] = 1
+    if old.schedule.words[plan.Word.Revision] != plan.MOST { next.words[plan.Word.Revision] = old.schedule.words[plan.Word.Revision]+1 }
+    s.doc.schedule = next
+    let could = s.writable
+    s.writable = true
+    if !store_document(s) { s.doc = old; s.writable = could; return false }
+    s.due = true
+    return true
+}
+
+// Taken: the message was for here. False when the session cannot go on.
+fn handle_scheme(s: *Scheme, c: *Service, m: *void, taken: *bool) -> bool {
+    let write = dbus_message_is_method_call(m,SERVICE,plan.SET) != 0
+    if (!write && dbus_message_is_method_call(m,SERVICE,plan.GET) == 0) || dbus_message_has_path(m,OBJECT) == 0 { return true }
+    *taken = true
+    if write && !set(s,m) { return reject(c,m,"Invalid or stale color schedule") }
+    // The scheme is the new one before the answer goes out.
+    if write && !tick_scheme(s,c,false) { return false }
+    let reply = dbus_message_new_method_return(m)
+    if reply != null && !plan.append(reply,&s.doc.schedule) { dbus_message_unref(reply); return false }
+    return send(c.bus,reply,null)
+}

@@ -23,4 +23,4 @@ switcher-plain: private PRIVATE_EXTRA = $(SWITCHER_EXTRA) --ro-bind /dev/null /o
 $(SWITCHER_CASES): $(UX_DESKTOP) $(UX_BIN)/switcher-run
 	mkdir -p build/$@
 	rm -f build/$@/*.png
-	$(PRIVATE) timeout 150 dbus-run-session -- $(call UX_RUN,switcher-run $(patsubst switcher-%,%,$@))
+	$(PRIVATE) timeout 60 dbus-run-session -- $(call UX_RUN,switcher-run $(patsubst switcher-%,%,$@))

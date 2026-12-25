@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import textwrap
 import threading
 from collections import namedtuple
 from pathlib import Path
@@ -22,6 +23,7 @@ INCLUDE_RE = re.compile(r'^include\s', re.M)
 NESTED_RE = re.compile(r'\$\(MAKE\)')
 TASK_RE = re.compile(r'^[A-Z]+-[0-9]+\b')
 TABLE = 'feature-suites.tsv'
+MARKS = ('<!-- suites: feature-suites.py --table writes this -->', '<!-- end of suites -->')
 # Programs a suite takes from the caller. The value is the default, if any.
 TOOLS = {
     'SERVER': '../lopix-server/build/lopix-server',
@@ -86,6 +88,21 @@ def load(root):
         if run:
             suites.append(Suite(file.name, run, None, files, nested))
     return suites, left, errors
+
+
+def write_table(root, suites, left):
+    """Put the present suites into docs/daily-run.md, between its two marks."""
+    def names(items):
+        return textwrap.fill(', '.join(items), 78, break_long_words=False, break_on_hyphens=False) + '\n'
+    quick = [line.split()[0] for line in (root / 'tests/quick.tsv').read_text().splitlines() if re.match('[a-z]', line)]
+    deep = sorted({name_of(s) for s in suites} - {'quick'})
+    parts = [f'### Quick: {len(quick)} tests, every merge\n', names(quick), f'### Deep: {len(deep)} suites, once a day\n',
+             names(deep), '### Left out\n', '| Suite | Targets | Why |\n| --- | --- | --- |']
+    parts += [f'| {mk.removesuffix(".mk")} | {" ".join(t).replace("(none)", "")} | {note} |' for mk, t, note in left]
+    doc = root / 'docs/daily-run.md'
+    head, rest = doc.read_text().split(MARKS[0] + '\n')
+    doc.write_text(head + MARKS[0] + '\n' + '\n'.join(parts) + '\n' + MARKS[1] + rest.split(MARKS[1])[1])
+    return 0
 
 
 def missing_tools(root, env):
@@ -193,11 +210,12 @@ def copy_tree(root, lane):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--root', required=True)
-    ap.add_argument('--log-dir', required=True)
+    ap.add_argument('--log-dir', default='build/feature-suites')
     ap.add_argument('--flags', default='-O2 --memory=fast')
     ap.add_argument('--jobs', default='16')
     ap.add_argument('--lanes', type=int, default=6, help='suites that run at the same time')
     ap.add_argument('--list', action='store_true')
+    ap.add_argument('--table', action='store_true', help='write the lists of docs/daily-run.md again')
     ap.add_argument('--only', nargs='*', help='run only these makefiles')
     args = ap.parse_args()
     root = Path(args.root).resolve()
@@ -207,6 +225,8 @@ def main():
             print(f'feature-suites: {line}', file=sys.stderr)
         print(f'Add a *-test target or a line in {TABLE}.', file=sys.stderr)
         return 2
+    if args.table:
+        return write_table(root, suites, left)
     if args.only:
         suites = [s for s in suites if s.mk in args.only]
     if args.list:

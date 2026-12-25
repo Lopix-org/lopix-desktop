@@ -1,0 +1,161 @@
+// Plays the short sound of a notification through the client library of PipeWire.
+// It is loaded when the first sound is due, so a computer without it only stays
+// silent. A thread of its own opens a stream, waits until it has been heard and
+// closes everything again: between two sounds there is no stream and no
+// connection, and the sound device can sleep. One sound at a time. What comes
+// meanwhile adds none.
+import notifications.tones
+import std.mem
+import std.os
+import std.sync
+
+extern "libc.so.6" fn dlopen(name: *const u8, flags: i32) -> *void
+extern "libc.so.6" fn dlsym(handle: *void, symbol: *const u8) -> *void
+
+const LIBRARY = "libpipewire-0.3.so.0"
+// Longer than any sound with the start of a sleeping device. Then it ends anyway,
+// also when nobody plays it.
+const PATIENCE_MS = 4000
+const PROPERTIES = "media.type=Audio media.category=Playback media.role=Notification media.name=Notification node.name=lopix-notifications application.name=Lopix"
+
+// From pipewire/stream.h and spa/buffer/buffer.h, whose layout is fixed.
+struct Events {
+    version: u32,
+    destroy: fn(*void), state: fn(*void,i32,i32,*const u8), control: *void, io: *void, param: *void,
+    add_buffer: *void, remove_buffer: *void, process: fn(*void), drained: fn(*void), command: *void, trigger: *void,
+}
+struct Chunk { offset: u32, size: u32, stride: i32, flags: i32 }
+struct Data { kind: u32, flags: u32, fd: i64, map: u32, most: u32, data: *u8, chunk: *Chunk }
+struct SpaBuffer { metas: u32, datas: u32, meta: *void, data: *Data }
+struct Buffer { buffer: *SpaBuffer, user: *void, size: u64, requested: u64, time: u64 }
+
+type Plain = extern fn(*void)
+type Give = extern fn(*void) -> *void
+type Tell = extern fn(*void) -> i32
+struct Library {
+    loaded: bool, there: bool,
+    init: extern fn(*void,*void), loop_new: extern fn(*const u8,*void) -> *void,
+    loop_of: Give, start: Tell, stop: Plain, loop_free: Plain,
+    properties: extern fn(*const u8) -> *void,
+    stream_new: extern fn(*void,*const u8,*void,*const Events,*void) -> *void,
+    connect: extern fn(*void,i32,u32,i32,**const u32,u32) -> i32,
+    dequeue: Give, queue: extern fn(*void,*Buffer) -> i32, flush: extern fn(*void,u8) -> i32,
+    stream_free: Plain,
+}
+var lib: Library
+var busy: AtomicI32
+// Heard to the end, or given up.
+var over: AtomicI32
+var stream: *void
+var events: Events
+var samples: [FRAMES]i16
+var sent: i64
+var wanted: i64
+var loud: i64
+
+fn load() -> bool {
+    if lib.loaded { return lib.there }
+    lib.loaded = true
+    let h = dlopen(LIBRARY,2)
+    if h == null { return false }
+    let names = ["pw_init","pw_thread_loop_new","pw_thread_loop_get_loop","pw_thread_loop_start","pw_thread_loop_stop",
+        "pw_thread_loop_destroy","pw_properties_new_string","pw_stream_new_simple","pw_stream_connect",
+        "pw_stream_dequeue_buffer","pw_stream_queue_buffer","pw_stream_flush","pw_stream_destroy"]
+    var at: [13]*void
+    for i, name in names {
+        at[i] = dlsym(h,name)
+        if at[i] == null { return false }
+    }
+    lib.init = at[0] as extern fn(*void,*void)
+    lib.loop_new = at[1] as extern fn(*const u8,*void) -> *void
+    lib.loop_of = at[2] as Give
+    lib.start = at[3] as Tell
+    lib.stop = at[4] as Plain
+    lib.loop_free = at[5] as Plain
+    lib.properties = at[6] as extern fn(*const u8) -> *void
+    lib.stream_new = at[7] as extern fn(*void,*const u8,*void,*const Events,*void) -> *void
+    lib.connect = at[8] as extern fn(*void,i32,u32,i32,**const u32,u32) -> i32
+    lib.dequeue = at[9] as Give
+    lib.queue = at[10] as extern fn(*void,*Buffer) -> i32
+    lib.flush = at[11] as extern fn(*void,u8) -> i32
+    lib.stream_free = at[12] as Plain
+    lib.init(null,null)
+    lib.there = true
+    return true
+}
+
+// The library calls these three on the thread of its loop.
+fn process(data: *void) {
+    if stream == null { return }
+    let b = lib.dequeue(stream) as *Buffer
+    if b == null { return }
+    let d = b.buffer.data
+    var n = d.most as i64/2
+    if b.requested > 0 && b.requested as i64 < n { n = b.requested as i64 }
+    if d.data == null { n = 0 }
+    let left = FRAMES-sent
+    if n > left { n = left }
+    if n > 0 { mem_copy_bytes(d.data,&samples[sent] as *const u8,n*2) }
+    *d.chunk = Chunk { size:(n*2) as u32,stride:2 }
+    b.size = n as u64
+    lib.queue(stream,b)
+    if n > 0 && sent+n == FRAMES { lib.flush(stream,1) }
+    sent += n
+}
+fn drained(data: *void) { ai32_store(&over,1) }
+fn state(data: *void, old: i32, now: i32, error: *const u8) {
+    // Lost or refused.
+    if now == -1 || (now == 0 && old > 0) { ai32_store(&over,1) }
+}
+
+// Raw 16-bit samples, one channel: an object of five properties.
+fn format(out: []u32) {
+    let rows: [15]u32 = [1,3,1, 2,3,1, 0x10001,3,0x103, 0x10003,4,RATE as u32, 0x10004,4,1]
+    out[0] = 128; out[1] = 15 // Bytes, an object
+    out[2] = 0x40003; out[3] = 3 // of the kind format, as one that is offered.
+    for i in 0..5 {
+        let p = 4+i*6
+        out[p] = rows[i*3]; out[p+1] = 0
+        out[p+2] = 4; out[p+3] = rows[i*3+1]
+        out[p+4] = rows[i*3+2]; out[p+5] = 0
+    }
+}
+
+fn perform() {
+    compose(wanted,loud,samples[..])
+    sent = 0
+    ai32_store(&over,0)
+    let loop_thread = lib.loop_new("lopix-sound",null)
+    if loop_thread == null { return }
+    events = Events { version:2,state:state,process:process,drained:drained }
+    stream = lib.stream_new(lib.loop_of(loop_thread),"Notification",lib.properties(PROPERTIES),&events,null)
+    if stream != null {
+        var pod: [34]u32
+        format(pod[..])
+        var offer: *const u32 = &pod[0]
+        // Any device, connected by itself, with its memory in reach.
+        if lib.connect(stream,1,0xffffffff,5,&offer,1) >= 0 && lib.start(loop_thread) >= 0 {
+            for i in 0..PATIENCE_MS/20 { if ai32_load(&over) != 0 { break }; os_sleep_ms(20) }
+            lib.stop(loop_thread)
+        }
+        lib.stream_free(stream)
+        stream = null
+    }
+    lib.loop_free(loop_thread)
+}
+fn aside(b: *AtomicI32) {
+    perform()
+    ai32_store(b,0)
+}
+
+// Does not wait for the sound. Only the first one loads the library here.
+fn play(tone: i64, volume: i64) {
+    var free = 0i32
+    if tone == 0 || volume <= 0 || !ai32_cas(&busy,&free,1) { return }
+    if !load() { ai32_store(&busy,0); return }
+    wanted = tone
+    loud = volume
+    var t = thread_spawn(aside,&busy)
+    if !thread_valid(t) { ai32_store(&busy,0); return }
+    thread_detach(&t)
+}

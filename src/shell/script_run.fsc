@@ -1,0 +1,421 @@
+// Runs the program of one widget from a file and keeps what it printed.
+// It never waits: turn() does what can be done at once, and
+// wait() says when there is more to do.
+//
+// The program leads a process group of its own, so that whatever it starts ends with
+// it. The kernel ends the leader when the Shell dies. While nobody can see the widget
+// nothing starts, and a program that keeps running is held.
+import shared.process_gate as gate
+import shared.script_files as files
+import shared.script_format as format
+import shared.text_sink as sink
+import std.math
+import std.mem
+import std.os
+import std.sync
+
+extern "libc.so.6" fn fork() -> i32
+extern "libc.so.6" fn _exit(code: i32)
+extern "libc.so.6" fn execv(path: *const u8, argv: **const u8) -> i32
+extern "libc.so.6" fn setpgid(pid: i32, group: i32) -> i32
+extern "libc.so.6" fn prctl(op: i32, a: u64, b: u64, c: u64, d: u64) -> i32
+extern "libc.so.6" fn getppid() -> i32
+extern "libc.so.6" fn getpid() -> i32
+extern "libc.so.6" fn pipe2(ends: *i32, flags: i32) -> i32
+extern "libc.so.6" fn dup2(from: i32, to: i32) -> i32
+extern "libc.so.6" fn chdir(path: *const u8) -> i32
+extern "libc.so.6" fn kill(pid: i32, sig: i32) -> i32
+extern "libc.so.6" fn waitpid(pid: i32, status: *i32, options: i32) -> i32
+extern "libc.so.6" fn sigemptyset(set: *u8) -> i32
+extern "libc.so.6" fn sigprocmask(how: i32, set: *const u8, old: *u8) -> i32
+extern "libc.so.6" fn signal(number: i32, handler: i64) -> i64
+extern "libc.so.6" fn __errno_location() -> *i32
+extern "libc.so.6" fn close_range(first: u32, last: u32, flags: i32) -> i32
+
+const CLOEXEC = 0x80000i32
+const NONBLOCK = 0x800i32
+const KILL = 9i32
+const CONT = 18i32
+const STOP = 19i32
+
+const PART = 16384
+// For each turn, so that a program that prints without end leaves time for the rest.
+const PARTS = 4
+const PAUSE_MS = 50
+const SAID = 4096
+const LEAST_RETRY_MS = 5000
+const MOST_RETRY_MS = 3600000
+// A program that ran this long was fine. Its next failure is a first one.
+const STEADY_MS = 60000
+const POINTS = 60
+
+enum Trouble { None, Away, NotAllowed, NotStarted, Ended, Killed, Late, Huge, Binary, Stopped }
+
+struct Run {
+    pid: i32, out: i32, err: i32, exec: i32, ended: i32,
+    from: i64,
+    raw: sink.Sink,           // Of a program that ends: all of it. Else the line that is not complete.
+    skip: bool, more: bool,
+    said: [SAID]u8, said_n: i64,
+    feed: format.Feed,
+    held: bool,            // The group stands still.
+    version: i64, first: bool,
+    trouble: i64, code: i64, failures: i64,
+    due: i64, asked: bool,
+    // What can be shown. It stays through a failure.
+    shown: format.Output, has: bool, cut: bool, at: i64,
+    points: [POINTS]f64, points_n: i64,
+    turn: i64,             // Another one after each change of what can be seen.
+}
+
+fn begin(r: *Run) {
+    *r = Run { pid:0,out:-1,err:-1,exec:-1,ended:-1,first:true,turn:1 }
+    r.shown.look = format.plain()
+}
+fn running(r: *const Run) -> bool { return r.pid != 0 }
+
+fn shut(fd: *i32) { if *fd >= 0 { let _ = os_close(*fd as i64); *fd = -1 } }
+
+// End the whole group and take its result. A program that was killed ends at once,
+// except in the kernel's own waits, so the last wait is short and may be left to
+// shared.process_gate.
+fn halt(r: *Run) -> i32 {
+    var status: i32
+    if r.pid != 0 {
+        let _ = kill(-r.pid,KILL)
+        let _ = kill(r.pid,KILL)
+        var tries = 0
+        while waitpid(r.pid,&status,1) == 0 {
+            tries += 1
+            if tries > 20 { gate.leave(r.pid); break }
+            os_sleep_ms(1)
+        }
+        r.pid = 0
+    }
+    shut(&r.out); shut(&r.err); shut(&r.exec); shut(&r.ended)
+    r.held = false
+    if r.raw.cap > 4*PART { sink.close_sink(&r.raw) }
+    r.raw.len = 0; r.skip = false; r.more = false
+    format.shut(&r.feed)
+    return status
+}
+fn end(r: *Run) {
+    let _ = halt(r)
+    if r.raw.data != null { sink.close_sink(&r.raw) }
+    format.drop(&r.shown)
+    begin(r)
+}
+
+// ---- Start ------------------------------------------------------------------
+
+// In the new process. Only calls that are safe between fork and exec.
+fn child(path: *const u8, folder: *const u8, argv: **const u8, null_in: i32, out: i32, err: i32, exec: i32, parent: i32) {
+    var none: [128]u8
+    let _ = setpgid(0,0)
+    let _ = prctl(1,KILL as u64,0,0,0)
+    if getppid() != parent { _exit(127) }
+    for number in 1..32 { if number != KILL as i64 && number != STOP as i64 { let _ = signal(number as i32,0) } }
+    let _ = sigemptyset(&none)
+    let _ = sigprocmask(2,&none,null)
+    let _ = dup2(null_in,0)
+    let _ = dup2(out,1)
+    let _ = dup2(err,2)
+    let _ = close_range(3,0xffffffffu32,4)
+    let _ = chdir(folder)
+    let _ = execv(path,argv)
+    let code = *__errno_location()
+    let _ = os_write(exec as i64,(&code) as *const u8,4)
+    _exit(127)
+}
+
+// The caller frees nothing here: a failed start leaves no process and no descriptor.
+fn launch(r: *Run, path: *const u8, folder: *const u8) -> bool {
+    var out = [-1i32,-1]
+    var err = [-1i32,-1]
+    var exec = [-1i32,-1]
+    var argv: [2]*const u8
+    argv[0] = path
+    let null_in = os_open("/dev/null",CLOEXEC as i64,0) as i32
+    let ready = null_in >= 0 && pipe2(&out,CLOEXEC) == 0 && pipe2(&err,CLOEXEC) == 0 && pipe2(&exec,CLOEXEC|NONBLOCK) == 0
+    var pid = -1i32
+    if ready {
+        let parent = getpid()
+        mutex_lock(&gate.gate)
+        pid = fork()
+        if pid == 0 { child(path,folder,&argv[0],null_in,out[1],err[1],exec[1],parent) }
+        mutex_unlock(&gate.gate)
+    }
+    shut(&out[1]); shut(&err[1]); shut(&exec[1])
+    if null_in >= 0 { let _ = os_close(null_in as i64) }
+    if pid <= 0 { shut(&out[0]); shut(&err[0]); shut(&exec[0]); return false }
+    // Both sides do it, so that the group is there whichever runs first.
+    let _ = setpgid(pid,pid)
+    let _ = gate.fcntl(out[0],4,NONBLOCK)
+    let _ = gate.fcntl(err[0],4,NONBLOCK)
+    r.pid = pid; r.out = out[0]; r.err = err[0]; r.exec = exec[0]
+    r.ended = @syscall(434,pid,0) as i32 // pidfd_open, close-on-exec by itself
+    return true
+}
+
+// ---- Results ----------------------------------------------------------------
+
+fn retry_ms(failures: i64, every: i64) -> i64 {
+    let usual = max_i64(LEAST_RETRY_MS,every*1000)
+    var ms = usual
+    for i in 1..failures { if ms < MOST_RETRY_MS { ms *= 2 } }
+    return max_i64(usual,min_i64(ms,MOST_RETRY_MS))
+}
+fn fail(r: *Run, f: *const files.File, trouble: i64, code: i64, now: i64) {
+    r.trouble = trouble; r.code = code
+    r.failures += 1
+    r.due = now+retry_ms(r.failures,f.marks.every)
+    r.asked = false
+    r.turn += 1
+}
+fn point(r: *Run) {
+    if !r.shown.look.valued { return }
+    if r.points_n == POINTS {
+        for i in 1..POINTS { r.points[i-1] = r.points[i] }
+        r.points_n -= 1
+    }
+    r.points[r.points_n] = r.shown.look.value
+    r.points_n += 1
+}
+fn fresh(r: *Run, now: i64) {
+    r.has = true
+    r.at = now
+    r.turn += 1
+    point(r)
+}
+
+// The rest of what one descriptor has, or a part of it. False at its end.
+fn said(r: *Run) {
+    if r.err < 0 { return }
+    var part: [1024]u8
+    for i in 0..PARTS*4 {
+        let got = os_read(r.err as i64,&part,1024)
+        if got <= 0 { if got == 0 { shut(&r.err) } return }
+        // The end says most about a failure.
+        if r.said_n+got > SAID {
+            let keep = min_i64(r.said_n,SAID/2)
+            mem_move_bytes(&r.said[0],&r.said[r.said_n-keep],keep)
+            r.said_n = keep
+        }
+        mem_copy_bytes(&r.said[r.said_n],&part,got)
+        r.said_n += got
+    }
+}
+// Lines of a program that keeps running. Only the last text counts.
+fn lines(r: *Run, now: i64) -> bool {
+    var from = 0
+    var found = false
+    for i in 0..r.raw.len {
+        if r.raw.data[i] != '\n' { continue }
+        if r.skip { r.skip = false }
+        else if format.feed(&r.feed,r.raw.data[from..i],&r.shown) { found = true }
+        from = i+1
+    }
+    let rest = r.raw.len-from
+    if from > 0 { mem_move_bytes(r.raw.data,r.raw.data+from,rest); r.raw.len = rest }
+    if rest > format.MOST { r.raw.len = 0; r.skip = true; r.cut = true }
+    if found {
+        r.cut = false
+        if r.trouble != Trouble.None { r.trouble = Trouble.None }
+        fresh(r,now)
+    }
+    return found
+}
+// Read what is there. False when the program printed too much.
+fn take(r: *Run, always: bool, now: i64) -> bool {
+    r.more = false
+    said(r)
+    if r.out < 0 { return true }
+    for i in 0..PARTS {
+        if !sink.room(&r.raw,PART) { return false }
+        let got = os_read(r.out as i64,r.raw.data+r.raw.len,PART)
+        if got == 0 { shut(&r.out); return true }
+        if got < 0 { return true }
+        r.raw.len += got
+        if always { let _ = lines(r,now) }
+        else if r.raw.len > format.MOST { return false }
+    }
+    r.more = true
+    return true
+}
+
+fn exec_error(r: *const Run) -> i64 {
+    var code: i32
+    if r.exec >= 0 && os_read(r.exec as i64,(&code) as *u8,4) == 4 { return code as i64 }
+    return 0
+}
+
+fn done(r: *Run, f: *const files.File, now: i64) {
+    let always = f.marks.every == format.ALWAYS
+    let ran = now-r.from
+    let exec = exec_error(r)
+    // What it leaves behind goes first, so that the pipe has an end.
+    let _ = kill(-r.pid,KILL)
+    var fits = take(r,always,now)
+    while fits && r.more { fits = take(r,always,now) }
+    let status = halt_keep(r)
+    let signal = (status & 0x7f) as i64
+    let code = (status>>8 & 0xff) as i64
+    if exec == 26 { let _ = halt(r); r.due = now+1000; return } // It is being written.
+    if exec != 0 { fail(r,f,Trouble.NotStarted,exec,now); let _ = halt(r); return }
+    if always {
+        if ran >= STEADY_MS { r.failures = 0 }
+        if signal != 0 { fail(r,f,Trouble.Killed,signal,now) } else { fail(r,f,Trouble.Stopped,code,now) }
+        let _ = halt(r)
+        return
+    }
+    finish(r,f,signal,code,!fits,now)
+    let _ = halt(r)
+}
+// Like halt, but what was read stays.
+fn halt_keep(r: *Run) -> i32 {
+    var kept = r.raw
+    r.raw = sink.Sink {}
+    let status = halt(r)
+    r.raw = kept
+    return status
+}
+fn finish(r: *Run, f: *const files.File, signal: i64, code: i64, huge: bool, now: i64) {
+    var next: format.Output
+    format.read(r.raw.data[..r.raw.len],&next)
+    if next.binary { format.drop(&next); fail(r,f,Trouble.Binary,0,now); return }
+    let bad = signal != 0 || code != 0
+    // A failure that says something is still shown, with the failure.
+    if !bad || next.count > 0 { format.drop(&r.shown); r.shown = next; r.cut = huge; fresh(r,now) }
+    else { format.drop(&next) }
+    if huge { fail(r,f,Trouble.Huge,0,now); return }
+    if signal != 0 { fail(r,f,Trouble.Killed,signal,now); return }
+    if code != 0 { fail(r,f,Trouble.Ended,code,now); return }
+    if r.trouble != Trouble.None { r.turn += 1 }
+    r.trouble = Trouble.None; r.failures = 0
+    r.asked = false
+    r.due = r.from+f.marks.every*1000
+    if f.marks.every == format.ONCE { r.due = -1 }
+}
+
+fn ended(r: *const Run) -> bool {
+    var info: [128]u8
+    // P_PID, WNOHANG | WEXITED | WNOWAIT: the result stays until the group is gone.
+    if @syscall(247,1,r.pid,(&info) as i64,0x1000005,0) != 0 { return true }
+    return ((&info) as *i32)[0] != 0
+}
+
+// ---- One turn ---------------------------------------------------------------
+
+// Try now, whatever the time.
+fn ask(r: *Run) { r.asked = true }
+
+// Now is in milliseconds. Seen: somebody can see it, or has its box open.
+fn turn(r: *Run, f: *files.File, now: i64, seen: bool) {
+    if r.version != f.version {
+        // The file is another one.
+        let _ = halt(r)
+        if r.version != 0 { r.failures = 0; r.points_n = 0 }
+        r.version = f.version
+        r.trouble = Trouble.None
+        r.due = now
+        r.turn += 1
+        if !f.here { r.trouble = Trouble.Away } else if !f.runs { r.trouble = Trouble.NotAllowed }
+        if r.trouble != Trouble.None { format.drop(&r.shown); r.has = false }
+    }
+    let always = f.marks.every == format.ALWAYS
+    if r.pid != 0 {
+        hold(r,always && !seen,now)
+        let fits = take(r,always,now)
+        if !fits { finish(r,f,0,0,true,now); let _ = halt(r); return }
+        if ended(r) { done(r,f,now); return }
+        if !always && now-r.from >= f.marks.wait*1000 { fail(r,f,Trouble.Late,f.marks.wait,now); let _ = halt(r) }
+        return
+    }
+    if !seen || r.trouble == Trouble.Away || r.trouble == Trouble.NotAllowed { return }
+    if !r.asked && (r.due < 0 || now < r.due) { return }
+    // The folder may not tell of every change, on a network for example.
+    if files.check(f) { turn(r,f,now,seen); return }
+    r.asked = false
+    r.said_n = 0
+    r.from = now
+    var path: [files.PATH]u8
+    if !files.path_of(f,&path) || !launch(r,&path,&files.folder) { fail(r,f,Trouble.NotStarted,0,now) }
+}
+fn hold(r: *Run, on: bool, now: i64) {
+    if on == r.held { return }
+    r.held = on
+    var number = CONT
+    if on { number = STOP }
+    let _ = kill(-r.pid,number)
+}
+
+// Until when nothing happens by itself, in milliseconds from now. -1: only what the
+// program does counts, through out, err and ended.
+fn wait(r: *const Run, f: *const files.File, now: i64, seen: bool) -> i64 {
+    if r.version != f.version { return 0 }
+    if r.pid != 0 {
+        if r.more { return PAUSE_MS }
+        if f.marks.every == format.ALWAYS { return -1 }
+        return max_i64(1,r.from+f.marks.wait*1000-now)
+    }
+    if !seen || r.trouble == Trouble.Away || r.trouble == Trouble.NotAllowed { return -1 }
+    if r.asked { return 0 }
+    if r.due < 0 { return -1 }
+    return max_i64(0,r.due-now)
+}
+
+// ---- Words ------------------------------------------------------------------
+
+// What is wrong and what to do, for the widget and its box. Empty without a trouble.
+fn trouble_text(r: *const Run, f: *const files.File, out: []u8) {
+    var t: sink.Sink
+    match r.trouble as Trouble {
+        Trouble.None => {}
+        Trouble.Away => { sink.say(&t,"Its file is not in the folder any more. Put it back or remove the widget.") }
+        Trouble.NotAllowed => { sink.say(&t,"The file may not run yet. Allow it to run as a program: chmod +x "); sink.say(&t,&f.name[0]) }
+        Trouble.NotStarted => {
+            if r.code == 8 { sink.say(&t,"This file cannot start. Its first line must name a program, for example #!/bin/sh") }
+            else if r.code == 2 { sink.say(&t,"The program in the first line of the file is not installed.") }
+            else { sink.say(&t,"This file could not be started.") }
+        }
+        Trouble.Ended => { sink.say(&t,"It ended with the error "); sink.say_number(&t,r.code); sink.say(&t,".") }
+        Trouble.Killed => { sink.say(&t,"It crashed (signal "); sink.say_number(&t,r.code); sink.say(&t,").") }
+        Trouble.Late => { sink.say(&t,"It did not finish within "); span_text(&t,r.code); sink.say(&t,".") }
+        Trouble.Huge => { sink.say(&t,"It printed too much. Only the beginning is shown.") }
+        Trouble.Binary => { sink.say(&t,"It printed something that is not text.") }
+        Trouble.Stopped => {
+            sink.say(&t,"It should keep running, but it ended")
+            if r.code != 0 { sink.say(&t," with the error "); sink.say_number(&t,r.code) }
+            sink.say(&t,".")
+        }
+    }
+    let n = format.whole(t.data[..t.len],out.len-1)
+    mem_copy_bytes(out.ptr,t.data,n)
+    out[n] = 0
+    sink.close_sink(&t)
+}
+fn span_text(t: *sink.Sink, seconds: i64) {
+    var n = seconds
+    var unit = "second"
+    if seconds >= 3600 && seconds%3600 == 0 { n = seconds/3600; unit = "hour" }
+    else if seconds >= 60 && seconds%60 == 0 { n = seconds/60; unit = "minute" }
+    sink.say_number(t,n)
+    sink.say(t," ")
+    sink.say(t,unit)
+    if n != 1 { sink.say(t,"s") }
+}
+// The last line that it wrote for errors.
+fn last_said(r: *const Run, out: []u8) {
+    out[0] = 0
+    var end = r.said_n
+    while end > 0 && (format.blank(r.said[end-1]) || r.said[end-1] == '\n') { end -= 1 }
+    var from = end
+    while from > 0 && r.said[from-1] != '\n' { from -= 1 }
+    if from == end { return }
+    var t: sink.Sink
+    format.clean(&t,r.said[from..end])
+    let n = format.whole(t.data[..t.len],out.len-1)
+    mem_copy_bytes(out.ptr,t.data,n)
+    out[n] = 0
+    sink.close_sink(&t)
+}

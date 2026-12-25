@@ -1,0 +1,206 @@
+// Puts one copy into the clipboard, with every format that is kept of it. A
+// large one goes over in parts. An app that has begun to read gets the rest also
+// when the clipboard has something else by then.
+import lopix.x11.core as x
+import lopix.x11.events as ev
+import lopix.x11.properties as prop
+import lopix.x11.selection as pool
+import lopix.x11.windows as win
+import shell.clipboard_clip as clips
+import std.mem
+import std.os
+
+extern "libxcb.so.1" fn xcb_get_setup(c: *void) -> *const u32
+
+const SENDS = 8
+
+struct Send { id: u32, key: u32, clip: *clips.Clip, part: *const clips.Part, offset: i64, subscribed: bool, due: i64, last: i64 }
+struct Offer {
+    display: *const x.Display, clipboard: u32, targets: u32, stamp: u32, multiple: u32, pairs: u32, incr: u32,
+    utf8: u32, plain: u32,
+    // Two windows, as the middle button may paste the same from the other.
+    windows: [2]u32, time: u32, clip: *clips.Clip, sends: [SENDS]Send,
+    // The app whose reading is waited for, by a window of it, and when it read.
+    reader: u32, read_at: i64,
+}
+var O: Offer
+
+fn now_ms() -> i64 { return os_clock_ns()/1000000 }
+
+fn start(d: *const x.Display) {
+    O = Offer { display:d }
+    O.clipboard = prop.atom(d,"CLIPBOARD"[..])
+    O.targets = prop.atom(d,"TARGETS"[..])
+    O.stamp = prop.atom(d,"TIMESTAMP"[..])
+    O.multiple = prop.atom(d,"MULTIPLE"[..])
+    O.pairs = prop.atom(d,"ATOM_PAIR"[..])
+    O.incr = prop.atom(d,"INCR"[..])
+    O.utf8 = prop.atom(d,"UTF8_STRING"[..])
+    O.plain = prop.atom(d,"text/plain;charset=utf-8"[..])
+}
+fn stop() {
+    release()
+    stop_sends()
+    O.display = null
+}
+
+fn name_of(which: i64) -> u32 { if which == 0 { return O.clipboard } return pool.PRIMARY }
+fn owns(id: u32) -> bool { return id != 0 && (id == O.windows[0] || id == O.windows[1]) }
+// What is in the clipboard, if it is from here.
+fn current() -> *clips.Clip { if O.windows[0] == 0 { return null } return O.clip }
+
+fn leave(which: i64) {
+    if O.windows[which] == 0 { return }
+    // Destroying only this window cannot take the clipboard from the next owner.
+    x.destroy(O.display,O.windows[which])
+    O.windows[which] = 0
+    if O.windows[0] == 0 && O.windows[1] == 0 { clips.drop(O.clip); O.clip = null }
+}
+fn release() { leave(0); leave(1) }
+
+fn own(which: i64, time: u32) -> u32 {
+    let d = O.display
+    let id = x.window(d,d.screen.root,0,0,1,1,0,0,true)
+    if id == 0 { return 0 }
+    var now: u32
+    if x.check(d,prop.xcb_set_selection_owner_checked(d.conn,id,name_of(which),time)) != 0 ||
+       !prop.owner(d,name_of(which),&now) || now != id { x.destroy(d,id); return 0 }
+    return id
+}
+// The clip is only borrowed. Middle also gives it to the middle button. False
+// when it could not be had, and then what was there stays.
+fn give(clip: *clips.Clip, time: u32, middle: bool) -> bool {
+    if O.display == null || clip == null || time == 0 { return false }
+    let first = own(0,time)
+    if first == 0 { return false }
+    var second: u32
+    if middle { second = own(1,time) }
+    let kept = clips.hold(clip)
+    release() // The middle button keeps nothing of an older clip.
+    O.clip = kept
+    O.windows = [first,second]
+    O.time = time
+    O.reader = 0
+    O.read_at = 0
+    return !middle || second != 0
+}
+// From now on, note when the app with this window reads it.
+fn watch_reader(window: u32) { O.reader = window; O.read_at = 0 }
+
+// ---- Reading apps -----------------------------------------------------------
+
+fn end_send(s: *Send) {
+    if s.id == 0 { return }
+    var a: win.Attributes
+    if s.subscribed && win.attributes(O.display,s.id,&a) == 0 { x.select_events(O.display,s.id,a.your_events & ~ev.PROPERTY) }
+    clips.drop(s.clip)
+    *s = Send {}
+}
+fn stop_sends() { for &s in O.sends { end_send(s) } }
+
+fn put(id: u32, key: u32, p: *const clips.Part, from: i64, to: i64) -> bool {
+    let d = O.display
+    let unit = (p.format/8) as i64
+    return x.check(d,prop.xcb_change_property_checked(d.conn,0,id,key,p.sort,p.format,((to-from)/unit) as u32,(p.data+from) as *const void)) == 0
+}
+fn send_piece(s: *Send) {
+    let d = O.display
+    let r = prop.xcb_get_property_reply(d.conn,prop.xcb_get_property(d.conn,0,s.id,s.key,0,0,0),null)
+    if r == null { end_send(s); return }
+    let unread = r.kind != 0
+    d.release(r as *void)
+    if unread { return }
+    let end = s.offset+pool.part_after(s.part.size,s.offset)
+    // The empty last piece says that this was all.
+    if !put(s.id,s.key,s.part,s.offset,end) { end_send(s); return }
+    if end == s.offset { note_read(s.id); end_send(s); return }
+    s.offset = end
+    s.due = pool.extend(now_ms(),s.last)
+}
+// The windows of one app have the same beginning of their numbers.
+fn note_read(id: u32) {
+    // The setup of X says which bits an app counts with.
+    let own = xcb_get_setup(O.display.conn)[4]
+    if O.reader != 0 && (id | own) == (O.reader | own) { O.read_at = now_ms() }
+}
+
+fn part_for(target: u32) -> *const clips.Part {
+    let p = clips.find(O.clip,target)
+    if p == null && target == O.plain { return clips.find(O.clip,O.utf8) }
+    return p
+}
+fn provide(id: u32, key: u32, target: u32) -> bool {
+    let d = O.display
+    if key == 0 { return false }
+    var free: *Send
+    for &s in O.sends {
+        if s.id == id && s.key == key { return false }
+        if s.id == 0 && free == null { free = s }
+    }
+    if target == O.targets {
+        var list: [clips.PARTS+4]u32
+        list[0] = O.targets; list[1] = O.stamp; list[2] = O.multiple
+        var n = 3
+        for &p in O.clip.parts[..O.clip.count] { list[n] = p.kind; n += 1 }
+        if clips.find(O.clip,O.utf8) != null && clips.find(O.clip,O.plain) == null { list[n] = O.plain; n += 1 }
+        return prop.put32(d,id,key,pool.ATOM,list[..n])
+    }
+    if target == O.stamp {
+        let stamp = [O.time]
+        return prop.put32(d,id,key,pool.INTEGER,stamp[..])
+    }
+    let p = part_for(target)
+    if p == null { return false }
+    if p.size <= pool.SMALL {
+        if !put(id,key,p,0,p.size) { return false }
+        note_read(id)
+        return true
+    }
+    var a: win.Attributes
+    if free == null || win.attributes(d,id,&a) != 0 { return false }
+    let subscribed = (a.your_events & ev.PROPERTY) == 0
+    if subscribed && x.select_events(d,id,a.your_events | ev.PROPERTY) != 0 { return false }
+    let now = now_ms()
+    *free = Send { id:id,key:key,clip:clips.hold(O.clip),part:p,subscribed:subscribed,due:now+pool.LIFETIME_MS,last:now+4*pool.TOTAL_MS }
+    let hint = [p.size as u32]
+    if prop.put32(d,id,key,O.incr,hint[..]) { return true }
+    end_send(free)
+    return false
+}
+fn answer(q: *const ev.Selection) -> u32 {
+    if O.clip == null || (q.time != 0 && (q.time-O.time) as i32 < 0) { return 0 }
+    var key = q.property
+    if q.target != O.multiple {
+        if key == 0 { key = q.target }
+        if provide(q.requestor,key,q.target) { return key }
+        return 0
+    }
+    var pairs: [64]u32
+    if key == 0 { return 0 }
+    let n = prop.get32(O.display,q.requestor,key,O.pairs,pairs[..])
+    if n < 0 || n%2 != 0 { return 0 }
+    for i in 0..n by 2 { if pairs[i+1] == key || !provide(q.requestor,pairs[i+1],pairs[i]) { pairs[i+1] = 0 } }
+    if !prop.put32(O.display,q.requestor,key,O.pairs,pairs[..n]) { return 0 }
+    return key
+}
+
+// True when the event was only for this file.
+fn event(e: *const ev.Event) -> bool {
+    if O.display == null || e.synthetic { return false }
+    if e.kind == 28 && e.state == 1 {
+        for &s in O.sends { if s.id != 0 && s.id == e.window && s.key == e.atom { send_piece(s); return true } }
+        return false
+    }
+    if e.kind == 29 && owns(e.window) {
+        for which in 0..2 { if O.windows[which] == e.window { leave(which); break } }
+        return true
+    }
+    var q: ev.Selection
+    if e.kind != 30 || !ev.selection(e,&q) || !owns(q.owner) || q.requestor == 0 { return false }
+    ev.notify_selection(O.display,&q,answer(&q))
+    return true
+}
+fn service() {
+    let now = now_ms()
+    for &s in O.sends { if s.id != 0 && now >= s.due { end_send(s) } }
+}

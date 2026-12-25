@@ -7,5 +7,5 @@ shell-theme-test: build/lopix-session build/lopix-wm build/lopix-shell build/she
 	$(call WATCHED,45) /build/shell-theme-test
 	$(call WATCHED,45) /build/shell-theme-test narrow
 
-build/shell-theme-test: tests/shell_theme/run.fsc tests/integration/layout_seed.fsc $(SHARED_INPUTS) shell-theme.mk | build
+build/shell-theme-test: tests/shell_theme/run.fsc $(wildcard tests/integration/*.fsc) tests/response/close.fsc $(SHARED_INPUTS) shell-theme.mk | build
 	$(COMPILE) -I tests $< -o $@

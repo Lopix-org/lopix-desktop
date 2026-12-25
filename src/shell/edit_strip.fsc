@@ -1,0 +1,546 @@
+// The strip beside the selected taskbar in edit mode: position, width, height,
+// hiding and floating, and the grip on the inner edge of the taskbar. Every
+// change is on the draft of shell.live_edit at once. The rules are in
+// edit_strip_rules. edit_mode owns the window, the grabs and the focus and calls
+// the functions under "For edit mode".
+import lopix.access.bridge as at
+import lopix.access.combo_rows
+import lopix.access.setting_rows
+import lopix.draw.canvas
+import lopix.draw.icons as icons
+import lopix.draw.text
+import lopix.theme.index
+import lopix.theme.metrics
+import lopix.theme.roles
+import lopix.ui.collection
+import lopix.ui.combo
+import lopix.ui.cue
+import lopix.ui.layout
+import lopix.ui.paint
+import lopix.ui.popup
+import lopix.ui.setting_row
+import lopix.ui.setting_row_paint
+import lopix.ui.slider
+import lopix.ui.state
+import lopix.x11.events as ev
+import lopix.x11.keyboard as kb
+import shared.layout as l
+import shell.dock_modes as modes
+import shell.docks as docks
+import shell.edit_mode as mode
+import shell.edit_session as es
+import shell.edit_strip_rules as rules
+import shell.live_edit as live_edit
+import shell.platform as platform
+import shell.shell_state as st
+import std.math
+
+extern "libcairo.so.2" fn cairo_surface_set_device_offset(surface: *void, x: f64, y: f64)
+
+const PAGE = 4
+const ENDLESS = 1000000
+const TITLE = "Taskbar position and size"
+enum Row { Position, Width, Height, Sight, Floating }
+const ROWS = rules.PARTS
+const NODES = 16
+const CHOICES = 3
+const LABEL_GAP = 10
+const RAIL = 120
+const VALUE = 40
+const TWICE_MS = 400
+const PEEK_MS = 1200 // After the delay of the taskbar itself.
+
+struct Strip {
+    shown: bool, panel: i64, edge: i64, room: Box, percent: i64,
+    at: Box,                     // Root pixels, as the grip.
+    grip: Box,
+    rows: [ROWS]SettingRow, frames: [ROWS]SettingRowFrame, labels: [ROWS]Box, value: Box,
+    items: [CHOICES]CollectionItem, options: [3][4]SettingOption,
+    turn: i64,                   // Of the session, when the values were read.
+    pull: rules.Pull,
+    // Two take turns, so that the bridge can compare a new text with the old.
+    values: [2][32]u8, px: i64, turned: i64,
+    // The grip while it is held, and the last press on it.
+    held: bool, from_x: i64, from_y: i64, pressed: u32, twice: bool,
+    // The open list has its own focus, so that the one below it stays.
+    list: ComboList, stack: PopupStack, input: InputState, nodes: [1+CHOICES]InputNode,
+    list_rows: [CHOICES]CollectionRow, order: [CHOICES]i64,
+    told: bool, told_list: bool,
+}
+var S: Strip
+var peeking: i64
+var peek_timer: u32
+
+// ---- For edit mode ----------------------------------------------------------
+
+// Where the strip is, in root pixels. Empty while there is none.
+fn taken() -> Box {
+    if !S.shown { return Box {} }
+    return S.at
+}
+// Its open list, or a grip or slider that is held, gets everything.
+fn holds() -> bool { return S.shown && (opened() || S.stack.draining || busy()) }
+fn over(x: i64, y: i64) -> bool { return holds() || contains_box(taken(),x,y) }
+
+// A new place, and the values of the draft. Room is what the taskbars of this
+// monitor leave free.
+fn arrange(t: *const Theme, v: *const docks.Dock, room: Box) {
+    let s = &live_edit.session
+    let id = es.selected_panel(s)
+    let p = rules.panel_of(s,id)
+    let was = S.at
+    S.turn = s.turn
+    if v == null || p == null || v.id != id { away(); return }
+    if S.panel != id { drop() }
+    S.panel = id
+    S.edge = p.edge
+    S.percent = theme_percent(t)
+    S.room = room
+    S.shown = read(p,t) && lay_out(t)
+    if !S.shown { away(); return }
+    S.grip = rules.grip(v.bounds,p.edge,S.percent)
+    if opened() && (was.x != S.at.x || was.y != S.at.y || was.w != S.at.w) { close_list() }
+}
+// Edit mode is not on the screen now.
+fn away() { drop(); close_list(); S.shown = false }
+// Somebody else changed the draft.
+fn stale() -> bool { return S.shown && S.turn != live_edit.session.turn }
+fn busy() -> bool { return S.held || S.rows[Row.Height].drag.active }
+
+fn add_nodes(out: []InputNode) {
+    if !S.shown { return }
+    var n = 0
+    for i in 0..ROWS { n += setting_row_nodes(&S.rows[i],&S.frames[i],mode.M.input.focus,1,out[n..]) }
+}
+// What a window without a compositor must be made of, besides the dim.
+fn boxes() -> [3]Box {
+    var out: [3]Box
+    if !S.shown { return out }
+    out[0] = S.at
+    out[1] = S.grip
+    if opened() { out[2] = S.list.bounds }
+    return out
+}
+fn area(t: *const Theme, composited: bool) -> Box {
+    if !S.shown || !composited { return S.at }
+    return inset(S.at,-snap_edge(POPUP_MARGIN,S.percent))
+}
+
+// True while this taskbar shows how it hides. All others stay in sight.
+fn peeks(panel: i64) -> bool { return peeking == panel && peeking != 0 }
+fn peek(panel: i64) {
+    end_peek()
+    let b = modes.behavior(panel)
+    let own = rules.behavior_of(&live_edit.session,panel)
+    if own == null || rules.sight_of(own) == rules.Sight.Always { return }
+    peeking = panel
+    peek_timer = platform.g_timeout_add((max_i64(modes.HIDE_MS,b.hide_delay_ms)+PEEK_MS) as u32,peeked,null)
+}
+fn peeked(data: *void) -> i32 { peek_timer = 0; peeking = 0; st.dirty = true; return 0 }
+fn end_peek() {
+    if peek_timer != 0 { platform.g_source_remove(peek_timer); peek_timer = 0 }
+    peeking = 0
+}
+
+// ---- The controls -----------------------------------------------------------
+
+fn key_of(row: i64) -> ControlKey { return ControlKey { surface:mode.SURFACE,page:PAGE,object:row+1,generation:1,name:1 } }
+fn group_key() -> ControlKey { return ControlKey { surface:mode.SURFACE,page:PAGE,object:100,generation:1,name:1 } }
+fn mine(key: ControlKey) -> bool { return key.surface == mode.SURFACE && key.page == PAGE }
+
+fn make() {
+    let o = &S.options
+    o[0] = [SettingOption { name:"Bottom edge",icon:icons.Icon.EdgeBottom },SettingOption { name:"Top edge",icon:icons.Icon.EdgeTop },
+        SettingOption { name:"Left edge",icon:icons.Icon.EdgeLeft },SettingOption { name:"Right edge",icon:icons.Icon.EdgeRight }]
+    o[1] = [SettingOption { name:"Fill" },SettingOption { name:"Start" },SettingOption { name:"Center" },SettingOption { name:"End" }]
+    o[2] = [SettingOption { name:"Always show" },SettingOption { name:"Hide automatically" },SettingOption { name:"Let windows cover it" },SettingOption {}]
+    let r = &S.rows
+    r[Row.Position] = SettingRow { key:key_of(Row.Position),kind:SettingRowKind.Segments,name:"Position",options:o[0][..] }
+    r[Row.Width] = SettingRow { key:key_of(Row.Width),kind:SettingRowKind.Segments,name:"Width",options:o[1][..] }
+    r[Row.Height] = SettingRow { key:key_of(Row.Height),kind:SettingRowKind.Slider,name:"Height",unit:" px",
+        low:rules.LOWEST,high:rules.HIGHEST,step:1,page:10 }
+    r[Row.Sight] = SettingRow { key:key_of(Row.Sight),kind:SettingRowKind.Dropdown,name:"Visibility",
+        options:o[2][..CHOICES],items:S.items[..] }
+    r[Row.Floating] = SettingRow { key:key_of(Row.Floating),kind:SettingRowKind.Switch,name:"Floating" }
+}
+
+// The saved value is always the shown one: the undo of edit mode is in its own
+// strip, not beside each control.
+fn put(r: *SettingRow, value: i64) -> bool {
+    if r.revision == 0 { return open_setting_row(r,value,value) }
+    if !r.drag.active { setting_put(r,value,SettingChange.None) }
+    setting_row_save(r)
+    return true
+}
+fn read(p: *const l.Panel, t: *const Theme) -> bool {
+    if S.rows[0].name == null { make() }
+    let shown = l.panel_thickness(p,t)
+    if shown != S.px {
+        S.px = shown
+        S.turned = 1-S.turned
+        slider_format_value(shown," px",S.values[S.turned][..])
+    }
+    let b = rules.behavior_of(&live_edit.session,p.id)
+    var reason: *const u8
+    var sight = 0
+    var floating = 0
+    if b == null { reason = "The file with these settings cannot be read" }
+    else { sight = rules.sight_of(b); floating = rules.floats(b) as i64 }
+    S.rows[Row.Sight].reason = reason
+    S.rows[Row.Floating].reason = reason
+    return put(&S.rows[Row.Position],p.edge-1) && put(&S.rows[Row.Width],rules.width_of(p)) &&
+        put(&S.rows[Row.Height],rules.height_limit(shown)) && put(&S.rows[Row.Sight],sight) && put(&S.rows[Row.Floating],floating)
+}
+
+fn value_text() -> *const u8 { return &S.values[S.turned] }
+fn label_style(t: *const Theme) -> TextStyle { return text_style(t,TypeRole.Auxiliary) }
+
+fn lay_out(t: *const Theme) -> bool {
+    var c: Canvas
+    if !image(1,1,t.scale,&c) { return false }
+    defer finish(&c)
+    let p = S.percent
+    let line = setting_line_height(&c,t)
+    let m = setting_metrics(t,line,false)
+    let high = max_i64(m.control,m.segment+2*(m.divider+m.segment_edge-1))
+    // The list of the dropdown is measured with it.
+    var view = Viewport { clip:Box { w:ENDLESS,h:ENDLESS },percent:p }
+    var labels: [ROWS]i64
+    var sizes: [ROWS]i64
+    var whole: [ROWS]i64
+    for i in 0..ROWS {
+        let r = &S.rows[i]
+        let f = &S.frames[i]
+        *f = SettingRowFrame { view:view,metrics:m,native:native_metrics(t,line,false) }
+        labels[i] = measure_text(&c,r.name,label_style(t),TextOptions {}).logical.w+1
+        match i {
+            Row.Position => { sizes[i] = 4*(m.icon+2*m.segment_pad)+2*(m.divider+m.segment_edge-1) }
+            Row.Height => {
+                // Numbers of the same length are equally wide.
+                let digits = measure_text(&c,value_text(),text_style(t,TypeRole.Numeric),TextOptions {}).logical.w
+                sizes[i] = RAIL+LABEL_GAP+max_i64(VALUE,digits+1)
+            }
+            Row.Sight => {
+                if !measure_combo(&c,t,view,false,1,setting_combo_model(r),&f.combo) { return false }
+                // As wide as the chosen words.
+                sizes[i] = max_i64(f.combo.minimum,f.combo.minimum-f.combo.metrics.min_target+f.combo.value_width+1)
+            }
+            _ => { sizes[i] = setting_control_size(&c,t,view,r,f,ENDLESS).w }
+        }
+        whole[i] = labels[i]+LABEL_GAP+sizes[i]
+    }
+    let spot = rules.measure(whole,S.room.w*100/p,high)
+    let old = S.at
+    S.at = rules.place(S.room,S.edge,snap_edge(spot.w,p),snap_edge(spot.h,p),spot.beside,p)
+    // The slider must not run away below the pointer that drags it.
+    if S.rows[Row.Height].drag.active && S.shown { S.at.x = old.x }
+    view.clip = Box { w:spot.w,h:spot.h }
+    for i in 0..ROWS {
+        let r = &S.rows[i]
+        let f = &S.frames[i]
+        let x = rules.PAD_X+spot.lines.x[i]
+        let y = rules.PAD_Y+spot.lines.line[i]*(high+rules.LINE_GAP)
+        f.view = view
+        f.box = place_box(view,Box { x:x,y:y,w:whole[i],h:high })
+        f.height = high
+        f.text = place_box(view,Box { x:x,y:y,w:labels[i],h:high })
+        S.labels[i] = f.text.logical
+        var b = Box { x:x+labels[i]+LABEL_GAP,y:y,w:sizes[i],h:high }
+        if i == Row.Floating { b.y += (high-m.switch_h)/2; b.h = m.switch_h }
+        f.control = place_box(view,b)
+        match i {
+            Row.Position => {
+                // A picture says it, the name is for a screen reader.
+                f.count = r.options.len
+                let edge = m.divider+m.segment_edge-1
+                let w = m.icon+2*m.segment_pad
+                for j in 0..f.count {
+                    f.parts[j].box = place_box(view,Box { x:b.x+edge+j*w,y:b.y+edge,w:w,h:m.segment })
+                    f.parts[j].icon = Box { x:b.x+edge+j*w+m.segment_pad,y:b.y+edge+(m.segment-m.icon)/2,w:m.icon,h:m.icon }
+                }
+            }
+            Row.Width => { setting_place_parts(&c,t,view,r,f) }
+            Row.Height => { place_slider(r,f,b); S.value = Box { x:b.x+RAIL+LABEL_GAP,y:y,w:b.w-RAIL-LABEL_GAP,h:high } }
+            Row.Sight => { if !arrange_combo(&f.combo,view,b) { return false } }
+            _ => {}
+        }
+    }
+    return true
+}
+fn place_slider(r: *const SettingRow, f: *SettingRowFrame, b: Box) {
+    let m = &f.metrics
+    let track = Box { x:b.x,y:b.y+(b.h-m.rail)/2,w:RAIL,h:m.rail }
+    let spec = SliderSpec { key:r.key,name:r.name,unit:r.unit,reason:r.reason,minimum:r.low,maximum:r.high,
+        step:r.step,page:r.page,value:r.current }
+    let half = m.thumb/2
+    f.slider = SliderFrame { spec:spec,view:f.view,metrics:f.native,track:track,thumb_r:half,
+        thumb_x:slider_thumb_pos(spec,track,false),outer:place_box(f.view,Box { x:track.x-half,y:b.y,w:track.w+2*half,h:b.h }) }
+}
+
+// ---- Changes ----------------------------------------------------------------
+
+fn start_pull() -> bool {
+    let p = rules.panel_of(&live_edit.session,S.panel)
+    if p == null { return false }
+    S.pull = rules.pull(p,l.panel_thickness(p,mode.theme()))
+    return true
+}
+fn stop_pull() {
+    if S.pull.id != 0 { es.end_gesture(&live_edit.session) }
+    S.pull = rules.Pull {}
+}
+// The mouse button is lost, for a lock screen or another taskbar.
+fn drop() {
+    if busy() { cancel_input(&mode.M.input) }
+    S.held = false
+    S.rows[Row.Height].drag = SliderDrag {}
+    stop_pull()
+}
+
+fn changed(e: SettingRowEvent) {
+    if e.open { open_list(); return }
+    if e.change == SettingChange.None { return }
+    let s = &live_edit.session
+    var done = false
+    match e.key.object-1 {
+        Row.Position => { done = rules.set_edge(s,S.panel,e.value+1) }
+        Row.Width => { done = rules.set_width(s,S.panel,e.value) }
+        Row.Height => { if S.pull.id != 0 || start_pull() { done = rules.set_height(s,&S.pull,e.value) } }
+        Row.Sight => { done = rules.set_sight(s,S.panel,e.value); if done { peek(S.panel) } }
+        Row.Floating => { done = rules.set_floating(s,S.panel,e.value != 0) }
+        _ => {}
+    }
+    // The draft says what is shown now, also when it refused.
+    S.turn = -1
+    st.dirty = true
+}
+
+// ---- Pointer and keyboard ---------------------------------------------------
+
+fn send(step: InputEvent, x: i64, y: i64, mods: u32) -> SettingRowEvent {
+    let list = mode.nodes()
+    return dispatch_setting_rows(S.rows[..],S.frames[..],&mode.M.input,list[..],step,x-S.at.x,y-S.at.y,mods)
+}
+
+// True when this was for the strip, its list or the grip.
+fn pointed(step: InputEvent, x: i64, y: i64, time: u32) -> bool {
+    if !S.shown { return false }
+    if opened() || S.stack.draining { in_list(step,0,x,y,""[..],time); return true }
+    if S.held { drag_grip(step,x,y); return true }
+    let m = &mode.M.input
+    let other = valid_key(m.capture) && !mine(m.capture)
+    if other { return false }
+    if !valid_key(m.capture) && !contains_box(S.at,x,y) {
+        if step.kind != InputKind.Down || !contains_box(rules.grip_reach(S.grip,S.edge,S.percent),x,y) { return false }
+        press_grip(x,y,time)
+        return true
+    }
+    let was = m.hover
+    let focus = m.focus
+    if step.kind == InputKind.Down { stop_pull() }
+    changed(send(step,x,y,0))
+    // A press beside the controls does not take the focus from them.
+    if !valid_key(m.focus) { m.focus = focus }
+    if step.kind == InputKind.Up { stop_pull() }
+    if step.kind != InputKind.Move || busy() || !same_key(was,m.hover) { mode.paint_parts() }
+    mode.point(0,0)
+    return true
+}
+fn contains_box(b: Box, x: i64, y: i64) -> bool { return x >= b.x && y >= b.y && x < b.x+b.w && y < b.y+b.h }
+
+fn press_grip(x: i64, y: i64, time: u32) {
+    cue_pointer()
+    if S.twice && time-S.pressed <= TWICE_MS {
+        S.twice = false
+        rules.usual_height(&live_edit.session,S.panel)
+        st.dirty = true
+        return
+    }
+    stop_pull()
+    if !start_pull() { return }
+    S.pressed = time
+    S.twice = true
+    S.held = true
+    S.from_x = x; S.from_y = y
+}
+fn drag_grip(step: InputEvent, x: i64, y: i64) {
+    let by = rules.pulled(S.edge,x-S.from_x,y-S.from_y,S.percent)
+    if by != 0 { S.twice = false }
+    if step.kind == InputKind.Move || step.kind == InputKind.Up {
+        if rules.set_height(&live_edit.session,&S.pull,S.pull.shown+by) { st.dirty = true }
+    }
+    if step.kind == InputKind.Up { S.held = false; stop_pull() }
+}
+
+// True when this key was for the strip. Step has the key, mods without the locks.
+fn typed(step: InputEvent, mods: u32, key: *const kb.Key, time: u32) -> bool {
+    if !S.shown { return false }
+    let escape = step.kind == InputKind.KeyDown && step.sym == 0xff1b
+    if opened() { in_list(step,mods,0,0,key.text[..key.len],time); return true }
+    if S.held {
+        if escape {
+            rules.set_height(&live_edit.session,&S.pull,S.pull.shown)
+            S.held = false
+            stop_pull()
+            st.dirty = true
+        }
+        return true
+    }
+    if busy() {
+        // Nothing else happens to the draft until the button is up.
+        if escape { changed(send(step,0,0,mods)); stop_pull() }
+        return true
+    }
+    if (mods & 4) != 0 || escape || !mine(mode.M.input.focus) { return false }
+    // A key that is held down is one step.
+    if step.kind == InputKind.KeyDown && !step.repeat { stop_pull() }
+    changed(send(step,-1,-1,mods))
+    mode.paint_parts()
+    return true
+}
+
+// ---- The list of the dropdown -----------------------------------------------
+
+fn opened() -> bool { return S.stack.family != 0 }
+fn open_list() {
+    if opened() || S.stack.draining { return }
+    let t = mode.theme()
+    let f = &S.frames[Row.Sight].combo
+    var c: Canvas
+    if !image(1,1,t.scale,&c) { return }
+    defer finish(&c)
+    if S.stack.owner == 0 { S.stack.owner = mode.SURFACE; S.stack.generation = 1 }
+    let token = max_i64(S.stack.last_token,mode.SURFACE)+1
+    var none: [1+CHOICES]InputNode
+    S.nodes = none
+    S.nodes[0] = InputNode { key:f.node.key,scope:1,space:true,enter:true }
+    S.input = InputState { scope:1,focus:f.node.key }
+    let m = PopupMeasure { monitor:1,topology:1,work:S.room }
+    if !arrange_combo_list(&c,t,f,token,m,S.at.x,S.at.y,S.list_rows[..],S.nodes[1..],S.order[..],&S.list) { return }
+    if !open_popup(&S.stack,&S.input,S.nodes[..],1,S.list.request).opened { return }
+    popup_acquired(&S.stack,&S.input,S.nodes[..],token,true)
+    mode.refresh()
+}
+fn close_list() {
+    if !opened() { return }
+    close_popup(&S.stack,&S.input,S.nodes[..],S.list.request.token)
+    S.stack.draining = false
+    st.dirty = true
+}
+fn in_list(step: InputEvent, mods: u32, x: i64, y: i64, text: []const u8, time: u32) {
+    let model = S.frames[Row.Sight].combo.model
+    let q = dispatch_combo(&S.list,&S.stack,&S.input,S.nodes[..],step,mods,x,y,1,text,time)
+    if !opened() { mode.refresh(); return }
+    if current_combo(&S.list,&S.input,S.nodes[..],model,q) { choose(q.intent.target); return }
+    mode.repaint(inset(S.list.bounds,-snap_edge(POPUP_MARGIN,S.percent)))
+}
+fn choose(key: ControlKey) {
+    close_list()
+    changed(setting_row_choose(&S.rows[Row.Sight],key,S.rows[Row.Sight].revision))
+    mode.refresh()
+}
+
+// ---- Paint ------------------------------------------------------------------
+
+// Whole has root coordinates apart from this offset. It leaves another one.
+fn show(whole: *const Canvas, t: *const Theme, x: f64, y: f64, composited: bool) {
+    if !S.shown { return }
+    let p = S.percent
+    cairo_surface_set_device_offset(whole.surface,x+S.grip.x as f64,y+S.grip.y as f64)
+    edge_fill(whole,Box { w:S.grip.w*100/p,h:S.grip.h*100/p },p,4,2,t.face,t.key)
+    cairo_surface_set_device_offset(whole.surface,x+S.at.x as f64,y+S.at.y as f64)
+    popup_panel(whole,t,S.frames[0].view.clip,composited,t.base)
+    let list = mode.nodes()
+    var input = mode.M.input
+    if mode.M.ask != mode.Ask.Nothing { input = InputState { scope:1 } }
+    for i in 0..ROWS {
+        let r = &S.rows[i]
+        var ink = t.sub
+        if r.reason != null { ink = t.disabled_ink }
+        let b = S.labels[i]
+        paint_text_centered(whole,Box { x:b.x-1,y:b.y,w:b.w+2,h:b.h },b.x,r.name,label_style(t),TextOptions { width:b.w },readable_ink(t.base,ink))
+        paint_setting_row(whole,t,r,&S.frames[i],&input,list[..],t.base,i == Row.Sight && opened())
+    }
+    let b = S.value
+    paint_text_centered(whole,Box { x:b.x-1,y:b.y,w:b.w+2,h:b.h },b.x,value_text(),text_style(t,TypeRole.Numeric),TextOptions { width:b.w },t.ink)
+    if !opened() { return }
+    cairo_surface_set_device_offset(whole.surface,x+S.list.bounds.x as f64,y+S.list.bounds.y as f64)
+    paint_list(whole,t,composited)
+}
+// popup_begin clears a window of its own. This one is part of a larger picture.
+fn paint_list(c: *const Canvas, t: *const Theme, composited: bool) {
+    let v = &S.list
+    popup_panel(c,t,Box { w:(v.bounds.w*100+49)/S.percent,h:(v.bounds.h*100+49)/S.percent },composited,t.base)
+    let hot = combo_hot(v,&S.input)
+    for i in 0..v.list.count {
+        let place = collection_place(&v.list,i)
+        let on = same_key(hot,v.list.nodes[i].key)
+        device_clip(c,place.device,S.percent)
+        paint_combo_row(c,t,v,i,on)
+        restore(c)
+        if on && v.keyboard && focus_shown() { focus_outline(c,t,place.logical,t.radius,t.base) }
+    }
+}
+
+// ---- Screen reader ----------------------------------------------------------
+
+fn access_value(context: *void, key: ControlKey, revision: i64, value: i64) -> bool {
+    if !S.shown || busy() || opened() || mode.M.ask != mode.Ask.Nothing { return false }
+    let list = mode.nodes()
+    let e = setting_row_set(&S.rows[Row.Height],&mode.M.input,list[..],key,revision,value)
+    if !e.handled { return false }
+    stop_pull()
+    changed(e)
+    stop_pull()
+    return true
+}
+fn access_key(key: ControlKey, request: at.Request) -> bool {
+    let focus = request == at.Request.Focus
+    if !S.shown || busy() || mode.M.ask != mode.Ask.Nothing || (!focus && request != at.Request.Activate) { return false }
+    if opened() {
+        if input_index(S.list.list.nodes,key) >= 0 {
+            if focus { combo_focus(&S.list,&S.input,S.nodes[..],key); mode.refresh() } else { choose(key) }
+            return true
+        }
+        if focus { return false }
+        close_list()
+        mode.refresh()
+        return true
+    }
+    let list = mode.nodes()
+    if input_target(&mode.M.input,list[..],key) < 0 { return false }
+    if focus { focus_input(&mode.M.input,list[..],key) }
+    else { changed(send(InputEvent { kind:InputKind.Invoke,target:key },-1,-1,0)) }
+    mode.paint_parts()
+    return true
+}
+
+fn access_sync(b: *at.Bridge) -> bool {
+    if b == null || b.bus == null || b.failed { S.told = false; S.told_list = false; return true }
+    if !S.shown || !mode.shown() {
+        if S.told { at.remove_key(b,group_key()); S.told = false; S.told_list = false }
+        return true
+    }
+    if S.told_list && !opened() {
+        for i in 0..CHOICES { at.remove_key(b,setting_part_key(key_of(Row.Sight),SETTING_OPTION+i)) }
+        S.told_list = false
+    }
+    if !at.publish_key(b,at.Publication { key:group_key(),role:at.NativeRole.Group,name:TITLE,device:S.at,
+        state:InputSemantics { visible:true,enabled:true } }) { return false }
+    S.told = true
+    let list = mode.nodes()
+    for i in 0..ROWS {
+        let r = &S.rows[i]
+        let open = i == Row.Sight && opened()
+        for j in 0..setting_info_count(r) {
+            var p = setting_publication(r,describe_setting_row(r,&S.frames[i],&mode.M.input,list[..],j),open,access_value)
+            if j == 0 { p.parent = group_key() }
+            if i == Row.Height { p.value = value_text() }
+            p.device.x += S.at.x; p.device.y += S.at.y
+            if !at.publish_key(b,p) { return false }
+        }
+    }
+    if !opened() { return true }
+    S.told_list = true
+    return publish_combo_rows(b,&S.list,&S.input,key_of(Row.Sight),S.list.bounds)
+}

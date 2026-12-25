@@ -1,7 +1,7 @@
 include Makefile
 
 # One private session for each case, so that they can also run side by side.
-PANEL_MODES = $(addprefix panel-modes-,edges sides uses focus tray monitors fullscreen handoff restart idle motion floating compositor)
+PANEL_MODES = $(addprefix panel-modes-,edges sides uses focus keys voice tray monitors fullscreen handoff restart idle motion floating compositor)
 .PHONY: panel-modes-test $(PANEL_MODES)
 panel-modes-test: $(PANEL_MODES)
 $(PANEL_MODES): build/panel-modes-run build/lopix-session build/lopix-wm build/lopix-shell

@@ -1,6 +1,6 @@
 include Makefile
 # The pages of Settings that show a service, each on its stand-in.
-LIVE_PAGES := sound power network bluetooth effects date-region about access
+LIVE_PAGES := sound power network bluetooth effects date-region about access startup
 .PHONY: settings-live $(LIVE_PAGES:%=settings-live-%)
 settings-live: $(LIVE_PAGES:%=settings-live-%)
 build/settings-live-%: tests/settings_live/%.fsc tests/settings_live/stage.fsc $(wildcard tests/displays/page.fsc tests/integration/*.fsc tests/response/*.fsc tests/settings_flows/native.fsc tests/settings_frame_access/reader.fsc tests/settings_collection_parity/ui.fsc tests/shortcuts/product.fsc) $(SHARED_INPUTS) settings-live.mk | build
@@ -83,3 +83,6 @@ $(LIVE_ACCESS): tests/accessibility/fake_reader.fsc settings-live.mk $(LIB_INPUT
 	$(COMPILE) $< -o $@
 settings-live-access: $(LIVE_ACCESS)
 settings-live-access: private PRIVATE_EXTRA += --ro-bind "$(CURDIR)/build/live-page-access" /tools
+# Own folders for what starts at login, and two apps to choose from.
+settings-live-startup: private PRIVATE_EXTRA += --setenv XDG_CONFIG_DIRS /tmp/xdg --setenv XDG_CONFIG_HOME /tmp/config \
+	--setenv XDG_DATA_HOME /tmp/data --setenv XDG_DATA_DIRS /tmp/none

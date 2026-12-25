@@ -167,6 +167,18 @@ def absolute_paths(root, env):
                 env[name] = str(path)
 
 
+def build_once(root, env, scratch):
+    """Every suite and lane takes a program that this run has built already."""
+    real = env.get('FICSHC') or str(Path(env.get('FICSH_ROOT') or Path.home() / 'Desktop/FicshScript') / 'build/ficshc')
+    real = shutil.which(real)
+    if not real or Path(real).parent.name == 'build-once':
+        return None
+    folder = scratch / 'builds'
+    folder.mkdir()
+    env.update(LOPIX_FICSHC=str(Path(real).resolve()), LOPIX_BUILDS=str(folder), FICSHC=str(root / 'tools/build-once/ficshc'))
+    return folder / 'log'
+
+
 def copy_tree(root, lane):
     """Copy the sources and the programs from COMMON, not what suites have built or written."""
     lane.mkdir()
@@ -223,13 +235,15 @@ def main():
         else:
             ready.append(suite)
 
+    scratch = Path(tempfile.mkdtemp(prefix='feature-suites.'))
+    builds = build_once(root, env, scratch)
     # Every lane starts from the same built programs.
     if sweep.make(root, ['-k', *COMMON], log_dir / 'build.log'):
         print(f'feature-suites: the build failed ({log_dir / "build.log"})')
+        shutil.rmtree(scratch, ignore_errors=True)
         return 1
     ready.sort(key=lambda s: not s.mk.startswith('settings-'))  # the long ones first
     count = max(1, min(args.lanes, len(ready)))
-    scratch = Path(tempfile.mkdtemp(prefix='feature-suites.'))
     try:
         trees = [root]
         for i in range(1, count):
@@ -240,16 +254,17 @@ def main():
             lane.start()
         for lane in lanes:
             lane.join()
+        failed = [r for r in sweep.results if r.rc and not r.suite.known]
+        unsteady = []
+        for first in list(failed):
+            # Alone this time. The result is reported either way.
+            if sweep.run(root, first.suite, again=True).rc == 0:
+                failed.remove(first)
+                unsteady.append(first)
+        said = shutil.copy(builds, log_dir / 'builds.log').read_text().split('\n') if builds and builds.exists() else []
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
 
-    failed = [r for r in sweep.results if r.rc and not r.suite.known]
-    unsteady = []
-    for first in list(failed):
-        # Alone this time. The result is reported either way.
-        if sweep.run(root, first.suite, again=True).rc == 0:
-            failed.remove(first)
-            unsteady.append(first)
     known = [r for r in sweep.results if r.suite.known]
     passed = [r for r in sweep.results if r.rc == 0 and not r.suite.known]
 
@@ -257,6 +272,9 @@ def main():
     print(f'feature-suites: {len(passed)} passed, {len(unsteady)} passed only the second time, {len(failed)} failed, '
           f'{len(known)} known failures, {len(absent)} not run, {len(left)} left out, '
           f'{os.times().elapsed - start:.0f} s')
+    if said:
+        again = sum(line.startswith('again ') for line in said)
+        print(f'Programs: {sum(line.startswith("built ") for line in said)} built, {again} times taken from an earlier suite')
     if left:
         print('Left out:')
         for mk, targets, note in left:

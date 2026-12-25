@@ -166,7 +166,7 @@ make -C "$STAGE/desktop-src" -f notifications.mk \
 make -C "$STAGE/desktop-src" -f session-launcher.mk \
     FICSH_ROOT=".pkg-toolchain" FICSHC=".pkg-toolchain/ficshc" \
     LOPIX_LIBS="../libs-unpacked" FLAGS="$FLAGS" \
-    build/lopix-session-launcher
+    build/lopix-session-launcher build/lopix-safe
 make -C "$STAGE/desktop-src" -f power-daemon.mk \
     FICSH_ROOT=".pkg-toolchain" FICSHC=".pkg-toolchain/ficshc" \
     LOPIX_LIBS="../libs-unpacked" FLAGS="$FLAGS" \
@@ -191,7 +191,7 @@ make -C "$STAGE/desktop-src" -f media-keys.mk \
     FICSH_ROOT=".pkg-toolchain" FICSHC=".pkg-toolchain/ficshc" \
     LOPIX_LIBS="../libs-unpacked" FLAGS="$FLAGS" \
     build/lopix-keys
-DESKTOP_BINS="lopix-wm lopix-session lopix-settings lopix-shell lopix-open-with lopix-notifications lopix-session-launcher lopix-powerd lopix-screenshot lopix-locker lopix-polkit-agent lopix-screenshot-overlay lopix-screen-share lopix-keys"
+DESKTOP_BINS="lopix-wm lopix-session lopix-settings lopix-shell lopix-open-with lopix-notifications lopix-session-launcher lopix-powerd lopix-screenshot lopix-locker lopix-polkit-agent lopix-screenshot-overlay lopix-screen-share lopix-keys lopix-safe"
 for b in $DESKTOP_BINS; do
     [ -x "$STAGE/desktop-src/build/$b" ] || fail "desktop build missing $b"
 done
@@ -224,7 +224,8 @@ lopix-locker src/session/locker.fsc
 lopix-polkit-agent src/session/polkit_agent.fsc
 lopix-screenshot-overlay src/shell/screenshot_overlay.fsc
 lopix-screen-share src/session/screen_share_cli.fsc
-lopix-keys src/keys/main.fsc'
+lopix-keys src/keys/main.fsc
+lopix-safe src/session/safe_question.fsc'
 : > "$STAGE/desktop-pkg/share/lopix-desktop/programs.txt"
 printf '%s\n' "$PROGRAM_SOURCES" | while read -r name src; do
     [ -n "$name" ] || continue

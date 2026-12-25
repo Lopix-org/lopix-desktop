@@ -14,6 +14,9 @@ session-launcher-check: $(LIB_INPUTS)
 build/lopix-session-launcher: $(wildcard src/session/*.fsc) $(SHARED_INPUTS) | build
 	$(COMPILE) src/session/launcher.fsc -o $@
 
+build/lopix-safe: src/session/safe_question.fsc $(wildcard src/session/*.fsc) $(SHARED_INPUTS) | build
+	$(COMPILE) $< -o $@
+
 build/sl-fake-session: tests/session_launcher/fake_session.fsc src/shared/bus.fsc $(SHARED_INPUTS) | build
 	$(COMPILE) -I tests $< -o $@
 
@@ -41,7 +44,7 @@ build/session-launcher-crash-test: tests/session_launcher/crash.fsc tests/sessio
 .PHONY: session-launcher-crash-test
 session-launcher-crash-test: private PRIVATE_EXTRA = --ro-bind "$(abspath $(COMPOSITE))" /composite \
 	--overlay-src /usr/bin --tmp-overlay /usr/bin --ro-bind "$(CURDIR)/build/sl-crash-app" /usr/bin/coredumpctl
-session-launcher-crash-test: session-launcher-check build/lopix-session-launcher build/sl-crash-app build/session-launcher-crash-test build/lopix-session build/lopix-wm build/lopix-shell build/lopix-notifications
+session-launcher-crash-test: session-launcher-check build/lopix-session-launcher build/sl-crash-app build/session-launcher-crash-test build/lopix-session build/lopix-wm build/lopix-shell build/lopix-notifications build/lopix-settings build/lopix-safe
 	$(PRIVATE) timeout 300 /build/session-launcher-crash-test $(CRASH_CASE)
 
 # Services of the user's systemd , with a stand-in for systemctl.

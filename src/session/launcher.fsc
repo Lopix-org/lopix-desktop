@@ -5,6 +5,7 @@ import session.log_files as logs
 import session.log_keeper as keeper
 import session.process_tree as tree
 import session.region_env as region_env
+import session.safe_start as safe
 import session.user_units as units
 import shared.bus as sb
 import std.env
@@ -72,7 +73,7 @@ var sl_server_auth: [4096]u8
 var sl_server_claim: [4096]u8
 var sl_server_log: [4096]u8
 var sl_server_args_buf: [32][256]u8
-var sl_server_arg_ptrs: [32]*const u8
+var sl_server_arg_ptrs: [33]*const u8
 var sl_server_arg_count: i64
 var sl_claim_fd: i64 = -1
 var sl_server_ready: bool
@@ -137,18 +138,21 @@ fn sl_become_runner() {
     if getppid() as i64 != sl_launcher_pid { @atomic_store(&sl_stopping, 1, relaxed) }
 }
 
-fn sl_run_and_watch(argc: i64, argv: **u8, roles_path: *const u8) -> i64 {
+// extra is one more argument, or null.
+fn sl_run_and_watch(argc: i64, argv: **u8, roles_path: *const u8, extra: *const u8) -> i64 {
     var args: [160]*const u8
     var pid_text: [24]u8
-    if argc + 2 > 160 { sl_usage(); return 1 }
+    if argc + 3 > 160 { sl_usage(); return 1 }
     pid_text[sl_append_num(&pid_text[0], 0, getpid() as i64)] = 0
     args[0] = "/proc/self/exe"
     args[1] = RUNNER_ARG
     args[2] = &pid_text[0]
     for i in 1..argc { args[i + 2] = argv[i] }
+    var count = argc + 2
+    if extra != null { args[count] = extra; count += 1 }
     let _ = tree.prctl(tree.PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)
     let started = os_clock_ns()
-    let runner = proc_spawn(args[..argc + 2], null)
+    let runner = proc_spawn(args[..count], null)
     if runner == null {
         io_println("lopix-session-launcher: failed to start the session runner")
         return 1
@@ -667,6 +671,11 @@ fn sl_select_card(dev_dir: *const u8, sys_dir: *const u8, out: *u8, cap: i64) ->
     return false
 }
 
+// While the question of safe mode is open.
+fn sl_give_up() -> bool {
+    sl_check_launcher()
+    return @atomic_load(&sl_stopping, relaxed) != 0 || proc_try_wait(sl_server_child.process, null) != 0
+}
 fn sl_note_server(st: *const ProcStatus) {
     keeper.server_ended(&sl_server_child.path[0], proc_pid(sl_server_child.process), sl_server_child.started_ns, st)
 }
@@ -991,7 +1000,7 @@ fn sl_start_dbus_daemon(slot: *ch.Child, addr_out: *u8, cap: i64) -> bool {
 }
 
 fn sl_usage() {
-    io_println("usage: lopix-session-launcher [--session-bin PATH] [--server-bin PATH] [--server-mode native|headless|nested] [--server-card PATH] [--server-dev-dir DIR] [--server-sys-dir DIR] [--server-arg VALUE]... [--server-timeout-ms N] [--autostart-user DIR] [--autostart-sys DIR] [--lock-path PATH] [--wait-bus-name NAME] [--preferences-only|--with-notifications|--no-notifications] [--no-dbus-launch] [--no-activation-env]")
+    io_println("usage: lopix-session-launcher [--session-bin PATH] [--server-bin PATH] [--server-mode native|headless|nested] [--server-card PATH] [--server-dev-dir DIR] [--server-sys-dir DIR] [--server-arg VALUE]... [--server-timeout-ms N] [--autostart-user DIR] [--autostart-sys DIR] [--lock-path PATH] [--wait-bus-name NAME] [--preferences-only|--with-notifications|--no-notifications] [--no-dbus-launch] [--no-activation-env] [--safe-mode]")
 }
 
 fn main(argc: i64, argv: **u8) -> i64 {
@@ -1009,6 +1018,8 @@ fn main(argc: i64, argv: **u8) -> i64 {
     var no_notifications = false
     var no_dbus_launch = false
     var no_activation_env = false
+    var want_safe = false
+    var normally = false
     var server_bin: [4096]u8
     var server_mode: [32]u8
     var server_card: [4096]u8
@@ -1104,6 +1115,12 @@ fn main(argc: i64, argv: **u8) -> i64 {
         } else if str_equal(arg, "--no-dbus-launch") {
             no_dbus_launch = true
             i += 1
+        } else if str_equal(arg, "--safe-mode") {
+            want_safe = true
+            i += 1
+        } else if str_equal(arg, safe.AGAIN_ARG) {
+            normally = true
+            i += 1
         } else if str_equal(arg, "--no-activation-env") {
             no_activation_env = true
             i += 1
@@ -1146,7 +1163,9 @@ fn main(argc: i64, argv: **u8) -> i64 {
         }
         defer auto.release_session_lock(&lock)
         keeper.begin()
-        return sl_run_and_watch(argc, argv, &runner_lock[0])
+        let code = sl_run_and_watch(argc, argv, &runner_lock[0], null)
+        if code != safe.AGAIN || @atomic_load(&sl_stopping, relaxed) != 0 { return code }
+        return sl_run_and_watch(argc, argv, &runner_lock[0], safe.AGAIN_ARG)
     }
     sl_become_runner()
     keeper.follow()
@@ -1160,10 +1179,20 @@ fn main(argc: i64, argv: **u8) -> i64 {
     sl_roles_fd = lock.fd
     sl_save_roles()
     if @atomic_load(&sl_stopping, relaxed) != 0 { return 0 }
+    let own_server = !env_has("DISPLAY") && !preferences_only
+    let way = safe.begin(want_safe, normally, own_server)
+    defer safe.close(@atomic_load(&sl_stopping, relaxed) != 0)
+    if way != safe.Way.Normal {
+        if !safe.enter() {
+            io_println("lopix-session-launcher: no place for the settings of safe mode")
+            return 1
+        }
+        sl_server_arg_count = safe.plain_server(sl_server_arg_ptrs[..], sl_server_arg_count)
+    }
     defer sl_check_launcher() // runs after the stops below, before the unlock
     defer sl_stop_server() // registered before sl_start_server so a TERM
     // right after readiness still stops the server on return.
-    if !env_has("DISPLAY") && !preferences_only {
+    if own_server {
         if sl_denied_env_present() {
             io_println("lopix-session-launcher: refusing unsafe inherited environment variable")
             return 1
@@ -1176,6 +1205,8 @@ fn main(argc: i64, argv: **u8) -> i64 {
             if @atomic_load(&sl_stopping, relaxed) != 0 { return 0 }
             return 1
         }
+        if @atomic_load(&sl_stopping, relaxed) != 0 { return 0 }
+        if way == safe.Way.Ask && !safe.ask(sl_give_up) { return safe.AGAIN }
         if @atomic_load(&sl_stopping, relaxed) != 0 { return 0 }
     }
     if !sl_setup_env(preferences_only) {
@@ -1262,14 +1293,19 @@ fn main(argc: i64, argv: **u8) -> i64 {
 
     // On a bus of its own the desktop has no services of the user's systemd,
     // and on a server it did not start it is not the user's session.
-    if sl_server_started && dbus_child.process == null && !no_activation_env && units.start_units() {
+    if way == safe.Way.Normal && sl_server_started && dbus_child.process == null && !no_activation_env && units.start_units() {
         sl_roles.units = 1
         sl_save_roles()
     }
 
     var sys_dir_arg: *const u8 = null
     if has_sys_dir { sys_dir_arg = &sys_dir[0] }
-    let auto_count = sl_launch_autostart(&user_dir[0], sys_dir_arg)
+    var auto_count: i64
+    if way == safe.Way.Normal { auto_count = sl_launch_autostart(&user_dir[0], sys_dir_arg) }
+    else {
+        sl_auto_procs[0] = ch.Child { process: safe.repair_page() }
+        if sl_auto_procs[0].process != null { auto_count = 1 }
+    }
 
     var session_st = ProcStatus {}
     var session_exited = false
@@ -1300,6 +1336,7 @@ fn main(argc: i64, argv: **u8) -> i64 {
         }
         sl_reap_adopted()
         keeper.tick()
+        safe.tick()
         os_sleep_ms(25)
     }
 
@@ -1315,6 +1352,7 @@ fn main(argc: i64, argv: **u8) -> i64 {
         return 0
     }
     if @atomic_load(&sl_stopping, relaxed) != 0 { return 0 }
+    safe.left = session_st.exited && session_st.exit_code == 0
     if session_st.exited { return session_st.exit_code }
     return 1
 }

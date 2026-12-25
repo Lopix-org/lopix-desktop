@@ -1,7 +1,7 @@
 include ux-review.mk
 
 # Edit mode on the taskbars of the real desktop.
-EDIT_MODE_CASES := edit-mode-use edit-mode-leave edit-mode-ways edit-mode-strip edit-mode-layouts edit-mode-options edit-mode-each edit-mode-sync edit-mode-plain edit-mode-displays edit-mode-bars edit-mode-small edit-mode-large
+EDIT_MODE_CASES := edit-mode-keys edit-mode-cross edit-mode-use edit-mode-leave edit-mode-ways edit-mode-strip edit-mode-layouts edit-mode-options edit-mode-each edit-mode-sync edit-mode-plain edit-mode-displays edit-mode-bars edit-mode-small edit-mode-large
 .PHONY: edit-mode-test $(EDIT_MODE_CASES)
 edit-mode-test: $(EDIT_MODE_CASES)
 

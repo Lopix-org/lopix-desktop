@@ -33,7 +33,7 @@ if find "$work/arch" -xtype l | grep .; then fail "a link to nothing"; fi
 if find "$work/arch" ! -type l -perm /022 | grep .; then fail "others may write to it"; fi
 pass "stage and list agree for arch, debian and fedora"
 
-if grep -rlaE "/home/|$(id -un)|@[A-Z]{3,}@" "$work/arch"; then fail "a path of the builder or an unfilled place"; fi
+if grep -rlaE "$HOME/|$root|$src|$(id -un)|@[A-Z]{3,}@" "$work/arch"; then fail "a path of the builder or an unfilled place"; fi
 for f in "$work"/arch/usr/bin/* "$work"/arch/usr/lib/lopix/*; do
     if ldd "$f" 2>&1 | grep 'not found'; then fail "a library is missing for $f"; fi
 done

@@ -1,0 +1,386 @@
+// One recording from its first picture to its last, or the one that goes on and
+// keeps the last seconds. Everything happens on one thread, in one loop that sleeps
+// until there is a picture, a bit of sound, or a message.
+import record.bytes
+import record.disk as disk
+import record.encoder as enc
+import record.h264 as h264
+import record.keeper as keep
+import record.movie as movie
+import record.opus as opus
+import record.pictures as pics
+import record.place as where
+import record.sound as sound
+import shared.lock_mark as lock
+import shared.record_mark as mark
+import shell.capture.deliver as out
+import std.fs
+import std.io
+import std.math
+import std.os
+import lopix.x11.core
+import lopix.x11.events
+import lopix.x11.properties
+import lopix.x11.windows as win
+
+const CLOCK = 90000
+const STEP_NS = 20000000 // Of a bit of sound
+// Players jump to key pictures. A still screen needs fewer.
+const KEY_EVERY = 2*CLOCK
+const KEY_STILL = 10*CLOCK
+const STILL_NS = 1000000000 // The same picture again
+const LOCK_NS = 250000000
+const CARD_RATE = 60
+const OWN_RATE = 30
+
+struct Options {
+    place: pics.Place, monitor: *const u8,
+    pointer: bool, computer: bool, microphone: bool,
+    // Null for the own encoder. Only the option --card names a graphics card.
+    rate: i64, card: *const u8,
+    folder: *const u8, name: *const u8,
+    // Seconds to keep, 0 for a recording.
+    keep: i64, quiet: bool,
+}
+enum End { None, Asked, Gone, Drive, Card, Display, Nothing }
+
+struct Job {
+    o: *const Options, d: *const Display,
+    pictures: pics.Pictures, encoder: enc.Encoder,
+    // The newest picture, and whether there is one.
+    shot: pics.Shot, seen: bool,
+    movie: movie.Movie, keeper: keep.Keeper, path: out.Text, folder: out.Text,
+    opus: opus.Opus, sounds: bool, bits: i64,
+    // The time of the first picture, moved on by every pause.
+    base: i64, begun: bool, paused_at: i64, locked: bool, maybe: bool, looked: i64, lock_atom: u32,
+    // Of the newest picture in the file, in 1/90000, and when it was made.
+    newest: i64, last_key: i64, wrote: i64, fresh: bool, want_key: bool,
+    end: End,
+    data: Bytes, file: Bytes, sps: Bytes, pps: Bytes,
+}
+var stopped: i32
+fn stop_now(signal: i32) { @atomic_store(&stopped,1,relaxed) }
+
+fn ticks(j: *const Job,ns: i64) -> i64 { return max_i64(0,(ns-j.base)*9/100000) }
+
+// ---- Begin ----
+
+// Only for the option --card: nothing else may open a graphics card or load libva.
+// A fault there can take the whole computer down.
+fn begin_card(j: *Job) -> bool {
+    if j.o.card == null { return false }
+    var rate = CARD_RATE
+    if j.o.rate > 0 { rate = j.o.rate }
+    // Read and write, close on exec.
+    let fd = os_open(j.o.card,0x80002,0)
+    if fd < 0 { return false }
+    // Another card may read the memory of this one in another way.
+    if !where.has_screen(j.d,fd) { os_close(fd); return false }
+    if !pics.start(&j.pictures,j.d,&j.o.place,j.o.pointer,rate,true) { os_close(fd); return false }
+    if enc.open_on_card(&j.encoder,fd,pics.width(&j.pictures),pics.height(&j.pictures),rate) && enc.source(&j.encoder,&j.pictures) { return true }
+    give_up(j)
+    return false
+}
+fn begin_own(j: *Job) -> bool {
+    var rate = OWN_RATE
+    if j.o.rate > 0 { rate = j.o.rate }
+    if !pics.start(&j.pictures,j.d,&j.o.place,j.o.pointer,rate,false) { return false }
+    if enc.open_on_processor(&j.encoder,pics.width(&j.pictures),pics.height(&j.pictures),rate) && enc.source(&j.encoder,&j.pictures) { return true }
+    give_up(j)
+    return false
+}
+
+// A file for the recording. The place is known from the start, the picture's size
+// from the encoder.
+fn open_file(j: *Job,m: *movie.Movie) -> bool {
+    out.clear_text(&j.path)
+    var name: out.Text
+    var ok: bool
+    if j.o.folder != null { out.clear_text(&j.folder); ok = out.add(&j.folder,j.o.folder) } else { ok = out.videos(&j.folder) }
+    if j.o.name != null { ok = ok && out.add(&name,j.o.name) }
+    else { ok = ok && out.dated_name(&j.folder.bytes,"Recording-%Y-%m-%d-%H%M%S",".mp4",&name) }
+    if !ok || !out.add(&j.path,&j.folder.bytes) || !out.add(&j.path,"/") || !out.add(&j.path,&name.bytes) { return false }
+    let f = enc.format(&j.encoder)
+    return movie.open_movie(m,&j.path.bytes,f.width,f.height,j.sounds,j.opus.early)
+}
+
+// ---- Pictures ----
+
+fn write_picture(j: *Job,at: i64) {
+    var moment = max_i64(at,j.newest+1)
+    let since = moment-j.last_key
+    let key = !j.begun || j.want_key || since >= KEY_STILL || (j.fresh && since >= KEY_EVERY)
+    if !enc.encode(&j.encoder,key,moment,&j.data) { card_failed(j); return }
+    j.file.len = 0
+    h264.to_file(j.data.data[0..j.data.len],&j.file,&j.sps,&j.pps)
+    if j.file.failed || j.sps.len < 4 || j.pps.len == 0 { card_failed(j); return }
+    j.want_key = false
+    j.fresh = false
+    let data = j.file.data[0..j.file.len]
+    var ok: bool
+    if j.o.keep > 0 { ok = keep.add(&j.keeper,data,moment,key,false) }
+    else {
+        if j.movie.sps.len == 0 { copy(&j.movie.sps,&j.sps); copy(&j.movie.pps,&j.pps) }
+        ok = movie.add_picture(&j.movie,data,moment,key)
+    }
+    if !ok { j.end = End.Drive }
+    if key { j.last_key = moment }
+    j.newest = moment
+    j.wrote = os_clock_ns()
+    j.begun = true
+}
+fn copy(to: *Bytes,from: *const Bytes) { to.len = 0; put_bytes(to,from.data,from.len) }
+
+// Before the first picture the processor takes over. Later the recording ends: a card
+// that failed is not asked again, because that can make a small fault a large one.
+fn card_failed(j: *Job) {
+    if !j.encoder.on_card || j.begun { j.end = End.Card; return }
+    j.seen = false
+    give_up(j)
+    if !begin_own(j) { j.end = End.Card }
+}
+// First the card lets go of the pictures, then the server.
+fn give_up(j: *Job) {
+    enc.close_encoder(&j.encoder)
+    pics.stop(&j.pictures)
+}
+
+fn take_pictures(j: *Job) {
+    // Nothing of a lock screen is even read.
+    while j.end == End.None && !j.locked {
+        match pics.news(&j.pictures,&j.shot) {
+            pics.News.None => { return }
+            pics.News.Gone => { j.end = End.Gone; return }
+            pics.News.Size => {
+                j.seen = false
+                if !enc.source(&j.encoder,&j.pictures) {
+                    if j.encoder.on_card && !j.begun { card_failed(j) } else { j.end = End.Card }
+                }
+            }
+            _ => {
+                j.seen = true
+                if !enc.see(&j.encoder,&j.shot) { card_failed(j); continue }
+                j.fresh = true
+                if !j.begun { j.base = j.shot.stamp; start_sign(j) }
+                write_picture(j,ticks(j,j.shot.stamp))
+            }
+        }
+    }
+}
+fn start_sign(j: *const Job) { mark.tell_time(j.d,true,j.base/1000000) }
+
+// ---- Sound ----
+
+fn next_sound(j: *const Job) -> i64 { return j.base+(j.bits+1)*STEP_NS }
+fn take_sound(j: *Job,until: i64) {
+    if !j.sounds || !j.begun || j.locked { return }
+    sound.keep_sound()
+    var samples: [2*opus.STEP]f32
+    var packet: [opus.PACKET]u8
+    while next_sound(j) <= until && j.end == End.None {
+        sound.mix(next_sound(j),samples[..])
+        let n = opus.encode_opus(&j.opus,&samples,&packet)
+        let at = j.bits*CLOCK/50
+        j.bits += 1
+        if n <= 0 { continue }
+        if j.o.keep > 0 { if !keep.add(&j.keeper,packet[..n],at,false,true) { j.end = End.Drive } }
+        else { movie.add_sound(&j.movie,packet[..n],opus.STEP) }
+    }
+}
+
+// ---- The lock screen ----
+
+// While it is there nothing is recorded, no picture and no sound. The time stands
+// still, so the video goes on at once after it.
+fn look_at_lock(j: *Job) {
+    let now = os_clock_ns()
+    j.looked = now
+    var m: lock.LockMark
+    // The mark comes first, and its covers a moment later.
+    j.maybe = lock.read_lock_mark(j.d,j.lock_atom,&m)
+    let is = j.maybe && lock.screen_is_locked(j.d)
+    if is == j.locked { return }
+    j.locked = is
+    if !j.begun { return }
+    if is { j.paused_at = now; mark.tell_time(j.d,false,(now-j.base)/1000000); return }
+    j.base += now-j.paused_at
+    start_sign(j)
+    pics.afresh(&j.pictures)
+    j.wrote = now
+}
+
+// ---- Saving what was kept ----
+
+fn save_kept(j: *Job) {
+    let k = &j.keeper
+    if k.saving || !j.begun || !open_file(j,&k.file) { if !k.saving { say_failed(j) }; return }
+    copy(&k.file.sps,&j.sps)
+    copy(&k.file.pps,&j.pps)
+    var now = os_clock_ns()
+    if j.locked { now = j.paused_at }
+    if !keep.save(k,ticks(j,now),opus.STEP) { let _ = movie.close_movie(&k.file,0); fs_unlink(&j.path.bytes); say_failed(j) }
+}
+fn say_failed(j: *const Job) {
+    io_println("FAILED")
+    if !j.o.quiet { out.tell("The last seconds could not be saved") }
+}
+fn saved(j: *Job,wait: bool) {
+    let r = keep.finish_saving(&j.keeper,wait)
+    if r == 0 { return }
+    if r < 0 { fs_unlink(&j.path.bytes); say_failed(j); return }
+    io_print("SAVED ")
+    io_println(&j.path.bytes)
+    if !j.o.quiet { say_saved(j,"") }
+}
+// "Recording saved in Videos", after what went wrong.
+fn say_saved(j: *Job,first: *const u8) {
+    var words: out.Text
+    out.add(&words,first)
+    out.add(&words,"Recording saved in ")
+    out.add(&words,out.last_part(&j.folder))
+    out.tell_of(&words.bytes,&j.path.bytes)
+}
+
+// ---- The loop ----
+
+fn hear(j: *Job) {
+    var e: Event
+    loop {
+        let r = next(j.d,false,&e)
+        if r < 0 { j.end = End.Display; return }
+        if r == 0 { return }
+        let what = mark.asked(&e)
+        if what == mark.STOP { j.end = End.Asked }
+        if what == mark.SAVE && j.o.keep > 0 { save_kept(j) }
+        if e.kind == 28 && e.atom == j.lock_atom { look_at_lock(j) }
+        pics.event(&j.pictures,&e)
+    }
+}
+fn rest(j: *Job) {
+    // Events that came while a reply was awaited do not wake anybody up any more.
+    hear(j)
+    if j.end != End.None { return }
+    let now = os_clock_ns()
+    var until = now+STILL_NS
+    if j.begun && !j.locked {
+        until = min_i64(until,j.wrote+STILL_NS)
+        if j.sounds { until = min_i64(until,next_sound(j)+sound.LATE_NS) }
+    }
+    if !j.locked { until = min_i64(until,pics.due(&j.pictures)) }
+    // Nobody tells when the covers of a lock screen come or go.
+    if j.locked || j.maybe { until = min_i64(until,j.looked+LOCK_NS) }
+    if j.keeper.saving { until = min_i64(until,now+100000000) }
+    xcb_flush(j.d.conn)
+    let ms = max_i64(0,(until-now+999999)/1000000)
+    var fd = out.Poll { fd:xcb_get_file_descriptor(j.d.conn),events:1 }
+    let _ = out.poll(&fd,1,ms as i32)
+}
+
+fn run(j: *Job) -> i64 {
+    let o = j.o
+    let d = j.d
+    var name = mark.RECORD[..]
+    if o.keep > 0 { name = mark.KEEP[..] }
+    if !mark.show(d,name) {
+        io_println("BUSY")
+        if o.keep == 0 && !o.quiet { out.tell("The screen is recorded already. Stop on the taskbar ends it") }
+        return 3
+    }
+    defer mark.hide(d)
+    mark.tell_time(d,false,0)
+    j.keeper.span = o.keep*CLOCK
+    j.lock_atom = atom(d,lock.LOCK_PROPERTY[..])
+    let _ = select_events(d,d.screen.root,PROPERTY)
+    let wants_sound = o.computer || o.microphone
+    if wants_sound { j.sounds = opus.open_opus(&j.opus) }
+    if j.sounds { sound.start_sound(o.computer,o.microphone) }
+    if !begin_card(j) && !begin_own(j) { return end_badly(j,"This part of the screen cannot be recorded") }
+    if o.keep == 0 && !open_file(j,&j.movie) { return end_badly(j,"The recording could not be saved. There is no place for it") }
+    look_at_lock(j)
+    io_print("RECORDING ")
+    if j.encoder.on_card { io_println("card") } else { io_println("processor") }
+    while j.end == End.None {
+        hear(j)
+        if j.end != End.None { break }
+        take_pictures(j)
+        if @atomic_load(&stopped,relaxed) != 0 { j.end = End.Asked }
+        if j.end != End.None { break }
+        let now = os_clock_ns()
+        if (j.locked || j.maybe) && now-j.looked >= LOCK_NS { look_at_lock(j) }
+        take_sound(j,now-sound.LATE_NS)
+        // Pieces of the file close with a picture, so there is one each second.
+        if j.begun && !j.locked && now-j.wrote >= STILL_NS { write_picture(j,ticks(j,now)) }
+        if o.keep > 0 { saved(j,false); out.reap() }
+        else if disk.broken(&j.movie.disk) { j.end = End.Drive }
+        if j.end == End.None { rest(j) }
+    }
+    return finish(j)
+}
+fn close_all(j: *Job) {
+    give_up(j)
+    sound.stop_sound()
+    opus.close_opus(&j.opus)
+    keep.close_keeper(&j.keeper)
+    close_bytes(&j.data); close_bytes(&j.file); close_bytes(&j.sps); close_bytes(&j.pps)
+}
+fn end_badly(j: *Job,text: *const u8) -> i64 {
+    mark.hide(j.d)
+    close_all(j)
+    io_println("FAILED")
+    if !j.o.quiet { out.tell(text) }
+    return 1
+}
+
+fn finish(j: *Job) -> i64 {
+    var now = os_clock_ns()
+    if j.locked { now = j.paused_at }
+    let end = j.end
+    if end != End.Display {
+        // The sign goes with the last picture, not with the last byte.
+        mark.hide(j.d)
+    }
+    if j.o.keep > 0 {
+        saved(j,true)
+        close_all(j)
+        // A new screen can have another size. Session starts this again.
+        return (end != End.Asked) as i64
+    }
+    if !j.locked && j.sounds && j.begun {
+        // What was heard until now is still on its way.
+        os_sleep_ms(sound.LATE_NS/1000000)
+        j.end = End.None
+        take_sound(j,now)
+    }
+    let ok = movie.close_movie(&j.movie,ticks(j,now))
+    let any = j.begun && movie.has_any(&j.movie)
+    let silent = (j.o.computer && !sound.heard(sound.Kind.Computer)) && (!j.o.microphone || !sound.heard(sound.Kind.Microphone))
+    let deaf = j.o.microphone && !sound.heard(sound.Kind.Microphone)
+    close_all(j)
+    if !any {
+        fs_unlink(&j.path.bytes)
+        io_println("FAILED")
+        if end == End.Display || j.o.quiet { return 1 }
+        if j.begun || end == End.Drive { out.tell("The recording could not be saved. The drive is full or cannot be written") }
+        else { out.tell("Nothing was recorded: there was no picture") }
+        return 1
+    }
+    if ok { io_print("SAVED ") } else { io_print("PART ") }
+    io_println(&j.path.bytes)
+    if end == End.Display || j.o.quiet { return 0 }
+    var first = ""
+    match end {
+        End.Gone => {
+            first = "The monitor is gone. "
+            if j.o.place.kind == pics.Kind.Window { first = "The window was closed. " }
+        }
+        End.Card => { first = "The pictures could not be made into a video any more. " }
+        End.Drive => { first = "The drive took no more, so the end is missing. " }
+        _ => {
+            if !ok { first = "The drive took no more, so the end is missing. " }
+            else if silent { first = "No sound could be recorded. " }
+            else if deaf { first = "The microphone could not be recorded. " }
+        }
+    }
+    say_saved(j,first)
+    return 0
+}

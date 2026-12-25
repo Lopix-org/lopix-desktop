@@ -119,8 +119,6 @@ def missing_tools(root, env):
 
 
 def unavailable(root, suite, env, missing):
-    if 'graphics-paths-test' in suite.targets and not Path('/dev/dri/renderD128').exists():
-        return 'needs /dev/dri/renderD128 (a hardware render node)'
     if not missing:
         return None
     # Ask Make for the commands with a marker in place of each missing program.

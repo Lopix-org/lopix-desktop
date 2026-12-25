@@ -1,0 +1,261 @@
+// The small view of a copied picture. Its bytes may come from anywhere, so a
+// program of its own decodes them: lopix-shell --picture --copied FD. Before it
+// looks at the first byte it gives up everything but memory and the three files
+// that it was started with. What it gives back is a size and dots, never more.
+// When it breaks or hangs, only it ends, and the list shows the picture without a
+// view. The bytes themselves stay as they are.
+import lopix.draw.canvas
+import session.secret_input
+import session.user_picture as up
+import shared.process_gate as gate
+import shared.wallpaper_image as wi
+import shared.wallpaper_prefs as wp
+import shell.art
+import shell.clipboard_clip as clips
+import shell.clipboard_history as store
+import shell.platform as libc
+import std.math
+import std.mem
+import std.os
+import std.process
+
+extern "libc.so.6" fn memfd_create(name: *const u8, flags: u32) -> i32
+extern "libcairo.so.2" fn cairo_surface_mark_dirty(image: *void)
+
+// Three times the room in the list, so that it is sharp on every scale.
+const VIEW_WIDE = 360
+const VIEW_HIGH = 192
+const LONGEST = 65535
+const DOTS_MOST = 150000000
+const HELPER_MS = 10000
+const ROOM = 1610612736u64
+const SECONDS_OF_WORK = 8u64
+
+// Without a view wide is zero. Behind it come the dots, premultiplied ARGB.
+struct Head { wide: i64, high: i64, whole_wide: i64, whole_high: i64 }
+
+// ---- The helper -------------------------------------------------------------
+
+// Of the system it may use only what this list has. Anything else fails, as if
+// it was not allowed.
+const CALLS = 21
+struct Rule { code: u16, yes: u8, no: u8, value: u32 }
+struct Program { count: u16, rules: *const Rule }
+struct Paths { files: u64, ports: u64 }
+fn lock_up() -> bool {
+    // No new rights from any file, and it ends with the Shell.
+    if @syscall(157,38,1,0,0,0) != 0 { return false }
+    @syscall(157,1,9,0,0,0)
+    // Not a single file, folder or port of the network. A kernel without
+    // Landlock has the list of calls below.
+    let version = @syscall(444,0,0,1)
+    if version >= 1 {
+        var all = Paths { files:0x1fff }
+        if version >= 2 { all.files |= 0x2000 }
+        if version >= 3 { all.files |= 0x4000 }
+        var size = 8
+        if version >= 4 { all.ports = 3; size = 16 }
+        let set = @syscall(444,&all,size,0)
+        if set < 0 || @syscall(446,set,0) != 0 { return false }
+        @syscall(3,set)
+    }
+    // read, write, close, mmap, mprotect, munmap, brk, signals, mremap, madvise,
+    // getpid, gettid, exit, futex, clock_gettime, exit_group, tgkill, getrandom.
+    let calls: [CALLS]u32 = [0,1,3,9,10,11,12,13,14,15,24,25,28,39,60,186,202,228,231,234,318]
+    var rules: [CALLS+6]Rule
+    rules[0] = Rule { code:0x20,value:4 } // The kind of processor
+    rules[1] = Rule { code:0x15,yes:1,value:0xc000003eu32 }
+    rules[2] = Rule { code:6,value:0x80000000u32 } // Ends it
+    rules[3] = Rule { code:0x20,value:0 } // The number of the call
+    for i,call in calls { rules[4+i] = Rule { code:0x15,yes:(CALLS-i) as u8,value:call } }
+    rules[CALLS+4] = Rule { code:6,value:0x50001u32 } // Not permitted
+    rules[CALLS+5] = Rule { code:6,value:0x7fff0000u32 }
+    let program = Program { count:(CALLS+6) as u16,rules:&rules }
+    return @syscall(157,22,2,&program,0,0) == 0
+}
+fn limit() -> bool {
+    let memory = Limits { soft:ROOM,hard:ROOM }
+    let seconds = Limits { soft:SECONDS_OF_WORK,hard:SECONDS_OF_WORK }
+    let none = Limits {}
+    // Memory, time, no file that it makes, and no picture of it when it breaks.
+    return setrlimit(9,&memory) == 0 && setrlimit(0,&seconds) == 0 && setrlimit(1,&none) == 0 && setrlimit(4,&none) == 0
+}
+
+fn small_enough(w: i64, h: i64) -> bool { return w > 0 && h > 0 && w <= LONGEST && h <= LONGEST && w*h <= DOTS_MOST }
+fn decoded(jpeg: *void, d: []const u8) -> *void {
+    if d.len > 24 && d[0] == 137 && d[1] == 'P' && d[2] == 'N' && d[3] == 'G' {
+        if !small_enough(wi.read_be32(d.ptr+16),wi.read_be32(d.ptr+20)) { return null }
+        var stream = PngStream { data:d.ptr,len:d.len }
+        return cairo_image_surface_create_from_png_stream(png_read,&stream as *void)
+    }
+    if jpeg != null { return up.jpeg_image(jpeg,d.ptr,d.len,LONGEST,DOTS_MOST) }
+    var w: i32
+    var h: i32
+    if d.len < 30 || wi.WebPGetInfo(d.ptr,d.len,&w,&h) == 0 || !small_enough(w as i64,h as i64) { return null }
+    let dots = WebPDecodeBGRA(d.ptr,d.len,&w,&h)
+    if dots == null { return null }
+    // The colors have not been multiplied with their opacity yet. The process
+    // ends soon, so nobody frees them.
+    for i in 0..w as i64*h as i64 {
+        let p = dots+4*i
+        for j in 0..3 { p[j] = ((p[j] as u32*p[3] as u32+127)/255) as u8 }
+    }
+    return up.cairo_image_surface_create_for_data(dots,0,w,h,w*4)
+}
+// How large the view of such a picture is. Small ones stay as they are.
+fn view_of(w: i64, h: i64, wide: *i64, high: *i64) {
+    *wide = w
+    *high = h
+    if w <= VIEW_WIDE && h <= VIEW_HIGH { return }
+    if w*VIEW_HIGH >= h*VIEW_WIDE { *wide = VIEW_WIDE; *high = max_i64(1,h*VIEW_WIDE/w) }
+    else { *high = VIEW_HIGH; *wide = max_i64(1,w*VIEW_HIGH/h) }
+}
+fn write_all(p: *const u8, n: i64) -> bool {
+    var at = 0
+    while at < n {
+        let k = os_write(1,p+at,n-at)
+        if k == -4 { continue }
+        if k <= 0 { return false }
+        at += k
+    }
+    return true
+}
+var dots: [VIEW_WIDE*VIEW_HIGH*4]u8
+fn draw(jpeg: *void, d: []const u8) -> bool {
+    let image = decoded(jpeg,d)
+    if image == null || cairo_surface_status(image) != 0 { return false }
+    var h: Head
+    h.whole_wide = cairo_image_surface_get_width(image) as i64
+    h.whole_high = cairo_image_surface_get_height(image) as i64
+    if !small_enough(h.whole_wide,h.whole_high) { return false }
+    view_of(h.whole_wide,h.whole_high,&h.wide,&h.high)
+    var c: Canvas
+    if !begin(up.cairo_image_surface_create_for_data(&dots,0,h.wide as i32,h.high as i32,h.wide as i32*4),1.0,&c) { return false }
+    paint_fit(&c,image,h.whole_wide,h.whole_high,wp.Fit.Stretch,h.wide,h.high)
+    if !flush(&c) { return false }
+    return write_all(&h as *const u8,sizeof(Head)) && write_all(&dots,h.wide*h.high*4)
+}
+// The bytes are in a file without a name, which is open as standard input.
+fn serve(size: i64) -> i64 {
+    if size <= 0 { return 1 }
+    let at = @syscall(9,0,size,1,2,0,0)
+    if at < 0 && at > -4096 { return 1 }
+    let d = (at as *const u8)[0..size]
+    // It can only be loaded while there still are files.
+    var jpeg: *void
+    if size > 3 && d[0] == 0xff && d[1] == 0xd8 && d[2] == 0xff { jpeg = up.dlopen(up.JPEG,2) }
+    if !limit() || !lock_up() || !draw(jpeg,d) { return 1 }
+    return 0
+}
+
+fn serve_text(size: *const u8) -> i64 {
+    var n = 0
+    for b in size[..str_len(size)] {
+        if b < '0' || b > '9' || n > 1000000000000 { return 1 }
+        n = 10*n+(b-'0') as i64
+    }
+    return serve(n)
+}
+
+// ---- The Shell --------------------------------------------------------------
+
+// What runs with these options. Tests set their own.
+var program: *const u8 // A test can name another one. Else it is this one.
+var child: *Process
+var entry: i64
+var due: i64
+var got: [sizeof(Head)+VIEW_WIDE*VIEW_HIGH*4]u8
+var have: i64
+var source: u32
+var timer: u32
+
+fn ready(fd: i32, events: i32, data: *void) -> i32 { source = 0; return 0 }
+fn late(data: *void) -> i32 { timer = 0; return 0 }
+
+fn put_number(out: []u8, value: i64) -> *const u8 {
+    var i = out.len-1
+    var left = value
+    out[i] = 0
+    while left > 0 && i > 0 { i -= 1; out[i] = ('0'+(left%10) as u8) as u8; left /= 10 }
+    return &out[i]
+}
+fn start(e: *const store.Entry) -> bool {
+    let part = &e.clip.parts[0]
+    let fd = memfd_create("copied",1)
+    if fd < 0 { return false }
+    defer os_close(fd as i64)
+    var at = 0
+    while at < part.size {
+        let n = os_write(fd as i64,part.data+at,part.size-at)
+        if n == -4 { continue }
+        if n <= 0 { return false }
+        at += n
+    }
+    var digits: [24]u8
+    var name = program
+    if name == null { name = "/proc/self/exe" }
+    let argv = [name,"--picture" as *const u8,"--copied" as *const u8,put_number(digits[..],part.size)]
+    let how = ProcOpts { stdin_mode:PROC_STDIO_FD,stdin_fd:fd as i64,stdout_mode:PROC_STDIO_PIPE,stderr_mode:PROC_STDIO_NULL }
+    child = gate.spawn(argv[..],&how)
+    if child == null { return false }
+    up.fcntl(child.stdout_fd as i32,4,2048)
+    entry = e.id
+    have = 0
+    due = os_clock_ns()/1000000+HELPER_MS
+    return true
+}
+fn forget_wakes() {
+    if source != 0 { libc.g_source_remove(source); source = 0 }
+    if timer != 0 { libc.g_source_remove(timer); timer = 0 }
+}
+fn end_child() {
+    forget_wakes()
+    if child == null { return }
+    proc_kill(child)
+    gate.close(child)
+    child = null
+    clips.wipe(&got,have)
+    have = 0
+}
+fn stop() { end_child(); entry = 0 }
+
+// True when it said all that it wanted to say.
+fn read_more() -> bool {
+    while have < got[..].len {
+        let n = proc_read_stdout(child,&got[have],got[..].len-have)
+        if n <= 0 { return n == 0 }
+        have += n
+    }
+    return true
+}
+// Nothing that the helper says is trusted: the sizes have to fit together.
+fn take(s: *store.Store) {
+    var h: Head
+    var view: *u8
+    if have >= sizeof(Head) {
+        mem_copy_bytes(&h as *u8,&got,sizeof(Head))
+        let good = small_enough(h.whole_wide,h.whole_high) && h.wide > 0 && h.wide <= VIEW_WIDE && h.high > 0 && h.high <= VIEW_HIGH &&
+            have == sizeof(Head)+h.wide*h.high*4
+        if good { view = clips.room_of(h.wide*h.high*4) }
+        if view != null { mem_copy_bytes(view,&got[sizeof(Head)],h.wide*h.high*4) } else { h = Head {} }
+    }
+    store.looked(s,entry,h.whole_wide,h.whole_high,view,h.wide,h.high)
+    entry = 0
+}
+// Once per turn of the Shell's loop, one picture after the other. Never waits.
+fn service(s: *store.Store) {
+    if child != null {
+        let over = read_more()
+        if !over && os_clock_ns()/1000000 < due {
+            if source == 0 { source = libc.g_unix_fd_add(child.stdout_fd as i32,17,ready,null) }
+            return
+        }
+        if over { take(s) } else { store.looked(s,entry,0,0,null,0,0); entry = 0 }
+        end_child()
+    }
+    let e = store.unlooked(s)
+    if e == null { return }
+    if !start(e) { store.looked(s,e.id,0,0,null,0,0); return }
+    source = libc.g_unix_fd_add(child.stdout_fd as i32,17,ready,null)
+    timer = libc.g_timeout_add(HELPER_MS as u32,late,null)
+}

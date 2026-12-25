@@ -29,6 +29,14 @@ screen-share-question-test: $(ASK_TESTS)
 $(ASK_TESTS): screen-share-question-%: screen-share-check build/lopix-wm
 	$(PRIVATE) timeout 60 dbus-run-session -- /build/screen-share-question-test $*
 
+# What sharing costs. SIZE="3840 2160" for a larger screen. For people, not for the daily run.
+SIZE ?= 1920 1080
+.PHONY: screen-share-cost
+build/screen-share-measure: tests/screen_share/measure.fsc tests/screen_share/receiver.fsc $(wildcard src/record/*.fsc src/session/screen_share*.fsc) $(SHARED_INPUTS) | build
+	$(COMPILE) -I tests $< -o $@
+screen-share-cost: build/screen-share-measure build/lopix-screen-share
+	$(PRIVATE) timeout 110 /build/screen-share-measure $(SIZE)
+
 # The sign on the taskbar, in the real desktop.
 $(UX_BIN)/screen-share-sign: tests/screen_share_sign/run.fsc tests/ux/stage.fsc tests/live/harness.fsc $(wildcard tests/integration/*.fsc) tests/settings_frame_access/reader.fsc $(SHARED_INPUTS) screen-share.mk $(LIVE_STAMP) | $(UX_BIN)
 	$(COMPILE) -I tests $< -o $@

@@ -1,0 +1,225 @@
+// Locks the screen when logind asks for it, and when somebody else comes in front
+// on this seat: another user or a login screen. It belongs to lopix-session,
+// which outlives the Shell and powerd, and starts lopix-locker itself. A wish to
+// lock stays until the screen is covered, whatever dies in between.
+//
+// It never opens a covered screen. The lock screen hears Unlock of logind itself
+// (session.lock_screen). Here Unlock only takes back a lock that is not there yet.
+import session.children
+import session.power_settings as saved
+import shared.event_wait as wait
+import shared.login_session as login
+import shared.power_preferences as power
+import std.fs
+import std.io
+import std.mem
+import std.os
+import std.process
+
+const CONSOLE_FILE = "/sys/class/tty/tty0/active"
+const PROMPT_FOLDER = "/sys/fs/cgroup/system.slice/system-getty.slice"
+// logind starts the login prompt just after the switch. Whatever shows no prompt
+// after this time is not known to be a text console.
+const PROMPT_NS = 1000000000
+const LOOK_NS = 50000000
+// At login the login screen may still be in front for a moment.
+const BEGIN_NS = 5000000000
+// So long the lock screen has to open after Unlock before the lock counts again.
+const OPEN_NS = 3000000000
+const AGAIN_NS = 250000000
+const AGAIN_MAX_NS = 4000000000
+// How long the start of the session waits for logind.
+const SETTLE_NS = 300000000
+
+// Whether the screen is locked. Fresh asks the X server again.
+type Covered = fn(*void, bool) -> bool
+
+struct Waits { prompt: i64, begin: i64, open: i64 }
+fn usual() -> Waits { return Waits { prompt:PROMPT_NS,begin:BEGIN_NS,open:OPEN_NS } }
+
+struct LoginLock {
+    on: bool, login: login.Login, child: Child, covered: Covered, context: *void,
+    // power.conf, and where to see whether a console has a login prompt.
+    settings: [4096]u8, console: *const u8, prompts: *const u8,
+    wish: bool, wish_ns: i64, due: i64, delay: i64,
+    // The lock screen has heard Unlock and is about to go, until this time.
+    opening: i64,
+    // Since when it is not clear who is in front, for how long that may be, and
+    // the next look. 0 for none.
+    unclear: i64, patience: i64, look: i64,
+    // This session has been in front once, and somebody else has been since.
+    begun: bool, left: bool,
+    // Shorter in a test.
+    waits: Waits,
+}
+
+// The locker is beside this program. Without it nothing can lock.
+fn open(l: *LoginLock, desktop: *const u8, covered: Covered, context: *void) {
+    *l = LoginLock { covered:covered,context:context,console:CONSOLE_FILE,prompts:PROMPT_FOLDER,delay:AGAIN_NS,waits:usual() }
+    if !sibling(&l.child, "lopix-locker") { return }
+    saved_path(l, desktop)
+    begin(l)
+}
+fn saved_path(l: *LoginLock, desktop: *const u8) {
+    var times: [4096]u8
+    if !saved.paths(desktop, &l.settings, &times) { l.settings[0] = 0 }
+}
+fn begin(l: *LoginLock) {
+    l.on = true
+    login.open(&l.login, true)
+}
+
+// Before the desktop starts, which takes a moment: from here on nothing that
+// logind says is lost. Returns at once when there is no logind.
+fn settle(l: *LoginLock) {
+    let until = os_clock_ns()+SETTLE_NS
+    while l.on && login.is_finding(&l.login) && os_clock_ns() < until { take_words(l); os_sleep_ms(1) }
+}
+
+// A lock screen that is on its way goes on, and so does one that covers.
+fn close(l: *LoginLock) {
+    if !l.on { return }
+    login.close(&l.login)
+    if l.child.process != null { proc_close(l.child.process); l.child.process = null }
+    l.on = false
+}
+
+fn ask(l: *LoginLock) {
+    if l.wish { return }
+    l.wish = true
+    l.wish_ns = os_clock_ns()
+    l.due = 0
+    l.delay = AGAIN_NS
+}
+
+fn unlock(l: *LoginLock) {
+    l.wish = false
+    if l.covered(l.context, true) { l.opening = os_clock_ns()+l.waits.open; return }
+    // It does not cover yet. Should it do so just now, its covers stay and the
+    // password opens them.
+    if l.child.process != null && proc_try_wait(l.child.process, null) == 0 { proc_kill(l.child.process) }
+}
+
+fn locks_console(l: *const LoginLock) -> bool {
+    var p: power.PowerPreferences
+    // A file that makes no sense may have said yes.
+    return l.settings[0] != 0 && (!saved.read_own(&l.settings, &p) || p.console_locks)
+}
+
+// Whether the console in front has the login prompt of a text console.
+fn has_prompt(l: *const LoginLock) -> bool {
+    var name: [16]u8
+    var path: [512]u8
+    let fd = os_open(l.console, 0x80000, 0)
+    if fd < 0 { return false }
+    var n = os_read(fd, &name[0], 15)
+    os_close(fd)
+    if n > 0 && name[n-1] == '\n' { n -= 1 }
+    let m = str_len(l.prompts)
+    if n < 4 || mem_cmp_bytes(&name, "tty", 3) != 0 || m > 400 { return false }
+    for c in name[3..n] { if c < '0' || c > '9' { return false } }
+    mem_copy_bytes(&path, l.prompts, m)
+    mem_copy_bytes(&path[m], "/getty@", 7)
+    mem_copy_bytes(&path[m+7], &name, n)
+    mem_copy_bytes(&path[m+7+n], ".service", 9)
+    return fs_exists(&path)
+}
+
+fn doubt(l: *LoginLock, patience: i64) {
+    l.unclear = os_clock_ns()
+    l.look = l.unclear
+    l.patience = patience
+    if !l.begun { l.patience = l.waits.begin }
+}
+fn somebody_else(l: *LoginLock) {
+    l.unclear = 0
+    l.begun = true
+    l.left = true
+    ask(l)
+}
+
+fn front_changed(l: *LoginLock) {
+    l.unclear = 0
+    match l.login.front {
+        login.Front.Ours => { l.begun = true; l.left = false }
+        // Before the first time it is the login screen that has just let the user in.
+        login.Front.Other => { if l.begun { somebody_else(l) } else { doubt(l, l.waits.begin) } }
+        login.Front.Console => { if locks_console(l) { ask(l) } }
+        // After somebody else it was locked already, or logind has opened it since.
+        login.Front.Nobody => {
+            if l.left { return }
+            if locks_console(l) { ask(l) } else { doubt(l, l.waits.prompt) }
+        }
+        _ => {}
+    }
+}
+
+fn look_again(l: *LoginLock) {
+    let now = os_clock_ns()
+    if l.unclear == 0 || now < l.look { return }
+    if l.login.front == login.Front.Nobody && has_prompt(l) { l.unclear = 0; return }
+    if now-l.unclear >= l.patience { somebody_else(l); return }
+    l.look = now+LOOK_NS
+}
+
+fn take_words(l: *LoginLock) {
+    loop {
+        match login.turn(&l.login) {
+            login.Word.None => { return }
+            login.Word.Lock => { io_println("lopix-session: logind asks to lock"); ask(l) }
+            login.Word.Unlock => { io_println("lopix-session: logind asks to unlock"); unlock(l) }
+            login.Word.Front => { front_changed(l) }
+        }
+    }
+}
+
+fn reap_locker(l: *LoginLock) {
+    var st = ProcStatus { exit_code:-1 }
+    if l.child.process == null || proc_try_wait(l.child.process, &st) == 0 { return }
+    proc_close(l.child.process)
+    l.child.process = null
+    // 0 the right password or Unlock, 4 and 7 another lock screen took over. Then
+    // the screen was covered, even if nobody here has seen it. See LockEnd.
+    let was = st.exited && (st.exit_code == 0 || st.exit_code == 4 || st.exit_code == 7)
+    if was && l.wish_ns <= l.child.started_ns { l.wish = false }
+}
+
+fn make_wish_true(l: *LoginLock) {
+    let now = os_clock_ns()
+    if !l.wish && l.opening == 0 { return }
+    if l.covered(l.context, true) {
+        // One that is about to open does not count.
+        if now < l.opening { return }
+        l.opening = 0
+        l.wish = false
+        return
+    }
+    l.opening = 0
+    if !l.wish || l.child.process != null || now < l.due { return }
+    let args = [&l.child.path as *const u8]
+    let how = ProcOpts { stdin_mode:PROC_STDIO_NULL }
+    l.child.process = proc_spawn(args[..], &how)
+    l.child.started_ns = now
+    // A menu or a game may hold the keyboard. It is tried until it works.
+    l.due = now+l.delay
+    l.delay *= 2
+    if l.delay > AGAIN_MAX_NS { l.delay = AGAIN_MAX_NS }
+}
+
+fn tick(l: *LoginLock) {
+    if !l.on { return }
+    login.hint(&l.login, l.covered(l.context, false))
+    take_words(l)
+    look_again(l)
+    reap_locker(l)
+    make_wish_true(l)
+}
+
+// The end of the locker and every change of the lock wake the session as well.
+fn watch(l: *LoginLock, w: *wait.Wait) {
+    if !l.on { return }
+    login.watch(&l.login, w)
+    if l.unclear != 0 { wait.before(w, l.look) }
+    if l.opening != 0 { wait.before(w, l.opening) }
+    if l.wish && l.child.process == null { wait.before(w, l.due | 1) }
+}

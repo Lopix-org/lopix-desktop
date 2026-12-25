@@ -1,9 +1,9 @@
 import shared.shortcuts
-import shared.guarded_key as guard
 import lopix.x11.core
 import lopix.x11.events
 import lopix.x11.windows
 import lopix.x11.keyboard as kb
+import lopix.x11.grabs as active
 import std.mem
 
 extern "libxcb.so.1" fn xcb_get_modifier_mapping(conn: *void) -> u32
@@ -13,7 +13,7 @@ extern "libxcb.so.1" fn xcb_ungrab_key_checked(c: *void, code: u8, id: u32, mods
 
 // Index by (keycode << 8) | core modifiers. Zero means no grab.
 struct Plan { slots: [65536]u8 }
-struct Grabs { active: Plan, bindings: Bindings, guard_start: bool }
+struct Grabs { active: Plan, bindings: Bindings }
 
 fn dispatch(g: *const Grabs, e: *const Event) -> i64 {
     if e.synthetic || (e.kind != 2 && e.kind != 3) { return -1 }
@@ -183,11 +183,12 @@ fn release_delta(d: *const Display, from: *const Plan, keep: *const Plan, end: i
     return result
 }
 
-fn guarded(slot: u8) -> bool { return slot as i64 == Action.Start+1 }
+// The press of Start stops the keyboard, so that what is typed after it waits
+// for the search field. Every other shortcut lets the keys run on.
+fn holds(slot: u8) -> bool { return slot as i64 == Action.Start+1 }
 
-fn install(d: *const Display, slot: u8, code: u8, mods: u16, supported: bool) -> i32 {
-    if supported && guarded(slot) { return guard.install(d,code,mods as u8) }
-    return check(d,xcb_grab_key_checked(d.conn,0,d.screen.root,mods,code,1,1))
+fn install(d: *const Display, slot: u8, code: u8, mods: u16) -> i32 {
+    return check(d,xcb_grab_key_checked(d.conn,0,d.screen.root,mods,code,1,!holds(slot) as u8))
 }
 
 // An exact same-owner GrabKey replaces the mode without a vacancy.
@@ -195,13 +196,12 @@ fn install(d: *const Display, slot: u8, code: u8, mods: u16, supported: bool) ->
 fn rollback(d: *const Display, candidate: *const Plan, g: *const Grabs, end: i64) -> Result {
     let old = &g.active
     var result = release_delta(d,candidate,old,end)
-    if !g.guard_start { return result }
     for i in 0..end {
         let slot = old.slots[i]
-        if slot == 0 || candidate.slots[i] == 0 || guarded(slot) == guarded(candidate.slots[i]) { continue }
+        if slot == 0 || candidate.slots[i] == 0 || holds(slot) == holds(candidate.slots[i]) { continue }
         let code = (i >> 8) as u8
         let mods = (i & 255) as u16
-        let err = install(d,slot,code,mods,true)
+        let err = install(d,slot,code,mods)
         if err != 0 { result = Result { status:Status.Cleanup, slot:slot as i64-1, code:code, mods:mods, error:err } }
     }
     return result
@@ -233,13 +233,12 @@ fn prepare(g: *Grabs, k: *kb.Keyboard, b: *const Bindings, candidate: *Plan) -> 
     let ready = plan(k,b,candidate)
     if ready.status != Status.Ok { return ready }
     let d = k.display
-    let supported = g.guard_start
     for i,slot in candidate.slots {
         let old = g.active.slots[i]
-        if slot == 0 || (old != 0 && (!supported || guarded(old) == guarded(slot))) { continue }
+        if slot == 0 || (old != 0 && holds(old) == holds(slot)) { continue }
         let code = (i >> 8) as u8
         let mods = (i & 255) as u16
-        let err = install(d,slot,code,mods,supported)
+        let err = install(d,slot,code,mods)
         if err != 0 {
             let undone = rollback(d,candidate,g,i)
             if undone.status != Status.Ok { return undone }
@@ -290,9 +289,49 @@ fn released(g: *const Grabs, held: *Held, e: *const Event) -> i64 {
     return -1
 }
 
-// Private inherited SOCK_SEQPACKET channel. An action, guard offer or the
-// complete physical plan used during Shell's active keyboard capture.
+// Private inherited SOCK_SEQPACKET channel. An action, a step of the handoff
+// below or the complete physical plan used while Shell has the keyboard.
 const CHANNEL = "LOPIX_SHORTCUT_FD"
+
+// Session holds the Start key and Shell wants what is typed after it, but X11
+// cannot pass a grab on. So the keyboard is stopped twice for a moment:
+//   Offer    Session: the key is down and the keyboard stands still.
+//   Taken    Shell: my pointer grab stops the keyboard too.
+//   Go       Session: my grab has ended. Shell takes the keyboard.
+//   Refused  Shell cannot. Gone: Session has given up, it was too late.
+// Whoever has the keyboard when it fails drops what was typed meanwhile.
+enum Step { Offer = 1, Taken, Go, Refused, Gone }
+struct Handoff { step: u32, serial: u32, code: u32, time: u32 }
+const ANSWER_NS = 1200000000
+
+extern "libxcb.so.1" fn xcb_allow_events_checked(c: *void, mode: u8, time: u32) -> u32
+extern "libxcb.so.1" fn xcb_query_keymap(c: *void) -> u32
+extern "libxcb.so.1" fn xcb_query_keymap_reply(c: *void, seq: u32, err: **void) -> *u8
+enum Allow { AsyncPointer, SyncPointer, ReplayPointer, AsyncKeyboard, SyncKeyboard, ReplayKeyboard, AsyncBoth, SyncBoth }
+fn allow(d: *const Display, mode: i64) -> bool { return check(d,xcb_allow_events_checked(d.conn,mode as u8,0)) == 0 }
+
+// False also for a press that the server has already given up on.
+fn down(d: *const Display, code: u8) -> bool {
+    let r = xcb_query_keymap_reply(d.conn,xcb_query_keymap(d.conn),null)
+    if r == null { return false }
+    defer d.release(r as *void)
+    return ((r[8+code as i64/8] >> (code & 7)) & 1) != 0
+}
+
+// Takes the keys that wait and drops them: they were meant for a Start that
+// does not open. The result is the serial. Key events before it are those.
+fn swallow(d: *const Display) -> u16 {
+    let r = active.xcb_grab_keyboard_reply(d.conn,active.xcb_grab_keyboard(d.conn,0,d.screen.root,0,1,1),null)
+    if r != null { d.release(r as *void) }
+    // Each has its answer before the next, so all of them are in the queue.
+    allow(d,Allow.AsyncPointer)
+    allow(d,Allow.AsyncKeyboard)
+    let end = active.xcb_ungrab_keyboard_checked(d.conn,0)
+    check(d,end)
+    return end as u16
+}
+// X events carry 16 bits of the serial. Only for events still in the queue.
+fn earlier(e: *const Event, serial: u16) -> bool { return ((e.raw.shorts[1] as i64-serial as i64) & 65535) >= 32768 }
 extern "libc.so.6" fn fcntl(fd: i32, op: i32, arg: i32) -> i32
 extern "libxcb-xkb.so.1" fn xcb_xkb_per_client_flags(c: *void, device: u16, change: u32, value: u32, controls: u32, auto: u32, values: u32) -> u32
 extern "libxcb-xkb.so.1" fn xcb_xkb_per_client_flags_reply(c: *void, seq: u32, err: **void) -> *void

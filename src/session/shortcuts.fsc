@@ -1,7 +1,6 @@
 import lopix.x11.windows as win
 import shared.switch_input
 import shared.shortcuts
-import shared.guarded_key as guard
 import shared.recording_mark as mark
 import shared.shortcut_bus
 import shared.shortcut_x11 as x
@@ -32,6 +31,10 @@ struct Owner {
     // A full channel is retried when it has room. One that refuses even then
     // stays refused until its child is replaced.
     fd_slot: i64, manager_slot: i64, fd_refused: bool, manager_refused: bool,
+    // The Start key that Shell may take, until offer_due. Step 0 is none.
+    offer: x.Handoff, offer_due: i64, fd_ended: bool,
+    // Key events before this serial were dropped with an offer.
+    dropped: u16, dropping: bool,
 }
 var shortcut_owner: Owner
 
@@ -98,7 +101,6 @@ fn initialize(d: *Display, desktop: *const u8, only: bool) {
         stored(&shortcut_owner.saved)
     }
     if !only && kb.open(d,null,&shortcut_owner.keys) {
-        shortcut_owner.grabs.guard_start = guard.available(d)
         x.detectable(&shortcut_owner.keys)
         tap.find(&shortcut_owner.tap,d)
         mark.watch(&shortcut_owner.record,d)
@@ -159,7 +161,7 @@ fn supervise(child: *Child, manager: bool) -> bool {
     if *fd >= 0 { os_close(*fd as i64) }
     *fd = pair[0]
     if manager { shortcut_owner.manager_refused = false; shortcut_owner.manager_pending = true }
-    else { shortcut_owner.fd_refused = false; shortcut_owner.pending = true }
+    else { shortcut_owner.fd_refused = false; shortcut_owner.fd_ended = false; shortcut_owner.pending = true }
     sync_plan()
     return launch(child)
 }
@@ -194,6 +196,60 @@ fn forward(action: i64, e: *const Event) {
     } else { o.cancel_pending = false }
 }
 
+// ---- The Start key. See shortcut_x11.Handoff. ----
+
+fn hand(step: i64, m: *const x.Handoff) -> bool {
+    var out = *m
+    out.step = step as u32
+    return shortcut_owner.fd >= 0 && packet(shortcut_owner.fd,&out as *const void,sizeof(x.Handoff),0x4040) == sizeof(x.Handoff)
+}
+
+fn drop_offer() {
+    let o = &shortcut_owner
+    o.offer.step = 0
+    o.dropped = x.swallow(o.keys.display)
+    o.dropping = true
+}
+
+fn offer(e: *const Event) {
+    let o = &shortcut_owner
+    o.offer = x.Handoff { step:x.Step.Offer, serial:o.offer.serial+1, code:e.detail as u32, time:e.time }
+    o.offer_due = os_clock_ns()+x.ANSWER_NS
+    if !hand(x.Step.Offer,&o.offer) { drop_offer() }
+}
+
+fn answers() {
+    let o = &shortcut_owner
+    var data: [2]x.Handoff
+    let m = &data[0]
+    while o.fd >= 0 && !o.fd_ended {
+        let n = os_read(o.fd as i64,&data as *u8,sizeof([2]x.Handoff))
+        if n == -11 || n == -4 { return }
+        if n != sizeof(x.Handoff) { o.fd_ended = true; return }
+        let mine = o.offer.step != 0 && m.serial == o.offer.serial
+        if m.step == x.Step.Refused { if mine { drop_offer() } }
+        else if m.step == x.Step.Taken {
+            // Not down any more: the server did not wait for us.
+            let d = o.keys.display
+            if mine && x.down(d,m.code as u8) && check(d,xcb_ungrab_keyboard_checked(d.conn,0)) == 0 {
+                o.offer.step = 0
+                hand(x.Step.Go,m)
+            } else {
+                if mine { drop_offer() }
+                hand(x.Step.Gone,m)
+            }
+        }
+    }
+}
+
+// Often enough: Shell may be waiting for an answer.
+fn serve() {
+    let o = &shortcut_owner
+    if o.keys.context == null { return }
+    answers()
+    if o.offer.step != 0 && os_clock_ns() >= o.offer_due { drop_offer() }
+}
+
 fn event(e: *const Event) {
     let o = &shortcut_owner
     if o.keys.context == null || e.synthetic { return }
@@ -205,6 +261,10 @@ fn event(e: *const Event) {
     services.raw(&o.tap,&o.grabs,o.keys.display,e,o.record.on)
     if tap.tapped(&o.tap,&o.keys,e) && !o.capturing && !o.record.on { act(super_slot(),tap.stamp(e)); return }
     if e.kind != 2 && e.kind != 3 { return }
+    if o.dropping {
+        if x.earlier(e,o.dropped) { return }
+        o.dropping = false
+    }
     let slot = x.dispatch(&o.grabs,e)
     if o.capturing {
         if e.kind == 3 { o.check_modifier = true }
@@ -233,15 +293,8 @@ fn event(e: *const Event) {
         }
         return
     }
-    if o.held.code == 0 && e.kind == 2 && slot == Action.Start && o.grabs.guard_start {
-        var offer: guard.Offer
-        if o.fd >= 0 {
-            // A refused offer has expired here already. A Shell that is still
-            // starting opens Start for it all the same.
-            // On backpressure leave disposal to the server's bounded timer.
-            guard.offer(o.keys.display,e.detail,e.time,&offer)
-            packet(o.fd,&offer as *const void,sizeof(guard.Offer),0x4040)
-        }
+    if e.kind == 2 && slot == Action.Start {
+        if o.held.code == 0 { offer(e) } else { x.allow(o.keys.display,x.Allow.AsyncKeyboard) }
         return
     }
     if o.held.code == 0 && e.kind == 2 && (snap_slot(slot) || switch_slot(slot)) {
@@ -287,7 +340,12 @@ fn watch(w: *wait.Wait) {
     let o = &shortcut_owner
     o.fd_slot = -1
     o.manager_slot = -1
-    if o.pending && !o.fd_refused { o.fd_slot = wait.add(w,o.fd,wait.WRITE) }
+    o.dropping = false // The X queue is empty here.
+    var wants: i16
+    if !o.fd_ended { wants = wait.READ }
+    if o.pending && !o.fd_refused { wants |= wait.WRITE }
+    if wants != 0 { o.fd_slot = wait.add(w,o.fd,wants) }
+    if o.offer.step != 0 { wait.before(w,o.offer_due) }
     if (o.cancel_pending || o.manager_pending) && !o.manager_refused { o.manager_slot = wait.add(w,o.manager,wait.WRITE) }
     if o.keys.context != null && o.fault.status != Status.Ok { wait.before(w,o.retry) }
 }
@@ -296,8 +354,11 @@ fn watch(w: *wait.Wait) {
 fn resend(w: *const wait.Wait) {
     let o = &shortcut_owner
     if wait.ready(w,o.fd_slot) {
-        sync_plan()
-        o.fd_refused = o.pending
+        let returned = w.slots[o.fd_slot].returned
+        if o.pending && (returned & ~wait.READ) != 0 {
+            sync_plan()
+            o.fd_refused = o.pending
+        }
     }
     if wait.ready(w,o.manager_slot) {
         sync_plan()
@@ -310,6 +371,7 @@ fn tick() {
     let o = &shortcut_owner
     if o.fault.status != Status.Ok && os_clock_ns() >= o.retry { restore() }
     sync_plan()
+    serve()
     if o.cancel_pending { let cancel = Event {}; forward(ESCAPE,&cancel) }
     if !o.capturing || !o.check_modifier { return }
     o.check_modifier = false

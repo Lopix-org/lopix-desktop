@@ -113,7 +113,7 @@ $(UX_BIN)/settings-setups $(UX_BIN)/settings-setup-import $(UX_BIN)/settings-set
 # The app that copies in the scenes and tests of the clipboard history.
 $(UX_BIN)/clipboard-owner: tests/clipboard_panel/owner.fsc ux-review.mk $(LIB_INPUTS) $(LIVE_STAMP) | $(UX_BIN)
 	$(COMPILE) $< -o $@
-$(UX_BIN)/clipboard $(UX_BIN)/clipboard-copies $(UX_BIN)/clipboard-off $(UX_BIN)/clipboard-empty: tests/clipboard_panel/desk.fsc | $(UX_BIN)/clipboard-owner $(UX_BIN)/clipboard-picture.py
+$(UX_BIN)/clipboard $(UX_BIN)/clipboard-copies $(UX_BIN)/clipboard-off $(UX_BIN)/clipboard-empty $(UX_BIN)/emoji $(UX_BIN)/emoji-search: tests/clipboard_panel/desk.fsc | $(UX_BIN)/clipboard-owner $(UX_BIN)/clipboard-picture.py
 $(UX_BIN)/clipboard-picture.py: tests/clipboard_panel/picture.py | $(UX_BIN)
 	cp $< $@
 

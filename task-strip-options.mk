@@ -11,6 +11,9 @@ build/task-strip-options-test: tests/task_strip_options/run.fsc $(wildcard tests
 	$(COMPILE) -I tests --check $<
 	$(COMPILE) -I tests $< -o $@
 
+build/task-strip-options-clock.so: tests/accessibility/clock.fsc task-strip-options.mk | build
+	$(COMPILE) --shared $< -o $@
+
 build/task-strip-options-fixture: tests/task_strip_edit/fixture.fsc \
                                  src/shell/task_strip_edit.fsc $(SHARED_INPUTS) | build
 	$(COMPILE) -I tests $< -o $@
@@ -40,6 +43,7 @@ OPTIONS_RUNS := task-strip-options-run-delayed task-strip-options-run-apply task
 task-strip-options-test: task-strip-options-check $(OPTIONS_RUNS)
 $(OPTIONS_RUNS): private PRIVATE_EXTRA = --bind "$(CURDIR)/build/task-strip-options" /gallery
 $(OPTIONS_RUNS): task-strip-options-run-%: build/task-strip-options-% build/task-strip-options-fixture \
+                 build/task-strip-options-clock.so \
                  build/lopix-shell build/lopix-session build/lopix-wm
 	mkdir -p build/task-strip-options
 	$(PRIVATE) timeout 200 dbus-run-session -- /build/task-strip-options-$*

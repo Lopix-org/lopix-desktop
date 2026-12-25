@@ -82,7 +82,7 @@ SESSION_TIMEOUT := 100
 session-integration session-recovery: private PRIVATE_EXTRA = --bind "$(CURDIR)/build/$@" /gallery
 
 # The About page has the version in it.
-SETTINGS_INPUTS := VERSION $(wildcard src/settings/*.fsc src/settings/modules/*.fsc) $(addprefix src/shell/,art.fsc quick_audio.fsc quick_power.fsc edit_launcher_icon.fsc bluetooth_agent.fsc bluetooth_live.fsc bluetooth_words.fsc quick_bluetooth.fsc status_parts.fsc platform.fsc desktop_host.fsc desktop_ctl.fsc status_widgets_ctl.fsc) $(SHARED_INPUTS)
+SETTINGS_INPUTS := VERSION $(wildcard src/settings/*.fsc src/settings/modules/*.fsc) $(addprefix src/shell/,art.fsc quick_audio.fsc quick_power.fsc edit_launcher_icon.fsc edit_layouts_rules.fsc edit_session.fsc edit_strip_rules.fsc bluetooth_agent.fsc bluetooth_live.fsc bluetooth_words.fsc quick_bluetooth.fsc status_parts.fsc platform.fsc desktop_host.fsc desktop_ctl.fsc status_widgets_ctl.fsc) $(SHARED_INPUTS)
 build/lopix-settings: $(SETTINGS_ENTRY) $(SETTINGS_INPUTS) | build
 	$(COMPILE) $< -o $@
 

@@ -1,44 +1,30 @@
-# versioned, independently installable packages.
-# Standalone: use `make -f package.mk package` / `package-test`.
-# Does not modify Makefile, dependencies.lock, src/, or sibling repos.
-# Builds strictly from fresh `git archive` exports under OUT/STAGE.
-
+# Packages of Lopix. See docs/packaging.md.
+# make -f package.mk recipes                 one source and the recipes of all distributions
+# make -f package.mk stage DESTDIR=/a/folder  all files where DISTRO has them
+# make -f package.mk package-test            checks that tree
 FICSH_ROOT ?= $(HOME)/Desktop/FicshScript
-FICSHC ?= $(if $(wildcard $(FICSH_ROOT)/build/ficshc),$(FICSH_ROOT)/build/ficshc,ficshc)
 LOPIX_LIBS_REPO ?= ../lopix-libs
-COMPOSITE_REPO ?= ../lopix-composite
-SERVER ?= ../lopix-server/build/lopix-server
-DESKTOP_REPO ?= $(CURDIR)
+COMPOSITE_REPO ?= $(dir $(abspath $(LOPIX_LIBS_REPO)))lopix-composite
+LOPIX_SERVER_REPO ?= $(dir $(abspath $(LOPIX_LIBS_REPO)))lopix-server
+LOPIX_APPS_REPO ?= $(dir $(abspath $(LOPIX_LIBS_REPO)))lopix-apps
 OUT ?= build/pkg
-STAGE ?= $(OUT)/stage
+DISTRO ?= arch
+# Only these packages, or all.
+PACKAGES ?=
 FLAGS ?= -O2 --memory=fast
+# Compilers at the same time.
+JOBS ?= 4
+export FICSH_ROOT LOPIX_LIBS_REPO COMPOSITE_REPO LOPIX_SERVER_REPO LOPIX_APPS_REPO FLAGS JOBS
 
-# Accept FLAGS=fast|strict|full as well as raw compiler flags.
-ifeq ($(FLAGS),fast)
-FLAGS := -O2 --memory=fast
-endif
-ifeq ($(FLAGS),strict)
-FLAGS := -O2 --memory=strict
-endif
-ifeq ($(FLAGS),full)
-FLAGS := -O2 --memory=full --no-proof-elision -g1
-endif
-
-.PHONY: package package-test package-clean
-
-package:
-	OUT="$(abspath $(OUT))" STAGE="$(abspath $(STAGE))" \
-	FICSH_ROOT="$(FICSH_ROOT)" FICSHC="$(FICSHC)" \
-	LOPIX_LIBS_REPO="$(LOPIX_LIBS_REPO)" COMPOSITE_REPO="$(COMPOSITE_REPO)" \
-	DESKTOP_REPO="$(DESKTOP_REPO)" DESKTOP_REV="$(DESKTOP_REV)" \
-	FLAGS="$(FLAGS)" \
-	./tools/package.sh
-
-package-test: package
-	OUT="$(abspath $(OUT))" SERVER="$(SERVER)" FLAGS="$(FLAGS)" \
-	FICSH_ROOT="$(FICSH_ROOT)" FICSHC="$(FICSHC)" \
-	DESKTOP_REPO="$(abspath $(DESKTOP_REPO))" \
-	./tests/packaging/verify.sh
-
+.PHONY: recipes programs stage package-test package-clean
+recipes:
+	sh packaging/sources.sh "$(OUT)"
+programs: recipes
+	sh packaging/tree.sh build "$(OUT)/$$(cat "$(OUT)/current")"
+stage: programs
+	@test -n "$(DESTDIR)" || { echo "DESTDIR is not set" >&2; exit 1; }
+	sh packaging/tree.sh stage "$(OUT)/$$(cat "$(OUT)/current")" "$(DISTRO)" "$(abspath $(DESTDIR))" $(PACKAGES)
+package-test: programs
+	sh tests/packaging/verify.sh "$(OUT)/$$(cat "$(OUT)/current")"
 package-clean:
 	rm -rf "$(OUT)"

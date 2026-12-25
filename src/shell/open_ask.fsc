@@ -1,0 +1,183 @@
+// What the Shell says about programs that come back: the question after login,
+// and the wait before a logout or restart while programs save and ask. Session
+// does the work, this only talks with it.
+import lopix.service.bus
+import lopix.service.client as svc
+import shared.bus as names
+import shared.open_again as api
+import shared.text_sink as sink
+import shell.menus as menus
+import shell.platform
+import shell.question as question
+import shell.shell_state as st
+import shell.start_app_menu as app_menu
+import std.mem
+import std.os
+
+const SHOWN = 4 // As many apps are named, the others are counted.
+const LONG_MS = 60000
+// Then it says why nothing happens.
+const TELL_NS = 3000000000
+enum Want { Nothing = 0, Question, Yes, No, End }
+var client: svc.Client
+var want: Want
+var sent: Want
+var asked_once: bool
+var source: u32
+var source_fd: i32 = -1
+var timer: u32
+var body: Sink
+// What happens when the programs are done, and with what.
+var go_on: fn(i64)
+var going: i64
+var tell_at: i64
+
+fn put_answer(m: *void, data: *void) -> bool {
+    var value = *(data as *const u32)
+    return sd_bus_message_append_basic(m,'u',&value as *const void) >= 0
+}
+fn call(member: *const u8, signature: *const u8, value: *const u32) -> bool {
+    var how = svc.Method { path:names.OBJECT,interface:names.SERVICE,member:member,signature:signature }
+    if value != null { how.encode = put_answer; how.data = value as *void }
+    return svc.request(&client,how,LONG_MS) == svc.Error.None
+}
+fn yes(stamp: u32) { want = Want.Yes }
+fn no(stamp: u32) { want = Want.No }
+
+// "Files, Firefox, KWrite, Terminal and 3 more". Each name is a line.
+fn list_names(text: *const u8, out: *Sink) {
+    var count = 1
+    for i in 0..str_len(text) { if text[i] == '\n' { count += 1 } }
+    var shown = count
+    if count > SHOWN+1 { shown = SHOWN }
+    var at: i64
+    for i in 0..shown {
+        var end = at
+        while text[end] != 0 && text[end] != '\n' { end += 1 }
+        if i > 0 { if i == count-1 { sink.say(out," and ") } else { sink.say(out,", ") } }
+        put(out,text[at..end])
+        at = end+1
+    }
+    if shown < count { sink.say(out," and "); say_number(out,count-shown); sink.say(out," more") }
+}
+fn show(text: *const u8) {
+    close_sink(&body)
+    sink.say(&body,"These were open last time: ")
+    list_names(text,&body)
+    sink.say(&body,".")
+    let words = question.Words { title:"Open your apps again?",body:text_of(&body),action:"Open",refuse:"Start empty",no:no }
+    let _ = question.ask(&st.d,&st.surfaces.desktop,st.room,words,yes,0)
+    st.dirty = true
+}
+
+// Before the desktop ends. After it the programs have saved, then this runs.
+fn before_end(action: i64, then: fn(i64)) {
+    // Whoever chooses it again does not want to wait any longer.
+    if go_on != null { going = action; finish(true); return }
+    go_on = then
+    going = action
+    want = Want.End
+    tell_at = os_clock_ns()+TELL_NS
+}
+fn waits() -> bool { return go_on != null }
+fn finish(agreed: bool) {
+    let then = go_on
+    let _ = svc.cancel(&client)
+    sent = Want.Nothing
+    want = Want.Nothing
+    go_on = null
+    tell_at = 0
+    if agreed && then != null { then(going) }
+}
+fn hear() {
+    let was = sent
+    sent = Want.Nothing
+    let good = client.error == svc.Error.None && client.reply != null
+    if was == Want.Question && good {
+        var text: *const u8
+        if sd_bus_message_read_basic(client.reply,'s',&text) > 0 && text[0] != 0 { show(text) }
+    }
+    if was != Want.End { return }
+    var value = api.Ending.Agreed as u32
+    // Without an answer nobody can ask the programs, and the end does not depend on it.
+    if good { let _ = sd_bus_message_read_basic(client.reply,'u',&value) }
+    if value == api.Ending.Waits as u32 { want = Want.End; return }
+    finish(value == api.Ending.Agreed as u32)
+}
+fn send_next() {
+    let next = want
+    want = Want.Nothing
+    var value = (next == Want.Yes) as u32
+    var good = false
+    match next {
+        Want.Question => { good = call(api.GET_QUESTION,"s",null) }
+        Want.Yes,Want.No => { good = call(api.ANSWER_QUESTION,"",&value) }
+        Want.End => { good = call(api.END_PROGRAMS,"u",null) }
+        Want.Nothing => { return }
+    }
+    if good { sent = next } else if next == Want.End { finish(true) }
+}
+
+// ---- Once per turn of the main loop ----
+
+fn ready(fd: i32, events: i32, data: *void) -> i32 { return 1 }
+fn due(data: *void) -> i32 { timer = 0; return 0 }
+fn unwatch() {
+    if source != 0 { g_source_remove(source); source = 0 }
+    if timer != 0 { g_source_remove(timer); timer = 0 }
+    source_fd = -1
+}
+fn wait_for() {
+    var w: svc.Interest
+    if timer != 0 { g_source_remove(timer); timer = 0 }
+    if !svc.interest(&client,&w) { unwatch(); return }
+    if w.fd != source_fd {
+        unwatch()
+        source_fd = w.fd
+        source = g_unix_fd_add(w.fd,1,ready,null)
+    }
+    let now = os_clock_ns()
+    var ms = -1
+    if w.deadline_us != 0xffffffffffffffffu64 { ms = max(w.deadline_us as i64/1000-now/1000000,0)+1 }
+    if tell_at != 0 { let until = max((tell_at-now)/1000000,0)+1; if ms < 0 || until < ms { ms = until } }
+    if ms >= 0 { timer = g_timeout_add(ms as u32,due,null) }
+}
+fn max(a: i64, b: i64) -> i64 { if a > b { return a }; return b }
+// Never waits for the bus. True when something changed on the screen.
+fn turn() -> bool {
+    if !asked_once { asked_once = true; if want == Want.Nothing { want = Want.Question } }
+    if want == Want.Nothing && sent == Want.Nothing && client.bus == null { return false }
+    if client.bus == null && svc.open(&client,names.SERVICE,false) != svc.Error.None {
+        want = Want.Nothing
+        if go_on != null { finish(true) }
+        return false
+    }
+    var changed = false
+    for i in 0..32 {
+        let more = svc.dispatch(&client)
+        if more < 0 || client.state == svc.State.Absent {
+            svc.close(&client)
+            unwatch()
+            want = Want.Nothing
+            sent = Want.Nothing
+            if go_on != null { finish(true) }
+            return true
+        }
+        if sent != Want.Nothing && client.state == svc.State.Complete { hear(); changed = true }
+        if sent == Want.Nothing && want != Want.Nothing && svc.available(&client) { send_next() }
+        if more == 0 { break }
+    }
+    if tell_at != 0 && os_clock_ns() >= tell_at {
+        tell_at = 0
+        menus.say("Some apps are still saving or have a question. Choose it again to go on without them.",null,app_menu.message_room(),&st.surfaces.desktop,null,null)
+        changed = true
+    }
+    wait_for()
+    return changed
+}
+fn stop() {
+    unwatch()
+    svc.close(&client)
+    close_sink(&body)
+    go_on = null
+}

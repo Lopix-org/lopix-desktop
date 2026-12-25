@@ -93,6 +93,7 @@ $(UX_BIN)/desktop-icons $(UX_BIN)/desktop-icons-drive $(UX_BIN)/desktop-icons-me
 # The apps in the scene with their icons on the taskbar.
 $(UX_BIN)/tray-app: tests/tray_icons/app.fsc tests/tray_icons/glyph.fsc ux-review.mk $(LIB_INPUTS) $(LIVE_STAMP) | $(UX_BIN)
 	$(COMPILE) -I tests $< -o $@
+$(addprefix $(UX_BIN)/review-,look break managers monitors more measure): $(wildcard tests/window_review/*.fsc)
 $(UX_BIN)/drive-message: tests/desktop_icons/home.fsc src/shared/icon_places.fsc
 $(UX_BIN)/start-drives: tests/ux/named.fsc tests/settings_frame_access/reader.fsc
 $(UX_BIN)/tray-overflow: tests/tray_icons/apps.fsc tests/ux/named.fsc tests/settings_frame_access/reader.fsc | $(UX_BIN)/tray-app

@@ -155,14 +155,14 @@ live-power-test: live-session-check $(LIVE_STAGE)/power/.ready build/live-lock-c
 # Prove stale rebuilds, with a stage of its own and a stand-in for the
 # compiler that only writes down its arguments: this is about the rules, not
 # about the programs. Another FLAGS must rebuild lopix-shell, the same FLAGS
-# must rebuild nothing, and a changed imported (non-main) source (-W) of each
+# must rebuild nothing, and a changed imported (non-main) source or VERSION (-W) of each
 # staged program must rebuild it. Also require every *_INPUTS used here to
 # expand non-empty.
 STALE_STAGE := build/stale-stage
 STALE_PROGRAMS := $(addprefix $(STALE_STAGE)/lopix-,wm session shell settings notifications powerd composite)
 STALE_MAKE = $(MAKE) -f live-session.mk LIVE_STAGE=$(STALE_STAGE) LIVE_STAMP=$(STALE_STAGE)/.flags FICSHC="bash $(CURDIR)/tests/live/fake-ficshc"
 STALE_CHANGES := wm:src/wm/policy.fsc session:src/session/service.fsc shell:src/shell/art.fsc \
-	settings:src/settings/host.fsc notifications:src/notifications/wire.fsc powerd:src/session/power_coordinator.fsc
+	settings:src/settings/host.fsc settings:VERSION notifications:src/notifications/wire.fsc powerd:src/session/power_coordinator.fsc
 live-session-stale-test: $(LIB_INPUTS)
 	@$(foreach v,WM SHARED_INPUTS SHELL_INPUTS SETTINGS_INPUTS NOTIFICATION_INPUTS POWER_DAEMON_INPUTS LIB_INPUTS,$(if $(strip $($(v))),,echo "stale-test: $(v) expands empty"; exit 1;)) :
 	@$(STALE_MAKE) $(STALE_PROGRAMS) FLAGS="-O2 --memory=fast" >$(STALE_STAGE).log

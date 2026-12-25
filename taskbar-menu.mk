@@ -5,7 +5,7 @@ TASKBAR_MENU_CASES := taskbar-menu-mouse taskbar-menu-widgets taskbar-menu-place
 .PHONY: taskbar-menu-test $(TASKBAR_MENU_CASES)
 taskbar-menu-test: $(TASKBAR_MENU_CASES)
 
-$(UX_BIN)/taskbar-menu-test: tests/taskbar_menu/run.fsc tests/settings_frame_access/reader.fsc tests/ux/stage.fsc tests/ux/hardware.fsc tests/live/harness.fsc $(wildcard tests/integration/*.fsc) $(SHARED_INPUTS) taskbar-menu.mk $(LIVE_STAMP) | $(UX_BIN)
+$(UX_BIN)/taskbar-menu-test: tests/taskbar_menu/run.fsc tests/settings_frame_access/reader.fsc tests/ux/stage.fsc tests/ux/named.fsc tests/ux/hardware.fsc tests/live/harness.fsc $(wildcard tests/integration/*.fsc) $(SHARED_INPUTS) taskbar-menu.mk $(LIVE_STAMP) | $(UX_BIN)
 	$(COMPILE) -I tests $< -o $@
 
 $(TASKBAR_MENU_CASES): private PRIVATE_EXTRA = --bind "$(CURDIR)/$(LIVE_STAGE)" /opt/lopix/bin --ro-bind "$(CURDIR)/$(UX_BIN)" /opt/ux --bind "$(CURDIR)/build/$@" /out

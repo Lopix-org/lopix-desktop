@@ -22,7 +22,10 @@ $(MEDIA_STAGE)/lopix-screenshot: src/shell/screenshot_tool.fsc $(SHARED_INPUTS) 
 $(MEDIA_STAGE)/lopix-screenshot-overlay: src/shell/screenshot_overlay.fsc $(SHARED_INPUTS) $(LIVE_STAMP)
 	mkdir -p $(MEDIA_STAGE)
 	$(COMPILE) $< -o $@
-$(MEDIA_STAGE)/.ready: $(KEYS_STAGE)/.ready $(addprefix $(MEDIA_STAGE)/,lopix-keys lopix-screenshot lopix-screenshot-overlay)
+$(MEDIA_STAGE)/lopix-recorder: src/record/main.fsc $(wildcard src/record/*.fsc) $(SHARED_INPUTS) $(LIVE_STAMP)
+	mkdir -p $(MEDIA_STAGE)
+	$(COMPILE) $< -o $@
+$(MEDIA_STAGE)/.ready: $(KEYS_STAGE)/.ready $(addprefix $(MEDIA_STAGE)/,lopix-keys lopix-recorder lopix-screenshot lopix-screenshot-overlay)
 	cp $(KEYS_STAGE)/lopix-* $(MEDIA_STAGE)/
 	touch $@
 

@@ -92,6 +92,9 @@ SETTINGS_INPUTS := VERSION src/finder/drives.fsc $(wildcard src/settings/*.fsc s
 build/lopix-settings: $(SETTINGS_ENTRY) $(SETTINGS_INPUTS) | build
 	$(COMPILE) $< -o $@
 
+build/lopix-recorder: $(wildcard src/record/*.fsc) $(SHARED_INPUTS) | build
+	$(COMPILE) src/record/main.fsc -o $@
+
 # The names of the files of the user.
 build/lopix-finder: $(wildcard src/finder/*.fsc) $(SHARED_INPUTS) | build
 	$(COMPILE) src/finder/main.fsc -o $@

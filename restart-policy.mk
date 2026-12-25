@@ -17,7 +17,7 @@ restart-policy-check: $(LIB_INPUTS)
 # One private session for each case, so that they run side by side. The folder
 # has the real programs, whatever another suite has put into build.
 RESTART_STAGE := build/restart-stage
-RESTART_CASES := $(addprefix restart-real-,spread required optional starts slow)
+RESTART_CASES := $(addprefix restart-real-,spread required optional starts slow hung)
 RESTART_PROGRAMS := $(addprefix $(RESTART_STAGE)/,lopix-session-short lopix-session lopix-wm lopix-shell lopix-notifications lopix-powerd session-restart-real-test lopix-composite)
 $(RESTART_STAGE)/%: build/%
 	@if test -f build/ss-fake-daemon && cmp -s $< build/ss-fake-daemon; then \

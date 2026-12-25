@@ -15,4 +15,4 @@ build/lock-ctl-test: tests/lock_ctl/run.fsc $(LC_INPUTS) | build
 	$(COMPILE) $< -o $@
 
 lock-ctl-test: lock-ctl-check build/mock-locker build/lock-ctl-test
-	$(PRIVATE) timeout 120 /build/lock-ctl-test
+	$(PRIVATE) timeout 30 /build/lock-ctl-test

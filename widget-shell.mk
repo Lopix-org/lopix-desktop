@@ -1,9 +1,8 @@
 include notifications.mk
 
-WIDGET_SHELL_TESTS = widget-shell-test widget-shell-composite
+WIDGET_SHELL_TESTS = widget-shell-test
 .PHONY: $(WIDGET_SHELL_TESTS)
-widget-shell-composite: WIDGET_CM = --ro-bind "$(abspath $(COMPOSITE))" /composite
-$(WIDGET_SHELL_TESTS): PRIVATE_EXTRA = --bind "$(CURDIR)/build/$@" /gallery $(WIDGET_CM)
+$(WIDGET_SHELL_TESTS): PRIVATE_EXTRA = --bind "$(CURDIR)/build/$@" /gallery --ro-bind "$(abspath $(COMPOSITE))" /composite
 $(WIDGET_SHELL_TESTS): build/widget-recovery build/widget-observer build/lopix-wm build/lopix-session build/lopix-shell build/lopix-notifications
 	mkdir -p build/$@
 	$(PRIVATE) /build/widget-recovery

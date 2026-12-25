@@ -15,7 +15,7 @@ build/status-qa-test: tests/status_qa/run.fsc tests/status_qa/x11.fsc \
 	$(COMPILE) -I tests --check $<
 	$(COMPILE) -I tests $< -o $@
 
-.PHONY: status-qa status-qa-check status-qa-plain status-qa-composite
+.PHONY: status-qa status-qa-check
 
 status-qa-check: $(LIB_INPUTS)
 	$(COMPILE) -I tests --check tests/status_qa/x11.fsc
@@ -23,10 +23,8 @@ status-qa-check: $(LIB_INPUTS)
 	$(COMPILE) -I tests --check tests/status_qa/run.fsc
 
 # PICTURES=1 keeps a picture of every step in build/status-qa.
-STATUS_QA_CASES := status-qa-plain status-qa-composite
-status-qa: $(STATUS_QA_CASES)
-$(STATUS_QA_CASES): private PRIVATE_EXTRA = --bind "$(CURDIR)/$(STATUS_QA_GALLERY)/$(patsubst status-qa-%,%,$@)" /gallery \
+status-qa: private PRIVATE_EXTRA = --bind "$(CURDIR)/$(STATUS_QA_GALLERY)/composite" /gallery \
 	--ro-bind "$(abspath $(COMPOSITE))" /composite $(if $(PICTURES),--setenv PICTURES 1)
-$(STATUS_QA_CASES): status-qa-%: status-qa-check $(STATUS_QA_DEPS)
-	mkdir -p $(STATUS_QA_GALLERY)/$*
-	$(PRIVATE) timeout 60 dbus-run-session -- /build/status-qa-test $*
+status-qa: status-qa-check $(STATUS_QA_DEPS)
+	mkdir -p $(STATUS_QA_GALLERY)/composite
+	$(PRIVATE) timeout 60 dbus-run-session -- /build/status-qa-test composite

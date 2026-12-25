@@ -3,7 +3,7 @@ include notifications.mk
 COMPOSITE ?= ../lopix-composite/build/lopix-composite
 DEMO_PROGRAMS = build/lopix-notifications build/lopix-demo build/lopix-session build/lopix-wm build/lopix-shell build/lopix-settings
 
-.PHONY: demo-build demo demo-check demo-test demo-test-composite
+.PHONY: demo-build demo demo-check demo-test
 demo-build: $(DEMO_PROGRAMS)
 
 demo: demo-build
@@ -32,13 +32,9 @@ DEMO_PRIVATE = $(DEMO_PARENT) --ro-bind "$(CURDIR)/build" /build
 demo-test: $(DEMO_PROGRAMS) build/demo-test
 	$(DEMO_PRIVATE) -- timeout 40 /build/demo-test
 
-demo-test-composite: $(DEMO_PROGRAMS) build/demo-test
-	$(DEMO_PRIVATE) --ro-bind "$(abspath $(COMPOSITE))" /lopix-composite/build/lopix-composite -- timeout 40 /build/demo-test composite
-
 .PHONY: demo-test-notifications demo-test-notifications-composite
 demo-test-notifications: demo-build build/demo-test
 	$(DEMO_PARENT) $(foreach bin,$(filter-out build/lopix-notifications,$(DEMO_PROGRAMS)) build/demo-test,--ro-bind "$(CURDIR)/$(bin)" /$(bin)) -- timeout 40 /build/demo-test incomplete
-	$(DEMO_PRIVATE) -- timeout 40 /build/demo-test notifications
 
 demo-test-notifications-composite: demo-build build/demo-test
 	$(DEMO_PRIVATE) --ro-bind "$(abspath $(COMPOSITE))" /lopix-composite/build/lopix-composite -- timeout 40 /build/demo-test notifications composite

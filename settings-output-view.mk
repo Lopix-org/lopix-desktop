@@ -4,7 +4,7 @@ VIEW_SCENES := outputs-view-graphite outputs-view-silver-200 outputs-view-large-
 .PHONY: settings-output-view $(VIEW_SCENES)
 settings-output-view: $(VIEW_SCENES)
 
-build/outputs-view: tests/settings_output_view/run.fsc tests/displays/page.fsc $(wildcard tests/integration/*.fsc tests/response/*.fsc tests/settings_flows/native.fsc tests/settings_frame_access/reader.fsc tests/settings_collection_parity/ui.fsc tests/shortcuts/product.fsc) $(SHARED_INPUTS) settings-output-view.mk | build
+build/outputs-view: tests/settings_output_view/run.fsc tests/displays/page.fsc tests/displays/adaptive.fsc $(wildcard tests/integration/*.fsc tests/response/*.fsc tests/settings_flows/native.fsc tests/settings_frame_access/reader.fsc tests/settings_collection_parity/ui.fsc tests/shortcuts/product.fsc) $(SHARED_INPUTS) settings-output-view.mk | build
 	$(COMPILE) -I tests -I tests/shortcuts --check $<
 	$(COMPILE) -I tests -I tests/shortcuts $< -o $@
 

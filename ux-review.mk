@@ -22,6 +22,11 @@ $(LIVE_STAGE)/lopix-open-with: src/shell/open_with/main.fsc $(wildcard src/shell
 $(LIVE_STAGE)/lopix-screen-share: src/session/screen_share_cli.fsc $(wildcard src/session/screen_share*.fsc) src/settings/placement.fsc $(SHARED_INPUTS) $(LIVE_STAMP) $(LIB_INPUTS) | $(LIVE_STAGE)
 	$(COMPILE) $< -o $@
 
+$(LIVE_STAGE)/lopix-safe: src/session/safe_question.fsc src/session/desktop_look.fsc $(SHARED_INPUTS) $(LIVE_STAMP) $(LIB_INPUTS) | $(LIVE_STAGE)
+	$(COMPILE) $< -o $@
+$(UX_BIN)/safe-question: | $(LIVE_STAGE)/lopix-safe
+$(UX_BIN)/settings-safe-mode: src/session/good_settings.fsc src/session/setup_files.fsc
+
 $(LIVE_STAGE)/lopix-screenshot: src/shell/screenshot_tool.fsc
 $(LIVE_STAGE)/lopix-screenshot-overlay: src/shell/screenshot_overlay.fsc
 $(LIVE_STAGE)/lopix-screenshot $(LIVE_STAGE)/lopix-screenshot-overlay: $(wildcard src/shell/capture/*.fsc) src/settings/placement.fsc $(SHARED_INPUTS) $(LIVE_STAMP) $(LIB_INPUTS) | $(LIVE_STAGE)

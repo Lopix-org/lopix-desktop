@@ -1,6 +1,8 @@
 import session.restart as restart
 import session.autostart as auto
 import session.children as ch
+import session.log_files as logs
+import session.log_keeper as keeper
 import session.process_tree as tree
 import session.region_env as region_env
 import session.user_units as units
@@ -145,6 +147,7 @@ fn sl_run_and_watch(argc: i64, argv: **u8, roles_path: *const u8) -> i64 {
     args[2] = &pid_text[0]
     for i in 1..argc { args[i + 2] = argv[i] }
     let _ = tree.prctl(tree.PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)
+    let started = os_clock_ns()
     let runner = proc_spawn(args[..argc + 2], null)
     if runner == null {
         io_println("lopix-session-launcher: failed to start the session runner")
@@ -165,6 +168,7 @@ fn sl_run_and_watch(argc: i64, argv: **u8, roles_path: *const u8) -> i64 {
     if @atomic_load(&sl_stopping, relaxed) == 0 {
         io_println("lopix-session-launcher: session runner crashed; ending the session")
     }
+    keeper.runner_ended(pid, started, &st)
     sl_load_roles(roles_path)
     tree.end_all(&sl_roles)
     while @syscall(61, -1, null, 1, null) > 0 {} // wait4(WNOHANG): clear what it adopted
@@ -663,6 +667,10 @@ fn sl_select_card(dev_dir: *const u8, sys_dir: *const u8, out: *u8, cap: i64) ->
     return false
 }
 
+fn sl_note_server(st: *const ProcStatus) {
+    keeper.server_ended(&sl_server_child.path[0], proc_pid(sl_server_child.process), sl_server_child.started_ns, st)
+}
+
 fn sl_start_server(explicit_bin: *const u8, mode: *const u8, card_in: *const u8, dev_dir: *const u8, sys_dir: *const u8, timeout_ms: i64) -> bool {
     var card_buf: [512]u8
     var card: *const u8 = card_in
@@ -726,7 +734,7 @@ fn sl_start_server(explicit_bin: *const u8, mode: *const u8, card_in: *const u8,
     var lpos = sl_append_num(&log_name[0], 13, n)
     mem_copy_bytes(&log_name[lpos], ".log", 4); lpos += 4
     log_name[lpos] = 0
-    if !sl_join(&sl_server_log[0], 4096, &priv[0], &log_name[0]) {
+    if !keeper.server(sl_server_log[..]) && !sl_join(&sl_server_log[0], 4096, &priv[0], &log_name[0]) {
         sl_release_claim_path(&claim[0])
         io_println("lopix-session-launcher: cannot build server log path")
         return false
@@ -785,7 +793,8 @@ fn sl_start_server(explicit_bin: *const u8, mode: *const u8, card_in: *const u8,
         io_print(&sl_server_log[0]); io_println(")")
         return false
     }
-    sl_server_child = ch.Child { process: sp }
+    sl_server_child = ch.Child { process: sp, started_ns: os_clock_ns() }
+    let _ = sl_copy(&sl_server_child.path[0], 4096, &bin[0])
     sl_roles.server = proc_pid(sp)
     sl_save_roles()
     sl_server_display_n = n
@@ -798,7 +807,7 @@ fn sl_start_server(explicit_bin: *const u8, mode: *const u8, card_in: *const u8,
     while os_clock_ns() < end {
         if @atomic_load(&sl_stopping, relaxed) != 0 { break }
         var st = ProcStatus {}
-        if proc_try_wait(sp, &st) != 0 { break }
+        if proc_try_wait(sp, &st) != 0 { keeper.server_ended(&bin[0], proc_pid(sp), sl_server_child.started_ns, &st); break }
         if sl_log_has_ready(&sl_server_log[0], n) && fs_exists(&sl_server_auth[0]) && fs_exists(&sock[0]) {
             ready = true; break
         }
@@ -1136,9 +1145,12 @@ fn main(argc: i64, argv: **u8) -> i64 {
             return 2
         }
         defer auto.release_session_lock(&lock)
+        keeper.begin()
         return sl_run_and_watch(argc, argv, &runner_lock[0])
     }
     sl_become_runner()
+    keeper.follow()
+    defer keeper.close()
     if !sl_wait_previous(&runner_lock[0], &lock) {
         if @atomic_load(&sl_stopping, relaxed) != 0 { return 0 }
         io_println("lopix-session-launcher: the previous session is still running")
@@ -1211,12 +1223,12 @@ fn main(argc: i64, argv: **u8) -> i64 {
     sargv[0] = &session_bin[0]
     if preferences_only { sargv[1] = "--preferences-only"; sargc = 2 }
     else if no_notifications { sargv[1] = "--no-notifications"; sargc = 2 }
-    let sp = proc_spawn(sargv[..sargc], null)
+    let sp = logs.spawn(sargv[..sargc])
     if sp == null {
         io_println("lopix-session-launcher: failed to spawn lopix-session")
         return 1
     }
-    var session_child = ch.Child { process: sp }
+    var session_child = ch.Child { process: sp, started_ns: os_clock_ns() }
     sl_roles.session = proc_pid(sp)
     sl_save_roles()
 
@@ -1224,6 +1236,7 @@ fn main(argc: i64, argv: **u8) -> i64 {
     if sl_server_started && sl_server_child.process != null {
         var srv_st = ProcStatus {}
         if proc_try_wait(sl_server_child.process, &srv_st) != 0 {
+            sl_note_server(&srv_st)
             io_print("lopix-session-launcher: X server exited unexpectedly (log: ")
             io_print(&sl_server_log[0]); io_println(")")
             let _ = sl_terminate_child(&session_child, 3000)
@@ -1235,6 +1248,8 @@ fn main(argc: i64, argv: **u8) -> i64 {
         return 0
     }
     if wait_rc == 1 {
+        var end = ProcStatus {}
+        if proc_try_wait(session_child.process, &end) != 0 { keeper.session_ended(&session_bin[0], proc_pid(sp), session_child.started_ns, &end) }
         let st = sl_terminate_child(&session_child, 100)
         if st.exited { return st.exit_code }
         return 1
@@ -1264,11 +1279,13 @@ fn main(argc: i64, argv: **u8) -> i64 {
         if sl_server_started && sl_server_child.process != null {
             var srv_st = ProcStatus {}
             if proc_try_wait(sl_server_child.process, &srv_st) != 0 {
+                sl_note_server(&srv_st)
                 server_died = true
                 break
             }
         }
         if proc_try_wait(session_child.process, &session_st) != 0 {
+            keeper.session_ended(&session_bin[0], proc_pid(session_child.process), session_child.started_ns, &session_st)
             proc_close(session_child.process)
             session_child.process = null
             session_exited = true
@@ -1282,6 +1299,7 @@ fn main(argc: i64, argv: **u8) -> i64 {
             }
         }
         sl_reap_adopted()
+        keeper.tick()
         os_sleep_ms(25)
     }
 

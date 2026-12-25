@@ -3,7 +3,7 @@ include Makefile
 # The speed runs come first and one after the other: nothing may run beside them.
 # After them the rules for closing, which mostly wait for the 2 s a program has to answer.
 RESPONSE_SPEED := response-speed-plain response-speed-composite
-RESPONSE_PLAIN := $(addsuffix -plain,response-answers response-meanwhile response-others)
+RESPONSE_PLAIN := $(addsuffix -plain,response-answers response-meanwhile response-others response-force response-small)
 RESPONSE_CASES := $(RESPONSE_SPEED) $(RESPONSE_PLAIN)
 .PHONY: response response-plain response-composite $(RESPONSE_CASES)
 response: response-plain response-composite

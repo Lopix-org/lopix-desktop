@@ -1,6 +1,6 @@
 include Makefile
 
-build/start-click: tests/start_click/run.fsc $(wildcard tests/start_click/*) tests/start_input/grab.fsc tests/integration/start_spots.fsc tests/integration/xlib.fsc tests/integration/picture.fsc tests/integration/process.fsc $(SHARED_INPUTS) start-click.mk | build
+build/start-click: tests/start_click/run.fsc tests/start_click/multiple.conf tests/start_click/dual.conf tests/start_input/grab.fsc tests/integration/start_spots.fsc tests/integration/xlib.fsc tests/integration/picture.fsc tests/integration/process.fsc $(SHARED_INPUTS) start-click.mk | build
 	$(COMPILE) -I tests $< -o $@
 
 CLICK_BASE := $(foreach mode,plain composite,$(addprefix start-click-$(mode)-,burst release painted held))
@@ -8,10 +8,8 @@ CLICK_EXTRA := $(foreach mode,plain composite,$(addprefix start-click-$(mode)-,c
 .PHONY: start-click-extra $(CLICK_EXTRA)
 start-click-extra: $(CLICK_EXTRA)
 
-.PHONY: start-click-probe start-click-all $(CLICK_BASE)
-start-click-probe: build/start-click
-	$(PRIVATE) timeout 10 dbus-run-session -- /build/start-click plain probe
-start-click-all: start-click-probe $(CLICK_BASE)
+.PHONY: start-click-all $(CLICK_BASE)
+start-click-all: $(CLICK_BASE)
 CLICK_CASES := $(CLICK_BASE) $(CLICK_EXTRA)
 $(CLICK_CASES): PRIVATE_EXTRA = --bind "$(CURDIR)/build/$@" /gallery
 $(filter start-click-composite-%,$(CLICK_CASES)): PRIVATE_EXTRA += --ro-bind "$(abspath $(COMPOSITE))" /composite

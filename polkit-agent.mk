@@ -5,7 +5,9 @@ POLKIT_INPUTS = $(wildcard $(POLKIT_DIR)/*.fsc) $(SHARED_INPUTS)
 POLKIT_AGENT_INPUTS = $(wildcard src/session/*.fsc src/shell/*.fsc) $(POLKIT_INPUTS) polkit-agent.mk
 LOCKER_INPUTS = src/session/locker.fsc src/session/*.fsc $(SHARED_INPUTS) ses05.mk
 
-.PHONY: polkit-agent-check polkit-agent-test polkit-agent-shots
+# Each part has its own server, bus and services, so they run side by side.
+POLKIT_PARTS := polkit-agent-dialog polkit-agent-held polkit-agent-desktop polkit-agent-session
+.PHONY: polkit-agent-check polkit-agent-test polkit-agent-shots $(POLKIT_PARTS)
 polkit-agent-check: $(LIB_INPUTS)
 	$(COMPILE) --check src/session/polkit_agent.fsc
 	$(COMPILE) -I tests --check $(POLKIT_DIR)/run.fsc
@@ -47,10 +49,11 @@ POLKIT_TEST_DEPS = build/polkit-agent-test build/polkit-agent-bus.conf build/fak
 	build/lopix-session build/lopix-wm build/lopix-shell build/lopix-screenshot build/session-noagent/.ready
 
 POLKIT_PRIVATE_EXTRA = --bind "$(CURDIR)/build/polkit-shots" /out --ro-bind "$(CURDIR)/build/session-noagent" /session-noagent
-polkit-agent-test: PRIVATE_EXTRA = $(POLKIT_PRIVATE_EXTRA)
-polkit-agent-test: polkit-agent-check $(POLKIT_TEST_DEPS)
+polkit-agent-test: polkit-agent-check $(POLKIT_PARTS)
+$(POLKIT_PARTS): PRIVATE_EXTRA = $(POLKIT_PRIVATE_EXTRA)
+$(POLKIT_PARTS): $(POLKIT_TEST_DEPS)
 	mkdir -p build/polkit-shots
-	$(PRIVATE) timeout 240 /build/polkit-agent-test
+	$(PRIVATE) timeout 90 /build/polkit-agent-test $(patsubst polkit-agent-%,%,$@)
 
 polkit-agent-shots: PRIVATE_EXTRA = $(POLKIT_PRIVATE_EXTRA)
 polkit-agent-shots: polkit-agent-check $(POLKIT_TEST_DEPS)

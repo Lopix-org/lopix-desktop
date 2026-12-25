@@ -2,7 +2,7 @@ include desktop-keys.mk
 
 # Super pressed alone as a real key in the real desktop, everything that must
 # not count as alone, programs that hold the keyboard, and the switch.
-SUPER_CASES := super-key-alone super-key-others super-key-held super-key-setting
+SUPER_CASES := super-key-alone super-key-others super-key-pointer super-key-defaults super-key-held super-key-setting
 .PHONY: super-key-check super-key-test $(SUPER_CASES)
 super-key-test: super-key-check $(SUPER_CASES)
 super-key-check: $(LIB_INPUTS)

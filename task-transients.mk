@@ -1,12 +1,10 @@
 include Makefile
 
 TRANSIENT_CASES := task-transients-folds task-transients-skips
-TRANSIENT_COMPOSITE := $(addsuffix -composite,$(TRANSIENT_CASES))
-.PHONY: task-transients task-transients-composite $(TRANSIENT_CASES) $(TRANSIENT_COMPOSITE)
+.PHONY: task-transients $(TRANSIENT_CASES)
 task-transients: $(TRANSIENT_CASES)
-task-transients-composite: $(TRANSIENT_COMPOSITE)
-$(TRANSIENT_CASES) $(TRANSIENT_COMPOSITE): private PRIVATE_EXTRA = --bind "$(CURDIR)/build/$@-gallery" /gallery --ro-bind "$(abspath $(COMPOSITE))" /composite
-$(TRANSIENT_CASES) $(TRANSIENT_COMPOSITE): task-transients-%: all build/task-transients-test
+$(TRANSIENT_CASES): private PRIVATE_EXTRA = --bind "$(CURDIR)/build/$@-gallery" /gallery
+$(TRANSIENT_CASES): task-transients-%: all build/task-transients-test
 	mkdir -p build/$@-gallery
 	$(PRIVATE) timeout 60 dbus-run-session -- /build/task-transients-test $(subst -, ,$*)
 

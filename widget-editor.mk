@@ -1,9 +1,8 @@
 include Makefile
 
-EDITOR_TESTS = widget-editor-test widget-editor-composite
+EDITOR_TESTS = widget-editor-test
 .PHONY: $(EDITOR_TESTS)
-widget-editor-composite: EDITOR_CM = --ro-bind "$(abspath $(COMPOSITE))" /composite
-$(EDITOR_TESTS): PRIVATE_EXTRA = --bind "$(CURDIR)/build/$@" /gallery $(EDITOR_CM)
+$(EDITOR_TESTS): PRIVATE_EXTRA = --bind "$(CURDIR)/build/$@" /gallery --ro-bind "$(abspath $(COMPOSITE))" /composite
 $(EDITOR_TESTS): build/widget-editor-observer build/lopix-wm build/lopix-session build/lopix-shell
 	mkdir -p build/$@
 	$(PRIVATE) timeout 60 dbus-run-session -- /build/widget-editor-observer

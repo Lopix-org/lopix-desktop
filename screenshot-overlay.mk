@@ -2,9 +2,6 @@ include screenshot-tool.mk
 
 SHOT_RUNS := $(addprefix screenshot-choices-,screens hands video large reader)
 .PHONY: screenshot-overlay-check screenshot-overlay-drag screenshot-choices-test screenshot-overlay-test $(SHOT_RUNS)
-build/lopix-screenshot-overlay: src/shell/screenshot_overlay.fsc src/shared/extended_shortcuts.fsc src/shared/shortcuts.fsc $(CAPTURE_INPUTS) src/settings/placement.fsc screenshot-overlay.mk $(SHARED_INPUTS) | build
-	$(COMPILE) --check $<
-	$(COMPILE) $< -o $@
 
 build/screenshot-overlay-test: tests/screenshot_overlay/run.fsc src/shell/screenshot_overlay.fsc $(wildcard tests/integration/*.fsc) screenshot-overlay.mk $(SHARED_INPUTS) | build
 	$(COMPILE) -I tests --check $<

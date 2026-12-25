@@ -52,6 +52,12 @@ WATCHED = $(subst --chdir /tmp --,--cap-add CAP_SYS_PTRACE --chdir /tmp --,$(PRI
 build/hang-report: tests/hang/report.fsc | build
 	$(COMPILE) $< -o $@
 
+# A server that gets touch devices and gestures from a script. It is built from
+# the server's sources, with the input that its own tests have for libinput.
+LOPIX_SERVER_REPO ?= $(dir $(abspath $(LOPIX_LIBS_REPO)))lopix-server
+build/touch-server: tests/touch_input/server.fsc $(LOPIX_SERVER_REPO)/tests/scripted_input.fsc Makefile | build
+	$(FICSHC) -I $(LOPIX_SERVER_REPO)/src -I $(LOPIX_SERVER_REPO)/tests -I $(FICSH_ROOT) $(FLAGS) $< -o $@
+
 COMPOSITE ?= ../lopix-composite/build/lopix-composite
 .PHONY: integration-composite
 integration: build/lopix-wm build/wm-test

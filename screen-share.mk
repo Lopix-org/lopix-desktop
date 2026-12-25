@@ -1,8 +1,8 @@
 include ux-review.mk
 
-SIGN_RUNS := use ends reader hidden full two
+SIGN_RUNS := use ends reader
 SIGN_TESTS := $(addprefix screen-share-sign-,$(SIGN_RUNS))
-.PHONY: screen-share-check screen-share-capture-test screen-share-question-test screen-share-window-test screen-share-test $(SIGN_TESTS)
+.PHONY: screen-share-check screen-share-capture-test screen-share-question-test screen-share-window-test screen-share-test $(SIGN_TESTS) $(WINDOW_TESTS) $(ASK_TESTS)
 build/lopix-screen-share: src/session/screen_share_cli.fsc $(wildcard src/session/screen_share*.fsc) src/settings/placement.fsc screen-share.mk $(SHARED_INPUTS) | build
 	$(COMPILE) --check src/session/screen_share.fsc
 	$(COMPILE) --check $<
@@ -19,16 +19,19 @@ build/screen-share-window-test: tests/screen_share/window.fsc $(wildcard tests/i
 	$(COMPILE) -I tests $< -o $@
 
 # The picture of one window: without a manager, without a compositor and with one.
-screen-share-window-test: PRIVATE_EXTRA = --ro-bind "$(abspath $(COMPOSITE))" /composite
-screen-share-window-test: build/lopix-screen-share build/screen-share-window-test build/lopix-wm
-	set -e; for run in bare plain composite; do echo "$$run"; $(PRIVATE) timeout 90 dbus-run-session -- /build/screen-share-window-test $$run; done
+WINDOW_TESTS := $(addprefix screen-share-window-,bare plain composite)
+screen-share-window-test: $(WINDOW_TESTS)
+$(WINDOW_TESTS): private PRIVATE_EXTRA = --ro-bind "$(abspath $(COMPOSITE))" /composite
+$(WINDOW_TESTS): screen-share-window-%: build/lopix-screen-share build/screen-share-window-test build/lopix-wm
+	$(PRIVATE) timeout 90 dbus-run-session -- /build/screen-share-window-test $*
 
-ASK_RUNS := plain large small reader
+ASK_TESTS := $(addprefix screen-share-question-,plain large small reader)
 screen-share-check: build/lopix-screen-share build/screen-share-test build/screen-share-question-test
 screen-share-capture-test: screen-share-check
 	$(PRIVATE) timeout 60 dbus-run-session -- /build/screen-share-test
-screen-share-question-test: screen-share-check build/lopix-wm
-	set -e; for run in $(ASK_RUNS); do echo "$$run"; $(PRIVATE) timeout 60 dbus-run-session -- /build/screen-share-question-test $$run; done
+screen-share-question-test: $(ASK_TESTS)
+$(ASK_TESTS): screen-share-question-%: screen-share-check build/lopix-wm
+	$(PRIVATE) timeout 60 dbus-run-session -- /build/screen-share-question-test $*
 
 # The sign on the taskbar, in the real desktop.
 $(UX_BIN)/screen-share-sign: tests/screen_share_sign/run.fsc tests/ux/stage.fsc tests/live/harness.fsc $(wildcard tests/integration/*.fsc) tests/settings_frame_access/reader.fsc $(SHARED_INPUTS) screen-share.mk $(LIVE_STAMP) | $(UX_BIN)

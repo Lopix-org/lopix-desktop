@@ -1,6 +1,6 @@
 include Makefile
 
-build/start-click: tests/start_click/run.fsc $(wildcard tests/start_click/*.conf) tests/start_input/grab.fsc tests/integration/start_spots.fsc tests/integration/xlib.fsc tests/integration/picture.fsc tests/integration/process.fsc $(SHARED_INPUTS) start-click.mk | build
+build/start-click: tests/start_click/run.fsc $(wildcard tests/start_click/*) tests/start_input/grab.fsc tests/integration/start_spots.fsc tests/integration/xlib.fsc tests/integration/picture.fsc tests/integration/process.fsc $(SHARED_INPUTS) start-click.mk | build
 	$(COMPILE) -I tests $< -o $@
 
 CLICK_BASE := $(foreach mode,plain composite,$(addprefix start-click-$(mode)-,burst release painted held))

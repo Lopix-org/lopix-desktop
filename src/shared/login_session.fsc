@@ -1,0 +1,346 @@
+// The logind session that this program belongs to, over the system bus: when
+// logind asks to lock or unlock it, and who is in front on its seat. Only what
+// comes from logind itself counts. Nothing here waits for an answer, and nothing
+// here locks. lopix-session follows all of it, the lock screen only Unlock.
+import lopix.service.bus as sd
+import lopix.service.client as svc
+import shared.event_wait as wait
+import std.mem
+import std.os
+
+extern "libsystemd.so.0" fn sd_bus_message_skip(m: *void, types: *const u8) -> i32
+extern "libsystemd.so.0" fn sd_bus_message_get_path(m: *void) -> *const u8
+extern "libsystemd.so.0" fn sd_bus_message_get_member(m: *void) -> *const u8
+extern "libc.so.6" fn getpid() -> i32
+extern "libc.so.6" fn getuid() -> u32
+
+const SERVICE = "org.freedesktop.login1"
+const MANAGER_PATH = "/org/freedesktop/login1"
+const MANAGER = "org.freedesktop.login1.Manager"
+const SESSION = "org.freedesktop.login1.Session"
+const SEAT = "org.freedesktop.login1.Seat"
+const PROPERTIES = "org.freedesktop.DBus.Properties"
+const ASKED_RULE = "type='signal',sender='org.freedesktop.login1',interface='org.freedesktop.login1.Session'"
+const SEAT_RULE = "type='signal',sender='org.freedesktop.login1',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',path_namespace='/org/freedesktop/login1/seat'"
+const PATH_MAX = 256
+const EARLY = 8
+const ANSWER_MS = 3000
+// After an error, or without a system bus.
+const AGAIN_MS = 5000
+
+enum Word { None, Lock, Unlock, Front }
+// Who has the seat. Console is a text console on which the same user is logged
+// in. Nobody is a console without any session: a login prompt, or a login screen
+// that is only starting. Unknown until logind has said it once.
+enum Front { Unknown, Ours, Nobody, Console, Other }
+enum Ask { None, Path, Seat, Front, Who, Hint }
+
+struct Early { path: [PATH_MAX]u8, word: i64 }
+
+struct Login {
+    client: svc.Client, asked: *void, seats: *void, deaf: bool, generation: u64,
+    // Without it only Lock and Unlock are followed.
+    follow: bool,
+    ask: Ask, retry_ns: i64, word: Word,
+    path: [PATH_MAX]u8, seat: [PATH_MAX]u8, seat_known: bool, seat_changed: bool,
+    // The session in front, the one that is asked about, and what came of it.
+    front: Front, front_path: [PATH_MAX]u8, who: [PATH_MAX]u8,
+    // What came before logind said which session is ours.
+    early: [EARLY]Early, early_count: i64,
+    // LockedHint: -1 unknown, 0, 1.
+    want: i64, told: i64, sent: i64, hint_ns: i64,
+}
+
+fn keep(out: *u8, text: *const u8) -> bool {
+    if text == null || str_len(text) >= PATH_MAX { return false }
+    mem_copy_bytes(out, text, str_len(text)+1)
+    return true
+}
+
+fn from_logind(l: *const Login, m: *void) -> bool {
+    let sender = sd.sd_bus_message_get_sender(m)
+    return sender != null && l.client.owner[0] != 0 && str_equal(sender, &l.client.owner)
+}
+
+fn asked(m: *void, data: *void, err: *void) -> i32 {
+    let l = data as *Login
+    let member = sd_bus_message_get_member(m)
+    let path = sd_bus_message_get_path(m)
+    if !from_logind(l, m) || member == null || path == null { return 0 }
+    var word = Word.None
+    if str_equal(member, "Lock") { word = Word.Lock }
+    if str_equal(member, "Unlock") { word = Word.Unlock }
+    if word == Word.None { return 0 }
+    if l.path[0] != 0 {
+        if str_equal(path, &l.path) { l.word = word }
+        return 0
+    }
+    // The last word for each session counts.
+    for &e in l.early[..l.early_count] { if str_equal(&e.path, path) { e.word = word as i64; return 0 } }
+    if l.early_count < EARLY && keep(&l.early[l.early_count].path, path) {
+        l.early[l.early_count].word = word as i64
+        l.early_count += 1
+    }
+    return 0
+}
+
+fn seat_moved(m: *void, data: *void, err: *void) -> i32 {
+    let l = data as *Login
+    let path = sd_bus_message_get_path(m)
+    if from_logind(l, m) && path != null && str_equal(path, &l.seat) { l.seat_changed = true }
+    return 0
+}
+
+fn listening(m: *void, data: *void, err: *void) -> i32 {
+    if sd.sd_bus_message_get_error(m) != null { (data as *Login).deaf = true }
+    return 1
+}
+
+// Another logind, or none. Who was in front before still counts.
+fn forget(l: *Login) {
+    l.ask = Ask.None
+    l.retry_ns = 0
+    l.path[0] = 0
+    l.seat[0] = 0
+    l.seat_known = false
+    l.seat_changed = true
+    l.who[0] = 0
+    l.early_count = 0
+    l.told = -1
+    l.hint_ns = 0
+}
+
+fn connect(l: *Login) {
+    l.deaf = false
+    if svc.open(&l.client, SERVICE, true) != svc.Error.None ||
+       sd.sd_bus_add_match_async(l.client.bus, &l.asked, ASKED_RULE, asked, listening, l) < 0 ||
+       (l.follow && sd.sd_bus_add_match_async(l.client.bus, &l.seats, SEAT_RULE, seat_moved, listening, l) < 0) { disconnect(l) }
+}
+
+fn disconnect(l: *Login) {
+    l.asked = sd.sd_bus_slot_unref(l.asked)
+    l.seats = sd.sd_bus_slot_unref(l.seats)
+    svc.close(&l.client)
+    l.generation = 0
+    forget(l)
+    l.retry_ns = os_clock_ns()+AGAIN_MS*1000000
+}
+
+// l must stay where it is until close().
+fn open(l: *Login, follow: bool) {
+    *l = Login { follow:follow,want:-1,told:-1,seat_changed:true }
+    connect(l)
+}
+fn close(l: *Login) { disconnect(l) }
+
+// --- the questions, one at a time
+
+fn give_pid(m: *void, data: *void) -> bool {
+    let pid = getpid() as u32
+    return sd.sd_bus_message_append_basic(m, 'u', &pid) >= 0
+}
+fn give_seat(m: *void, data: *void) -> bool {
+    return sd.sd_bus_message_append_basic(m, 's', SESSION) >= 0 && sd.sd_bus_message_append_basic(m, 's', "Seat") >= 0
+}
+fn give_front(m: *void, data: *void) -> bool {
+    return sd.sd_bus_message_append_basic(m, 's', SEAT) >= 0 && sd.sd_bus_message_append_basic(m, 's', "ActiveSession") >= 0
+}
+fn give_all(m: *void, data: *void) -> bool { return sd.sd_bus_message_append_basic(m, 's', SESSION) >= 0 }
+fn give_hint(m: *void, data: *void) -> bool {
+    var on = (data as *Login).sent as i32
+    return sd.sd_bus_message_append_basic(m, 'b', &on) >= 0
+}
+
+// What is to be asked now. When it is not yet time, until says when.
+fn next_ask(l: *const Login, now: i64, until: *i64) -> Ask {
+    *until = l.retry_ns
+    if l.path[0] == 0 {
+        if now >= l.retry_ns { return Ask.Path }
+        return Ask.None
+    }
+    let hint = l.want >= 0 && l.want != l.told
+    if hint && now >= l.hint_ns { return Ask.Hint }
+    var next = Ask.None
+    if l.follow {
+        if l.who[0] != 0 { next = Ask.Who }
+        else if !l.seat_known { next = Ask.Seat }
+        else if l.seat[0] != 0 && l.seat_changed { next = Ask.Front }
+    }
+    if next != Ask.None && now >= l.retry_ns { return next }
+    if next == Ask.None { *until = 0 }
+    if hint && (*until == 0 || l.hint_ns < *until) { *until = l.hint_ns }
+    return Ask.None
+}
+
+fn question(l: *Login) {
+    if l.client.state != svc.State.Ready { return }
+    let now = os_clock_ns()
+    var until: i64
+    let next = next_ask(l, now, &until)
+    var q = svc.Method { path:&l.path,interface:PROPERTIES,member:"Get",signature:"v",data:l }
+    match next {
+        Ask.None => { return }
+        Ask.Path => { q.path = MANAGER_PATH; q.interface = MANAGER; q.member = "GetSessionByPID"; q.signature = "o"; q.encode = give_pid }
+        Ask.Seat => { q.encode = give_seat }
+        Ask.Front => { q.path = &l.seat; q.encode = give_front; l.seat_changed = false }
+        Ask.Who => { q.path = &l.who; q.member = "GetAll"; q.signature = "a{sv}"; q.encode = give_all }
+        Ask.Hint => { l.sent = l.want; q.interface = SESSION; q.member = "SetLockedHint"; q.signature = ""; q.encode = give_hint }
+    }
+    if svc.request(&l.client, q, ANSWER_MS) == svc.Error.None { l.ask = next; return }
+    if next == Ask.Front { l.seat_changed = true }
+    if next == Ask.Hint { l.hint_ns = now+AGAIN_MS*1000000 } else { l.retry_ns = now+AGAIN_MS*1000000 }
+}
+
+// --- the answers
+
+fn read_place(m: *void, out: *u8) -> bool {
+    var id: *const u8
+    var path: *const u8
+    if sd.sd_bus_message_enter_container(m, 'v', "(so)") <= 0 || sd.sd_bus_message_enter_container(m, 'r', "so") <= 0 ||
+       sd.sd_bus_message_read_basic(m, 's', &id) <= 0 || sd.sd_bus_message_read_basic(m, 'o', &path) <= 0 { return false }
+    out[0] = 0
+    // Nothing there is an empty name and the path "/".
+    return id[0] == 0 || keep(out, path)
+}
+
+// Only a text console on which the same user is logged in. Whatever cannot be
+// read is somebody else.
+fn same_user_text(m: *void) -> bool {
+    var user = false
+    var text = false
+    var person = false
+    if sd.sd_bus_message_enter_container(m, 'a', "{sv}") <= 0 { return false }
+    while sd.sd_bus_message_enter_container(m, 'e', "sv") > 0 {
+        var name: *const u8
+        var value: *const u8
+        if sd.sd_bus_message_read_basic(m, 's', &name) <= 0 { return false }
+        if str_equal(name, "User") {
+            var uid: u32
+            if sd.sd_bus_message_enter_container(m, 'v', "(uo)") <= 0 || sd.sd_bus_message_enter_container(m, 'r', "uo") <= 0 ||
+               sd.sd_bus_message_read_basic(m, 'u', &uid) <= 0 || sd_bus_message_skip(m, "o") < 0 ||
+               sd.sd_bus_message_exit_container(m) < 0 || sd.sd_bus_message_exit_container(m) < 0 { return false }
+            user = uid == getuid()
+        } else if str_equal(name, "Type") || str_equal(name, "Class") {
+            let kind = name[0] == 'T'
+            if sd.sd_bus_message_enter_container(m, 'v', "s") <= 0 || sd.sd_bus_message_read_basic(m, 's', &value) <= 0 ||
+               sd.sd_bus_message_exit_container(m) < 0 { return false }
+            if kind { text = str_equal(value, "tty") }
+            // user, user-early, user-light and so on, but no greeter and no lock-screen.
+            else { person = str_len(value) >= 4 && mem_cmp_bytes(value, "user", 4) == 0 }
+        } else if sd_bus_message_skip(m, "v") < 0 { return false }
+        if sd.sd_bus_message_exit_container(m) < 0 { return false }
+    }
+    return user && text && person
+}
+
+fn stands(l: *Login, front: Front, path: *const u8) {
+    if l.front == front && str_equal(&l.front_path, path) { return }
+    l.front = front
+    keep(&l.front_path, path)
+    l.word = Word.Front
+}
+
+fn answer(l: *Login) {
+    let ask = l.ask
+    let m = l.client.reply
+    let good = l.client.error == svc.Error.None
+    var path: *const u8
+    var ok = false
+    l.ask = Ask.None
+    match ask {
+        Ask.Path => {
+            ok = good && sd.sd_bus_message_read_basic(m, 'o', &path) > 0 && keep(&l.path, path)
+            if ok {
+                for &e in l.early[..l.early_count] { if str_equal(&e.path, &l.path) { l.word = e.word as Word } }
+                l.early_count = 0
+            }
+        }
+        Ask.Seat => {
+            ok = good && read_place(m, &l.seat)
+            l.seat_known = ok
+        }
+        Ask.Front => {
+            var there: [PATH_MAX]u8
+            ok = good && read_place(m, &there)
+            if !ok { l.seat_changed = true }
+            else if there[0] == 0 { stands(l, Front.Nobody, "") }
+            else if str_equal(&there, &l.path) { stands(l, Front.Ours, &there) }
+            else { l.who = there }
+        }
+        Ask.Who => {
+            // It may be gone again. It was in front all the same.
+            var front = Front.Other
+            if good && same_user_text(m) { front = Front.Console }
+            stands(l, front, &l.who)
+            l.who[0] = 0
+            ok = true
+        }
+        Ask.Hint => {
+            if good { l.told = l.sent } else { l.hint_ns = os_clock_ns()+AGAIN_MS*1000000 }
+            ok = true
+        }
+        _ => { ok = true }
+    }
+    if !ok { l.retry_ns = os_clock_ns()+AGAIN_MS*1000000 }
+    svc.discard(&l.client)
+    l.client.state = svc.State.Ready
+}
+
+// The next word, one for each call. None when there is no more.
+fn turn(l: *Login) -> Word {
+    if l.client.bus == null {
+        if os_clock_ns() < l.retry_ns { return Word.None }
+        connect(l)
+        if l.client.bus == null { return Word.None }
+    }
+    loop {
+        let more = svc.dispatch(&l.client)
+        if more < 0 || l.deaf { disconnect(l); return Word.None }
+        if l.client.generation != l.generation { forget(l); l.generation = l.client.generation }
+        if l.client.state == svc.State.Complete { answer(l) }
+        if l.word != Word.None {
+            let word = l.word
+            l.word = Word.None
+            return word
+        }
+        if more == 0 { break }
+    }
+    question(l)
+    return Word.None
+}
+
+// There is a logind, and it has not said yet which session is ours.
+fn is_finding(l: *const Login) -> bool {
+    return l.client.bus != null && l.client.state != svc.State.Absent && l.path[0] == 0 && l.retry_ns == 0
+}
+
+// What logind shows as LockedHint. turn() sends it.
+fn hint(l: *Login, locked: bool) { l.want = locked as i64 }
+
+// When turn() has something to do. fd is -1 without a bus. The time is on the
+// clock of os_clock_ns, 0 for none.
+fn interest(l: *Login, fd: *i32, events: *i16) -> i64 {
+    var i: svc.Interest
+    *fd = -1
+    if l.client.bus == null { return l.retry_ns | 1 }
+    if !svc.interest(&l.client, &i) { return 1 }
+    *fd = i.fd
+    *events = i.events
+    var until: i64
+    if l.client.state == svc.State.Ready && next_ask(l, os_clock_ns(), &until) != Ask.None { until = 1 }
+    if l.client.state != svc.State.Ready { until = 0 }
+    // 0 means that there is work already, and a very large one never.
+    if i.deadline_us < 0x20000000000000u64 {
+        let due = i.deadline_us as i64*1000 | 1
+        if until == 0 || due < until { until = due }
+    }
+    return until
+}
+
+fn watch(l: *Login, w: *wait.Wait) {
+    var fd: i32
+    var events: i16
+    let until = interest(l, &fd, &events)
+    if fd >= 0 { wait.add(w, fd, events) }
+    wait.before(w, until)
+}

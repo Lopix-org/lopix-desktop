@@ -81,7 +81,7 @@ LIVE_ACCESS := $(addprefix build/live-page-access/,orca onboard)
 $(LIVE_ACCESS): tests/accessibility/fake_reader.fsc settings-live.mk $(LIB_INPUTS) | build
 	mkdir -p $(@D)
 	$(COMPILE) $< -o $@
-settings-live-access: $(LIVE_ACCESS)
+settings-live-access: $(LIVE_ACCESS) build/lopix-finder
 settings-live-access: private PRIVATE_EXTRA += --ro-bind "$(CURDIR)/build/live-page-access" /tools
 # Own folders for what starts at login, and two apps to choose from.
 settings-live-startup: private PRIVATE_EXTRA += --setenv XDG_CONFIG_DIRS /tmp/xdg --setenv XDG_CONFIG_HOME /tmp/config \

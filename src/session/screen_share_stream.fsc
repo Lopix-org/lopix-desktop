@@ -1,0 +1,396 @@
+// Gives the pictures to PipeWire, from where programs take them that asked the desktop
+// portal: OBS, players, calls.
+//
+// Nothing is copied here. The server writes each picture straight into the memory that the
+// reader gets, and only the rows that this piece of memory misses. A piece is written only
+// while nobody reads it: PipeWire gives it out, and takes it back when it is whole. When
+// all of them are with a reader that is slow, nothing is read, and the next picture has
+// everything that happened meanwhile. A reader gets and gives back a piece only in a turn of
+// PipeWire, and those come from here. So while a picture waits there are turns without one.
+// A turn that begins before the last one has ended loses its picture.
+// While nobody listens nothing is read either.
+//
+// The library calls back on a thread of its own, with its lock held. What it changes is only
+// looked at with that lock. Requests to the X server are made on the thread of the program.
+import notifications.sound as pw
+import record.pictures as pics
+import session.screen_share_format as spa
+import shared.event_wait as wait
+import std.math
+import std.mem
+import std.os
+import lopix.x11.core
+
+extern "libc.so.6" fn dlopen(name: *const u8,flags: i32) -> *void
+extern "libc.so.6" fn dlsym(handle: *void,symbol: *const u8) -> *void
+extern "libc.so.6" fn memfd_create(name: *const u8,flags: u32) -> i32
+extern "libc.so.6" fn ftruncate(fd: i32,n: i64) -> i32
+extern "libc.so.6" fn fcntl(fd: i32,what: i32,value: i32) -> i32
+extern "libc.so.6" fn strtoull(text: *const u8,end: **u8,base: i32) -> u64
+
+struct Library {
+    loaded: bool, there: bool,
+    lock: extern fn(*void), unlock: extern fn(*void),
+    update: extern fn(*void,**const u32,u32) -> i32,
+    node: extern fn(*void) -> u32, about: extern fn(*void) -> *void, get: extern fn(*void,*const u8) -> *const u8,
+    turn: extern fn(*void) -> i32,
+}
+var lib: Library
+// The same events as in pipewire/stream.h, with what sound does not need.
+struct Events {
+    version: u32,
+    destroy: *void, state: fn(*void,i32,i32,*const u8), control: *void, io: *void, param: fn(*void,u32,*const u32),
+    add_buffer: fn(*void,*pw.Buffer), remove_buffer: fn(*void,*pw.Buffer), process: fn(*void), drained: *void, command: *void, turned: fn(*void),
+}
+struct Meta { kind: u32, size: u32, data: *u8 }
+struct Header { flags: u32, offset: u32, pts: i64, dts: i64, seq: u64 }
+struct Region { x: i32, y: i32, w: u32, h: u32 }
+struct Cursor { id: u32, flags: u32, x: i32, y: i32, hot_x: i32, hot_y: i32, bitmap: u32 }
+struct Bitmap { format: u32, w: u32, h: u32, stride: i32, offset: u32 }
+
+const PROPERTIES = "media.role=Screen media.name=Screen node.name=lopix-screen-share application.name=Lopix"
+const SLOTS = 16
+const POINTER = 256 // The side of the largest one
+const CURSOR_SIZE = 28+20+POINTER*POINTER*4
+const PATIENCE = 5000000000
+const LONGEST_TURN = 100000000 // A reader that hangs does not end it
+
+// One piece of memory that a reader sees.
+struct Slot {
+    used: bool, buffer: *pw.Buffer, fd: i64, w: i64, h: i64,
+    target: pics.Target, joined: bool,
+}
+struct Stream {
+    d: *const Display, loop_thread: *void, stream: *void, events: Events,
+    rate: i64, pointer: bool,
+    // By the thread of the library.
+    slots: [SLOTS]Slot, state: i32, lost: bool, agreed: spa.Agreed, fresh: bool,
+    // The piece that is ours at the moment.
+    held: *Slot,
+    // A turn goes on, and since when. `again` is when to look for a piece again, or 0.
+    turning: bool, turned: i64, own_turns: bool, again: i64,
+    number: u64, card: bool, modifier: u64,
+    node: u32, serial: u64,
+}
+var s: Stream
+
+fn load() -> bool {
+    if lib.loaded { return lib.there }
+    lib.loaded = true
+    if !pw.load() { return false }
+    let h = dlopen(pw.LIBRARY,2)
+    if h == null { return false }
+    let names = ["pw_thread_loop_lock","pw_thread_loop_unlock","pw_stream_update_params","pw_stream_get_node_id","pw_stream_get_properties","pw_properties_get","pw_stream_trigger_process"]
+    var at: [7]*void
+    for i, name in names {
+        at[i] = dlsym(h,name)
+        if at[i] == null { return false }
+    }
+    lib.lock = at[0] as extern fn(*void)
+    lib.unlock = at[1] as extern fn(*void)
+    lib.update = at[2] as extern fn(*void,**const u32,u32) -> i32
+    lib.node = at[3] as extern fn(*void) -> u32
+    lib.about = at[4] as extern fn(*void) -> *void
+    lib.get = at[5] as extern fn(*void,*const u8) -> *const u8
+    lib.turn = at[6] as extern fn(*void) -> i32
+    lib.there = true
+    return true
+}
+fn hold() { (lib.lock)(s.loop_thread) }
+fn let_go() { (lib.unlock)(s.loop_thread) }
+
+// ---- On the thread of the library ----
+
+fn on_state(data: *void,old: i32,now: i32,error: *const u8) {
+    s.state = now
+    if now == -1 || (now == 0 && old > 0) { s.lost = true }
+    if now == 3 { s.fresh = true }
+    wait.wake()
+}
+fn on_param(data: *void,id: u32,param: *const u32) {
+    if id != spa.FORMAT { return }
+    var a: spa.Agreed
+    if !spa.read_format(param,&a) { return }
+    s.agreed = a
+    s.fresh = true
+    var pods: [4]spa.Pod
+    var most = SLOTS
+    if a.card { most = PIXMAPS }
+    spa.ask_buffers(&pods[0],a.w,a.h,most,a.card)
+    spa.ask_meta(&pods[1],spa.HEADER,32)
+    spa.ask_damage(&pods[2],pics.RECTS+2)
+    spa.ask_meta(&pods[3],spa.CURSOR,CURSOR_SIZE)
+    var all: [4]*const u32
+    for i, &one in pods { all[i] = (&one.words) as *const u32 }
+    let _ = (lib.update)(s.stream,&all[0],3+s.pointer as u32)
+    wait.wake()
+}
+// Memory of a fixed size, so that no reader can take it away under the server.
+fn memory(size: i64) -> i64 {
+    let fd = memfd_create("lopix-screen-share",3) // Close on exec, and can be sealed
+    if fd < 0 { return -1 }
+    if ftruncate(fd,size) != 0 || fcntl(fd,1033,6) != 0 { os_close(fd as i64); return -1 } // F_ADD_SEALS, shrink and grow
+    return fd as i64
+}
+fn on_add(data: *void,b: *pw.Buffer) {
+    let d = b.buffer.data
+    b.user = null
+    if s.agreed.card { add_card(b); return }
+    if b.buffer.datas < 1 || (d.kind & 1u32 << spa.MEMFD) == 0 { return }
+    for &one in s.slots {
+        if one.used || one.target.copy != 0 { continue }
+        let size = s.agreed.w*s.agreed.h*4
+        let fd = memory(size)
+        if fd < 0 { return }
+        let at = @syscall(9,0,size,3,1,fd,0) // Read and write, shared
+        if at <= 0 { os_close(fd); return }
+        *one = Slot { used:true,buffer:b,fd:fd,w:s.agreed.w,h:s.agreed.h }
+        one.target.bytes = at as *u8
+        one.target.room = size
+        d.kind = spa.MEMFD
+        d.flags = 11 // Can be read, written and mapped
+        d.fd = fd
+        d.map = 0
+        d.most = size as u32
+        d.data = at as *u8
+        b.user = one as *void
+        s.fresh = true
+        return
+    }
+}
+fn on_remove(data: *void,b: *pw.Buffer) {
+    let one = b.user as *Slot
+    if one == null { return }
+    b.user = null
+    one.buffer = null
+    if s.held == one { s.held = null }
+    // The rest goes on the other thread, which may be filling it.
+    wait.wake()
+}
+fn on_process(data: *void) { wait.wake() }
+fn on_turned(data: *void) { s.turning = false; wait.wake() }
+fn turn(now: i64) {
+    s.turning = true
+    s.turned = now
+    let _ = (lib.turn)(s.stream)
+}
+
+// ---- On the thread of the program ----
+
+// Asks PipeWire for a stream of this size, that nobody listens to yet. False without PipeWire.
+fn open_stream(d: *const Display,p: *pics.Pictures,rate: i64) -> bool {
+    s = Stream { d:d,rate:rate,pointer:p.apart }
+    if !load() || !pics.has_segments(d) { return false }
+    s.loop_thread = pw.lib.loop_new("lopix-screen-share",null)
+    if s.loop_thread == null { return false }
+    s.events = Events { version:2,state:on_state,param:on_param,add_buffer:on_add,remove_buffer:on_remove,process:on_process,turned:on_turned }
+    s.stream = pw.lib.stream_new(pw.lib.loop_of(s.loop_thread),"Screen",pw.lib.properties(PROPERTIES),&s.events as *const pw.Events,null)
+    if s.stream == null { return false }
+    var pods: [2]spa.Pod
+    var offers: [2]*const u32
+    let n = offer(p,pods[..],offers[..])
+    // To the readers, at the pace of this program, in memory of this program.
+    if pw.lib.connect(s.stream,1,0xffffffff,0x108,&offers[0],n) < 0 || pw.lib.start(s.loop_thread) < 0 { return false }
+    let end = os_clock_ns()+PATIENCE
+    while os_clock_ns() < end {
+        hold()
+        if s.state >= 2 && s.node == 0 {
+            s.node = (lib.node)(s.stream)
+            let about = (lib.about)(s.stream)
+            if about != null {
+                let text = (lib.get)(about,"object.serial")
+                if text != null { s.serial = strtoull(text,null,10) }
+            }
+        }
+        let lost = s.lost
+        let ready = s.node != 0 && s.node != 0xffffffff
+        let_go()
+        if lost { return false }
+        if ready { return true }
+        var w: wait.Wait
+        wait.begin(&w)
+        wait.before(&w,os_clock_ns()+20000000)
+        if !wait.block(&w) { return false }
+    }
+    return false
+}
+// Before the pictures end, because they know the pieces of memory.
+fn close_stream(p: *pics.Pictures) {
+    if s.loop_thread != null { pw.lib.stop(s.loop_thread) }
+    if s.stream != null { pw.lib.stream_free(s.stream) }
+    if s.loop_thread != null { pw.lib.loop_free(s.loop_thread) }
+    for &one in s.slots { if one.used || one.target.copy != 0 { free_slot(p,one) } }
+    s = Stream {}
+}
+fn free_slot(p: *pics.Pictures,one: *Slot) {
+    if one.joined { pics.leave(p,&one.target) }
+    if one.used && one.fd > 0 { os_close(one.fd) }
+    pics.drop_target(s.d,&one.target)
+    *one = Slot {}
+}
+
+fn offer(p: *pics.Pictures,pods: []spa.Pod,offers: []*const u32) -> u32 {
+    s.card = p.card && make_pixmaps(p)
+    var n = 0
+    if s.card { spa.offer_pictures(&pods[0],p.place.w,p.place.h,s.rate,true,s.modifier); n = 1 }
+    spa.offer_pictures(&pods[n],p.place.w,p.place.h,s.rate,false,0)
+    for i in 0..n+1 { offers[i] = (&pods[i].words) as *const u32 }
+    return (n+1) as u32
+}
+// The pictures have another size from now on.
+fn resize_stream(p: *pics.Pictures) {
+    hold()
+    var pods: [2]spa.Pod
+    var offers: [2]*const u32
+    let n = offer(p,pods[..],offers[..])
+    let _ = (lib.update)(s.stream,&offers[0],n)
+    let_go()
+}
+fn stream_lost() -> bool {
+    hold()
+    let lost = s.lost
+    let_go()
+    return lost
+}
+// Whether somebody wants a picture and there is memory for it.
+fn stream_ready(p: *pics.Pictures) -> bool {
+    hold()
+    for &one in s.slots { if one.used && one.buffer == null { free_slot(p,one) } }
+    if s.state == 3 && s.held == null {
+        loop {
+            let b = pw.lib.dequeue(s.stream) as *pw.Buffer
+            if b == null { break }
+            // One without memory cannot be used.
+            if b.user != null { s.held = b.user as *Slot; break }
+            pw.lib.queue(s.stream,b)
+            break
+        }
+    }
+    let now = os_clock_ns()
+    if s.turning && now-s.turned >= LONGEST_TURN { s.turning = false }
+    // PipeWire makes turns by itself until the first one from here.
+    if s.state == 3 && !s.own_turns { s.own_turns = true; turn(now) }
+    if s.state == 3 && s.held == null && p.dirty && !s.turning && now-s.turned >= p.period { turn(now) }
+    s.again = 0
+    if s.state == 3 && p.dirty {
+        if s.turning { s.again = s.turned+LONGEST_TURN } else if s.held == null { s.again = s.turned+p.period }
+    }
+    let one = s.held
+    // Memory of the size before goes as soon as the reader agreed to the new one.
+    let ready = s.state == 3 && !s.turning && one != null && one.w == p.place.w && one.h == p.place.h
+    if ready && s.fresh {
+        s.fresh = false
+        pics.afresh(p)
+        pics.set_rate(p,s.agreed.rate,s.agreed.seconds)
+    }
+    let_go()
+    if !ready { return false }
+    if one.joined { return true }
+    if one.target.copy == 0 && !pics.attach(s.d,&one.target,one.fd) { return false }
+    one.joined = pics.join(p,&one.target)
+    return one.joined
+}
+// After stream_ready.
+fn send_picture(p: *pics.Pictures,shot: *pics.Shot) {
+    hold()
+    let one = s.held
+    let_go()
+    if one == null { pics.afresh(p); return }
+    if !pics.fill(p,&one.target,shot) { return }
+    hold()
+    defer let_go()
+    // The reader went or wants another size: the next one gets everything.
+    if s.held != one || s.state != 3 { pics.afresh(p); return }
+    let b = one.buffer
+    let chunk = b.buffer.data.chunk
+    *chunk = pw.Chunk { size:(shot.stride*shot.height) as u32,stride:shot.stride as i32 }
+    let m = &one.target.memory
+    if one.target.copy != 0 { *chunk = pw.Chunk { offset:m.offsets[0],size:m.strides[0]*shot.height as u32,stride:m.strides[0] as i32 } }
+    b.size = 1
+    let metas = b.buffer.meta as *Meta
+    for i in 0..b.buffer.metas as i64 { tell(p,shot,&metas[i]) }
+    s.number += 1
+    s.held = null
+    pw.lib.queue(s.stream,b)
+    turn(os_clock_ns())
+}
+fn tell(p: *const pics.Pictures,shot: *const pics.Shot,m: *const Meta) {
+    if m.data == null { return }
+    let room = m.size as i64
+    if m.kind == spa.HEADER && room >= sizeof(Header) { *(m.data as *Header) = Header { pts:shot.stamp,seq:s.number } }
+    if m.kind == spa.DAMAGE {
+        let list = m.data as *Region
+        let most = room/sizeof(Region)
+        if most < 1 { return }
+        if shot.count <= most {
+            for i, a in shot.parts[..shot.count] { list[i] = Region { x:a.x as i32,y:a.y as i32,w:a.w as u32,h:a.h as u32 } }
+            // An empty one is the end.
+            if shot.count < most { list[shot.count] = Region {} }
+            return
+        }
+        var x0 = shot.width
+        var y0 = shot.height
+        var x1 = 0
+        var y1 = 0
+        for a in shot.parts[..shot.count] { x0 = min_i64(x0,a.x); y0 = min_i64(y0,a.y); x1 = max_i64(x1,a.x+a.w); y1 = max_i64(y1,a.y+a.h) }
+        list[0] = Region { x:x0 as i32,y:y0 as i32,w:(x1-x0) as u32,h:(y1-y0) as u32 }
+        if most > 1 { list[1] = Region {} }
+    }
+    if m.kind == spa.CURSOR && room >= CURSOR_SIZE {
+        let c = m.data as *Cursor
+        *c = Cursor {}
+        let q = &p.pointer
+        // Without a number it is not over the picture.
+        if p.shown.w == 0 || q.pixels == null { return }
+        // The shape comes every time: a reader that is slow leaves out pictures.
+        *c = Cursor { id:1,x:(p.x+q.hot_x) as i32,y:(p.y+q.hot_y) as i32,hot_x:q.hot_x as i32,hot_y:q.hot_y as i32,bitmap:28 }
+        let shape = (m.data+28) as *Bitmap
+        *shape = Bitmap { format:12,w:q.w as u32,h:q.h as u32,stride:(q.w*4) as i32,offset:20 }
+        mem_copy_bytes(m.data+48,q.pixels as *const u8,q.w*q.h*4)
+    }
+}
+
+// ---- Memory of the graphics card ----
+
+// Only for the option --card, which nothing passes: it was never tried with a real card, and a
+// fault there can take the computer down. Otherwise no pixmap is made
+// and no memory of the card is offered. The server copies what changed into pixmaps of ours, and the reader
+// gets their memory (DMA-BUF). A reader that cannot take it gets shared memory.
+const PIXMAPS = 8
+
+fn make_pixmaps(p: *pics.Pictures) -> bool {
+    var made = 0
+    for &one in s.slots { if one.target.copy != 0 && !one.used { free_slot(p,one) } }
+    for &one in s.slots {
+        if made == PIXMAPS { break }
+        if one.used || one.target.copy != 0 { continue }
+        let good = pics.card_target(p,&one.target)
+        one.joined = good
+        one.w = p.place.w
+        one.h = p.place.h
+        let m = &one.target.memory
+        if !good || m.planes != 1 || (made > 0 && m.modifier != s.modifier) { free_slot(p,one); break }
+        s.modifier = m.modifier
+        made += 1
+    }
+    return made == PIXMAPS
+}
+fn add_card(b: *pw.Buffer) {
+    let d = b.buffer.data
+    if b.buffer.datas < 1 || (d.kind & 1u32 << spa.DMABUF) == 0 { return }
+    for &one in s.slots {
+        if one.used || one.target.copy == 0 || one.w != s.agreed.w || one.h != s.agreed.h { continue }
+        one.used = true
+        one.buffer = b
+        one.target.whole = true
+        d.kind = spa.DMABUF
+        d.flags = 3
+        d.fd = one.target.memory.fd
+        d.map = 0
+        d.most = one.target.memory.bytes as u32
+        d.data = null
+        b.user = one as *void
+        s.fresh = true
+        return
+    }
+}

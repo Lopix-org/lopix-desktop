@@ -3,10 +3,6 @@ include ux-review.mk
 SIGN_RUNS := use ends reader
 SIGN_TESTS := $(addprefix screen-share-sign-,$(SIGN_RUNS))
 .PHONY: screen-share-check screen-share-capture-test screen-share-question-test screen-share-window-test screen-share-test $(SIGN_TESTS) $(WINDOW_TESTS) $(ASK_TESTS)
-build/lopix-screen-share: src/session/screen_share_cli.fsc $(wildcard src/session/screen_share*.fsc) src/settings/placement.fsc screen-share.mk $(SHARED_INPUTS) | build
-	$(COMPILE) --check src/session/screen_share.fsc
-	$(COMPILE) --check $<
-	$(COMPILE) $< -o $@
 
 build/screen-share-test: tests/screen_share/run.fsc src/session/screen_share.fsc $(wildcard tests/integration/*.fsc) screen-share.mk $(SHARED_INPUTS) | build
 	$(COMPILE) -I tests --check $<

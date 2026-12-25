@@ -1,381 +1,152 @@
+// What can be shared, and where it can go: for the question, the command line and the
+// desktop portal.
+import record.pictures as pics
+import record.place as where
+import shared.on_screen as screen
+import shared.window_title as titles
+import std.fs
+import std.mem
 import lopix.x11.core as x
 import lopix.x11.monitors as mon
+import lopix.x11.properties
 import lopix.x11.windows as win
-import session.screen_share_window as follow
-import shared.on_screen as screen
-import std.env as env
-import std.fs
-import std.io
-import std.mem
-import std.os
-import std.process
-
-// Window and screen sharing controller + CLI .
-// Uses the supported X11 capture path (ffmpeg x11grab over XCB for a screen, the
-// pictures of screen_share_window.fsc for a window, + optional audio stream) with
-// explicit consent gating, single-window vs full-screen targeting,
-// instant revocation (stops capture process & invalidates session token), and
-// clean MPEG-TS muxing for a second endpoint receiver.
-// Note: Arch's xdg-desktop-portal-gtk does not implement ScreenCast; this module
-// provides the clean-room X11 capture backend and CLI until a compositor/portal
-// ScreenCast backend is added.
-
-extern "libc.so.6" fn kill(pid: i32, sig: i32) -> i32
-extern "libc.so.6" fn signal(sig: i32, handler: extern fn(i32)) -> *void
-extern "libc.so.6" fn prctl(op: i32, a: u64, b: u64, c: u64, d: u64) -> i32
-extern "libc.so.6" fn getpid() -> i32
-extern "libc.so.6" fn getppid() -> i32
-extern "libc.so.6" fn execvp(file: *const u8, argv: **u8) -> i32
-
-// This program again, as the first step of the capture: --capture PID COMMAND
-const CAPTURE_ARG = "--capture"
 
 const MAX_PATH = 4096
-const MAX_DURATION_S = 3600i64
-const DEFAULT_FPS = 15i64
+const MAX_DURATION_S = 3600
+const DEFAULT_FPS = 15
 
 enum ShareMode { None = 0, Screen = 1, Window = 2 }
-enum SharePhase { Idle = 0, Consented = 1, Sharing = 2, Revoked = 3, Failed = 4 }
+// A display of -1 is all of them together.
+struct Target { mode: i64, window_id: u32, display_idx: i64, place: pics.Place }
 
-struct TargetRect {
-    mode: i64,
-    window_id: u32,
-    display_idx: i64,
-    x: i64,
-    y: i64,
-    w: i64,
-    h: i64,
-}
-
-struct ShareState {
-    phase: i64,
-    token: u64,
-    next_tok: u64,
-    target: TargetRect,
-    audio_enabled: bool,
-    child: *Process,
-    has_child: bool,
-}
-
-var g_stop: i32
-fn handle_stop(sig: i32) { @atomic_store(&g_stop, 1, relaxed) }
-
-fn ss_copy(dst: *u8, cap: i64, src: *const u8) -> bool {
-    if dst == null || src == null || cap <= 1 { return false }
-    let n = str_len(src)
-    if n <= 0 || n >= cap { return false }
-    mem_copy_bytes(dst, src, n)
-    dst[n] = 0
+fn fmt_i64(v: i64,out: *u8,cap: i64) -> bool {
+    var digits: [24]u8
+    var n = 0
+    var rest = v
+    if v < 0 || cap < 2 { return false }
+    loop { digits[n] = ('0'+(rest%10) as u8); rest /= 10; n += 1; if rest == 0 { break } }
+    if n >= cap { return false }
+    for i in 0..n { out[i] = digits[n-1-i] }
+    out[n] = 0
     return true
 }
-
-fn fmt_i64(v: i64, out: *u8, cap: i64) -> bool {
-    if cap < 2 { return false }
-    var tmp: [24]u8
-    var n: i64 = 0
-    var x = v
-    var neg = false
-    if x < 0 { neg = true; x = -x }
-    if x == 0 { tmp[0] = '0'; n = 1 }
-    else { while x > 0 { tmp[n] = ('0' + (x % 10) as u8); x /= 10; n += 1 } }
-    var pos: i64 = 0
-    if neg { out[pos] = '-'; pos += 1 }
-    if pos + n >= cap { return false }
-    for i in 0..n rev { out[pos] = tmp[i]; pos += 1 }
-    out[pos] = 0
-    return true
-}
-
-fn parse_i64(s: *const u8, out: *i64) -> bool {
-    if s == null || s[0] == 0 { return false }
-    let n = str_len(s)
-    if n <= 0 || n > 12 { return false }
-    var v: i64 = 0
-    for i in 0..n {
-        let c = s[i]
-        if c < '0' || c > '9' { return false }
-        v = v * 10 + (c - '0') as i64
+fn parse_i64(s: *const u8,out: *i64) -> bool {
+    if s == null || s[0] == 0 || str_len(s) > 12 { return false }
+    var v = 0
+    for i in 0..str_len(s) {
+        if s[i] < '0' || s[i] > '9' { return false }
+        v = v*10+(s[i]-'0') as i64
     }
     *out = v
     return true
 }
 
-fn init_state(s: *ShareState) {
-    if s == null { return }
-    *s = ShareState { phase: SharePhase.Idle, next_tok: 1 }
-}
-
-fn resolve_target(d: *const x.Display, mode: i64, window_id: u32, display_idx: i64, out: *TargetRect) -> bool {
-    if d == null || out == null { return false }
+// False when it is not there. It never takes something else instead.
+fn resolve_target(d: *const x.Display,mode: i64,window_id: u32,display_idx: i64,out: *Target) -> bool {
+    *out = Target { mode:mode,window_id:window_id,display_idx:display_idx }
+    let p = &out.place
     if mode == ShareMode.Window {
-        if window_id == 0 { return false }
         // Only a window that is on the screen now: the user has to see what is chosen.
         var a: win.Attributes
         var g: win.Geometry
-        var gw: i64
-        var gh: i64
-        if win.attributes(d, window_id, &a) != 0 || a.map_state != 2 ||
-           win.geometry(d, screen.frame_of(d, window_id), &g) != 0 ||
-           !follow.agreed(g.width as i64, g.height as i64, &gw, &gh) { return false }
-        *out = TargetRect { mode: ShareMode.Window, window_id: window_id, w: gw, h: gh }
+        if window_id == 0 || win.attributes(d,window_id,&a) != 0 || a.map_state != 2 || win.geometry(d,screen.frame_of(d,window_id),&g) != 0 { return false }
+        *p = pics.Place { kind:pics.Kind.Window,id:window_id,w:g.width as i64,h:g.height as i64 }
+        return g.width >= 2 && g.height >= 2
+    }
+    if mode != ShareMode.Screen || display_idx < -1 { return false }
+    if display_idx < 0 {
+        var g: win.Geometry
+        if win.geometry(d,d.screen.root,&g) != 0 { return false }
+        *p = pics.Place { kind:pics.Kind.Whole,w:g.width as i64,h:g.height as i64 }
         return true
     }
-    if mode == ShareMode.Screen {
-        if display_idx < -1 { return false }
-        if display_idx >= 0 {
-            var lay: mon.Layout
-            if !mon.query_monitors(d, &lay) || display_idx >= lay.count { return false }
-            let m = &lay.items[display_idx]
-            let gw = (m.width as i64) & ~1i64
-            let gh = (m.height as i64) & ~1i64
-            if gw < 2 || gh < 2 { return false }
-            *out = TargetRect { mode: ShareMode.Screen, display_idx: display_idx, x: m.x as i64, y: m.y as i64, w: gw, h: gh }
-            return true
-        }
-        let gw = (d.screen.width as i64) & ~1i64
-        let gh = (d.screen.height as i64) & ~1i64
-        if gw < 2 || gh < 2 { return false }
-        *out = TargetRect { mode: ShareMode.Screen, display_idx: -1, x: 0, y: 0, w: gw, h: gh }
-        return true
-    }
-    return false
+    var all: mon.Layout
+    if !mon.query_monitors(d,&all) || display_idx >= all.count { return false }
+    var name: [256]u8
+    mem_copy_bytes(&name,&all.items[display_idx].name,all.items[display_idx].length)
+    return where.monitor(d,&name,p)
 }
 
-fn grant_consent(s: *ShareState, target: *const TargetRect, audio: bool, tok_out: *u64) -> bool {
-    if s == null || target == null || tok_out == null { return false }
-    if s.phase != SharePhase.Idle { return false }
-    if target.w < 2 || target.h < 2 || (target.mode != ShareMode.Screen && target.mode != ShareMode.Window) {
-        return false
-    }
-    let tok = s.next_tok
-    s.next_tok += 1
-    if s.next_tok == 0 { s.next_tok = 1 }
-    s.token = tok
-    s.target = *target
-    s.audio_enabled = audio
-    s.phase = SharePhase.Consented
-    *tok_out = tok
+// ---- To find it again ----
+
+// A program can ask to get the same thing next time without a question. This text says what it was:
+// "M", a tab and the name of the monitor, "S" for all screens, or "W" with the class and the title.
+const KEEP_ROOM = 600
+struct Keep { bytes: [KEEP_ROOM]u8, n: i64 }
+fn put(k: *Keep,s: *const u8) {
+    let n = str_len(s)
+    if k.n+n >= KEEP_ROOM { k.n = KEEP_ROOM; return }
+    mem_copy_bytes(&k.bytes[k.n],s,n)
+    k.n += n
+}
+fn class_of(d: *const x.Display,id: u32,out: []u8) -> bool {
+    var all: [256]u8
+    let n = get8(d,id,67,31,all[..255])
+    // Two names, each with a zero behind it. The second one is the class.
+    var from = 0
+    while from < n && all[from] != 0 { from += 1 }
+    from += 1
+    if from >= n || !titles.whole_utf8(all[from..from+str_len(&all[from])]) { return false }
+    for i in from..n { if all[i] != 0 && all[i] < 32 { return false } }
+    let size = str_len(&all[from])
+    if size == 0 || size >= out.len { return false }
+    mem_copy_bytes(out.ptr,&all[from],size+1)
     return true
 }
-
-fn is_safe_output(out_path: *const u8) -> bool {
-    if out_path == null || out_path[0] == 0 { return false }
-    let n = str_len(out_path)
-    if n >= MAX_PATH { return false }
-    if str_equal(out_path, "-") { return true }
-    if out_path[0] == '/' {
-        // Reject ".." traversal segments.
-        for i in 0..n {
-            if out_path[i] == '.' && i + 1 < n && out_path[i + 1] == '.' {
-                let left_ok = i == 0 || out_path[i - 1] == '/'
-                let right_ok = i + 2 == n || out_path[i + 2] == '/'
-                if left_ok && right_ok { return false }
-            }
-        }
-        // Reject symlink destination paths so ffmpeg -y cannot truncate symlink targets.
-        var st: FsStat
-        if fs_lstat(out_path, &st) == 0 && st.kind == FS_KIND_SYMLINK { return false }
-        return true
-    }
-    // Allow loopback TCP MPEG-TS endpoints with validated port 1..65535 only.
-    let prefix = "tcp://127.0.0.1:"
-    let pl = str_len(prefix)
-    if n <= pl || n > pl + 5 || mem_cmp_bytes(out_path, prefix, pl) != 0 { return false }
-    var port: i64 = 0
-    for i in pl..n {
-        let c = out_path[i]
-        if c < '0' || c > '9' { return false }
-        port = port * 10 + (c - '0') as i64
-    }
-    return port >= 1 && port <= 65535
-}
-
-fn is_safe_audio_lavfi(expr: *const u8) -> bool {
-    if expr == null || expr[0] == 0 { return false }
-    let n = str_len(expr)
-    if n <= 0 || n > 128 { return false }
-    var ok_prefix = false
-    let prefixes = ["sine=", "anoisesrc=", "anullsrc="]
-    for i in 0..3 {
-        let pl = str_len(prefixes[i])
-        if n > pl && mem_cmp_bytes(expr, prefixes[i], pl) == 0 { ok_prefix = true; break }
-    }
-    if !ok_prefix { return false }
-    for i in 0..n {
-        let c = expr[i]
-        let is_alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
-        let is_punct = c == '_' || c == '=' || c == ':' || c == '.' || c == ',' || c == '+' || c == '-'
-        if !is_alnum && !is_punct { return false }
-    }
-    return true
-}
-
-// The capture must not outlive the program that shows the sign and hears Stop,
-// so the kernel ends it when that one dies in any way. Only returns on an error.
-fn become_capture(argc: i64, argv: **u8) -> i64 {
-    var parent: i64
-    if argc < 4 || !parse_i64(argv[2], &parent) { return 1 }
-    if prctl(1, 9, 0, 0, 0) != 0 { return 1 } // PR_SET_PDEATHSIG, SIGKILL
-    // It may have died before that call.
-    if getppid() as i64 != parent { return 1 }
-    let _ = execvp(argv[3], argv + 3)
-    return 127
-}
-
-fn start_capture(s: *ShareState, tok: u64, ffmpeg_bin: *const u8, display_str: *const u8,
-                 out_path: *const u8, audio_lavfi: *const u8, duration_s: i64, fps: i64) -> bool {
-    if s == null || tok == 0 || s.token != tok || s.phase != SharePhase.Consented { return false }
-    if ffmpeg_bin == null || display_str == null || !is_safe_output(out_path) {
-        s.phase = SharePhase.Failed
-        return false
-    }
-    if duration_s <= 0 || duration_s > MAX_DURATION_S || fps <= 0 || fps > 60 {
-        s.phase = SharePhase.Failed
-        return false
-    }
-    var size_buf: [64]u8
-    var ws: [24]u8; var hs: [24]u8
-    if !fmt_i64(s.target.w, &ws[0], 24) || !fmt_i64(s.target.h, &hs[0], 24) { s.phase = SharePhase.Failed; return false }
-    var pos: i64 = 0
-    mem_copy_bytes(&size_buf[pos], &ws[0], str_len(&ws[0])); pos += str_len(&ws[0])
-    size_buf[pos] = 'x'; pos += 1
-    mem_copy_bytes(&size_buf[pos], &hs[0], str_len(&hs[0])); pos += str_len(&hs[0])
-    size_buf[pos] = 0
-
-    var src_buf: [160]u8
-    var xs: [24]u8; var ys: [24]u8
-    if !fmt_i64(s.target.x, &xs[0], 24) || !fmt_i64(s.target.y, &ys[0], 24) { s.phase = SharePhase.Failed; return false }
-    let dl = str_len(display_str)
-    let xl = str_len(&xs[0])
-    let yl = str_len(&ys[0])
-    if dl + xl + yl + 4 >= 160 { s.phase = SharePhase.Failed; return false }
-    pos = 0
-    mem_copy_bytes(&src_buf[pos], display_str, dl); pos += dl
-    src_buf[pos] = '+'; pos += 1
-    mem_copy_bytes(&src_buf[pos], &xs[0], xl); pos += xl
-    src_buf[pos] = ','; pos += 1
-    mem_copy_bytes(&src_buf[pos], &ys[0], yl); pos += yl
-    src_buf[pos] = 0
-
-    var fps_buf: [16]u8
-    var dur_buf: [16]u8
-    if !fmt_i64(fps, &fps_buf[0], 16) || !fmt_i64(duration_s, &dur_buf[0], 16) {
-        s.phase = SharePhase.Failed; return false
-    }
-
-    var argv: [48]*const u8
-    var argc: i64 = 0
-    var own_pid: [24]u8
-    if !fmt_i64(getpid() as i64, &own_pid[0], 24) { s.phase = SharePhase.Failed; return false }
-    argv[argc] = "/proc/self/exe"; argc += 1
-    argv[argc] = CAPTURE_ARG; argc += 1
-    argv[argc] = &own_pid[0]; argc += 1
-    argv[argc] = ffmpeg_bin; argc += 1
-    argv[argc] = "-hide_banner"; argc += 1
-    argv[argc] = "-nostdin"; argc += 1
-    argv[argc] = "-loglevel"; argc += 1
-    argv[argc] = "error"; argc += 1
-    argv[argc] = "-y"; argc += 1
-    let window = s.target.mode == ShareMode.Window
-    argv[argc] = "-f"; argc += 1
-    if window {
-        // Pictures come through its input, with the time they arrive.
-        argv[argc] = "rawvideo"; argc += 1
-        argv[argc] = "-pixel_format"; argc += 1
-        argv[argc] = "bgr0"; argc += 1
-        argv[argc] = "-use_wallclock_as_timestamps"; argc += 1
-        argv[argc] = "1"; argc += 1
+// Empty when it cannot be found again.
+fn keep_target(d: *const x.Display,t: *const Target,out: *Keep) {
+    *out = Keep {}
+    if t.mode == ShareMode.Screen {
+        if t.display_idx < 0 || t.place.name[0] == 0 { put(out,"S") } else { put(out,"M\t"); put(out,&t.place.name) }
     } else {
-        argv[argc] = "x11grab"; argc += 1
-        argv[argc] = "-draw_mouse"; argc += 1
-        argv[argc] = "0"; argc += 1
+        var class: [256]u8
+        var title: [256]u8
+        if !class_of(d,t.window_id,class[..]) { return }
+        screen.title_of(d,t.window_id,title[..])
+        put(out,"W\t"); put(out,&class); put(out,"\t"); put(out,&title)
     }
-    argv[argc] = "-framerate"; argc += 1
-    argv[argc] = &fps_buf[0]; argc += 1
-    argv[argc] = "-video_size"; argc += 1
-    argv[argc] = &size_buf[0]; argc += 1
-    argv[argc] = "-t"; argc += 1
-    argv[argc] = &dur_buf[0]; argc += 1
-    argv[argc] = "-i"; argc += 1
-    if window { argv[argc] = "pipe:0" } else { argv[argc] = &src_buf[0] }
-    argc += 1
-    if s.audio_enabled && audio_lavfi != null && audio_lavfi[0] != 0 {
-        if !is_safe_audio_lavfi(audio_lavfi) { s.phase = SharePhase.Failed; return false }
-        argv[argc] = "-f"; argc += 1
-        argv[argc] = "lavfi"; argc += 1
-        argv[argc] = "-t"; argc += 1
-        argv[argc] = &dur_buf[0]; argc += 1
-        argv[argc] = "-i"; argc += 1
-        argv[argc] = audio_lavfi; argc += 1
-        argv[argc] = "-c:a"; argc += 1
-        argv[argc] = "mp2"; argc += 1
-        argv[argc] = "-ar"; argc += 1
-        argv[argc] = "48000"; argc += 1
-        argv[argc] = "-ac"; argc += 1
-        argv[argc] = "1"; argc += 1
+    if out.n >= KEEP_ROOM { *out = Keep {} }
+}
+// Only when it is there, and there is no doubt which one it is.
+fn find_target(d: *const x.Display,text: *const u8,types: i64,out: *Target) -> bool {
+    screen.look_around(d)
+    if text[0] == 'W' {
+        if (types & 2) == 0 { return false }
+        var found = 0
+        for &w in screen.shown[..screen.count] {
+            var t: Target
+            var k: Keep
+            if !resolve_target(d,ShareMode.Window as i64,w.id,0,&t) { continue }
+            keep_target(d,&t,&k)
+            if !str_equal(&k.bytes,text) { continue }
+            found += 1
+            *out = t
+        }
+        return found == 1
     }
-    argv[argc] = "-c:v"; argc += 1
-    argv[argc] = "mpeg2video"; argc += 1
-    argv[argc] = "-q:v"; argc += 1
-    argv[argc] = "2"; argc += 1
-    argv[argc] = "-pix_fmt"; argc += 1
-    argv[argc] = "yuv420p"; argc += 1
-    argv[argc] = "-flush_packets"; argc += 1
-    argv[argc] = "1"; argc += 1
-    argv[argc] = "-f"; argc += 1
-    argv[argc] = "mpegts"; argc += 1
-    argv[argc] = out_path; argc += 1
-
-    var opts = ProcOpts {
-        stdout_mode: PROC_STDIO_NULL,
-        stderr_mode: PROC_STDIO_NULL,
-        stdin_mode: PROC_STDIO_NULL,
-    }
-    if window { opts.stdin_mode = PROC_STDIO_PIPE }
-    let child = proc_spawn(argv[..argc], &opts)
-    if child == null {
-        s.phase = SharePhase.Failed
-        return false
-    }
-    s.child = child
-    s.has_child = true
-    s.phase = SharePhase.Sharing
-    return true
+    if (types & 1) == 0 { return false }
+    if str_equal(text,"S") { return resolve_target(d,ShareMode.Screen as i64,0,-1,out) }
+    if text[0] != 'M' || text[1] != '\t' { return false }
+    let i = mon.find_monitor(&screen.layout,text[2..str_len(text)])
+    return i >= 0 && resolve_target(d,ShareMode.Screen as i64,0,i,out)
 }
 
-fn revoke(s: *ShareState) {
-    if s == null { return }
-    if s.has_child {
-        let _ = proc_kill(s.child)
-        let _ = proc_wait(s.child, null)
-        s.child = null
-        s.has_child = false
-    }
-    s.token = 0
-    s.phase = SharePhase.Revoked
-}
+// ---- Where a video can go ----
 
-// Lets ffmpeg write the end of the stream. EOF alone would leave the sound running, and
-// -shortest holds back the pictures of a live stream for seconds.
-fn finish(s: *ShareState) {
-    if s == null || !s.has_child { return }
-    kill(proc_pid(s.child) as i32, 15)
-    proc_close_stdin(s.child)
-}
-
-fn poll_finished(s: *ShareState, exit_code_out: *i64) -> bool {
-    if s == null || !s.has_child { return true }
-    var st = ProcStatus {}
-    let rc = proc_try_wait(s.child, &st)
-    if rc == 0 { return false }
-    proc_close(s.child)
-    s.child = null
-    s.has_child = false
-    if exit_code_out != null { *exit_code_out = st.exit_code }
-    if s.phase == SharePhase.Sharing {
-        if st.exited && st.exit_code == 0 { s.phase = SharePhase.Revoked }
-        else { s.phase = SharePhase.Failed }
+// A file or pipe, or a program that waits on this computer.
+fn is_safe_output(path: *const u8) -> bool {
+    if path == null || path[0] == 0 || str_len(path) >= MAX_PATH { return false }
+    let n = str_len(path)
+    if path[0] == '/' {
+        for i in 0..n {
+            if path[i] == '.' && path[i+1] == '.' && (i == 0 || path[i-1] == '/') && (i+2 == n || path[i+2] == '/') { return false }
+        }
+        // What is behind a link would be written over.
+        var st: FsStat
+        return !(fs_lstat(path,&st) == 0 && st.kind == FS_KIND_SYMLINK)
     }
-    s.token = 0
-    return true
+    let prefix = "tcp://127.0.0.1:"
+    let from = str_len(prefix)
+    var port: i64
+    return n > from && n <= from+5 && mem_cmp_bytes(path,prefix,from) == 0 && parse_i64(path+from,&port) && port >= 1 && port <= 65535
 }

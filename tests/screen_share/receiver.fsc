@@ -1,0 +1,168 @@
+// A program that takes the shared pictures out of PipeWire, as OBS or a call does.
+import notifications.sound as pw
+import session.screen_share_format as spa
+import std.fs
+import std.math
+import std.mem
+import std.os
+import std.process
+
+extern "libc.so.6" fn dlopen(name: *const u8,flags: i32) -> *void
+extern "libc.so.6" fn dlsym(handle: *void,symbol: *const u8) -> *void
+struct Events {
+    version: u32,
+    destroy: *void, state: fn(*void,i32,i32,*const u8), control: *void, io: *void, param: fn(*void,u32,*const u32),
+    add_buffer: *void, remove_buffer: *void, process: fn(*void), drained: *void, command: *void, trigger: *void,
+}
+struct Region { x: i32, y: i32, w: u32, h: u32 }
+struct Meta { kind: u32, size: u32, data: *u8 }
+
+const ROOM = 3840*2160*4
+struct Seen {
+    thread: *void, stream: *void, events: Events, state: i32,
+    w: i64, h: i64, sizes: i64, count: i64, kind: u32,
+    // Every picture as this reader keeps it: only the parts that are said to be new are taken.
+    pixels: *u32, regions: i64, area: i64, stamp: i64,
+    pointer: bool, x: i64, y: i64, hot_x: i64, hot_y: i64, shape_w: i64, shape: u32,
+    // It takes pictures and does not give them back.
+    slow: bool, kept: [32]*pw.Buffer, keeps: i64,
+    // A picture that does not have one color where all of it was painted at once.
+    torn: i64, whole: bool,
+}
+var seen: Seen
+var update: extern fn(*void,**const u32,u32) -> i32
+var lock: extern fn(*void)
+var unlock: extern fn(*void)
+
+fn on_state(data: *void,old: i32,now: i32,error: *const u8) { seen.state = now }
+fn on_param(data: *void,id: u32,param: *const u32) {
+    var a: spa.Agreed
+    if id != spa.FORMAT || !spa.read_format(param,&a) || a.w*a.h*4 > ROOM { return }
+    let s = &seen
+    s.sizes += 1
+    if s.pixels == null { s.pixels = heap_alloc(ROOM) as *u32 }
+    s.w = a.w
+    s.h = a.h
+    s.whole = true
+    var pods: [4]spa.Pod
+    var all: [4]*const u32
+    spa.ask_buffers(&pods[0],a.w,a.h,8,false)
+    spa.ask_meta(&pods[1],spa.HEADER,32)
+    spa.ask_damage(&pods[2],16)
+    spa.ask_meta(&pods[3],spa.CURSOR,48+256*256*4)
+    for i, &one in pods { all[i] = (&one.words) as *const u32 }
+    let _ = update(s.stream,&all[0],4)
+}
+fn on_process(data: *void) {
+    let s = &seen
+    loop {
+        let b = pw.lib.dequeue(s.stream) as *pw.Buffer
+        if b == null { return }
+        take(s,b)
+        if s.slow && s.keeps < 32 { s.kept[s.keeps] = b; s.keeps += 1 } else { pw.lib.queue(s.stream,b) }
+    }
+}
+fn take(s: *Seen,b: *pw.Buffer) {
+    let d = b.buffer.data
+    s.kind = d.kind
+    if d.data == null || d.chunk.size as i64 != s.w*s.h*4 || d.chunk.stride as i64 != s.w*4 { return }
+    let from = d.data as *const u32
+    s.count += 1
+    s.regions = 0
+    s.area = 0
+    let metas = b.buffer.meta as *const Meta
+    for i in 0..b.buffer.metas as i64 {
+        let m = &metas[i]
+        if m.kind == spa.HEADER { s.stamp = (m.data as *const i64)[1] }
+        if m.kind == spa.CURSOR {
+            let c = m.data as *const i32
+            s.pointer = c[0] != 0
+            s.x = c[2] as i64; s.y = c[3] as i64; s.hot_x = c[4] as i64; s.hot_y = c[5] as i64
+            if s.pointer && c[6] != 0 { let shape = (m.data+c[6] as i64) as *const u32; s.shape_w = shape[1] as i64; s.shape = shape[shape[4] as i64/4+8*shape[1] as i64+8] }
+        }
+        if m.kind != spa.DAMAGE { continue }
+        let list = m.data as *const Region
+        for k in 0..m.size as i64/16 {
+            let a = &list[k]
+            if a.w == 0 { break }
+            s.regions += 1
+            s.area += a.w as i64*a.h as i64
+            if s.whole { continue }
+            for y in a.y as i64..a.y as i64+a.h as i64 { mem_copy_bytes((&s.pixels[y*s.w+a.x as i64]) as *u8,(&from[y*s.w+a.x as i64]) as *const u8,a.w as i64*4) }
+        }
+    }
+    if s.whole { mem_copy_bytes(s.pixels as *u8,from as *const u8,s.w*s.h*4); s.whole = false }
+}
+
+// False without PipeWire. `node` is what the portal said.
+fn listen(node: u32) -> bool {
+    let s = &seen
+    if !pw.load() { return false }
+    let h = dlopen(pw.LIBRARY,2)
+    update = dlsym(h,"pw_stream_update_params") as extern fn(*void,**const u32,u32) -> i32
+    lock = dlsym(h,"pw_thread_loop_lock") as extern fn(*void)
+    unlock = dlsym(h,"pw_thread_loop_unlock") as extern fn(*void)
+    s.thread = pw.lib.loop_new("receiver",null)
+    s.events = Events { version:2,state:on_state,param:on_param,process:on_process }
+    s.stream = pw.lib.stream_new(pw.lib.loop_of(s.thread),"receiver",pw.lib.properties("media.type=Video media.category=Capture media.role=Screen"),&s.events as *const pw.Events,null)
+    var p: spa.Pod
+    spa.begin_pod(&p,0x40003,spa.ENUM_FORMAT)
+    spa.value(&p,1,0,spa.ID,[2u32][..])
+    spa.value(&p,2,0,spa.ID,[1u32][..])
+    spa.value(&p,spa.VIDEO_FORMAT,0,spa.ID,[spa.BGRX][..])
+    spa.choice(&p,spa.VIDEO_SIZE,spa.RANGE,spa.RECTANGLE,2,[640u32,480,1,1,16384,16384][..])
+    spa.choice(&p,spa.VIDEO_RATE,spa.RANGE,spa.FRACTION,2,[0u32,1,0,1,1000,1][..])
+    var offer: *const u32 = &p.words[0]
+    // Connected by itself, with the memory in reach.
+    return pw.lib.connect(s.stream,0,node,5,&offer,1) >= 0 && pw.lib.start(s.thread) >= 0
+}
+fn leave() {
+    let s = &seen
+    if s.thread != null { pw.lib.stop(s.thread); pw.lib.stream_free(s.stream); pw.lib.loop_free(s.thread) }
+    heap_free(s.pixels as *u8)
+    seen = Seen {}
+}
+fn give_back() {
+    let s = &seen
+    lock(s.thread)
+    s.slow = false
+    for b in s.kept[..s.keeps] { pw.lib.queue(s.stream,b) }
+    s.keeps = 0
+    unlock(s.thread)
+}
+// The color there now.
+fn pixel(x: i64,y: i64) -> u32 {
+    let s = &seen
+    lock(s.thread)
+    defer unlock(s.thread)
+    if s.pixels == null || s.count == 0 || x >= s.w || y >= s.h { return 0xffffffff }
+    return s.pixels[y*s.w+x] & 0xffffff
+}
+fn becomes(x: i64,y: i64,rgb: u32) -> bool {
+    for i in 0..400 { if pixel(x,y) == rgb { return true }; os_sleep_ms(5) }
+    return false
+}
+
+// A picture of this size is there.
+fn sized(w: i64,h: i64) -> bool {
+    for i in 0..600 {
+        lock(seen.thread)
+        let good = seen.w == w && seen.h == h && !seen.whole
+        unlock(seen.thread)
+        if good { return true }
+        os_sleep_ms(5)
+    }
+    return false
+}
+
+// ---- A PipeWire of its own ----
+
+fn start(args: []const *const u8) -> *Process {
+    let quiet = ProcOpts { stdin_mode:PROC_STDIO_NULL,stdout_mode:PROC_STDIO_NULL,stderr_mode:PROC_STDIO_NULL }
+    return proc_spawn(args,&quiet)
+}
+fn run(script: *const u8) -> bool {
+    var st: ProcStatus
+    return proc_run(["/bin/sh","-c",script][..],null,&st) == 0 && st.exited && st.exit_code == 0
+}
+fn finish(p: *Process) { if p != null { proc_kill(p); let _ = proc_wait(p,null) } }

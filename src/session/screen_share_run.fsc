@@ -1,0 +1,152 @@
+// Shares one screen, window or area until somebody ends it: to programs that asked the
+// desktop portal, or as a video. One loop on one thread, that sleeps until there is
+// something to do. Nothing is asked of the server while nothing changes or nobody looks.
+import record.lock_watch as locks
+import record.pictures as pics
+import session.screen_share_file as files
+import session.screen_share_stream as stream
+import shared.event_wait as wait
+import shared.share_mark as sign
+import std.fs
+import std.math
+import std.os
+import lopix.x11.core
+import lopix.x11.events
+import lopix.x11.monitors as mon
+import lopix.x11.outputs as rr
+
+const LOOK_NS = 50000000 // For the file that ends it
+const USUAL_RATE = 60
+
+struct Order {
+    place: pics.Place, arrow: pics.Arrow,
+    // A file, or null for PipeWire.
+    out: *const u8, rate: i64, seconds: i64, revoke_file: *const u8,
+    // Only for the option --card.
+    card: bool,
+}
+enum End { None, Asked, Gone, Display, Reader, Failed }
+struct Share { d: *const Display, o: *const Order, pictures: pics.Pictures, lock: locks.LockWatch, out: files.Out, shot: pics.Shot }
+var share: Share
+
+var stopped: i32
+fn stop_now(sig: i32) { @atomic_store(&stopped,1,relaxed); wait.wake() }
+
+// How often the fastest monitor of this place shows a picture.
+fn rate_of(d: *const Display,p: *const pics.Place) -> i64 {
+    var all: rr.State
+    if !rr.read(d,&all) { return USUAL_RATE }
+    var most = 0
+    for &o in all.outputs[..all.count] {
+        let i = rr.mode_index(o,o.mode)
+        if o.crtc == 0 || i < 0 { continue }
+        if p.kind == pics.Kind.Output && (o.x != p.x || o.y != p.y) { continue }
+        most = max_i64(most,(o.modes[i].millihz as i64+500)/1000)
+    }
+    if most < 1 { return USUAL_RATE }
+    return most
+}
+
+// The sign on the taskbar comes first, then the pictures. False when they cannot begin.
+fn begin(d: *const Display,o: *const Order) -> bool {
+    let s = &share
+    s.d = d
+    s.o = o
+    if !wait.open_signals() || !pics.available(d) || select_events(d,d.screen.root,PROPERTY) != 0 { return false }
+    locks.watch_lock(&s.lock,d)
+    var rate = o.rate
+    if rate <= 0 { rate = rate_of(d,&o.place) }
+    if !sign.show(d) { return false }
+    let live = o.out == null
+    if pics.start(&s.pictures,d,&o.place,pics.How { arrow:o.arrow,rate:rate,card:o.card && live,guarded:true,shared:live }) {
+        if live { if stream.open_stream(d,&s.pictures,rate) { return true } }
+        else if files.open_out(&s.out,&s.pictures,o.out,rate) { return true }
+    }
+    finish()
+    return false
+}
+// The other way round.
+fn finish() {
+    let s = &share
+    if s.o.out == null { stream.close_stream(&s.pictures) } else { files.close_out(&s.out) }
+    pics.stop(&s.pictures)
+    sign.hide(s.d)
+    xcb_flush(s.d.conn)
+}
+
+fn hear(s: *Share) -> End {
+    var e: Event
+    loop {
+        let r = next(s.d,false,&e)
+        if r < 0 { return End.Display }
+        if r == 0 { return End.None }
+        if sign.told(&e) { return End.Asked }
+        if locks.lock_event(&s.lock,&e) { look_locked(s) }
+        pics.event(&s.pictures,&e)
+    }
+}
+// Behind the lock screen the last picture stays. Nothing of it is even read.
+fn look_locked(s: *Share) { if locks.look_at_lock(&s.lock,s.d) && !s.lock.locked { pics.afresh(&s.pictures) } }
+
+fn ready(s: *Share) -> bool {
+    if s.o.out == null { return stream.stream_ready(&s.pictures) }
+    return files.out_ready(&s.out)
+}
+fn take(s: *Share) -> End {
+    let live = s.o.out == null
+    let p = &s.pictures
+    let can = !s.lock.locked && ready(s)
+    var r = pics.follow(p)
+    if r == pics.News.None && can {
+        if live { r = pics.look(p,&s.shot) } else { r = pics.news(p,&s.shot) }
+    }
+    match r {
+        pics.News.None => {}
+        pics.News.Gone => { return End.Gone }
+        pics.News.Size => { if live { stream.resize_stream(p) } else { files.resize_out(&s.out,p) } }
+        _ => { if live { stream.send_picture(p,&s.shot) } else { files.send_out(&s.out,&s.shot) } }
+    }
+    return End.None
+}
+fn run() -> End {
+    let s = &share
+    let d = s.d
+    let o = s.o
+    let live = o.out == null
+    let p = &s.pictures
+    let until = os_clock_ns()+o.seconds*1000000000
+    loop {
+        let heard = hear(s)
+        if heard != End.None { return heard }
+        if @atomic_load(&stopped,relaxed) != 0 || (o.revoke_file != null && fs_exists(o.revoke_file)) { return End.Asked }
+        if o.seconds > 0 && os_clock_ns() >= until { return End.Reader }
+        if locks.lock_due(&s.lock) > 0 && os_clock_ns() >= locks.lock_due(&s.lock) { look_locked(s) }
+        let r = take(s)
+        if r != End.None { return r }
+        if live { if stream.stream_lost() { return End.Failed } }
+        else {
+            files.out_still(&s.out)
+            if s.out.left { return End.Reader }
+            if s.out.failed { return End.Failed }
+        }
+        // Events that came while a reply was awaited do not wake anybody up any more.
+        let more = hear(s)
+        if more != End.None { return more }
+        var w: wait.Wait
+        wait.begin(&w)
+        wait.add(&w,xcb_get_file_descriptor(d.conn),wait.READ)
+        if o.seconds > 0 { wait.before(&w,until) }
+        if o.revoke_file != null { wait.before(&w,os_clock_ns()+LOOK_NS) }
+        wait.before(&w,locks.lock_due(&s.lock))
+        if !live { files.wait_out(&s.out,&w) }
+        // When nobody is ready for a picture, the one who will be wakes this up.
+        var at = pics.follow_due(p)
+        if !s.lock.locked {
+            if ready(s) { at = min_i64(at,pics.due(p)) }
+            else if live && stream.s.again != 0 { at = min_i64(at,stream.s.again) }
+        }
+        if at != pics.NEVER { wait.before(&w,max_i64(1,at)) }
+        xcb_flush(d.conn)
+        if !wait.block(&w) { return End.Failed }
+    }
+}

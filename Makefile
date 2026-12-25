@@ -92,6 +92,8 @@ SETTINGS_INPUTS := VERSION src/finder/drives.fsc $(wildcard src/settings/*.fsc s
 build/lopix-settings: $(SETTINGS_ENTRY) $(SETTINGS_INPUTS) | build
 	$(COMPILE) $< -o $@
 
+build/lopix-screen-share: src/session/screen_share_cli.fsc $(wildcard src/session/screen_share*.fsc src/record/*.fsc) src/settings/placement.fsc $(SHARED_INPUTS) | build
+	$(COMPILE) $< -o $@
 build/lopix-recorder: $(wildcard src/record/*.fsc) $(SHARED_INPUTS) | build
 	$(COMPILE) src/record/main.fsc -o $@
 

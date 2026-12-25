@@ -22,7 +22,7 @@ $(LIVE_STAGE)/lopix-finder: src/finder/main.fsc $(wildcard src/finder/*.fsc) $(S
 $(LIVE_STAGE)/lopix-open-with: src/shell/open_with/main.fsc $(wildcard src/shell/open_with/*.fsc) src/settings/apps.fsc src/settings/placement.fsc $(SHARED_INPUTS) $(LIVE_STAMP) $(LIB_INPUTS) | $(LIVE_STAGE)
 	$(COMPILE) $< -o $@
 
-$(LIVE_STAGE)/lopix-screen-share: src/session/screen_share_cli.fsc $(wildcard src/session/screen_share*.fsc) src/settings/placement.fsc $(SHARED_INPUTS) $(LIVE_STAMP) $(LIB_INPUTS) | $(LIVE_STAGE)
+$(LIVE_STAGE)/lopix-screen-share: src/session/screen_share_cli.fsc $(wildcard src/session/screen_share*.fsc src/record/*.fsc) src/settings/placement.fsc $(SHARED_INPUTS) $(LIVE_STAMP) $(LIB_INPUTS) | $(LIVE_STAGE)
 	$(COMPILE) $< -o $@
 
 $(LIVE_STAGE)/lopix-recorder: src/record/main.fsc $(wildcard src/record/*.fsc src/shell/capture/*.fsc) $(SHARED_INPUTS) $(LIVE_STAMP) $(LIB_INPUTS) | $(LIVE_STAGE)

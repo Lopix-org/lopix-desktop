@@ -1,0 +1,480 @@
+// The ScreenCast part of the desktop portal (org.freedesktop.impl.portal.ScreenCast).
+// xdg-desktop-portal speaks with the programs, and calls this one for Lopix. It is started by the bus and
+// waits there for as long as the display and the bus are there, without a timer and without
+// a look at the screen. Each program that shares gets a process of its own
+// (`--cast`) with the question, the pictures and the sign, so one that fails ends only
+// itself. When a session is closed, or the portal goes, its process goes too.
+import session.screen_share as ss
+import session.screen_share_run as running
+import shared.bus
+import shared.event_wait as wait
+import std.fs
+import std.io
+import std.mem
+import std.os
+import std.process
+import lopix.x11.core as x
+import lopix.x11.events
+
+extern "libdbus-1.so.3" fn dbus_connection_get_unix_fd(c: *void,fd: *i32) -> i32
+extern "libdbus-1.so.3" fn dbus_message_ref(m: *void) -> *void
+extern "libdbus-1.so.3" fn dbus_message_get_path(m: *void) -> *const u8
+extern "libdbus-1.so.3" fn dbus_message_get_no_reply(m: *void) -> i32
+extern "libdbus-1.so.3" fn dbus_message_iter_open_container(it: *Iter,kind: i32,sig: *const u8,sub: *Iter) -> i32
+extern "libdbus-1.so.3" fn dbus_message_iter_close_container(it: *Iter,sub: *Iter) -> i32
+extern "libdbus-1.so.3" fn dbus_message_iter_recurse(it: *Iter,sub: *Iter)
+extern "libdbus-1.so.3" fn dbus_message_iter_get_arg_type(it: *Iter) -> i32
+extern "libgio-2.0.so.0" fn g_desktop_app_info_new(id: *const u8) -> *void
+extern "libgio-2.0.so.0" fn g_app_info_get_display_name(app: *void) -> *const u8
+extern "libgobject-2.0.so.0" fn g_object_unref(o: *void)
+extern "libc.so.6" fn signal(sig: i32,handler: extern fn(i32)) -> *void
+extern "libc.so.6" fn kill(pid: i32,sig: i32) -> i32
+extern "libc.so.6" fn getpid() -> i32
+extern "libc.so.6" fn strtol(text: *const u8,end: **u8,base: i32) -> i64
+
+const NAME = "org.freedesktop.impl.portal.desktop.lopix"
+const ROOT = "/org/freedesktop/portal/desktop"
+const CAST = "org.freedesktop.impl.portal.ScreenCast"
+const SESSION = "org.freedesktop.impl.portal.Session"
+const REQUEST = "org.freedesktop.impl.portal.Request"
+const PROPERTIES = "org.freedesktop.DBus.Properties"
+const VENDOR = "LOPIX"
+const VERSION = 6u32
+const KINDS = 3u32 // Screens and windows
+const POINTERS = 7u32 // Not there, in the picture, beside it
+const DONE = 0u32
+const CANCELLED = 1u32
+const FAILED = 2u32
+
+type Text = [256]u8
+struct Session {
+    next: *Session, path: Text, owner: Text, app: Text,
+    types: u32, pointer: u32, keep: u32, restore: ss.Keep,
+    // The process, what it has said, and the call that waits for it.
+    child: *Process, said: [1024]u8, n: i64, call: *void, request: Text,
+}
+var link: *void
+var first: *Session
+
+fn add[T](it: *Iter,kind: i32,v: T) { let _ = dbus_message_iter_append_basic(it,kind,&v as *const void) }
+fn put(to: *u8,from: *const u8) -> bool {
+    if from == null || str_len(from) > 255 { return false }
+    mem_copy_bytes(to,from,str_len(from)+1)
+    return true
+}
+fn send(m: *void) {
+    if m == null { return }
+    let _ = dbus_connection_send(link,m,null)
+    dbus_message_unref(m)
+}
+
+// ---- Answers: a number and a list of names with values ----
+
+struct Answer { m: *void, it: Iter, list: Iter, pair: Iter, value: Iter }
+fn begin_answer(a: *Answer,call: *void,response: u32) -> bool {
+    a.m = dbus_message_new_method_return(call)
+    if a.m == null { return false }
+    dbus_message_iter_init_append(a.m,&a.it)
+    add(&a.it,'u',response)
+    let _ = dbus_message_iter_open_container(&a.it,'a',"{sv}",&a.list)
+    return true
+}
+fn end_answer(a: *Answer) {
+    let _ = dbus_message_iter_close_container(&a.it,&a.list)
+    send(a.m)
+}
+fn begin_value(list: *Iter,pair: *Iter,value: *Iter,name: *const u8,sig: *const u8) {
+    let _ = dbus_message_iter_open_container(list,'e',null,pair)
+    add(pair,'s',name)
+    let _ = dbus_message_iter_open_container(pair,'v',sig,value)
+}
+fn end_value(list: *Iter,pair: *Iter,value: *Iter) {
+    let _ = dbus_message_iter_close_container(pair,value)
+    let _ = dbus_message_iter_close_container(list,pair)
+}
+fn plain(call: *void,response: u32) {
+    var a: Answer
+    if begin_answer(&a,call,response) { end_answer(&a) }
+}
+fn numbers(list: *Iter,name: *const u8,v: i32,w: i32) {
+    var pair: Iter
+    var value: Iter
+    var both: Iter
+    begin_value(list,&pair,&value,name,"(ii)")
+    let _ = dbus_message_iter_open_container(&value,'r',null,&both)
+    add(&both,'i',v)
+    add(&both,'i',w)
+    let _ = dbus_message_iter_close_container(&value,&both)
+    end_value(list,&pair,&value)
+}
+fn one[T](list: *Iter,name: *const u8,kind: i32,sig: *const u8,v: T) {
+    var pair: Iter
+    var value: Iter
+    begin_value(list,&pair,&value,name,sig)
+    add(&value,kind,v)
+    end_value(list,&pair,&value)
+}
+
+// ---- Sessions ----
+
+fn find(path: *const u8) -> *Session {
+    var s = first
+    while s != null { if str_equal(&s.path,path) { return s }; s = s.next }
+    return null
+}
+fn end_child(s: *Session) {
+    if s.child == null { return }
+    let _ = kill(proc_pid(s.child) as i32,15)
+    // It takes away its sign and is gone in a moment.
+    var st: ProcStatus
+    for i in 0..100 { if proc_try_wait(s.child,&st) != 0 { proc_close(s.child); s.child = null; return }; os_sleep_ms(10) }
+    proc_kill(s.child)
+    let _ = proc_wait(s.child,null)
+    s.child = null
+}
+fn answer_call(s: *Session,response: u32) {
+    if s.call == null { return }
+    plain(s.call,response)
+    dbus_message_unref(s.call)
+    s.call = null
+}
+fn drop(s: *Session) {
+    end_child(s)
+    answer_call(s,FAILED)
+    if first == s { first = s.next }
+    else {
+        var q = first
+        while q != null && q.next != s { q = q.next }
+        if q != null { q.next = s.next }
+    }
+    heap_free(s as *u8)
+}
+// The sharing ended by itself: Stop, or what was shared has gone.
+fn close_session(s: *Session) {
+    send(dbus_message_new_signal(&s.path,SESSION,"Closed"))
+    drop(s)
+}
+
+// ---- Calls ----
+
+// The first strings of a call, then its list of options.
+fn read_call(m: *void,sig: *const u8,texts: []*const u8,options: *Iter) -> bool {
+    var it: Iter
+    if dbus_message_has_signature(m,sig) == 0 || dbus_message_iter_init(m,&it) == 0 { return false }
+    for &t in texts { dbus_message_iter_get_basic(&it,t as *void); let _ = dbus_message_iter_next(&it) }
+    dbus_message_iter_recurse(&it,options)
+    return true
+}
+fn create(m: *void) {
+    var t: [3]*const u8
+    var options: Iter
+    if !read_call(m,"oosa{sv}",t[..],&options) || find(t[1]) != null { plain(m,FAILED); return }
+    let s = heap_alloc_zeroed(sizeof(Session)) as *Session
+    if s == null { plain(m,FAILED); return }
+    if !put(&s.path,t[1]) || !put(&s.owner,dbus_message_get_sender(m)) || !put(&s.app,t[2]) { heap_free(s as *u8); plain(m,FAILED); return }
+    s.types = 1
+    s.pointer = 1
+    s.next = first
+    first = s
+    var a: Answer
+    if !begin_answer(&a,m,DONE) { return }
+    one(&a.list,"session_id",'s',"s",(&s.path) as *const u8)
+    end_answer(&a)
+}
+// What was given back by an earlier Start: who made it, a version, and the text.
+fn read_restore(it: *Iter,out: *ss.Keep) {
+    var parts: Iter
+    var inner: Iter
+    var vendor: *const u8
+    var version: u32
+    if dbus_message_iter_get_arg_type(it) != 'r' { return }
+    dbus_message_iter_recurse(it,&parts)
+    if dbus_message_iter_get_arg_type(&parts) != 's' { return }
+    dbus_message_iter_get_basic(&parts,&vendor as *void)
+    if dbus_message_iter_next(&parts) == 0 || dbus_message_iter_get_arg_type(&parts) != 'u' { return }
+    dbus_message_iter_get_basic(&parts,&version as *void)
+    if !str_equal(vendor,VENDOR) || version != 1 || dbus_message_iter_next(&parts) == 0 || dbus_message_iter_get_arg_type(&parts) != 'v' { return }
+    dbus_message_iter_recurse(&parts,&inner)
+    if dbus_message_iter_get_arg_type(&inner) != 's' { return }
+    var text: *const u8
+    dbus_message_iter_get_basic(&inner,&text as *void)
+    ss.put(out,text)
+}
+fn select(m: *void) {
+    var t: [3]*const u8
+    var options: Iter
+    if !read_call(m,"oosa{sv}",t[..],&options) { plain(m,FAILED); return }
+    let s = find(t[1])
+    if s == null || s.child != null { plain(m,FAILED); return }
+    s.restore = ss.Keep {}
+    while dbus_message_iter_get_arg_type(&options) == 'e' {
+        var pair: Iter
+        var value: Iter
+        var name: *const u8
+        dbus_message_iter_recurse(&options,&pair)
+        dbus_message_iter_get_basic(&pair,&name as *void)
+        let _ = dbus_message_iter_next(&pair)
+        dbus_message_iter_recurse(&pair,&value)
+        if dbus_message_iter_get_arg_type(&value) == 'u' {
+            var n: u32
+            dbus_message_iter_get_basic(&value,&n as *void)
+            if str_equal(name,"types") { s.types = n }
+            if str_equal(name,"cursor_mode") { s.pointer = n }
+            if str_equal(name,"persist_mode") { s.keep = n }
+        }
+        if str_equal(name,"restore_data") { read_restore(&value,&s.restore) }
+        let _ = dbus_message_iter_next(&options)
+    }
+    if (s.types & KINDS) == 0 || (s.pointer != 1 && s.pointer != 2 && s.pointer != 4) || s.keep > 2 || s.restore.n >= ss.KEEP_ROOM { plain(m,FAILED); return }
+    plain(m,DONE)
+}
+
+fn hex(text: *const u8) -> i64 {
+    if text == null || str_len(text) < 5 || mem_cmp_bytes(text,"x11:",4) != 0 { return 0 }
+    var end: *u8
+    let v = strtol(text+4,&end,16)
+    if end[0] != 0 || v < 0 || v > 0xffffffff { return 0 }
+    return v
+}
+// The name of the app as the menus have it. Programs that are not in a sandbox often have
+// no id: then the class of the window that asked has to do.
+fn name_app(d: *const x.Display,id: *const u8,window: i64,out: []u8) {
+    var file: [264]u8
+    let n = str_len(id)
+    if n > 0 && n < 256 {
+        mem_copy_bytes(&file,id,n)
+        mem_copy_bytes(&file[n],".desktop",9)
+        let app = g_desktop_app_info_new(&file)
+        if app != null {
+            let good = put(out.ptr,g_app_info_get_display_name(app))
+            g_object_unref(app)
+            if good { return }
+        }
+    }
+    if window != 0 && ss.class_of(d,window as u32,out) { return }
+    let _ = put(out.ptr,id)
+}
+fn start(d: *const x.Display,m: *void) {
+    var t: [4]*const u8
+    var options: Iter
+    if !read_call(m,"oossa{sv}",t[..],&options) { plain(m,FAILED); return }
+    let s = find(t[1])
+    if s == null || s.child != null || !put(&s.request,t[0]) { plain(m,FAILED); return }
+    var tool: [512]u8
+    let n = fs_exe_path(tool[..])
+    var app: Text
+    let above = hex(t[3])
+    name_app(d,&s.app,above,app[..])
+    var words: [4][24]u8
+    var arrow = 0
+    if s.pointer == 2 { arrow = 1 }
+    if s.pointer == 4 { arrow = 2 }
+    let values: [4]i64 = [getpid() as i64,s.types as i64,arrow,above]
+    for i, v in values { let _ = ss.fmt_i64(v,&words[i],24) }
+    var args: [14]*const u8 = [&tool,"--cast",&words[0],"--types",&words[1],"--pointer",&words[2],"--above",&words[3],"--app",&app,"--restore",&s.restore.bytes,""]
+    var count = 13
+    if s.restore.n == 0 { count = 11 }
+    let how = ProcOpts { stdin_mode:PROC_STDIO_NULL,stdout_mode:PROC_STDIO_PIPE }
+    if n > 0 { s.child = proc_spawn(args[..count],&how) }
+    if s.child == null { plain(m,FAILED); return }
+    s.n = 0
+    s.call = dbus_message_ref(m)
+}
+
+// The next number of a line, and the place behind it.
+fn number(p: **const u8) -> i64 {
+    var end: *u8
+    let v = strtol(*p,&end,10)
+    *p = end
+    return v
+}
+fn started(s: *Session,stream: *const u8,keep: *const u8) {
+    var a: Answer
+    if !begin_answer(&a,s.call,DONE) { return }
+    var p = stream
+    let node = number(&p) as u32
+    let serial = number(&p) as u64
+    let kind = number(&p) as u32
+    var box: [4]i32
+    for &b in box { *b = number(&p) as i32 }
+    var streams: Iter
+    var stream_one: Iter
+    var about: Iter
+    begin_value(&a.list,&a.pair,&a.value,"streams","a(ua{sv})")
+    let _ = dbus_message_iter_open_container(&a.value,'a',"(ua{sv})",&streams)
+    let _ = dbus_message_iter_open_container(&streams,'r',null,&stream_one)
+    add(&stream_one,'u',node)
+    let _ = dbus_message_iter_open_container(&stream_one,'a',"{sv}",&about)
+    if kind == 1 { numbers(&about,"position",box[0],box[1]) }
+    numbers(&about,"size",box[2],box[3])
+    one(&about,"source_type",'u',"u",kind)
+    if serial != 0 { one(&about,"pipewire-serial",'t',"t",serial) }
+    let _ = dbus_message_iter_close_container(&stream_one,&about)
+    let _ = dbus_message_iter_close_container(&streams,&stream_one)
+    let _ = dbus_message_iter_close_container(&a.value,&streams)
+    end_value(&a.list,&a.pair,&a.value)
+    var mode = s.keep
+    if keep[0] == 0 { mode = 0 }
+    one(&a.list,"persist_mode",'u',"u",mode)
+    if mode > 0 {
+        var data: Iter
+        var inner: Iter
+        begin_value(&a.list,&a.pair,&a.value,"restore_data","(suv)")
+        let _ = dbus_message_iter_open_container(&a.value,'r',null,&data)
+        add(&data,'s',VENDOR as *const u8)
+        add(&data,'u',1u32)
+        let _ = dbus_message_iter_open_container(&data,'v',"s",&inner)
+        add(&inner,'s',keep)
+        let _ = dbus_message_iter_close_container(&data,&inner)
+        let _ = dbus_message_iter_close_container(&a.value,&data)
+        end_value(&a.list,&a.pair,&a.value)
+    }
+    end_answer(&a)
+    dbus_message_unref(s.call)
+    s.call = null
+}
+// Its process has said something, or has ended. False when the session is gone.
+fn listen(s: *Session) -> bool {
+    let r = proc_read_stdout(s.child,&s.said[s.n],1023-s.n)
+    if r <= 0 {
+        if s.call == null { close_session(s); return false }
+        var st: ProcStatus
+        let _ = proc_wait(s.child,&st)
+        s.child = null
+        if st.exited && st.exit_code == 2 { answer_call(s,CANCELLED) } else { answer_call(s,FAILED) }
+        return true
+    }
+    s.n += r
+    s.said[s.n] = 0
+    if s.call == null || s.said[s.n-1] != '\n' || mem_cmp_bytes(&s.said,"KEEP ",5) != 0 { return true }
+    // Two lines.
+    var end = 5
+    while s.said[end] != '\n' { end += 1 }
+    if mem_cmp_bytes(&s.said[end+1],"STREAM ",7) != 0 { return true }
+    s.said[end] = 0
+    started(s,&s.said[end+8],&s.said[5])
+    s.n = 0
+    return true
+}
+
+fn property(list: *Iter,name: *const u8) -> bool {
+    var v = VERSION
+    if str_equal(name,"AvailableSourceTypes") { v = KINDS }
+    else if str_equal(name,"AvailableCursorModes") { v = POINTERS }
+    else if !str_equal(name,"version") { return false }
+    var value: Iter
+    let _ = dbus_message_iter_open_container(list,'v',"u",&value)
+    add(&value,'u',v)
+    let _ = dbus_message_iter_close_container(list,&value)
+    return true
+}
+fn properties(m: *void) -> bool {
+    var it: Iter
+    var of: *const u8
+    var name: *const u8
+    let all = dbus_message_is_method_call(m,PROPERTIES,"GetAll") != 0
+    if !all && dbus_message_is_method_call(m,PROPERTIES,"Get") == 0 { return false }
+    var sig: *const u8 = "ss"
+    if all { sig = "s" }
+    if dbus_message_has_signature(m,sig) == 0 || dbus_message_iter_init(m,&it) == 0 { return false }
+    dbus_message_iter_get_basic(&it,&of as *void)
+    if !str_equal(of,CAST) || dbus_message_has_path(m,ROOT) == 0 { return false }
+    if !all { let _ = dbus_message_iter_next(&it); dbus_message_iter_get_basic(&it,&name as *void) }
+    let reply = dbus_message_new_method_return(m)
+    if reply == null { return false }
+    dbus_message_iter_init_append(reply,&it)
+    if !all {
+        if !property(&it,name) { dbus_message_unref(reply); return false }
+        send(reply)
+        return true
+    }
+    var list: Iter
+    let _ = dbus_message_iter_open_container(&it,'a',"{sv}",&list)
+    for key in ["AvailableSourceTypes" as *const u8,"AvailableCursorModes","version"] {
+        var pair: Iter
+        let _ = dbus_message_iter_open_container(&list,'e',null,&pair)
+        add(&pair,'s',key)
+        let _ = property(&pair,key)
+        let _ = dbus_message_iter_close_container(&list,&pair)
+    }
+    let _ = dbus_message_iter_close_container(&it,&list)
+    send(reply)
+    return true
+}
+
+fn handle(d: *const x.Display,m: *void) {
+    if dbus_message_is_signal(m,OWNER_CHANGE,"NameOwnerChanged") != 0 && dbus_message_has_signature(m,"sss") != 0 {
+        // The portal that asked is gone, and nobody can stop its sessions any more.
+        var it: Iter
+        var t: [3]*const u8
+        let _ = dbus_message_iter_init(m,&it)
+        for &one in t { dbus_message_iter_get_basic(&it,one as *void); let _ = dbus_message_iter_next(&it) }
+        var s = first
+        while s != null { let next_one = s.next; if t[2][0] == 0 && str_equal(&s.owner,t[0]) { drop(s) }; s = next_one }
+        return
+    }
+    if dbus_message_get_type(m) != 1 { return }
+    if dbus_message_is_method_call(m,CAST,"CreateSession") != 0 { create(m); return }
+    if dbus_message_is_method_call(m,CAST,"SelectSources") != 0 { select(m); return }
+    if dbus_message_is_method_call(m,CAST,"Start") != 0 { start(d,m); return }
+    let path = dbus_message_get_path(m)
+    if dbus_message_is_method_call(m,SESSION,"Close") != 0 {
+        let s = find(path)
+        if s != null { drop(s); send(dbus_message_new_method_return(m)); return }
+    }
+    if dbus_message_is_method_call(m,REQUEST,"Close") != 0 {
+        var s = first
+        while s != null {
+            if s.call != null && str_equal(&s.request,path) { end_child(s); answer_call(s,CANCELLED) }
+            s = s.next
+        }
+        send(dbus_message_new_method_return(m))
+        return
+    }
+    if properties(m) || dbus_message_get_no_reply(m) != 0 { return }
+    send(dbus_message_new_error(m,"org.freedesktop.DBus.Error.UnknownMethod","There is no such thing here"))
+}
+
+fn serve() -> i64 {
+    let _ = signal(15,running.stop_now)
+    let _ = signal(2,running.stop_now)
+    var d: x.Display
+    if !x.connect(null,&d) { io_println("cannot open display"); return 1 }
+    defer x.disconnect(&d)
+    link = open_bus()
+    if link == null || !wait.open_signals() { io_println("cannot open the session bus"); return 1 }
+    defer close_bus(link)
+    dbus_bus_add_match(link,"type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg2=''",null)
+    var fd: i32
+    // The first one stays.
+    if dbus_connection_get_unix_fd(link,&fd) == 0 || dbus_bus_request_name(link,NAME,4,null) != 1 { return 1 }
+    defer { while first != null { drop(first) } }
+    loop {
+        if @atomic_load(&running.stopped,relaxed) != 0 || dbus_connection_read_write(link,0) == 0 { return 0 }
+        loop {
+            let m = dbus_connection_pop_message(link)
+            if m == null { break }
+            handle(&d,m)
+            dbus_message_unref(m)
+        }
+        dbus_connection_flush(link)
+        // The next login has another display, and needs another one of these.
+        var e: Event
+        loop { let r = next(&d,false,&e); if r < 0 { return 0 }; if r == 0 { break } }
+        var w: wait.Wait
+        wait.begin(&w)
+        wait.add(&w,fd,wait.READ)
+        wait.add(&w,x.xcb_get_file_descriptor(d.conn),wait.READ)
+        var children: [wait.SLOTS]*Session
+        var s = first
+        var more = false
+        while s != null {
+            if s.child != null { let at = wait.add(&w,s.child.stdout_fd as i32,wait.READ); if at >= 0 { children[at] = s } else { more = true } }
+            s = s.next
+        }
+        // More than fit are looked at in turn.
+        if more { wait.before(&w,os_clock_ns()+100000000) }
+        if !wait.block(&w) { return 1 }
+        for i, q in children { if q != null && wait.ready(&w,i) { let _ = listen(q); break } }
+    }
+}

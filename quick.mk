@@ -40,6 +40,7 @@ $(foreach h,$(filter-out lopix-%,$(QUICK_HELPERS)),$(eval $(call QUICK_HELPER,$(
 # It reads the texts in the source.
 quick-run/words/run: private PRIVATE_EXTRA = --ro-bind "$(CURDIR)/src" /src
 # It reads the imports in the source and the list of packaged programs.
+quick-run/screen_share/portal: private PRIVATE_EXTRA = --ro-bind "$(CURDIR)/session" /tree
 quick-run/reachable/run: private PRIVATE_EXTRA = --ro-bind "$(CURDIR)/src" /tree/src \
 	--ro-bind "$(CURDIR)/packaging" /tree/packaging --ro-bind "$(CURDIR)/tests" /tree/tests
 # It reads the names of files in the source and the list of settings files.

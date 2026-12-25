@@ -36,6 +36,8 @@ $(foreach h,$(QUICK_HELPERS),$(eval $(call QUICK_HELPER,$(firstword $(subst =, ,
 
 # One private sandbox for each test. Only a failure prints what the test said.
 .PHONY: $(QUICK_TESTS:%=quick-run/%)
+# It reads the texts in the source.
+quick-run/words/run: private PRIVATE_EXTRA = --ro-bind "$(CURDIR)/src" /src
 $(QUICK_TESTS:%=quick-run/%): quick-run/%:
 	@log=build/quick/$*.log; from=$$(date +%s%3N); \
 	$(PRIVATE) timeout 30 dbus-run-session -- /build/quick/$* >$$log 2>&1; code=$$?; \

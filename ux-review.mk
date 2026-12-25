@@ -38,7 +38,11 @@ $(UX_BIN)/fake-drives: tests/removable_media/fixture.fsc
 $(UX_SERVICES): ux-review.mk $(LIB_INPUTS) $(LIVE_STAMP) | $(UX_BIN)
 	$(COMPILE) -I tests $(firstword $(filter tests/%,$^)) -o $@
 
-.PHONY: ux-shot ux-review-test stress
+.PHONY: ux-shot ux-review-test stress ux-words
+# Every text that people see or hear. Fails on a word they should not have to know.
+ux-words:
+	@$(MAKE) --no-print-directory -f quick.mk build/quick/words/run
+	@build/quick/words/run src list
 
 # The recipe sets the shell variable out to the directory the pictures go to.
 ux-shot ux-review-test: private PRIVATE_EXTRA = --bind "$(CURDIR)/$(LIVE_STAGE)" /opt/lopix/bin --ro-bind "$(CURDIR)/$(UX_BIN)" /opt/ux --bind "$$out" /out --ro-bind "$(CURDIR)/$(UX_BIN)/fake-audio" /usr/bin/pw-dump --ro-bind "$(CURDIR)/$(UX_BIN)/fake-audio" /usr/bin/wpctl --setenv UX_THEME $(THEME) --setenv UX_SCALE $(SCALE) --setenv UX_EFFECTS "$(EFFECTS)"

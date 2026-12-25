@@ -1,0 +1,187 @@
+// The program that started another one sees how it ended. A crash becomes a small
+// file, see session.crash_files. Where the program could not say itself where it
+// was, the system may know: the launcher asks systemd-coredump, when that is there.
+import session.crash_files as files
+import session.log_files as logs
+import std.fs
+import std.mem
+import std.os
+import std.process
+
+extern "libc.so.6" fn time(out: *i64) -> i64
+
+const TAIL = 16384
+
+// Asked to end by somebody, or by Lopix itself, is no crash.
+fn crashed(st: *const ProcStatus) -> bool {
+    if st.exited { return st.exit_code == files.TRAP }
+    return st.signal != 0 && st.signal != 1 && st.signal != 2 && st.signal != 13 && st.signal != 15
+}
+
+fn make(c: *files.Crash, exe: *const u8, pid: i64, started_ns: i64, st: *const ProcStatus, at: i64) {
+    *c = files.Crash { at:at,pid:pid }
+    files.copy(c.program[..],logs.base(exe)[0..str_len(logs.base(exe))])
+    version(exe,c.version[..])
+    if started_ns > 0 { c.ran = (os_clock_ns()-started_ns)/1000000000 }
+    if st.exited { c.code = st.exit_code } else { c.signal = st.signal }
+    var path: [logs.PATH]u8
+    var text: [TAIL]u8
+    if logs.path_of(exe,path[..]) { files.read_log(text[..logs.tail(&path,text[..])],exe,c) }
+    // SIGKILL and a fault that the program found leave no core.
+    c.open = c.frames == 0 && c.signal != 0 && c.signal != 9
+}
+
+// exe is the path that was started. Does nothing when it was no crash.
+fn note(exe: *const u8, pid: i64, started_ns: i64, st: *const ProcStatus) {
+    if !crashed(st) { return }
+    var c: files.Crash
+    make(&c,exe,pid,started_ns,st,time(null))
+    var id: [logs.NAME]u8
+    var n: i64
+    var first: [16]u8
+    var v = c.at
+    for i in 0..10 rev { first[i] = (48+v%10) as u8; v /= 10 }
+    if !logs.add(id[..],&n,&first) || !logs.add(id[..],&n,"-") || !logs.add(id[..],&n,&c.program) { return }
+    // The same one twice in a second: the first is as good.
+    let _ = files.save(&id,&c)
+    files.clean()
+}
+
+// The server and the compositor have versions of their own.
+fn version(exe: *const u8, out: []u8) {
+    let name = logs.base(exe)
+    if !str_equal(name,"lopix-server") && !str_equal(name,"lopix-composite") { files.version_of(out); return }
+    let args = [exe,"--version"]
+    let how = ProcOpts { stdin_mode:PROC_STDIO_NULL,stdout_mode:PROC_STDIO_PIPE,stderr_mode:PROC_STDIO_NULL }
+    let p = proc_spawn(args[..],&how)
+    if p == null { return }
+    var done = false
+    for _ in 0..50 { if proc_try_wait(p,null) != 0 { done = true; break }; os_sleep_ms(10) }
+    var text: [64]u8
+    var n: i64
+    if done { n = proc_read_stdout(p,&text[0],64) } else { let _ = proc_kill(p) }
+    let _ = proc_wait(p,null)
+    // "lopix-server 0.2.0"
+    var from: i64
+    for i in 0..n { if text[i] == ' ' { from = i+1 } }
+    var to = from
+    while to < n && text[to] > ' ' { to += 1 }
+    files.copy(out,text[from..to])
+}
+
+// ---- What the system knows ----
+
+const TOOL = "/usr/bin/coredumpctl"
+// It needs a moment to write the core down.
+const WAIT_S = 4
+const GIVE_UP_S = 20
+const ANSWER = ".answer"
+const ANSWER_MOST = 65536
+
+struct Asker { id: [logs.NAME]u8, process: *Process, since: i64, looked: i64, seen: i64 }
+
+fn answer_path(out: []u8) -> bool {
+    var dir: [logs.PATH]u8
+    return files.folder(dir[..]) && logs.join(out,&dir,ANSWER)
+}
+fn ask(a: *Asker, c: *const files.Crash) -> bool {
+    var path: [logs.PATH]u8
+    if !fs_exists(TOOL) || !answer_path(path[..]) { return false }
+    // O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC
+    let fd = os_open(&path,0xa0241,384)
+    if fd < 0 { return false }
+    defer os_close(fd)
+    var pid: [24]u8
+    var since: [40]u8
+    var n: i64
+    digits(pid[..],&n,c.pid)
+    n = 0
+    let _ = logs.add(since[..],&n,"--since=@")
+    digits(since[..],&n,c.at-30)
+    let args = [TOOL,"--no-pager","--quiet","-1",&since,"info",&pid]
+    let how = ProcOpts { stdin_mode:PROC_STDIO_NULL,stdout_mode:PROC_STDIO_FD,stdout_fd:fd,stderr_mode:PROC_STDIO_NULL }
+    a.process = proc_spawn(args[..],&how)
+    return a.process != null
+}
+fn digits(out: []u8, n: *i64, v: i64) {
+    if v >= 10 { digits(out,n,v/10) }
+    var one: [2]u8
+    one[0] = (48+v%10) as u8
+    let _ = logs.add(out,n,&one)
+}
+// "  #0  0x000000000040102e deep (lopix-wm + 0x102e)": of the first thread, the
+// one that crashed. A path in it loses its folders.
+fn read_answer(text: []const u8, c: *files.Crash) {
+    var at: i64
+    var threads: i64
+    while at < text.len {
+        var to = at
+        while to < text.len && text[to] != '\n' { to += 1 }
+        var row = text[at..to]
+        at = to+1
+        while row.len > 0 && row[0] == ' ' { row = row[1..] }
+        if files.starts(row,"Stack trace of thread") { threads += 1; continue }
+        if threads != 1 || row.len < 4 || row[0] != '#' || c.frames == files.FRAMES { continue }
+        var i: i64
+        while i < row.len && row[i] != ' ' { i += 1 }
+        while i < row.len && row[i] == ' ' { i += 1 }
+        var kept: [files.WORD]u8
+        var n: i64
+        while i < row.len && n < files.WORD-1 {
+            if row[i] == '/' { while n > 0 && kept[n-1] != ' ' && kept[n-1] != '(' { n -= 1 } }
+            else { kept[n] = row[i]; n += 1 }
+            i += 1
+        }
+        if n == 0 { continue }
+        files.copy(c.stack[c.frames][..],kept[..n])
+        c.frames += 1
+    }
+}
+fn finish(a: *Asker) {
+    var c: files.Crash
+    if files.load(&a.id,&c) {
+        var path: [logs.PATH]u8
+        let text = heap_alloc(ANSWER_MOST)
+        if text != null {
+            if answer_path(path[..]) { read_answer(text[0..logs.tail(&path,text[0..ANSWER_MOST])],&c) }
+            heap_free(text)
+        }
+        c.open = false
+        let _ = files.save(&a.id,&c)
+    }
+    drop(a)
+}
+fn drop(a: *Asker) {
+    if a.process != null { let _ = proc_kill(a.process); let _ = proc_wait(a.process,null); a.process = null }
+    var path: [logs.PATH]u8
+    if answer_path(path[..]) { let _ = fs_unlink(&path) }
+}
+// Never waits. Called often, looks once a second.
+fn tick(a: *Asker) {
+    let now = time(null)
+    if now == a.looked { return }
+    a.looked = now
+    if a.process != null {
+        if proc_try_wait(a.process,null) != 0 || now-a.since > GIVE_UP_S { finish(a) }
+        return
+    }
+    var dir: [logs.PATH]u8
+    var st: FsStat
+    if !files.folder(dir[..]) || fs_stat(&dir,&st) != 0 || st.mtime_ns == a.seen { return }
+    var l: files.List
+    files.list(&l)
+    var later = false
+    for i in 0..l.count {
+        var c: files.Crash
+        if !files.load(&l.ids[i].text[0],&c) || !c.open { continue }
+        if now >= c.at && now-c.at < WAIT_S { later = true; continue }
+        a.id = l.ids[i].text
+        a.since = now
+        if ask(a,&c) { return }
+        // Nobody to ask.
+        c.open = false
+        let _ = files.save(&a.id,&c)
+        return
+    }
+    if !later { a.seen = st.mtime_ns }
+}

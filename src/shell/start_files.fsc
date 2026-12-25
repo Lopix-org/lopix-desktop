@@ -1,0 +1,274 @@
+// The files and folders that Start finds by name. lopix-finder has the names. A
+// thread asks it, so typing never waits. Only the answer to what is typed now
+// counts. Until it comes, the files that fit the new text stay.
+import shared.bus
+import shared.find_choice as choices
+import shared.find_files as ask
+import shared.folder_words as words
+import shared.search as search
+import shell.art as art
+import std.mem
+import std.os
+import std.sync
+
+// The best ones. Another letter brings others.
+const MOST = 20
+const WAIT_MS = 3000
+struct Item {
+    path: [4096]u8, name: [800]u8, note: [512]u8, spoken: [1400]u8,
+    key: *u8, folder: bool, glyph: i64,
+}
+var items: [MOST]Item
+var count: i64
+var waiting: bool
+
+extern "libgio-2.0.so.0" fn g_content_type_guess(name: *const u8, data: *const u8, size: i64, unsure: *i32) -> *u8
+extern "libdbus-1.so.3" fn dbus_connection_get_is_connected(c: *void) -> i32
+extern "libglib-2.0.so.0" fn g_idle_add(cb: fn(*void) -> i32, data: *void) -> u32
+extern "libglib-2.0.so.0" fn g_free(p: *void)
+
+// ---- Between the two threads ----
+
+enum Wish { None, LeaveOut, Include }
+enum Outcome { None, Done, Failed }
+struct Raw { path: [4096]u8, len: i64, folder: bool }
+struct Shared {
+    text: [256]u8, asked: i64, stop: bool,
+    wish: i64, folder: [4096]u8, outcome: i64,
+    raw: [MOST]Raw, count: i64, answered: i64, answers: i64,
+}
+var mutex: Mutex
+var news: CondVar
+var both: Shared
+var worker: Thread
+var token: i64
+
+// What only the thread uses.
+struct Own { wire: *void, changed_at: i64, fresh: [MOST]Raw }
+
+fn wake(data: *void) -> i32 { return 0 }
+
+fn connected(o: *Own) -> bool {
+    if o.wire != null && dbus_connection_get_is_connected(o.wire) == 0 { close_bus(o.wire); o.wire = null }
+    if o.wire == null { o.wire = open_bus() }
+    return o.wire != null
+}
+fn look(o: *Own, text: *const u8, ready: *bool, n: *i64) -> bool {
+    *n = 0
+    *ready = false
+    if !connected(o) { return false }
+    let m = ask.find_call(text,""[..],MOST)
+    if m == null { return false }
+    defer dbus_message_unref(m)
+    let reply = dbus_connection_send_with_reply_and_block(o.wire,m,WAIT_MS,null)
+    if reply == null { return false }
+    defer dbus_message_unref(reply)
+    var r: ask.Reading
+    if !ask.open_found(reply,&r) { return false }
+    *ready = r.ready
+    var one: ask.Found
+    while *n < MOST && ask.next_found(&r,&one) {
+        if one.path.len == 0 || one.path.len > 4095 { continue }
+        let to = &o.fresh[*n]
+        mem_copy_bytes(&to.path,one.path.ptr,one.path.len)
+        to.path[one.path.len] = 0
+        to.len = one.path.len
+        to.folder = one.folder
+        *n += 1
+    }
+    return true
+}
+fn change(o: *Own, wish: i64, path: *const u8) -> bool {
+    if !connected(o) { return false }
+    var c: choices.Choice
+    defer choices.close_choice(&c)
+    if !choices.read_choice(o.wire,&c) { return false }
+    if wish == Wish.LeaveOut { if !choices.leave_out(&c,path) { return false } }
+    else { for i in 0..c.count { if str_equal(choices.choice_path(&c,i),path) { choices.let_in(&c,i); break } } }
+    o.changed_at = os_clock_ns()
+    return choices.save_choice(o.wire,&c)
+}
+
+fn work(ctx: *i64) {
+    var o: Own
+    var seen: i64
+    var again = false
+    loop {
+        var text: [256]u8
+        var path: [4096]u8
+        mutex_lock(&mutex)
+        while !both.stop && both.asked == seen && both.wish == Wish.None && !again { cond_wait(&news,&mutex) }
+        let stop = both.stop
+        let mine = both.asked
+        let wish = both.wish
+        text = both.text
+        if wish != Wish.None { path = both.folder }
+        both.wish = Wish.None
+        mutex_unlock(&mutex)
+        if stop { break }
+        if wish != Wish.None {
+            let ok = change(&o,wish,&path)
+            mutex_lock(&mutex)
+            both.outcome = Outcome.Failed
+            if ok { both.outcome = Outcome.Done }
+            mutex_unlock(&mutex)
+            g_idle_add(wake,null)
+            again = true
+            continue
+        }
+        // Another look at a text brings what the index has read meanwhile.
+        if again && mine == seen {
+            again = false
+            for i in 0..5 { if quiet(mine) { os_sleep_ms(100) } }
+            if !quiet(mine) { continue }
+        }
+        again = false
+        seen = mine
+        if text[0] == 0 { continue }
+        var ready: bool
+        var n: i64
+        let ok = look(&o,&text,&ready,&n)
+        again = !ready && (ok || os_clock_ns()-o.changed_at < 10000000000)
+        mutex_lock(&mutex)
+        // Somebody has typed on: this answer is an old one.
+        // While the index starts anew the files stay as they are.
+        let late = both.asked != mine || (!ok && again)
+        if !late {
+            for i in 0..n { both.raw[i] = o.fresh[i] }
+            both.count = n
+            both.answered = mine
+            both.answers += 1
+        }
+        mutex_unlock(&mutex)
+        if !late { g_idle_add(wake,null) }
+    }
+    if o.wire != null { close_bus(o.wire); o.wire = null }
+}
+fn quiet(mine: i64) -> bool {
+    mutex_lock(&mutex)
+    let same = !both.stop && both.asked == mine && both.wish == Wish.None
+    mutex_unlock(&mutex)
+    return same
+}
+
+fn start() { worker = thread_spawn(work,&token) }
+fn stop() {
+    mutex_lock(&mutex)
+    both.stop = true
+    mutex_unlock(&mutex)
+    cond_notify_one(&news)
+    if thread_valid(worker) { let _ = thread_join(&worker) }
+    clear()
+}
+
+// ---- For Start ----
+
+fn drop(i: i64) { if items[i].key != null { g_free(items[i].key as *void); items[i].key = null } }
+fn clear() { for i in 0..count { drop(i) }; count = 0 }
+
+// This is typed now. Nothing typed gives the files back.
+fn typed(text: *const u8) {
+    mutex_lock(&mutex)
+    let same = str_equal(&both.text,text)
+    let n = str_len(text)
+    if !same && n < 256 {
+        mem_copy_bytes(&both.text,text,n+1)
+        both.asked += 1
+    }
+    mutex_unlock(&mutex)
+    if text[0] == 0 { waiting = false; clear(); return }
+    if same || n >= 256 { return }
+    waiting = thread_valid(worker)
+    cond_notify_one(&news)
+}
+// A kind of picture that Start can draw for it.
+fn glyph_of(name: *const u8, folder: bool) -> i64 {
+    if folder { return art.Glyph.Folder }
+    let kind = g_content_type_guess(name,null,0,null)
+    if kind == null { return art.Glyph.Document }
+    defer g_free(kind as *void)
+    if begins(kind,"image/") { return art.Glyph.Picture }
+    if begins(kind,"audio/") { return art.Glyph.Music }
+    return art.Glyph.Document
+}
+fn begins(text: *const u8, with: *const u8) -> bool {
+    for i in 0..str_len(with) { if text[i] != with[i] { return false } }
+    return true
+}
+fn fill(to: *Item, from: *const Raw) {
+    mem_copy_bytes(&to.path,&from.path,from.len+1)
+    to.folder = from.folder
+    let name = &to.path[words.name_start(from.path[..from.len])]
+    words.show(to.name[..],0,name[..str_len(name)])
+    words.folder_words(from.path[..from.len],to.note[..])
+    var n = words.show(to.spoken[..],0,to.name[..str_len(&to.name)])
+    n = words.show(to.spoken[..],n,", in "[..])
+    words.show(to.spoken[..],n,to.note[..str_len(&to.note)])
+    to.key = search.loose(&to.name)
+    to.glyph = glyph_of(&to.name,to.folder)
+}
+var adopted: i64 // Of the answers.
+// There is an answer to what is typed now.
+fn arrived() -> bool {
+    mutex_lock(&mutex)
+    let yes = both.answers != adopted && both.answered == both.asked
+    mutex_unlock(&mutex)
+    return yes
+}
+fn adopt() {
+    mutex_lock(&mutex)
+    clear()
+    for i in 0..both.count { fill(&items[i],&both.raw[i]) }
+    count = both.count
+    adopted = both.answers
+    mutex_unlock(&mutex)
+    waiting = false
+}
+// Every word that was typed is in the name. Key is what search.loose makes.
+fn fits(i: i64, key: *const u8) -> bool {
+    var at: i64
+    let name = items[i].key
+    if name == null { return !waiting }
+    if !waiting { return true }
+    while key[at] != 0 {
+        while key[at] == ' ' { at += 1 }
+        let from = at
+        while key[at] != 0 && key[at] != ' ' { at += 1 }
+        if at > from && !holds(name,key+from,at-from) { return false }
+    }
+    return true
+}
+fn holds(text: *const u8, word: *const u8, n: i64) -> bool {
+    for i in 0..str_len(text)-n+1 { if mem_cmp_bytes(text+i,word,n) == 0 { return true } }
+    return false
+}
+
+fn forget(path: *const u8) {
+    var n: i64
+    for i in 0..count {
+        let one = &items[i].path
+        if words.starts(one[..str_len(one)],path) { drop(i); continue }
+        if n != i { items[n] = items[i]; items[i].key = null }
+        n += 1
+    }
+    count = n
+}
+
+// Leaves a folder out of the search from now on, or takes that back.
+fn change_choice(path: *const u8, out: bool) {
+    let n = str_len(path)
+    if n >= 4096 || !thread_valid(worker) { return }
+    mutex_lock(&mutex)
+    mem_copy_bytes(&both.folder,path,n+1)
+    both.wish = Wish.Include
+    if out { both.wish = Wish.LeaveOut }
+    mutex_unlock(&mutex)
+    cond_notify_one(&news)
+}
+fn outcome() -> i64 {
+    mutex_lock(&mutex)
+    let was = both.outcome
+    both.outcome = Outcome.None
+    mutex_unlock(&mutex)
+    return was
+}

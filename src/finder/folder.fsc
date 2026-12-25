@@ -1,0 +1,189 @@
+// Reads one folder for the index: its names without hidden ones, caches and what
+// a compiler or packager made. Runs in a thread, knows nothing of the index and
+// changes nothing on the disk.
+import finder.block
+import std.math
+import std.mem
+import std.os
+
+extern "libc.so.6" fn inotify_add_watch(fd: i32, path: *const u8, mask: u32) -> i32
+extern "libc.so.6" fn open(path: *const u8, flags: i32) -> i32
+extern "libc.so.6" fn close(fd: i32) -> i32
+extern "libc.so.6" fn getdents64(fd: i32, out: *u8, size: u64) -> i64
+extern "libc.so.6" fn statx(dir: i32, path: *const u8, flags: i32, mask: u32, out: *Facts) -> i32
+extern "libc.so.6" fn fstatfs(fd: i32, out: *i64) -> i32
+extern "libc.so.6" fn __errno_location() -> *i32
+extern "libc.so.6" fn strcasecmp(a: *const u8, b: *const u8) -> i32
+extern "libc.so.6" fn strncmp(a: *const u8, b: *const u8, n: u64) -> i32
+
+// struct statx of the kernel.
+struct Time { seconds: i64, ns: u32, pad: i32 }
+struct Facts {
+    mask: u32, block: u32, attributes: u64, links: u32, uid: u32, gid: u32, mode: u16, pad: u16,
+    ino: u64, size: u64, blocks: u64, known: u64, read: Time, born: Time, changed: Time, written: Time,
+    rdev_major: u32, rdev_minor: u32, dev_major: u32, dev_minor: u32, more: [14]u64,
+}
+const BASIC = 0x7ffu32
+const NOFOLLOW = 0x100i32
+const EMPTY_PATH = 0x1000i32
+
+// IN_CREATE, DELETE, MOVED_FROM, MOVED_TO, DELETE_SELF, MOVE_SELF, ONLYDIR,
+// DONT_FOLLOW, EXCL_UNLINK. Writing into a file is no news here.
+const NEWS = 0x07000fc0u32
+const NO_ROOM = 28i32
+const DENIED = 13i32
+const NOT_PERMITTED = 1i32
+
+// Same: nothing has changed since the time that was given. Out: it is no folder
+// for the search, like a cache. Locked: it cannot be read.
+enum State { Read, Same, Gone, Locked, Out }
+struct Job {
+    folder: i64, stamp: u32, path: *u8,
+    watch: bool,
+    changed: i64, // Read it only when this is another time. 0: in any case.
+    device: u32, // Of the folder above, 0 for a first one.
+}
+struct Result {
+    state: State, names: block.Block,
+    watch: i32, no_room: bool, // For more watches.
+    changed: i64, written: i64, device: u32,
+    took: i64,
+}
+
+const PIECE = 65536
+struct Reader { news: i32, out: []const *const u8, piece: [PIECE]u8 }
+
+fn stamp(f: *const Facts) -> i64 { return f.changed.seconds*1000000000+f.changed.ns as i64 }
+fn device(f: *const Facts) -> u32 { return f.dev_major << 20 ^ f.dev_minor }
+
+// A network drive answers late or never and does not tell what changes there. The
+// folders of the kernel have no files of anybody.
+fn foreign(fd: i32) -> bool {
+    var s: [32]i64
+    if fstatfs(fd,&s[0]) != 0 { return true }
+    match s[0] & 0xffffffff {
+        0x9fa0,0x62656572,0x63677270,0x27e0eb,0x64626720,0x74726163,0x1cd1,0x73636673,0x187,0xcafe4a11,0x6165676c => { return true }
+        // nfs, cifs, smb2, smb, fuse, ceph, afs, coda, 9p
+        0x6969,0xff534d42,0xfe534d42,0x517b,0x65735546,0xc36400,0x5346414f,0x73757245,0x01021997 => { return true }
+    }
+    return false
+}
+// Drives of Windows are fuse too, with a block device below. main has them as
+// first folders of their own, so they are never met on the way.
+
+fn is_any(name: *const u8, names: []const *const u8) -> bool {
+    for one in names { if strcasecmp(name,one) == 0 { return true } }
+    return false
+}
+fn cache(name: *const u8) -> bool {
+    let names = ["cache","caches","node_modules","bower_components","__pycache__","lost+found","$RECYCLE.BIN","System Volume Information"]
+    return is_any(name,names[..]) || strncmp(name,"cmake-build-",12) == 0
+}
+// What is in the folder of a program that somebody writes.
+fn project(name: *const u8) -> bool {
+    let names = [".git",".hg",".svn","Makefile","CMakeLists.txt","meson.build","package.json","Cargo.toml","go.mod","pyproject.toml","setup.py",
+                 "pom.xml","build.gradle","build.gradle.kts","composer.json","Gemfile"]
+    return is_any(name,names[..])
+}
+// Only there these are no folders of the user.
+fn built(name: *const u8) -> bool {
+    let names = ["build","_build","builddir","target","dist","out","obj","venv","vendor"]
+    return is_any(name,names[..])
+}
+fn left_out(r: *const Reader, path: *const u8, path_len: i64, name: *const u8, n: i64) -> bool {
+    for one in r.out {
+        let all = str_len(one)
+        if all == path_len+1+n && one[path_len] == '/' && mem_cmp_bytes(one,path,path_len) == 0 &&
+           mem_cmp_bytes(one+path_len+1,name,n) == 0 { return true }
+    }
+    return false
+}
+
+fn without_built(b: *block.Block) {
+    var from: i64
+    var to: i64
+    while from < b.len {
+        let i = block.item(b.data,from)
+        var gone = false
+        if i.folder {
+            var name: [block.NAME+1]u8
+            mem_copy_bytes(&name,i.name,i.len)
+            name[i.len] = 0
+            gone = built(&name)
+        }
+        if gone { b.count -= 1 }
+        else { mem_move_bytes(b.data+to,b.data+from,i.next-from); to += i.next-from }
+        from = i.next
+    }
+    b.len = to
+}
+
+fn read(r: *Reader, j: *const Job) -> Result {
+    let began = os_clock_ns()
+    var out: Result
+    // The watch is first: what changes from now on is told.
+    if j.watch {
+        let w = inotify_add_watch(r.news,j.path,NEWS)
+        if w > 0 { out.watch = w }
+        else if *__errno_location() == NO_ROOM { out.no_room = true }
+    }
+    // O_RDONLY, NONBLOCK, DIRECTORY, NOFOLLOW, CLOEXEC and NOATIME.
+    var how = OS_O_RDONLY as i32 | 0x800 | 0x80000
+    when arch == "aarch64" { how = how | 0x4000 | 0x8000 } else { how = how | 0x10000 | 0x20000 }
+    var fd = open(j.path,how | 0x40000)
+    if fd < 0 && *__errno_location() == NOT_PERMITTED { fd = open(j.path,how) }
+    var facts: Facts
+    if fd < 0 {
+        out.state = State.Gone
+        if *__errno_location() == DENIED {
+            out.state = State.Locked
+            if statx(-100,j.path,NOFOLLOW,BASIC,&facts) == 0 { out.changed = stamp(&facts) }
+        }
+        return out
+    }
+    defer close(fd)
+    if statx(fd,"",EMPTY_PATH,BASIC,&facts) != 0 { out.state = State.Gone; return out }
+    out.changed = stamp(&facts)
+    out.written = facts.written.seconds
+    out.device = device(&facts)
+    if j.changed != 0 && j.changed == out.changed { out.state = State.Same; return out }
+    if j.device != 0 && j.device != out.device && foreign(fd) { out.state = State.Out; return out }
+    let path_len = str_len(j.path)
+    var programs = false
+    var ok = true
+    loop {
+        let got = getdents64(fd,&r.piece[0],PIECE as u64)
+        if got <= 0 { if got < 0 { ok = false } break }
+        var at: i64
+        while at < got {
+            let e = &r.piece[at]
+            let size = e[16] as i64 | e[17] as i64 << 8
+            if size < 20 { break }
+            at += size
+            let name = e+19
+            // A cache says so, https://bford.info/cachedir.
+            if path_len > 0 && j.device != 0 && (str_equal(name,"CACHEDIR.TAG") || str_equal(name,"CMakeCache.txt")) { out.state = State.Out }
+            programs = programs || project(name)
+            if name[0] == '.' { continue }
+            var folder = e[18] == 4
+            if e[18] == 0 {
+                var f: Facts
+                folder = statx(fd,name,NOFOLLOW,BASIC,&f) == 0 && (f.mode & 0xf000) == 0x4000
+            }
+            let n = str_len(name)
+            if folder && (cache(name) || left_out(r,j.path,path_len,name,n)) { continue }
+            if !block.add(&out.names,name,n,folder) { ok = false }
+        }
+        if out.state == State.Out { break }
+    }
+    if out.state == State.Out { block.drop(&out.names); return out }
+    if programs { without_built(&out.names) }
+    block.fit(&out.names)
+    // Another change in the same moment would have the same time, and a USB stick
+    // counts in steps of two seconds.
+    var now: Time
+    if clock_gettime(0,&now) != 0 || !ok || abs_i64(now.seconds-facts.changed.seconds) < 3 { out.changed = 0 }
+    out.took = os_clock_ns()-began
+    return out
+}
+extern "libc.so.6" fn clock_gettime(clock: i32, out: *Time) -> i32

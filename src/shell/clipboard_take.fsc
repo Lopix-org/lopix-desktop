@@ -1,0 +1,219 @@
+// Reads the clipboard of another app: first which kinds of content it has, then
+// those that the caller chose, one after the other. Nothing here waits. An app
+// that says nothing for a while loses its turn, and so does one without an end.
+import lopix.x11.core as x
+import lopix.x11.events as ev
+import lopix.x11.properties as prop
+import lopix.x11.selection as pool
+import shell.clipboard_clip as clips
+import std.math
+import std.mem
+import std.os
+
+extern "libxcb.so.1" fn xcb_grab_server(c: *void) -> u32
+extern "libxcb.so.1" fn xcb_ungrab_server(c: *void) -> u32
+
+const LATE_MS = 30000
+const KINDS = 512
+
+enum Step { Idle, Kinds, Value, Pieces }
+
+struct Take {
+    display: *const x.Display, clipboard: u32, targets: u32, incr: u32, key: u32,
+    step: i64, request: u32, source: u32, time: u32, kind: u32,
+    due: i64, last: i64, most: i64, left: i64, hint: i64,
+    // Filled by choose, which says no to end it there.
+    wants: [clips.PARTS]u32, want_count: i64, turn: i64,
+    clip: *clips.Clip, part: *clips.Part,
+    // One of them was longer than most.
+    large: bool,
+    choose: fn(*Take, []const u32) -> bool,
+    // The clip belongs to the one who gets it, and is null when nothing came.
+    // Whole is false when a part of it is missing.
+    done: fn(*Take, *clips.Clip, bool),
+}
+
+// A window whose answer nobody wants any more. It goes once the app has
+// written that answer, because some apps end when they write to a window that
+// is gone.
+struct Late { window: u32, due: i64, pieces: bool }
+var late: [16]Late
+
+fn now_ms() -> i64 { return os_clock_ns()/1000000 }
+
+fn prepare(t: *Take, d: *const x.Display) {
+    t.display = d
+    t.clipboard = prop.atom(d,"CLIPBOARD"[..])
+    t.targets = prop.atom(d,"TARGETS"[..])
+    t.incr = prop.atom(d,"INCR"[..])
+    t.key = prop.atom(d,"_LOPIX_COPIED"[..])
+}
+fn busy(t: *const Take) -> bool { return t.request != 0 }
+
+// Most is for all of it together. Time is when the app became the owner, so that
+// it answers only for this copy and not for one that it made since.
+fn begin(t: *Take, owner: u32, time: u32, most: i64) -> bool {
+    abandon(t)
+    if t.display == null || owner == 0 { return false }
+    t.request = x.window(t.display,t.display.screen.root,0,0,1,1,0,ev.PROPERTY,true)
+    if t.request == 0 { return false }
+    t.source = owner
+    t.time = time
+    t.most = most
+    t.left = most
+    t.large = false
+    t.turn = 0
+    t.want_count = 0
+    t.last = now_ms()+pool.TOTAL_MS
+    t.step = Step.Kinds
+    if !ask(t,t.targets) { end(t); return false }
+    return true
+}
+
+// Asks the owner, but nobody else: with the server held for this moment, no
+// other app can become the owner between the look and the question.
+fn ask(t: *Take, kind: u32) -> bool {
+    let d = t.display
+    t.kind = kind
+    t.hint = 0
+    t.due = pool.extend(now_ms(),t.last)
+    xcb_grab_server(d.conn)
+    var owner: u32
+    let same = prop.owner(d,t.clipboard,&owner) && owner == t.source
+    var asked: u32
+    if same { asked = ev.xcb_convert_selection_checked(d.conn,t.request,t.clipboard,kind,t.key,t.time) }
+    xcb_ungrab_server(d.conn)
+    x.xcb_flush(d.conn)
+    return same && x.check(d,asked) == 0
+}
+
+// ---- The end ----------------------------------------------------------------
+
+fn clear(t: *Take) {
+    clips.drop(t.clip)
+    t.clip = null
+    t.part = null
+    t.request = 0
+    t.step = Step.Idle
+}
+// The app still owes an answer.
+fn abandon(t: *Take) {
+    if t.request != 0 {
+        var slot = 0
+        for i,&l in late {
+            if l.window == 0 { slot = i; break }
+            if l.due < late[slot].due { slot = i }
+        }
+        let l = &late[slot]
+        if l.window != 0 { x.destroy(t.display,l.window) }
+        *l = Late { window:t.request,due:now_ms()+LATE_MS,pieces:t.step == Step.Pieces }
+    }
+    clear(t)
+}
+// The app has given its whole answer, so the window can go.
+fn end(t: *Take) {
+    if t.request != 0 { x.destroy(t.display,t.request) }
+    clear(t)
+}
+// Hands on what is there. Owing says that the app is not through yet.
+fn finish(t: *Take, whole: bool, owing: bool) {
+    if t.part != null { clips.take_back(t.clip); t.part = null }
+    var clip = t.clip
+    t.clip = null
+    if clip != null && clip.count == 0 { clips.drop(clip); clip = null }
+    if owing { abandon(t) } else { end(t) }
+    t.done(t,clip,whole)
+}
+
+// ---- One value after the other ----------------------------------------------
+
+fn next_value(t: *Take) {
+    t.part = null
+    if t.turn == t.want_count { finish(t,true,false); return }
+    t.step = Step.Value
+    t.turn += 1
+    if !ask(t,t.wants[t.turn-1]) { finish(t,false,false) }
+}
+// What the app wrote, read and removed at once.
+fn answer(t: *const Take, room: i64) -> *prop.PropertyReply {
+    let c = t.display.conn
+    return prop.xcb_get_property_reply(c,prop.xcb_get_property(c,1,t.request,t.key,0,0,((room+3)/4) as u32),null)
+}
+fn release(t: *const Take, p: *prop.PropertyReply) {
+    clips.wipe((p as *u8)+32,p.length as i64*4)
+    t.display.release(p as *void)
+}
+fn read_kinds(t: *Take) {
+    let p = answer(t,KINDS*4)
+    if p == null { finish(t,false,false); return }
+    var kinds: [KINDS]u32
+    let n = p.count as i64
+    let good = p.kind == pool.ATOM && p.format == 32 && n > 0 && n <= KINDS && n == p.length as i64 && p.remaining == 0
+    if good { mem_copy_bytes(&kinds as *u8,(p as *u8)+32,n*4) }
+    release(t,p)
+    if !good || !t.choose(t,kinds[..n]) || t.want_count == 0 { finish(t,false,false); return }
+    t.clip = clips.new_clip()
+    if t.clip == null { finish(t,false,false); return }
+    next_value(t)
+}
+fn read_value(t: *Take) {
+    let p = answer(t,t.left)
+    if p == null { finish(t,false,false); return }
+    let data = (p as *u8)+32
+    let n = p.count as i64*max_i64(1,p.format as i64/8)
+    if t.step == Step.Value && p.kind == t.incr {
+        if p.format == 32 && n == 4 { t.hint = (data as *u32)[0] as i64 }
+        release(t,p)
+        t.step = Step.Pieces
+        t.due = pool.extend(now_ms(),t.last)
+        if t.hint >= t.left { t.large = true; finish(t,false,true) }
+        return
+    }
+    let first = t.part == null
+    if first { t.part = clips.add_part(t.clip,t.kind,p.kind,p.format) }
+    let good = t.part != null && p.format != 0 && (p.kind == t.part.sort || n == 0) && n <= p.length as i64*4
+    var fits = p.remaining == 0
+    if good && fits { fits = clips.append(t.part,data[0..n],t.hint,t.left) }
+    release(t,p)
+    if !fits { t.large = true }
+    if !good || !fits { finish(t,false,t.step == Step.Pieces && n > 0); return }
+    if t.step == Step.Pieces && n > 0 { t.due = pool.extend(now_ms(),t.last); return }
+    clips.trim(t.part)
+    t.left -= t.part.room
+    next_value(t)
+}
+
+// ---- Events -----------------------------------------------------------------
+
+// True when the event was for this file.
+fn event(t: *Take, e: *const ev.Event) -> bool {
+    if e.kind != 28 && e.kind != 31 { return false }
+    var q: ev.Selection
+    var id = e.window
+    if e.kind == 31 { if !ev.selection(e,&q) { return false } id = q.requestor }
+    if id == 0 { return false }
+    for &l in late {
+        if l.window != id { continue }
+        if e.kind == 31 || (l.pieces && e.atom == t.key && e.state == 0) { x.destroy(t.display,id); l.window = 0 }
+        return true
+    }
+    if id != t.request { return false }
+    if e.kind == 31 {
+        if q.target != t.kind || t.step == Step.Pieces { return true }
+        if t.step == Step.Kinds { if q.property == t.key { read_kinds(t) } else { finish(t,false,false) } }
+        else if q.property == t.key { read_value(t) }
+        else { next_value(t) } // It cannot give this one after all.
+    } else if t.step == Step.Pieces && e.atom == t.key && e.state == 0 { read_value(t) }
+    return true
+}
+// Once per turn of the Shell's loop.
+fn service(t: *Take) {
+    let now = now_ms()
+    if t.request != 0 && now >= t.due { finish(t,false,true) }
+    for &l in late { if l.window != 0 && now >= l.due { x.destroy(t.display,l.window); l.window = 0 } }
+}
+fn stop(t: *Take) {
+    if t.display == null { return }
+    abandon(t)
+    for &l in late { if l.window != 0 { x.destroy(t.display,l.window); l.window = 0 } }
+}

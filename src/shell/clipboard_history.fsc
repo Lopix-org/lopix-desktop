@@ -2,66 +2,120 @@
 // in the memory of the Shell and never in a file or a log. What goes out of the
 // list is wiped at once.
 //
-// Only text is kept, so a link is kept as well and a picture is not.
+// There is no fixed number of copies. They may take so much memory together, and
+// when a new one needs more, the oldest that are not pinned go.
 import lopix.draw.boundaries as unicode
+import lopix.files.lists as lists
+import shell.clipboard_clip as clips
+import std.math
 import std.mem
 
-const ENTRIES = 32
-const PINS = 24 // So there is always room for something new.
-const ENTRY_MAX = 65536 // The most that the Shell can hand on in one piece.
+extern "libglib-2.0.so.0" fn g_utf8_normalize(text: *const u8, size: i64, mode: i32) -> *u8
+extern "libglib-2.0.so.0" fn g_utf8_casefold(text: *const u8, size: i64) -> *u8
+extern "libglib-2.0.so.0" fn g_utf8_make_valid(text: *const u8, size: i64) -> *u8
+extern "libc.so.6" fn strstr(text: *const u8, needle: *const u8) -> *const u8
+extern "libc.so.6" fn strcasestr(text: *const u8, needle: *const u8) -> *const u8
+extern "libc.so.6" fn sysinfo(out: *Memory) -> i32
+
 const SHOWN = 190 // Bytes of the line in the list.
+// So much of a long text is searched in every alphabet, the rest only without
+// regard to the case of plain letters.
+const KEYED = 65536
+const LEAST_BUDGET = 67108864
+const MOST_BUDGET = 536870912
 
-struct Entry { id: i64, pinned: bool, link: bool, len: i64, line: [SHOWN+1]u8, bytes: [ENTRY_MAX]u8 }
+struct Memory { uptime: i64, loads: [3]i64, total: u64, rest: [9]u64 }
+
+enum Kind { Text, Link, Picture, Files }
+
+struct Entry {
+    id: i64, pinned: bool, kind: i64, clip: *clips.Clip, weight: i64,
+    // The line, and for files and pictures what stands below it.
+    line: [SHOWN+1]u8,
+    // To search in, see folded.
+    key: *u8, key_size: i64,
+    files: i64, cut: bool,
+    // Of a picture, once the helper has looked at it. Dots is the small view.
+    looked: bool, wide: i64, high: i64, dots: *u8, dots_wide: i64, dots_high: i64,
+    // What fits into the row, kept by the window.
+    fit_width: i64, fit_size: i64, two: bool, fitted: bool, hit: bool, fit: [SHOWN+4]u8,
+}
 struct Store {
-    // Order is the list, by slot. One more slot is for what is on its way.
-    slots: [ENTRIES+1]Entry, order: [ENTRIES]i64, count: i64,
-    next: i64, revision: i64,
-    // The last copy was longer than ENTRY_MAX.
-    long: bool,
+    list: **Entry, count: i64, room: i64, next: i64, revision: i64,
+    weight: i64, budget: i64,
+    // The last copy was larger than one may be.
+    large: bool,
 }
 
-// The compiler may drop plain writes to memory that nobody reads again.
-fn wipe(p: *u8, n: i64) { for i in 0..n { @atomic_store(&p[i],0u8,relaxed) } }
-fn wipe_entry(e: *Entry) {
-    wipe(&e.bytes,e.len)
-    wipe(&e.line,SHOWN+1)
-    e.id = 0; e.len = 0; e.pinned = false; e.link = false
+fn budget(s: *Store) -> i64 {
+    if s.budget == 0 {
+        s.budget = LEAST_BUDGET
+        var m: Memory
+        if sysinfo(&m) == 0 { s.budget = layout_between((m.total/64) as i64,LEAST_BUDGET,MOST_BUDGET) }
+    }
+    return s.budget
 }
+fn layout_between(n: i64, low: i64, high: i64) -> i64 { return max_i64(low,min_i64(n,high)) }
+// The pinned ones may take one half and one copy the other, so there is always
+// room for something new.
+fn most(s: *Store) -> i64 { return budget(s)/2 }
 
-fn at(s: *Store, i: i64) -> *Entry { return &s.slots[s.order[i]] }
-fn find(s: *Store, id: i64) -> i64 {
-    for i in 0..s.count { if id != 0 && at(s,i).id == id { return i } }
+fn at(s: *const Store, i: i64) -> *Entry { return s.list[i] }
+fn find(s: *const Store, id: i64) -> i64 {
+    for i in 0..s.count { if id != 0 && s.list[i].id == id { return i } }
     return -1
 }
-fn pinned(s: *Store) -> i64 {
+fn of(s: *const Store, id: i64) -> *Entry {
+    let i = find(s,id)
+    if i < 0 { return null }
+    return s.list[i]
+}
+fn pinned(s: *const Store) -> i64 {
     var n = 0
-    for i in 0..s.count { if at(s,i).pinned { n += 1 } }
+    for i in 0..s.count { if s.list[i].pinned { n += 1 } }
     return n
 }
-fn words(e: *const Entry) -> []const u8 { return e.bytes[..e.len] }
+fn pinned_weight(s: *const Store) -> i64 {
+    var n = 0
+    for i in 0..s.count { if s.list[i].pinned { n += s.list[i].weight } }
+    return n
+}
+fn plain(e: *const Entry) -> bool { return e.kind == Kind.Text || e.kind == Kind.Link }
+fn words(e: *const Entry) -> []const u8 { return clips.bytes(&e.clip.parts[0]) }
 
-fn same(a: *const Entry, b: *const Entry) -> bool {
-    return a.len == b.len && mem_cmp_bytes(&a.bytes,&b.bytes,a.len) == 0
+fn free_entry(e: *Entry) {
+    clips.drop(e.clip)
+    if e.key != null { clips.wipe(e.key,e.key_size); lists.g_free(e.key as *void) }
+    clips.give_back(e.dots,4*e.dots_wide*e.dots_high)
+    clips.wipe(e as *u8,sizeof(Entry))
+    heap_free(e as *u8)
+}
+fn weigh(s: *Store, e: *Entry) {
+    s.weight -= e.weight
+    e.weight = sizeof(Entry)+clips.weight(e.clip)+e.key_size+4*e.dots_wide*e.dots_high
+    s.weight += e.weight
 }
 
-fn take_out(s: *Store, i: i64) {
-    for j in i+1..s.count { s.order[j-1] = s.order[j] }
-    s.count -= 1
+fn move_first(s: *Store, i: i64) {
+    let e = s.list[i]
+    for j in 0..i rev { s.list[j+1] = s.list[j] }
+    s.list[0] = e
 }
-fn put_first(s: *Store, slot: i64) {
-    for j in 0..s.count rev { s.order[j+1] = s.order[j] }
-    s.order[0] = slot
-    s.count += 1
+const MANY = 1048576 // The budget ends long before.
+fn new_list(n: i64) -> **Entry {
+    if n < 1 || n > MANY { return null }
+    return heap_alloc(n*8) as **Entry
 }
-
-// Where the next copy is received. It is wiped unless commit takes it.
-fn spare(s: *Store) -> *Entry {
-    for &e in s.slots { if e.id == 0 { return e } }
-    return null // There is one slot more than entries.
-}
-fn slot_of(s: *Store, e: *const Entry) -> i64 {
-    for i,&one in s.slots { if one == e { return i } }
-    return -1
+fn grow(s: *Store) -> bool {
+    if s.count < s.room { return true }
+    let room = max_i64(64,2*s.room)
+    let list = new_list(room)
+    if list == null { return false }
+    for i in 0..s.count { list[i] = s.list[i] }
+    heap_free(s.list as *u8)
+    s.list = list
+    s.room = room
+    return true
 }
 
 // ---- The line in the list ---------------------------------------------------
@@ -85,19 +139,20 @@ fn unseen(p: *const u8, left: i64) -> i64 {
     return 0
 }
 // One line for the list. Such signs and spaces in a row become one space.
-fn describe(e: *Entry) {
+// Most is for what comes behind it.
+fn describe(e: *Entry, text: []const u8, longest: i64) -> i64 {
     var n = 0
     var i = 0
     var gap = false
-    while i < e.len {
-        let p = &e.bytes[i]
-        let skip = unseen(p,e.len-i)
+    while i < text.len {
+        let p = text.ptr+i
+        let skip = unseen(p,text.len-i)
         if skip > 0 { i += skip; gap = true; continue }
         if p[0] == ' ' { i += 1; gap = true; continue }
         var size = 1
-        while i+size < e.len && (e.bytes[i+size] & 0xc0) == 0x80 { size += 1 }
+        while i+size < text.len && (text[i+size] & 0xc0) == 0x80 { size += 1 }
         let lead = (gap && n > 0) as i64
-        if n+lead+size > SHOWN-3 {
+        if n+lead+size > longest-3 {
             mem_copy_bytes(&e.line[n],"\xe2\x80\xa6",3)
             n += 3
             break
@@ -110,7 +165,7 @@ fn describe(e: *Entry) {
     }
     if n == 0 { let blank = "Only spaces"; n = str_len(blank); mem_copy_bytes(&e.line,blank,n) }
     e.line[n] = 0
-    e.link = linked(e.bytes[..e.len])
+    return n
 }
 // An address and nothing else, with or without its beginning. It only decides
 // about the icon.
@@ -129,45 +184,186 @@ fn linked(t: []const u8) -> bool {
     }
     return false
 }
+fn add_words(e: *Entry, n: *i64, more: *const u8) {
+    for b in more[..str_len(more)] { if *n < SHOWN { e.line[*n] = b; *n += 1 } }
+    e.line[*n] = 0
+}
+fn add_number(e: *Entry, n: *i64, value: i64) {
+    var text: [24]u8
+    var i = 23
+    var left = value
+    while i == 23 || left > 0 { i -= 1; text[i] = ('0'+(left%10) as u8) as u8; left /= 10 }
+    add_words(e,n,&text[i])
+}
+fn name_of(path: *const u8) -> *const u8 {
+    var last = path
+    for i in 0..str_len(path) { if path[i] == '/' && path[i+1] != 0 { last = path+i+1 } }
+    return last
+}
+
+// ---- Search -----------------------------------------------------------------
+
+fn release(text: *u8) {
+    if text == null { return }
+    clips.wipe(text,str_len(text))
+    lists.g_free(text as *void)
+}
+// Like shared.search.key, but nothing of the text stays in memory that is free.
+fn folded(text: []const u8) -> *u8 {
+    let parts_of = g_utf8_normalize(text.ptr,text.len,0)
+    if parts_of == null { return null }
+    let low = g_utf8_casefold(parts_of,-1)
+    release(parts_of)
+    if low == null { return null }
+    let whole = g_utf8_normalize(low,-1,1)
+    release(low)
+    return whole
+}
+fn set_key(e: *Entry, text: []const u8) {
+    var n = min_i64(text.len,KEYED)
+    while n > 0 && n < text.len && (text[n] & 0xc0) == 0x80 { n -= 1 }
+    e.key = folded(text[..n])
+    e.key_size = 0
+    if e.key != null { e.key_size = str_len(e.key)+1 }
+}
+// Needle is folded, typed is not. An empty one matches everything.
+fn matches(e: *const Entry, needle: *const u8, typed: *const u8) -> bool {
+    if typed[0] == 0 { return true }
+    if needle != null && e.key != null && strstr(e.key,needle) != null { return true }
+    if !plain(e) { return false }
+    let text = words(e)
+    // A word that lies across the end of the first part is found here as well.
+    let from = KEYED-str_len(typed)
+    return text.len > KEYED && strcasestr(text.ptr+from,typed) != null
+}
 
 // ---- Changes ----------------------------------------------------------------
 
-// What is in the spare entry is the newest copy now. The same text again only
-// moves up, and a pinned one stays where it is. False when it is not kept.
-fn commit(s: *Store, e: *Entry) -> bool {
-    let slot = slot_of(s,e)
-    if slot < 0 || e.id != 0 || e.len <= 0 || e.len > ENTRY_MAX ||
-       unicode.g_utf8_validate_len(&e.bytes,e.len as u64,null) == 0 { return false }
-    s.long = false
-    s.revision += 1
+// The files of a list of addresses, or of what GNOME copies. False when one is
+// no file of this computer.
+fn read_files(e: *Entry, text: []const u8, gnome: bool) -> bool {
+    var copy: lists.Text
+    if !lists.grow(&copy,text.len+1,lists.MANY_BYTES+1) { return false }
+    mem_copy_bytes(copy.data,text.ptr,text.len)
+    var all: lists.Many
+    let ok = lists.parse_many(copy.data,text.len,gnome,&all) && all.count > 0
+    clips.wipe(copy.data,text.len)
+    lists.g_free(copy.data as *void)
+    if ok {
+        e.files = all.count
+        if all.cut { e.cut = true }
+        name_files(e,lists.many_of(&all))
+    }
+    for path in lists.many_of(&all) { clips.wipe(path as *u8,str_len(path)) }
+    lists.free_many(&all)
+    return ok
+}
+fn name_files(e: *Entry, paths: []const *const u8) {
+    let first = g_utf8_make_valid(name_of(paths[0]),-1)
+    if first == null { return }
+    var n = describe(e,first[0..str_len(first)],SHOWN-40)
+    release(first)
+    if paths.len > 1 { add_words(e,&n," and "); add_number(e,&n,paths.len-1); add_words(e,&n," more") }
+    // All the names, to search in.
+    var names: lists.Text
+    var ok = true
+    for path in paths { ok = ok && lists.put(&names,name_of(path),4*KEYED) && lists.put(&names,"\n",4*KEYED) }
+    if names.data == null { return }
+    let clean = g_utf8_make_valid(names.data,names.size)
+    clips.wipe(names.data,names.size)
+    lists.g_free(names.data as *void)
+    if clean == null { return }
+    set_key(e,clean[0..str_len(clean)])
+    release(clean)
+}
+
+// It is the newest copy now, and takes the clip over in every case. The same one
+// again only moves up, and a pinned one stays where it is. Zero when it is not
+// kept, else its number. The part with the files is the first one that has them.
+fn commit(s: *Store, clip: *clips.Clip, kind: i64, gnome: bool, cut: bool) -> i64 {
+    if clip == null || clip.count == 0 || clip.parts[0].size <= 0 { clips.drop(clip); return 0 }
+    let text = clips.bytes(&clip.parts[0])
+    if kind == Kind.Text && unicode.g_utf8_validate_len(text.ptr,text.len as u64,null) == 0 { clips.drop(clip); return 0 }
+    if clips.weight(clip) > most(s)-sizeof(Entry)-3*KEYED { clips.drop(clip); too_large(s); return 0 }
     for i in 0..s.count {
-        let old = at(s,i)
-        if !same(old,e) { continue }
-        wipe_entry(e)
-        if !old.pinned {
-            let its = s.order[i]
-            take_out(s,i)
-            put_first(s,its)
-        }
-        return true
+        let old = s.list[i]
+        if !clips.same(old.clip,clip) { continue }
+        clips.drop(clip)
+        s.large = false
+        s.revision += 1
+        if !old.pinned { move_first(s,i) }
+        return old.id
     }
-    if s.count == ENTRIES {
-        for i in 0..s.count rev { if !at(s,i).pinned { drop(s,i); break } }
+    var e: *Entry
+    if grow(s) { e = heap_alloc_zeroed(sizeof(Entry)) as *Entry }
+    if e == null { clips.drop(clip); return 0 }
+    e.clip = clip
+    e.kind = kind
+    e.cut = cut
+    var ok = true
+    if kind == Kind.Files { ok = read_files(e,text,gnome) }
+    else if kind == Kind.Picture { name_picture(e) }
+    else {
+        describe(e,text,SHOWN)
+        if linked(text) { e.kind = Kind.Link }
+        set_key(e,text)
     }
+    if !ok { free_entry(e); return 0 }
+    s.large = false
+    s.revision += 1
     s.next += 1
     e.id = s.next
-    e.pinned = false
-    describe(e)
-    put_first(s,slot)
-    return true
+    s.list[s.count] = e
+    s.count += 1
+    move_first(s,s.count-1)
+    weigh(s,e)
+    make_room(s)
+    return e.id
+}
+// The oldest go, but never the newest and never a pinned one.
+fn make_room(s: *Store) {
+    var i = s.count-1
+    while i > 0 && s.weight > budget(s) {
+        if !s.list[i].pinned { drop(s,i) }
+        i -= 1
+    }
 }
 fn drop(s: *Store, i: i64) {
-    let e = at(s,i)
-    take_out(s,i)
-    wipe_entry(e)
+    let e = s.list[i]
+    for j in i+1..s.count { s.list[j-1] = s.list[j] }
+    s.count -= 1
+    s.weight -= e.weight
+    free_entry(e)
     s.revision += 1
 }
-fn too_long(s: *Store) { s.long = true; s.revision += 1 }
+fn too_large(s: *Store) { s.large = true; s.revision += 1 }
+
+fn name_picture(e: *Entry) {
+    var n = 0
+    add_words(e,&n,"Picture")
+    if e.wide > 0 {
+        add_words(e,&n,", "); add_number(e,&n,e.wide); add_words(e,&n," \xc3\x97 "); add_number(e,&n,e.high)
+    }
+    if e.key == null { set_key(e,"Picture, image"[..]) }
+}
+// What the helper found out about a picture. Without a view the dots are null.
+// They belong to the entry now.
+fn looked(s: *Store, id: i64, wide: i64, high: i64, dots: *u8, dots_wide: i64, dots_high: i64) {
+    let e = of(s,id)
+    if e == null || e.looked { clips.give_back(dots,4*dots_wide*dots_high); return }
+    e.looked = true
+    e.wide = wide; e.high = high
+    if dots != null { e.dots = dots; e.dots_wide = dots_wide; e.dots_high = dots_high }
+    name_picture(e)
+    weigh(s,e)
+    make_room(s)
+    s.revision += 1
+}
+// The next picture that nobody has looked at, the newest first.
+fn unlooked(s: *const Store) -> *Entry {
+    for i in 0..s.count { let e = s.list[i]; if e.kind == Kind.Picture && !e.looked { return e } }
+    return null
+}
 
 fn remove(s: *Store, id: i64) -> bool {
     let i = find(s,id)
@@ -175,23 +371,26 @@ fn remove(s: *Store, id: i64) -> bool {
     drop(s,i)
     return true
 }
-// False when there is no room for another pinned one.
+// False when the pinned ones would take more than their half.
 fn pin(s: *Store, id: i64, on: bool) -> bool {
-    let i = find(s,id)
-    if i < 0 || (on && !at(s,i).pinned && pinned(s) >= PINS) { return false }
-    at(s,i).pinned = on
+    let e = of(s,id)
+    if e == null || (on && !e.pinned && pinned_weight(s)+e.weight > most(s)) { return false }
+    e.pinned = on
     s.revision += 1
     return true
 }
 fn clear_recent(s: *Store) {
-    for i in 0..s.count rev { if !at(s,i).pinned { drop(s,i) } }
-    s.long = false
+    for i in 0..s.count rev { if !s.list[i].pinned { drop(s,i) } }
+    s.large = false
     s.revision += 1
 }
-// Everything, also what is on its way.
 fn clear(s: *Store) {
-    for &e in s.slots { wipe_entry(e) }
+    for i in 0..s.count { free_entry(s.list[i]) }
+    heap_free(s.list as *u8)
+    s.list = null
+    s.room = 0
     s.count = 0
-    s.long = false
+    s.weight = 0
+    s.large = false
     s.revision += 1
 }

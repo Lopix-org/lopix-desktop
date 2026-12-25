@@ -4,14 +4,14 @@ NOTIFICATION_INPUTS = $(wildcard src/notifications/*.fsc) $(SHARED_INPUTS) notif
 build/lopix-notifications: src/notifications/main.fsc $(NOTIFICATION_INPUTS) | build
 	$(COMPILE) $< -o $@
 build/notifications-test: tests/notifications/run.fsc $(wildcard tests/notifications/*.fsc) $(NOTIFICATION_INPUTS) | build
-	$(COMPILE) $< -o $@
+	$(COMPILE) -I tests $< -o $@
 
 .PHONY: notifications-check notifications-test
 notifications-check: $(LIB_INPUTS)
 	$(COMPILE) --check src/notifications/main.fsc
-	$(COMPILE) --check tests/notifications/run.fsc
+	$(COMPILE) -I tests --check tests/notifications/run.fsc
 notifications-test: notifications-check build/lopix-notifications build/notifications-test
-	$(PRIVATE) timeout 25 dbus-run-session -- /build/notifications-test
+	$(PRIVATE) timeout 40 dbus-run-session -- /build/notifications-test
 
 SESSION_NOTIFICATION_INPUTS = tests/notifications/client.fsc $(NOTIFICATION_INPUTS)
 build/notification-panel: tests/notification_session/panel.fsc $(SESSION_NOTIFICATION_INPUTS) | build

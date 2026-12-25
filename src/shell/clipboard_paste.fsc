@@ -1,18 +1,25 @@
 // Puts a clip into the window that had the keyboard before the panel opened: it
 // becomes the clipboard, and then the keys for paste are pressed. When that is
-// not safe, a message says what to press.
+// not safe, a message says what to press. A sign from the panel of emoji only
+// borrows the clipboard: what was in it is read first and is back when the app
+// has the sign.
 import lopix.x11.core as x
 import lopix.x11.properties as prop
+import lopix.x11.events as ev
 import lopix.x11.windows as win
 import shared.lock_mark as locks
 import shell.art as art
 import shell.catalog as catalog
+import shell.clipboard_clip as clips
+import shell.clipboard_history as store
+import shell.clipboard_offer as offers
+import shell.clipboard_take as takes
+import shell.clipboard_watch as watch
 import shell.menus as menus
 import shell.platform as libc
 import shell.question as question
 import shell.shell_state as st
 import shell.status_panel as panel
-import shell.status_text as texts
 import shell.tasks as tasks
 import std.mem
 import std.os
@@ -22,6 +29,11 @@ extern "libxcb-xtest.so.0" fn xcb_test_fake_input(c: *void, kind: u8, detail: u8
 
 const LONGEST_MS = 1000
 const LOOK_MS = 15
+// An app that owns the clipboard and says nothing for so long keeps its words.
+const SILENT_MS = 1500
+// After an app has read the sign it may ask once more.
+const AGAIN_MS = 200
+const UNREAD_MS = 4000
 const SHIFT = 0xffe1u32
 const CONTROL = 0xffe3u32
 const INSERT = 0xff63u32
@@ -29,15 +41,25 @@ const INSERT = 0xff63u32
 // Which keys paste there. An old terminal takes only what the middle button does.
 enum Way { Usual, Terminal, Old }
 struct Target { focus: u32, client: u32, way: i64 }
+enum Step { Idle, Saving, Pressing }
 var target: Target
-var waiting: bool
+var step: i64
 var due: i64
 var timer: u32
+// What goes over, and whether it only borrows the clipboard.
+var chosen: *clips.Clip
+var borrows: bool
+var stamp: u32
+// The sign that is in the clipboard now, what was there before, and until when
+// an app may read it.
+var lent: *clips.Clip
+var before: *clips.Clip
+var back_at: i64
+var saver: takes.Take
 
 fn now() -> i64 { return os_clock_ns()/1000000 }
 
 // ---- Where ------------------------------------------------------------------
-
 fn active(d: *const x.Display) -> u32 {
     var id: [1]u32
     if prop.get32(d,d.screen.root,tasks.atoms.active,33,id[..]) != 1 { return 0 }
@@ -120,9 +142,12 @@ fn hands_off(d: *const x.Display) -> bool {
 
 // ---- One paste --------------------------------------------------------------
 
-// A terminal may run a line as soon as it ends, so there the user pastes.
-fn one_line(text: []const u8) -> bool {
-    for b in text { if (b < 0x20 && b != 9) || b == 0x7f { return false } }
+// A terminal may run a line as soon as it ends, so there the user pastes. A
+// picture is nothing that a terminal could take.
+fn fits_terminal(clip: *const clips.Clip) -> bool {
+    let text = clips.find(clip,watch.W.utf8)
+    if text == null { return false }
+    for b in clips.bytes(text) { if (b < 0x20 && b != 9) || b == 0x7f { return false } }
     return true
 }
 fn tell() {
@@ -131,36 +156,139 @@ fn tell() {
     if target.way == Way.Old { words = "Copied, press Shift+Insert" }
     menus.say(words,null,st.room,&st.surfaces.desktop,null,null)
 }
-// Closes the panel. Text is borrowed only for this call.
-fn begin(text: []const u8, stamp: u32) {
-    if !texts.offer(text,stamp,target.way == Way.Old) {
-        panel.close()
+fn wake(ms: i64) { if timer == 0 { timer = libc.g_timeout_add(ms as u32,again,null) } }
+fn again(data: *void) -> i32 { timer = 0; return 0 }
+
+// Closes the panel. The clip is borrowed only for this call.
+fn begin(clip: *clips.Clip, time: u32) {
+    forget_lent()
+    choose(clip,time,false)
+    press_soon()
+}
+// The same for a sign, which gives the clipboard back.
+fn begin_sign(clip: *clips.Clip, time: u32) {
+    choose(clip,time,true)
+    let d = &st.d
+    // The one from a moment ago is still there, and so is what was before it.
+    if lent != null && offers.current() == lent { press_soon(); return }
+    forget_lent()
+    if offers.current() != null { before = clips.hold(offers.current()); press_soon(); return }
+    if saver.display == null { takes.prepare(&saver,d); saver.choose = choose_kinds; saver.done = saved }
+    var owner: u32
+    if !prop.owner(d,saver.clipboard,&owner) || owner == 0 || !takes.begin(&saver,owner,time,store.most(&watch.S)) { press_soon(); return }
+    panel.hold()
+    step = Step.Saving
+    wake(LOOK_MS)
+}
+fn choose(clip: *clips.Clip, time: u32, sign: bool) {
+    stop()
+    chosen = clips.hold(clip)
+    borrows = sign
+    stamp = time
+}
+
+// ---- What was there ---------------------------------------------------------
+
+// Everything except the questions about the clipboard itself, and one picture. A
+// secret is not read here either.
+fn choose_kinds(t: *takes.Take, kinds: []const u32) -> bool {
+    if !watch.harmless(kinds) { return false }
+    var skip: [11]u32
+    for i,name in ["TARGETS","TIMESTAMP","MULTIPLE","SAVE_TARGETS","DELETE","INSERT_PROPERTY","INSERT_SELECTION","LENGTH","PIXMAP","BITMAP","application/x-qt-image"] {
+        skip[i] = prop.atom(t.display,name[0..str_len(name)])
+    }
+    var picture: u32
+    for one in watch.W.pictures { if picture == 0 && watch.has(kinds,one) { picture = one } }
+    for id in kinds {
+        if watch.has(skip[..],id) || (id != picture && watch.has(watch.W.pictures[..],id)) { continue }
+        if !watch.has(t.wants[..t.want_count],id) { watch.want(t,kinds,id) }
+    }
+    return t.want_count > 0
+}
+fn saved(t: *takes.Take, clip: *clips.Clip, whole: bool) {
+    if step != Step.Saving { clips.drop(clip); return }
+    before = clip
+    press_soon()
+}
+fn forget_lent() {
+    clips.drop(lent); lent = null
+    clips.drop(before); before = null
+}
+fn give_back() {
+    if offers.current() == lent {
+        if before == null || !offers.give(before,offers.O.time,false) { offers.release() }
+    }
+    forget_lent()
+}
+
+// ---- One paste --------------------------------------------------------------
+
+fn press_soon() {
+    step = Step.Idle
+    let clip = chosen
+    chosen = null
+    defer clips.drop(clip)
+    if !offers.give(clip,stamp,target.way == Way.Old) {
+        close_panel()
+        forget_lent()
         menus.say("This could not be copied. Try again.",null,st.room,&st.surfaces.desktop,null,null)
         return
     }
-    if target.focus == 0 || (target.way != Way.Usual && !one_line(text)) { panel.close(); tell(); return }
+    if borrows && lent != clip { clips.drop(lent); lent = clips.hold(clip) }
+    if target.focus == 0 || (target.way != Way.Usual && !fits_terminal(clip)) { close_panel(); keep_here(); return }
     panel.hold()
-    waiting = true
+    step = Step.Pressing
+    back_at = 0
     due = now()+LONGEST_MS
+    wake(LOOK_MS)
 }
+fn close_panel() { panel.close(); panel.finish_drain() }
+// The user pastes it, so it stays in the clipboard.
+fn keep_here() { forget_lent(); tell() }
 // A lock screen first covers the screen, and only then says that it is there.
 fn locked(d: *const x.Display) -> bool { return locks.covers_there(d,prop.atom(d,locks.COVER_MARK[..])) }
-fn again(data: *void) -> i32 { timer = 0; return 0 }
+
+fn event(e: *const ev.Event) -> bool { return saver.display != null && takes.event(&saver,e) }
 
 // Once per turn of the Shell's loop. The panel is gone, but no key that is still
 // down reaches the window before the ones for paste.
 fn service() {
-    if !waiting { return }
+    if step == Step.Idle { if lent != null { lend() } return }
     let d = &st.d
     // Something else took the input, like the lock screen.
-    if panel.P.grabs.connection == null || panel.shown() { waiting = false; if !panel.shown() { tell() } return }
-    let free = hands_off(d)
-    if !free && now() < due {
-        if timer == 0 { timer = libc.g_timeout_add(LOOK_MS,again,null) }
+    if panel.P.grabs.connection == null || panel.shown() {
+        let open = panel.shown()
+        if step == Step.Saving { stop(); return }
+        step = Step.Idle
+        if !open { keep_here() } else { forget_lent() }
         return
     }
-    waiting = false
+    if step == Step.Saving {
+        if now() >= saver.due-(5000-SILENT_MS) { takes.finish(&saver,false,true) } else { takes.service(&saver) }
+        if step == Step.Saving { wake(LOOK_MS); return }
+    }
+    let free = hands_off(d)
+    if !free && now() < due { wake(LOOK_MS); return }
+    step = Step.Idle
     panel.finish_drain()
-    if locked(d) || !free || !still_there(d) || !press_paste(d) { tell() }
+    if locked(d) || !free || !still_there(d) { keep_here(); return }
+    offers.watch_reader(target.focus)
+    if !press_paste(d) { keep_here(); return }
+    if lent != null { back_at = now()+UNREAD_MS; wake(AGAIN_MS) }
 }
-fn stop() { waiting = false; if timer != 0 { libc.g_source_remove(timer); timer = 0 } }
+fn lend() {
+    if offers.current() != lent { forget_lent(); return } // Something new was copied.
+    if back_at == 0 { return }
+    if offers.O.read_at != 0 && now() >= offers.O.read_at+AGAIN_MS || now() >= back_at { give_back(); return }
+    wake(LOOK_MS*2)
+}
+// Nothing is pasted any more.
+fn stop() {
+    if step == Step.Pressing && lent != null { give_back() }
+    step = Step.Idle
+    if saver.display != null { takes.abandon(&saver) }
+    clips.drop(chosen)
+    chosen = null
+    if timer != 0 { libc.g_source_remove(timer); timer = 0 }
+}
+fn shutdown() { stop(); forget_lent(); takes.stop(&saver) }

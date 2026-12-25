@@ -1,7 +1,7 @@
 include Makefile
 
-RESIZE_COMPOSITE := resize-qa-composite resize-qa-early resize-qa-immediate resize-qa-painted
-RESIZE_CASES := resize-qa resize-qa-negative $(RESIZE_COMPOSITE)
+RESIZE_COMPOSITE := resize-qa resize-qa-early resize-qa-immediate resize-qa-painted
+RESIZE_CASES := resize-qa-negative $(RESIZE_COMPOSITE)
 .PHONY: $(RESIZE_CASES)
 RESIZE_GALLERY ?= $(CURDIR)/build/resize-qa
 $(RESIZE_CASES): build/lopix-shell build/lopix-wm build/shell-test build/lopix-settings

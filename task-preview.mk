@@ -1,17 +1,11 @@
 include Makefile
+# The rules alone are in quick: tests/task_preview/pure.fsc.
 
 PREVIEW_INPUTS = src/shared/window_capture.fsc src/shell/task_preview.fsc src/shell/task_preview_x11.fsc src/shell/task_preview_paint.fsc
 FILTER_INPUTS = src/shell/task_filter.fsc src/shared/task_groups.fsc src/shared/workareas.fsc src/shared/workspaces.fsc
 
-.PHONY: task-preview task-preview-pure task-preview-plain task-preview-composite
-task-preview: task-preview-pure task-preview-plain task-preview-composite
-
-task-preview-pure: build/task-preview-pure | build
-	$(PRIVATE) timeout 30 /build/task-preview-pure
-
-build/task-preview-pure: tests/task_preview/pure.fsc $(PREVIEW_INPUTS) $(FILTER_INPUTS) $(LIB_INPUTS) task-preview.mk | build
-	$(COMPILE) -I tests --check $<
-	$(COMPILE) -I tests $< -o $@
+.PHONY: task-preview task-preview-plain task-preview-composite
+task-preview: task-preview-plain task-preview-composite
 
 # Each live mode gets its own private display, HOME, TMPDIR and capture
 # directory. The prebuilt compositor is read-only and only the composite

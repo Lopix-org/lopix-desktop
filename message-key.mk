@@ -5,7 +5,7 @@ include ux-review.mk
 # src/shell/main.fsc with one import and one call added. See
 # tests/message_key/host.fsc.
 MESSAGE_STAGE := build/message-key-stage
-MESSAGE_CASES := message-key-keys message-key-setting
+MESSAGE_CASES := message-key-keys message-key-end message-key-setting
 .PHONY: message-key-check message-key-test message-key-reader $(MESSAGE_CASES)
 message-key-test: message-key-check $(MESSAGE_CASES)
 message-key-check: $(LIB_INPUTS)

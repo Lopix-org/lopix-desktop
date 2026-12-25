@@ -23,9 +23,12 @@ accessibility-keys: build/accessibility-keys build/lopix-session
 	$(PRIVATE) timeout 90 dbus-run-session -- /build/accessibility-keys lopix
 	$(PRIVATE) timeout 90 dbus-run-session -- /build/accessibility-keys xvfb
 
-# Night light. Waits for the end of a minute once, so it can take 80 seconds.
-accessibility-picture: build/accessibility-picture build/lopix-session
-	$(PRIVATE) timeout 180 dbus-run-session -- /build/accessibility-picture
+build/accessibility-clock.so: tests/accessibility/clock.fsc accessibility.mk | build
+	$(COMPILE) --shared $< -o $@
+
+# Night light. The clock of the Session is set just before the end of a minute.
+accessibility-picture: build/accessibility-picture build/accessibility-clock.so build/lopix-session
+	$(PRIVATE) timeout 60 dbus-run-session -- /build/accessibility-picture
 
 # With the real Orca from ORCA_ROOT, as in reader.mk.
 accessibility-reader: private PRIVATE_EXTRA = --ro-bind "$(ORCA_ROOT)" /reader \

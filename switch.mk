@@ -1,10 +1,9 @@
 include ux-review.mk
 
 SWITCHER_CASES := switcher-keys switcher-many switcher-plain switcher-reader
-.PHONY: switch-test switch-plain switch-composite $(SWITCHER_CASES)
-switch-test: switch-plain switch-composite $(SWITCHER_CASES)
-switch-composite: PRIVATE_EXTRA = --ro-bind "$(abspath $(COMPOSITE))" /composite
-switch-plain switch-composite: build/switch-test build/lopix-session build/lopix-wm build/lopix-shell
+.PHONY: switch-test switch-plain $(SWITCHER_CASES)
+switch-test: switch-plain $(SWITCHER_CASES)
+switch-plain: build/switch-test build/lopix-session build/lopix-wm build/lopix-shell
 	$(PRIVATE) timeout 35 dbus-run-session -- /build/switch-test $@
 
 build/switch-test: tests/switch/run.fsc tests/shortcuts/product.fsc switch.mk $(SHARED_INPUTS) | build

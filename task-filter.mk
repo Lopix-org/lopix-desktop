@@ -1,15 +1,8 @@
 include Makefile
+# The rules alone are in quick: tests/task_filter/pure.fsc.
 
-.PHONY: task-filter-test task-filter-pure task-filter-live
-task-filter-test: task-filter-pure task-filter-live
-
-task-filter-pure: build/task-filter
-	$(PRIVATE) timeout 30 /build/task-filter
-
-build/task-filter: tests/task_filter/pure.fsc src/shell/task_filter.fsc \
-                   src/shared/task_groups.fsc src/shared/workareas.fsc \
-                   src/shared/workspaces.fsc task-filter.mk | build
-	$(COMPILE) $< -o $@
+.PHONY: task-filter-test task-filter-live
+task-filter-test: task-filter-live
 
 task-filter-live: build/task-filter-live build/lopix-wm
 	$(PRIVATE) timeout 35 dbus-run-session -- /build/task-filter-live

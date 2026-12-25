@@ -85,7 +85,7 @@ live-session-scale-test: live-session-check $(LIVE_STAGE)/lopix-wm $(LIVE_STAGE)
 	mkdir -p $(LIVE_CAPTURES)
 	$(PRIVATE) timeout 90 dbus-run-session -- /build/live-run
 
-# Wakeups and answer times of the idle desktop. Runs for about a minute.
+# Wakeups and answer times of the idle desktop.
 live-idle-test: PRIVATE_EXTRA = --bind "$(CURDIR)/build/live-stage" /opt/lopix/bin
 live-idle-test: live-session-check $(LIVE_STAGE)/lopix-wm $(LIVE_STAGE)/lopix-session $(LIVE_STAGE)/lopix-shell $(LIVE_STAGE)/lopix-notifications $(LIVE_STAGE)/lopix-powerd $(LIVE_STAGE)/lopix-composite build/live-logind build/live-idle
 	$(PRIVATE) timeout 90 dbus-run-session -- /build/live-idle
@@ -152,12 +152,26 @@ live-power-test: PRIVATE_EXTRA = --ro-bind "$(CURDIR)/$(LIVE_STAGE)/power" /opt/
 live-power-test: live-session-check $(LIVE_STAGE)/power/.ready build/live-lock-check build/live-power-logind build/live-power | $(LIVE_CAPTURES)
 	$(PRIVATE) timeout 110 dbus-run-session -- /build/live-power
 
-# Prove stale rebuilds: copy the checkout (no build/) into a mktemp
-# dir under build/ (trap-cleaned, parallel-safe), build fast, switch
-# FLAGS to strict without cleaning and require lopix-shell to change,
-# then require no recompilation with the same FLAGS, then touch an
-# imported (non-main) source for each staged program and require a
-# real rebuild of it. Also require every *_INPUTS used here to
+# Prove stale rebuilds, with a stage of its own and a stand-in for the
+# compiler that only writes down its arguments: this is about the rules, not
+# about the programs. Another FLAGS must rebuild lopix-shell, the same FLAGS
+# must rebuild nothing, and a changed imported (non-main) source (-W) of each
+# staged program must rebuild it. Also require every *_INPUTS used here to
 # expand non-empty.
-live-session-stale-test:
-	@bash -c 'set -e; d=$$(mktemp -d build/lopix-stale-test.XXXXXX); d=$$(pwd)/$$d; trap "rm -rf \"$$d\" \"$$d.log\"" EXIT; tar --exclude=build --exclude=.git -cf - . | tar -C "$$d" -xf -; cd "$$d"; export FICSH_ROOT="$(FICSH_ROOT)" LOPIX_LIBS_REPO="$(LOPIX_LIBS_REPO)" SERVER="$(SERVER)" COMPOSITE="$(COMPOSITE)"; for v in WM SHARED_INPUTS SHELL_INPUTS SETTINGS_INPUTS NOTIFICATION_INPUTS POWER_DAEMON_INPUTS LIB_INPUTS; do if ! make -pn -f live-session.mk live-session-test 2>/dev/null | grep -q "^$$v [:=]"; then echo "stale-test: $$v expands empty"; exit 1; fi; done; make -f live-session.mk live-session-test FLAGS="-O2 --memory=fast" > "$$d.log" 2>&1 || { echo "stale-test: initial build failed"; tail -n 20 "$$d.log"; exit 1; }; sha256sum build/live-stage/lopix-shell > "$$d/fast.txt"; make -f live-session.mk live-session-test FLAGS="-O2 --memory=strict" > "$$d.log" 2>&1 || { echo "stale-test: strict rebuild failed"; tail -n 20 "$$d.log"; exit 1; }; sha256sum build/live-stage/lopix-shell > "$$d/strict.txt"; if cmp -s "$$d/fast.txt" "$$d/strict.txt"; then echo "stale-test: FLAGS switch did not rebuild lopix-shell"; exit 1; fi; make -f live-session.mk build/live-stage/lopix-shell build/live-stage/lopix-wm build/live-stage/lopix-session build/live-stage/lopix-settings build/live-stage/lopix-notifications build/live-stage/lopix-powerd build/live-stage/lopix-composite FLAGS="-O2 --memory=strict" > "$$d.log" 2>&1 || { echo "stale-test: same FLAGS run failed"; tail -n 20 "$$d.log"; exit 1; }; if grep -E "ficshc|cp .*lopix-composite" "$$d.log"; then echo "stale-test: same FLAGS recompiled"; exit 1; fi; for spec in "build/live-stage/lopix-wm:src/wm/policy.fsc" "build/live-stage/lopix-session:src/session/service.fsc" "build/live-stage/lopix-shell:src/shell/art.fsc" "build/live-stage/lopix-settings:src/settings/host.fsc" "build/live-stage/lopix-notifications:src/notifications/wire.fsc" "build/live-stage/lopix-powerd:src/session/power_coordinator.fsc"; do t=$${spec%%:*}; f=$${spec#*:}; touch "$$f"; make -f live-session.mk "$$t" FLAGS="-O2 --memory=strict" > "$$d.log" 2>&1 || { echo "stale-test: $$t rebuild failed"; tail -n 20 "$$d.log"; exit 1; }; if ! grep -q ficshc "$$d.log"; then echo "stale-test: $$t not rebuilt after $$f change"; exit 1; fi; done; echo "live-session-stale-test passed"'
+STALE_STAGE := build/stale-stage
+STALE_PROGRAMS := $(addprefix $(STALE_STAGE)/lopix-,wm session shell settings notifications powerd composite)
+STALE_MAKE = $(MAKE) -f live-session.mk LIVE_STAGE=$(STALE_STAGE) LIVE_STAMP=$(STALE_STAGE)/.flags FICSHC="bash $(CURDIR)/tests/live/fake-ficshc"
+STALE_CHANGES := wm:src/wm/policy.fsc session:src/session/service.fsc shell:src/shell/art.fsc \
+	settings:src/settings/host.fsc notifications:src/notifications/wire.fsc powerd:src/session/power_coordinator.fsc
+live-session-stale-test: $(LIB_INPUTS)
+	@$(foreach v,WM SHARED_INPUTS SHELL_INPUTS SETTINGS_INPUTS NOTIFICATION_INPUTS POWER_DAEMON_INPUTS LIB_INPUTS,$(if $(strip $($(v))),,echo "stale-test: $(v) expands empty"; exit 1;)) :
+	@$(STALE_MAKE) $(STALE_PROGRAMS) FLAGS="-O2 --memory=fast" >$(STALE_STAGE).log
+	@cp $(STALE_STAGE)/lopix-shell $(STALE_STAGE).fast
+	@$(STALE_MAKE) $(STALE_PROGRAMS) FLAGS="-O2 --memory=strict" >$(STALE_STAGE).log
+	@! cmp -s $(STALE_STAGE).fast $(STALE_STAGE)/lopix-shell || { echo "stale-test: FLAGS switch did not rebuild lopix-shell"; exit 1; }
+	@$(STALE_MAKE) $(STALE_PROGRAMS) FLAGS="-O2 --memory=strict" >$(STALE_STAGE).log
+	@! grep -E "ficshc|cp .*lopix-composite" $(STALE_STAGE).log || { echo "stale-test: same FLAGS recompiled"; exit 1; }
+	@for spec in $(STALE_CHANGES); do t=$(STALE_STAGE)/lopix-$${spec%%:*}; f=$${spec#*:}; \
+		$(STALE_MAKE) -W $$f $$t FLAGS="-O2 --memory=strict" >$(STALE_STAGE).log || exit 1; \
+		grep -q ficshc $(STALE_STAGE).log || { echo "stale-test: $$t not rebuilt after $$f change"; exit 1; }; done
+	@echo "live-session-stale-test passed"

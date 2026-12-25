@@ -47,7 +47,8 @@ def received(_widget, context, _x, _y, data, _info, time):
 
 window = Gtk.Window(title="GTK files")
 window.set_default_size(360, 240)
-window.move(X, Y)
+# GTK counts in units that are larger on a large desktop, the test in pixels.
+window.move(X // window.get_scale_factor(), Y // window.get_scale_factor())
 box = Gtk.EventBox()
 box.add(Gtk.Label(label="Files"))
 window.add(box)

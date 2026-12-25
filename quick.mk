@@ -42,6 +42,8 @@ quick-run/words/run: private PRIVATE_EXTRA = --ro-bind "$(CURDIR)/src" /src
 # It reads the imports in the source and the list of packaged programs.
 quick-run/reachable/run: private PRIVATE_EXTRA = --ro-bind "$(CURDIR)/src" /tree/src \
 	--ro-bind "$(CURDIR)/packaging" /tree/packaging --ro-bind "$(CURDIR)/tests" /tree/tests
+# It reads the names of files in the source and the list of settings files.
+quick-run/settings_files/run: private PRIVATE_EXTRA = --ro-bind "$(CURDIR)/src" /tree/src --ro-bind "$(CURDIR)/tests" /tree/tests
 # It reads what there is to install, and the tables that say where it goes.
 quick-run/package_tree/run: private PRIVATE_EXTRA = $(foreach d,src packaging session themes samples docs README.md,--ro-bind "$(CURDIR)/$(d)" /tree/desktop/$(d))
 $(QUICK_TESTS:%=quick-run/%): quick-run/%:

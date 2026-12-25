@@ -3,6 +3,10 @@ import shared.bus
 import shared.notification_bus
 import session.children
 import session.service
+import session.notice_settings as settings
+import session.notice_times as times
+import shared.event_wait as wait
+import shared.notice_rules as nr
 import std.fs
 import std.mem
 import std.os
@@ -12,12 +16,19 @@ const DND_FILE = "notifications.conf"
 
 struct Notifications {
     child: Child, destination: [256]u8,
-    dnd: bool, dnd_path: [4096]u8, has_dnd_path: bool,
+    // Now, and as the user last left it outside its times. That is what is saved.
+    dnd: bool, chosen: bool, dnd_path: [4096]u8, has_dnd_path: bool,
+    rules: nr.Rules, rules_path: [4096]u8, times: times.Times,
+    // A damaged file stays as it is until Apply writes a new one.
+    damaged: bool,
+    // Written here, and what customization says about the file since the last look.
+    written: bool, revision: u32,
 }
 
 fn init_dnd(n: *Notifications, desktop_path: *const u8) {
     n.dnd = false
     n.has_dnd_path = false
+    nr.reset_rules(&n.rules)
     if desktop_path == null { return }
     let dir = str_len(desktop_path) - str_len("desktop.conf")
     let flen = str_len(DND_FILE)
@@ -25,6 +36,19 @@ fn init_dnd(n: *Notifications, desktop_path: *const u8) {
     mem_copy_bytes(&n.dnd_path[0], desktop_path, dir)
     mem_copy_bytes(&n.dnd_path[dir], DND_FILE, flen + 1)
     n.has_dnd_path = true
+    // dir ends with the slash that the name of the file starts with.
+    if dir+str_len(nr.FILE) <= 4096 {
+        mem_copy_bytes(&n.rules_path[0], desktop_path, dir-1)
+        mem_copy_bytes(&n.rules_path[dir-1], nr.FILE, str_len(nr.FILE)+1)
+        n.damaged = settings.load(&n.rules_path[0], &n.rules) == settings.Found.Bad
+    }
+    read_dnd(n)
+    n.chosen = n.dnd
+    n.times.on = times.look_times(&n.times, &n.rules)
+    if n.times.on { n.dnd = true }
+}
+
+fn read_dnd(n: *Notifications) {
     let fd = os_open(&n.dnd_path[0], 0xa0800, 0)
     if fd < 0 { return }
     var st: FsStat
@@ -40,7 +64,7 @@ fn init_dnd(n: *Notifications, desktop_path: *const u8) {
 
 fn save_dnd(n: *const Notifications) -> bool {
     if !n.has_dnd_path { return false }
-    if n.dnd { return cfg.atomic_write(&n.dnd_path[0], "dnd=1\n"[..]) }
+    if n.chosen { return cfg.atomic_write(&n.dnd_path[0], "dnd=1\n"[..]) }
     return cfg.atomic_write(&n.dnd_path[0], "dnd=0\n"[..])
 }
 
@@ -57,6 +81,90 @@ fn push_dnd(n: *const Notifications, bus: *void) -> bool {
     if dbus_message_iter_append_basic(&it, 'b', &flag as *const void) == 0 { return false }
     if dbus_connection_send(bus, m, null) == 0 { return false }
     dbus_connection_flush(bus)
+    return true
+}
+
+// The user has switched it. During its times that is only for this once.
+fn choose_dnd(n: *Notifications, on: bool) -> bool {
+    let old = n.chosen
+    if !n.times.on {
+        n.chosen = on
+        if n.has_dnd_path && !save_dnd(n) { n.chosen = old; return false }
+    }
+    n.dnd = on
+    return true
+}
+
+fn push_rules(n: *const Notifications, bus: *void) {
+    if bus == null || n.destination[0] == 0 { return }
+    var doc: [nr.BYTES+1]u8
+    if nr.write_rules(&n.rules,doc[..]) < 0 { return }
+    let m = dbus_message_new_method_call(&n.destination[0], NOTIFICATION_PATH, CONTROL, "SetRules")
+    if m == null { return }
+    defer dbus_message_unref(m)
+    var it: Iter
+    dbus_message_iter_init_append(m, &it)
+    var arg: *const u8 = &doc[0]
+    dbus_message_set_no_reply(m, 1)
+    if dbus_message_iter_append_basic(&it, 's', &arg as *const void) == 0 { return }
+    dbus_connection_send(bus, m, null)
+    dbus_connection_flush(bus)
+}
+
+// The rules have changed. What is new about its times counts at once.
+fn use_rules(n: *Notifications, bus: *void) {
+    push_rules(n, bus)
+    let on = times.look_times(&n.times, &n.rules)
+    if on == n.times.on { return }
+    n.times.on = on
+    n.dnd = on || n.chosen
+    let _ = push_dnd(n, bus)
+}
+
+// Once in every round. Revision is that of the saved rules, which Settings may
+// have written. True when they were written here, so that Settings hears of it.
+fn tick_rules(n: *Notifications, bus: *void, revision: u32) -> bool {
+    if n.revision != revision {
+        n.revision = revision
+        if n.rules_path[0] != 0 {
+            n.damaged = settings.load(&n.rules_path[0], &n.rules) == settings.Found.Bad
+            use_rules(n, bus)
+        }
+    } else if times.times_due(&n.times) { use_rules(n, bus) }
+    let told = n.written
+    n.written = false
+    return told
+}
+fn watch_rules(n: *const Notifications, w: *wait.Wait) { if n.times.timer > 0 { wait.add(w, n.times.timer, wait.READ) } }
+
+fn text_arg(it: *Iter) -> *const u8 {
+    var s: *const u8
+    dbus_message_iter_get_basic(it, &s as *void)
+    dbus_message_iter_next(it)
+    return s
+}
+// From the service: an app that it does not know, or one that the user has
+// turned off or on in the menu of its notification.
+fn hear_app(n: *Notifications, bus: *void, m: *void) -> bool {
+    let seen = dbus_message_is_signal(m, CONTROL, "AppSeen") != 0 && dbus_message_has_signature(m, "ss") != 0
+    let allowed = dbus_message_is_signal(m, CONTROL, "AppAllowed") != 0 && dbus_message_has_signature(m, "sb") != 0
+    if !seen && !allowed { return false }
+    if n.destination[0] == 0 || !str_equal(dbus_message_get_sender(m), &n.destination[0]) { return true }
+    var it: Iter
+    if dbus_message_iter_init(m, &it) == 0 { return true }
+    let key = text_arg(&it)
+    var change = false
+    if seen { change = nr.learn_app(&n.rules, key, text_arg(&it)) }
+    else {
+        var flag: u32
+        dbus_message_iter_get_basic(&it, &flag as *void)
+        change = nr.learn_app(&n.rules, key, key)
+        let at = nr.find_app(&n.rules, key)
+        if at >= 0 && n.rules.apps[at].rule.on != (flag != 0) { n.rules.apps[at].rule.on = flag != 0; change = true }
+    }
+    if !change { return true }
+    if !n.damaged && n.rules_path[0] != 0 { n.written = settings.save_rules(&n.rules_path[0], &n.rules) }
+    push_rules(n, bus)
     return true
 }
 
@@ -85,11 +193,11 @@ fn handle_control(n: *Notifications, bus: *void, m: *void) -> bool {
         var flag: u32 = 0
         if dbus_message_iter_init(m, &it) != 0 {
             dbus_message_iter_get_basic(&it, &flag as *void)
-            n.dnd = flag != 0
-            let _ = save_dnd(n)
+            let _ = choose_dnd(n, flag != 0)
         }
         return true
     }
+    if dbus_message_has_path(m, NOTIFICATION_PATH) != 0 && hear_app(n, bus, m) { return true }
     if dbus_message_has_path(m, OBJECT) == 0 { return false }
     if dbus_message_is_method_call(m, SERVICE, "GetNotificationDnd") != 0 {
         if dbus_message_has_signature(m, "") == 0 {
@@ -108,10 +216,7 @@ fn handle_control(n: *Notifications, bus: *void, m: *void) -> bool {
         var flag: u32 = 0
         if dbus_message_iter_init(m, &it) == 0 { return true }
         dbus_message_iter_get_basic(&it, &flag as *void)
-        let prev = n.dnd
-        n.dnd = flag != 0
-        if n.has_dnd_path && !save_dnd(n) {
-            n.dnd = prev
+        if !choose_dnd(n, flag != 0) {
             send(bus, dbus_message_new_error(m, "org.lopix.Session1.Rejected", "Save failed"), null)
             return true
         }
@@ -163,8 +268,10 @@ fn register(n: *Notifications, shell: *Child, bus: *void, m: *void) {
        live(&n.child,bus_pid(bus,&destination.value)) && proc_try_wait(shell.process,null) == 0 &&
        bind_panel(bus,&destination.value,sender) {
         n.destination = destination.value
+        // The rules first, as they say what Do not disturb lets through.
+        push_rules(n, bus)
         let _ = push_dnd(n, bus)
-        // The daemon routes Bind and SetDnd before the registration reply on this connection.
+        // The daemon routes Bind, SetRules and SetDnd before the registration reply on this connection.
         send(bus,registration_reply(m,&n.destination),null)
         return
     }

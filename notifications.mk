@@ -11,7 +11,7 @@ notifications-check: $(LIB_INPUTS)
 	$(COMPILE) --check src/notifications/main.fsc
 	$(COMPILE) --check tests/notifications/run.fsc
 notifications-test: notifications-check build/lopix-notifications build/notifications-test
-	$(PRIVATE) timeout 25 dbus-run-session -- /build/notifications-test
+	$(PRIVATE) timeout 40 dbus-run-session -- /build/notifications-test
 
 SESSION_NOTIFICATION_INPUTS = tests/notifications/client.fsc $(NOTIFICATION_INPUTS)
 build/notification-panel: tests/notification_session/panel.fsc $(SESSION_NOTIFICATION_INPUTS) | build

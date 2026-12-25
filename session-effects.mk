@@ -20,6 +20,7 @@ $(SFX_STAGE)/lopix-composite: build/session-effects-fake | $(SFX_STAGE)
 $(addprefix $(SFX_STAGE)/missing/,lopix-session lopix-wm lopix-shell lopix-notifications): $(SFX_STAGE)/missing/%: build/% | $(SFX_STAGE)/missing
 	cp $< $@
 
+# The second half is a real desktop with the real compositor, tests/live/effects.fsc.
 .PHONY: effects-profile-test session-effects-test
 effects-profile-test: build/session-effects-unit
 	$(PRIVATE) timeout 20 /build/session-effects-unit
@@ -28,3 +29,4 @@ session-effects-test: private PRIVATE_EXTRA = --ro-bind "$(CURDIR)/$(SFX_STAGE)"
 	--perms 0700 --dir /tmp/run --setenv XDG_RUNTIME_DIR /tmp/run
 session-effects-test: restart-policy-check $(addprefix $(SFX_STAGE)/,$(SFX_PROGRAMS) session-effects-run lopix-composite) $(addprefix $(SFX_STAGE)/missing/,lopix-session lopix-wm lopix-shell lopix-notifications)
 	$(PRIVATE) timeout 120 dbus-run-session -- /build/session-effects-run
+	$(MAKE) -f live-session.mk live-effects-test

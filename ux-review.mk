@@ -92,7 +92,7 @@ $(UX_BIN)/tray-app: tests/tray_icons/app.fsc tests/tray_icons/glyph.fsc ux-revie
 $(addprefix $(UX_BIN)/review-,look break managers monitors more measure): $(wildcard tests/window_review/*.fsc)
 $(UX_BIN)/drive-message: tests/desktop_icons/home.fsc src/shared/icon_places.fsc
 $(UX_BIN)/start-drives: tests/ux/named.fsc tests/settings_frame_access/reader.fsc
-$(UX_BIN)/tray-overflow: tests/tray_icons/apps.fsc tests/ux/named.fsc tests/settings_frame_access/reader.fsc | $(UX_BIN)/tray-app
+$(UX_BIN)/tray-overflow $(UX_BIN)/taskbar-keys: tests/tray_icons/apps.fsc tests/ux/named.fsc tests/settings_frame_access/reader.fsc | $(UX_BIN)/tray-app
 
 # The file chooser that picks a file by itself.
 $(UX_BIN)/portal-fixture: $(SHARED_INPUTS) ux-review.mk $(LIVE_STAMP) | $(UX_BIN)

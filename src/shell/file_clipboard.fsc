@@ -1,346 +1,93 @@
-// Files on the clipboard, in the ways that file managers know: Nautilus and
-// Thunar read x-special/gnome-copied-files, Dolphin text/uri-list and its own
-// word for a cut. Everybody else gets the addresses or the paths as text.
-//
-// What another program offers is not trusted: only so many bytes and files, and
-// only addresses of files of this computer. Nothing here touches a file.
-import lopix.files.lists
+// The files that the desktop copies, cuts and pastes. The clipboard itself is
+// lopix.platform.file_clipboard; here are only its place in the loop of the
+// Shell and the time of a copy.
+import lopix.files.lists as lists
+import lopix.platform.file_clipboard as library
 import lopix.x11.core as x
 import lopix.x11.events as ev
-import lopix.x11.properties as prop
-import lopix.x11.windows as win
-import shell.file_work as work
 import shell.platform
-import std.mem
+import std.math
 import std.os
 
-extern "libglib-2.0.so.0" fn g_utf8_validate(text: *const u8, size: i64, end: **u8) -> i32
-extern "libxcb.so.1" fn xcb_query_extension(c: *void, size: u16, name: *const u8) -> u32
-extern "libxcb.so.1" fn xcb_query_extension_reply(c: *void, seq: u32, error: **void) -> *u8
-extern "libxcb-xfixes.so.0" fn xcb_xfixes_query_version(c: *void, major: u32, minor: u32) -> u32
-extern "libxcb-xfixes.so.0" fn xcb_xfixes_query_version_reply(c: *void, seq: u32, error: **void) -> *u32
-extern "libxcb-xfixes.so.0" fn xcb_xfixes_select_selection_input_checked(c: *void, window: u32, selection: u32, mask: u32) -> u32
-
-const CHUNK = 65536
-const WAIT_MS = 5000
-const PROPERTY = 0x400000u32
-
-// The names of the formats, in the order of Name.
-enum Name { Clipboard, Targets, Timestamp, Multiple, Pairs, Incr, Utf8, Gnome, Uris, Cut, Key }
-const NAMES = Name.Key+1
-var atoms: [NAMES]u32
-
-struct Offer { id: u32, time: u32, cut: bool, paths: [FILES]*u8, count: i64, gnome: *u8, uris: *u8, text: *u8 }
-struct Outgoing { id: u32, key: u32, kind: u32, subscribed: bool, data: *u8, offset: i64, size: i64, due: i64 }
-// Probe only asks whether there are files.
-struct Incoming { id: u32, time: u32, target: u32, probe: bool, incremental: bool, asks_cut: bool, cut: bool, data: *u8, size: i64, due: i64 }
-
-var display: *const x.Display
-var offer: Offer
-var send: Outgoing
-var receive: Incoming
-var event_base: u8
-var watching: bool
-var there: bool                 // The clipboard has files, or nobody can tell.
-var timer: u32
+var board: library.FileClipboard
 var give: fn([]const *const u8, bool)
+// Only while another program owes an answer.
+var timer: u32
+var armed: i64
+// The newest time of the server that came with an event.
+var newest: u32
 
 fn now() -> i64 { return os_clock_ns()/1000000 }
 
-// ---- Start and end -----------------------------------------------------------
-
-// Window belongs to the caller and hears of a new clipboard.
-fn start(d: *const x.Display, window: u32) {
-    display = d
-    for i, name in ["CLIPBOARD","TARGETS","TIMESTAMP","MULTIPLE","ATOM_PAIR","INCR","UTF8_STRING",
-                    "x-special/gnome-copied-files","text/uri-list","application/x-kde-cutselection","_LOPIX_FILES"] {
-        atoms[i] = prop.atom(d,name[0..str_len(name)])
-    }
-    there = true
-    let q = xcb_query_extension_reply(d.conn,xcb_query_extension(d.conn,6,"XFIXES"),null)
-    if q == null { return }
-    let present = q[8] != 0
-    event_base = q[10]
-    d.release(q as *void)
-    if !present { return }
-    let v = xcb_xfixes_query_version_reply(d.conn,xcb_xfixes_query_version(d.conn,1,0),null)
-    if v == null { return }
-    d.release(v as *void)
-    watching = x.check(d,xcb_xfixes_select_selection_input_checked(d.conn,window,atoms[Name.Clipboard],7)) == 0
-    if watching { probe() }
-}
-
+fn start(d: *const x.Display) { library.file_clipboard_open(&board,d,now()); arm() }
 fn stop() {
-    if display == null { return }
-    stop_send()
-    finish()
-    release()
+    library.file_clipboard_close(&board)
+    give = null
+    arm()
+}
+
+fn arm() {
+    let due = library.file_clipboard_deadline(&board)
+    if due == armed { return }
     if timer != 0 { g_source_remove(timer); timer = 0 }
-    display = null
+    armed = due
+    if due != 0 { timer = g_timeout_add(max_i64(1,due-now()) as u32,late,null) }
 }
-
-// ---- Giving ------------------------------------------------------------------
-
-fn release() {
-    if offer.id == 0 { return }
-    x.destroy(display,offer.id)
-    for path in offer.paths[..offer.count] { work.g_free(path as *void) }
-    work.g_free(offer.gnome as *void); work.g_free(offer.uris as *void); work.g_free(offer.text as *void)
-    offer = Offer {}
-}
-
-// This file was cut here and is not pasted yet.
-fn is_cut(path: *const u8) -> bool {
-    if offer.id == 0 || !offer.cut { return false }
-    for p in offer.paths[..offer.count] { if str_equal(p,path) { return true } }
-    return false
-}
-fn has_cut() -> bool { return offer.id != 0 && offer.cut }
-
-// False when these are too many, or when the clipboard cannot be had.
-fn offer_files(paths: []const *const u8, cut: bool, time: u32) -> bool {
-    var t: Texts
-    if display == null || !write_texts(paths,cut,&t) { return false }
-    let id = x.window(display,display.screen.root,0,0,1,1,0,0,true)
-    var owner: u32
-    let name = atoms[Name.Clipboard]
-    let ok = id != 0 && x.check(display,prop.xcb_set_selection_owner_checked(display.conn,id,name,time)) == 0 &&
-        prop.owner(display,name,&owner) && owner == id
-    if !ok {
-        if id != 0 { x.destroy(display,id) }
-        free_texts(&t)
-        return false
-    }
-    release()
-    offer = Offer { id:id,time:time,cut:cut,count:paths.len,gnome:t.gnome,uris:t.uris,text:t.text }
-    for i, path in paths { offer.paths[i] = work.g_strdup(path) }
-    there = true
-    return true
-}
-
-fn stop_send() {
-    if send.id == 0 { return }
-    var a: win.Attributes
-    if send.subscribed && win.attributes(display,send.id,&a) == 0 { x.select_events(display,send.id,a.your_events & ~PROPERTY) }
-    work.g_free(send.data as *void)
-    send = Outgoing {}
-}
-
-fn send_chunk() {
-    let s = &send
-    let r = prop.xcb_get_property_reply(display.conn,prop.xcb_get_property(display.conn,0,s.id,s.key,0,0,0),null)
-    if r == null { stop_send(); return }
-    let busy = r.kind != 0
-    display.release(r as *void)
-    if busy { return }
-    var end = s.offset+CHUNK
-    if end > s.size { end = s.size }
-    if !prop.put8(display,s.id,s.key,s.kind,s.data[s.offset..end]) || end == s.offset { stop_send(); return }
-    s.offset = end
-    s.due = now()+WAIT_MS
-    wake()
-}
-
-fn provide(id: u32, key: u32, target: u32) -> bool {
-    if key == 0 || (id == send.id && key == send.key) { return false }
-    if target == atoms[Name.Targets] {
-        let list = [atoms[Name.Targets],atoms[Name.Timestamp],atoms[Name.Multiple],atoms[Name.Gnome],atoms[Name.Uris],atoms[Name.Cut],atoms[Name.Utf8]]
-        return prop.put32(display,id,key,4,list[..])
-    }
-    if target == atoms[Name.Timestamp] {
-        let stamp = [offer.time]
-        return prop.put32(display,id,key,19,stamp[..])
-    }
-    var data: *const u8
-    if target == atoms[Name.Gnome] { data = offer.gnome }
-    if target == atoms[Name.Uris] { data = offer.uris }
-    if target == atoms[Name.Utf8] && g_utf8_validate(offer.text,-1,null) != 0 { data = offer.text }
-    if target == atoms[Name.Cut] { data = "0"; if offer.cut { data = "1" } }
-    if data == null { return false }
-    let n = str_len(data)
-    if n <= CHUNK { return prop.put8(display,id,key,target,data[0..n]) }
-    if send.id != 0 { return false }
-    var a: win.Attributes
-    if win.attributes(display,id,&a) != 0 { return false }
-    let subscribed = (a.your_events & PROPERTY) == 0
-    if subscribed && x.select_events(display,id,a.your_events | PROPERTY) != 0 { return false }
-    send = Outgoing { id:id,key:key,kind:target,subscribed:subscribed,data:work.g_strdup(data),size:n,due:now()+WAIT_MS }
-    wake()
-    let hint = [n as u32]
-    if prop.put32(display,id,key,atoms[Name.Incr],hint[..]) { return true }
-    stop_send()
-    return false
-}
-
-fn answer(q: *const ev.Selection) -> u32 {
-    if q.time != 0 && (q.time-offer.time) as i32 < 0 { return 0 }
-    var key = q.property
-    if q.target != atoms[Name.Multiple] {
-        if key == 0 { key = q.target }
-        if provide(q.requestor,key,q.target) { return key }
-        return 0
-    }
-    var pairs: [32]u32
-    if key == 0 { return 0 }
-    let n = prop.get32(display,q.requestor,key,atoms[Name.Pairs],pairs[..])
-    if n < 0 || n%2 != 0 { return 0 }
-    for i in 0..n by 2 { if pairs[i+1] == key || !provide(q.requestor,pairs[i+1],pairs[i]) { pairs[i+1] = 0 } }
-    if !prop.put32(display,q.requestor,key,atoms[Name.Pairs],pairs[..n]) { return 0 }
-    return key
-}
-
-// ---- Taking ------------------------------------------------------------------
-
-fn finish() {
-    if receive.id != 0 { x.destroy(display,receive.id) }
-    work.g_free(receive.data as *void)
-    receive = Incoming {}
-}
-
-fn convert(target: u32) {
-    receive.target = target
-    receive.due = now()+WAIT_MS
-    wake()
-    if x.check(display,ev.xcb_convert_selection_checked(display.conn,receive.id,atoms[Name.Clipboard],target,atoms[Name.Key],receive.time)) != 0 { nothing() }
-}
-
-fn none() {
-    var paths: [1]*const u8
-    give(paths[0..0],false)
-}
-
-fn nothing() {
-    let asked = receive.id != 0 && !receive.probe
-    there = false
-    finish()
-    if asked { none() }
-}
-
-fn ask(time: u32, probe_only: bool) {
-    finish()
-    var owner: u32
-    if !prop.owner(display,atoms[Name.Clipboard],&owner) || owner == 0 {
-        there = false
-        if !probe_only { none() }
-        return
-    }
-    let id = x.window(display,display.screen.root,0,0,1,1,0,PROPERTY,true)
-    if id == 0 { if !probe_only { none() } return }
-    receive = Incoming { id:id,time:time,probe:probe_only }
-    convert(atoms[Name.Targets])
-}
-fn probe() { if receive.id == 0 || receive.probe { ask(0,true) } }
-
-// Done gets the files and whether they were cut, or no files at all.
-fn paste(time: u32, done: fn([]const *const u8, bool)) {
-    if display == null { return }
-    give = done
-    if offer.id != 0 {
-        var paths: [FILES]*const u8
-        for i in 0..offer.count { paths[i] = offer.paths[i] }
-        done(paths[..offer.count],offer.cut)
-        return
-    }
-    ask(time,false)
-}
-
-// The files are moved, so a second paste would find nothing.
-fn pasted_cut() { if has_cut() { release(); there = false } }
-
-fn take_property() {
-    let r = &receive
-    let p = prop.xcb_get_property_reply(display.conn,prop.xcb_get_property(display.conn,1,r.id,atoms[Name.Key],0,0,(MOST/4) as u32),null)
-    if p == null { nothing(); return }
-    defer display.release(p as *void)
-    let data = (p as *u8)+32
-    let n = p.count as i64
-    if p.remaining != 0 { nothing(); return }
-    if r.target == atoms[Name.Targets] {
-        if p.kind != 4 || p.format != 32 { nothing(); return }
-        let words = data as *u32
-        var gnome = false; var uris = false; var cut = false
-        for i in 0..n {
-            if words[i] == atoms[Name.Gnome] { gnome = true }
-            if words[i] == atoms[Name.Uris] { uris = true }
-            if words[i] == atoms[Name.Cut] { cut = true }
-        }
-        if !gnome && !uris { nothing(); return }
-        if r.probe { there = true; finish(); return }
-        if gnome { convert(atoms[Name.Gnome]) }
-        else if cut { r.asks_cut = true; convert(atoms[Name.Cut]) }
-        else { convert(atoms[Name.Uris]) }
-        return
-    }
-    if !r.incremental && p.kind == atoms[Name.Incr] {
-        if r.asks_cut { nothing(); return }
-        r.incremental = true
-        r.due = now()+WAIT_MS
-        return
-    }
-    if p.format != 8 && n > 0 { nothing(); return }
-    if r.asks_cut {
-        r.asks_cut = false
-        r.cut = n > 0 && data[0] == '1'
-        convert(atoms[Name.Uris])
-        return
-    }
-    if r.data == null { r.data = work.g_malloc0(MOST+1) as *u8 }
-    if r.size+n > MOST { nothing(); return }
-    mem_copy_bytes(r.data+r.size,data,n)
-    r.size += n
-    if r.incremental && n > 0 { r.due = now()+WAIT_MS; return }
-    read_list()
-}
-
-fn read_list() {
-    var list = List { cut:receive.cut }
-    let ok = parse(receive.data,receive.size,receive.target == atoms[Name.Gnome],&list)
-    finish()
-    if !ok { none() } else { give(list.paths[..list.count],list.cut) }
-    free_list(&list)
-}
-
-// ---- The loop ----------------------------------------------------------------
-
-fn due(data: *void) -> i32 {
+fn late(data: *void) -> i32 {
     timer = 0
-    let t = now()
-    if send.id != 0 && t >= send.due { stop_send() }
-    if receive.id != 0 && t >= receive.due { nothing() }
-    wake()
+    armed = 0
+    library.file_clipboard_tick(&board,now())
+    settle()
     return 0
 }
-fn wake() {
-    if timer == 0 && (send.id != 0 || receive.id != 0) { timer = g_timeout_add(WAIT_MS as u32,due,null) }
+// Hands on what came, and sets the timer for what is still open.
+fn settle() {
+    if board.arrived {
+        let done = give
+        give = null
+        if done != null { done(lists.many_of(&board.files),board.files.cut) }
+        library.file_clipboard_done(&board)
+    }
+    arm()
 }
 
+// The clipboard has files, or nobody can tell.
+fn there() -> bool { return board.there }
+fn has_cut() -> bool { return board.offer.id != 0 && board.offer.files.cut }
+// This file was cut here and is not pasted yet.
+fn is_cut(path: *const u8) -> bool { return library.file_clipboard_is_cut(&board,path) }
+
+// False when these are too many, or when the clipboard cannot be had. A screen
+// reader chooses a row without a time, and then the newest one counts. It is
+// not before the last copy of another program, because that is an event too.
+fn offer_files(paths: []const *const u8, cut: bool, time: u32) -> bool {
+    var at = time
+    if at == 0 { at = newest }
+    let ok = library.file_clipboard_give(&board,paths,cut,at)
+    arm()
+    return ok
+}
+// Done gets the files and whether they were cut, or no files at all.
+fn paste(time: u32, done: fn([]const *const u8, bool)) {
+    give = done
+    library.file_clipboard_ask(&board,time,now())
+    settle()
+}
+// The files are moved, so a second paste would find nothing.
+fn pasted_cut() { library.file_clipboard_moved(&board) }
+
+fn note(e: *const ev.Event) {
+    if e.synthetic || board.display == null { return }
+    var time: u32
+    if (e.kind >= 2 && e.kind <= 8) || e.kind == 28 { time = e.time }
+    if board.watching && e.kind == board.first_event { time = e.raw.words[4] }
+    if time != 0 && (newest == 0 || (time-newest) as i32 > 0) { newest = time }
+}
 // True when a cut of this desktop is over, so that its icons look whole again.
 fn event(e: *const ev.Event) -> bool {
-    if display == null { return false }
-    if watching && e.kind == event_base && e.raw.words[3] == atoms[Name.Clipboard] {
-        if offer.id == 0 || e.raw.words[2] != offer.id { probe() }
-        return false
-    }
-    if e.kind == 28 {
-        if e.synthetic || e.window == 0 { return false }
-        if e.state == 1 && e.window == send.id && e.atom == send.key { send_chunk() }
-        else if e.state == 0 && e.window == receive.id && e.atom == atoms[Name.Key] && receive.incremental { take_property() }
-        return false
-    }
-    if e.kind == 29 && !e.synthetic && offer.id != 0 && e.window == offer.id && e.atom == atoms[Name.Clipboard] {
-        let was = offer.cut
-        release()
-        return was
-    }
-    var q: ev.Selection
-    if !ev.selection(e,&q) || q.selection != atoms[Name.Clipboard] { return false }
-    if e.kind == 30 && !e.synthetic && offer.id != 0 && q.owner == offer.id && q.requestor != 0 {
-        ev.notify_selection(display,&q,answer(&q))
-    }
-    if e.kind == 31 && receive.id != 0 && q.requestor == receive.id && q.target == receive.target && !receive.incremental {
-        if q.property == 0 {
-            if receive.asks_cut { receive.asks_cut = false; convert(atoms[Name.Uris]) } else { nothing() }
-        } else { take_property() }
-    }
-    return false
+    note(e)
+    let was = has_cut()
+    library.file_clipboard_event(&board,e,now())
+    settle()
+    return was && !has_cut()
 }

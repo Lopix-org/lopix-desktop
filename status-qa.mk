@@ -22,16 +22,11 @@ status-qa-check: $(LIB_INPUTS)
 	$(COMPILE) -I tests --check tests/status_qa/menu_app.fsc
 	$(COMPILE) -I tests --check tests/status_qa/run.fsc
 
-status-qa-plain: PRIVATE_EXTRA = --bind "$(CURDIR)/$(STATUS_QA_GALLERY)/plain" /gallery
-status-qa-plain: status-qa-check $(STATUS_QA_DEPS)
-	mkdir -p $(STATUS_QA_GALLERY)/plain
-	@$(PRIVATE) timeout 150 dbus-run-session -- /build/status-qa-test plain > $(STATUS_QA_GALLERY)/plain/run.log 2>&1; status=$$?; cat $(STATUS_QA_GALLERY)/plain/run.log; exit $$status
-
-status-qa-composite: PRIVATE_EXTRA = --bind "$(CURDIR)/$(STATUS_QA_GALLERY)/composite" /gallery \
-	--ro-bind "$(abspath $(COMPOSITE))" /composite
-status-qa-composite: status-qa-check $(STATUS_QA_DEPS)
-	mkdir -p $(STATUS_QA_GALLERY)/composite
-	@$(PRIVATE) timeout 180 dbus-run-session -- /build/status-qa-test composite > $(STATUS_QA_GALLERY)/composite/run.log 2>&1; status=$$?; cat $(STATUS_QA_GALLERY)/composite/run.log; exit $$status
-
-status-qa: status-qa-check $(STATUS_QA_DEPS)
-	$(MAKE) -j1 -f status-qa.mk status-qa-plain status-qa-composite
+# PICTURES=1 keeps a picture of every step in build/status-qa.
+STATUS_QA_CASES := status-qa-plain status-qa-composite
+status-qa: $(STATUS_QA_CASES)
+$(STATUS_QA_CASES): private PRIVATE_EXTRA = --bind "$(CURDIR)/$(STATUS_QA_GALLERY)/$(patsubst status-qa-%,%,$@)" /gallery \
+	--ro-bind "$(abspath $(COMPOSITE))" /composite $(if $(PICTURES),--setenv PICTURES 1)
+$(STATUS_QA_CASES): status-qa-%: status-qa-check $(STATUS_QA_DEPS)
+	mkdir -p $(STATUS_QA_GALLERY)/$*
+	$(PRIVATE) timeout 60 dbus-run-session -- /build/status-qa-test $*

@@ -6,6 +6,8 @@ include dependencies.lock
 LOPIX_LIBS_REPO ?= ../lopix-libs
 PINNED_LIBS := build/lopix-libs-$(LOPIX_LIBS_REV)
 LOPIX_LIBS ?= $(PINNED_LIBS)
+# A desktop portal for tests, beside the client that it checks.
+PORTAL_FIXTURE = $(LOPIX_LIBS)/tests/portal_client/fixture.fsc
 COMPILE = $(FICSHC) -I src -I $(LOPIX_LIBS)/src -I $(FICSH_ROOT) $(FLAGS) --mem-warnings-as-errors --mem-strict-static -Wmem-unchecked-alloc
 WM = $(wildcard src/wm/*.fsc)
 .PHONY: all check test integration clean
@@ -62,7 +64,7 @@ ifeq ($(LOPIX_LIBS),$(PINNED_LIBS))
 LIB_INPUTS := $(PINNED_LIBS)/.ready
 $(LIB_INPUTS): dependencies.lock | build
 	mkdir -p $(PINNED_LIBS)
-	git -C $(LOPIX_LIBS_REPO) archive --format=tar $(LOPIX_LIBS_REV) src > $(PINNED_LIBS)/src.tar
+	git -C $(LOPIX_LIBS_REPO) archive --format=tar $(LOPIX_LIBS_REV) src tests/portal_client > $(PINNED_LIBS)/src.tar
 	tar -C $(PINNED_LIBS) -xf $(PINNED_LIBS)/src.tar
 	touch $@
 else

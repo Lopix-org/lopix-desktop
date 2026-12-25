@@ -1,7 +1,7 @@
 include ux-review.mk
 
 .PHONY: task-buttons-check task-buttons-test
-build/task-buttons-test: tests/task_buttons/run.fsc tests/ux/stage.fsc tests/ux/hardware.fsc tests/live/harness.fsc $(wildcard tests/integration/*.fsc) src/session/xdnd.fsc $(SHARED_INPUTS) task-buttons.mk | build
+build/task-buttons-test: tests/task_buttons/run.fsc tests/ux/stage.fsc tests/ux/hardware.fsc tests/live/harness.fsc $(wildcard tests/integration/*.fsc) $(SHARED_INPUTS) task-buttons.mk | build
 	$(COMPILE) -I tests $< -o $@
 
 task-buttons-check: $(LIB_INPUTS)

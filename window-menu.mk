@@ -3,7 +3,7 @@ include ux-review.mk
 # The menu of a window in the real desktop: by mouse, by keyboard, for windows
 # with other wishes, for a screen reader, and with everything going away under
 # it, after which nothing may stay grabbed.
-MENU_CASES := window-menu-mouse window-menu-keys window-menu-apps window-menu-life window-menu-reader
+MENU_CASES := window-menu-mouse window-menu-keys window-menu-apps window-menu-life window-menu-reader window-menu-monitors
 .PHONY: window-menu-check window-menu-test $(MENU_CASES)
 window-menu-test: window-menu-check $(MENU_CASES)
 window-menu-check: $(LIB_INPUTS)

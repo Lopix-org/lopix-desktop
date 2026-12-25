@@ -7,8 +7,6 @@ build/popup-menu-test: $(POPUP_MENU_INPUTS) $(LIB_INPUTS) | build
 
 .PHONY: popup-menu popup-menu-check popup-menu-plain popup-menu-composite
 popup-menu-check: $(LIB_INPUTS)
-	$(COMPILE) --check src/shared/popup_menu.fsc
-	$(COMPILE) --check src/shared/popup_message.fsc
 	$(COMPILE) --check src/shell/menus.fsc
 
 popup-menu: popup-menu-check popup-menu-plain popup-menu-composite

@@ -179,7 +179,7 @@ def main():
         check(r_th.returncode == 0 and "variant" in r_th.stdout, f"Settings.ReadOne(color-scheme) rc={r_th.returncode}")
         print("    color-scheme reply:", " ".join(r_th.stdout.strip().splitlines()))
 
-        # 5. Exercise src/shared/portal_client.fsc live (probe, bad URI reject, OpenFile, Request.Close cancel).
+        # 5. Exercise lopix.service.portal_client live (probe, bad URI reject, OpenFile, Request.Close cancel).
         r_live = subprocess.run([PROBE, "live"], env=env, capture_output=True, text=True, timeout=20)
         for line in r_live.stdout.splitlines():
             print("    " + line)

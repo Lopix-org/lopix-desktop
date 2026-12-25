@@ -1,0 +1,300 @@
+// Games ask for game mode at com.feralinteractive.GameMode on the session bus, a
+// public interface that many of them know. Only its names are the same: this is
+// Lopix's own. A game is followed with a handle of the kernel, so its end or crash
+// is noticed at once.
+import session.game_process as process
+import session.game_rules
+import shared.bus
+import shared.bus_late as late
+import shared.event_wait as wait
+import std.mem
+import std.os
+
+extern "libdbus-1.so.3" fn dbus_connection_get_unix_fd(c: *void,fd: *i32) -> i32
+extern "libdbus-1.so.3" fn dbus_message_get_path(m: *void) -> *const u8
+extern "libdbus-1.so.3" fn dbus_message_get_member(m: *void) -> *const u8
+extern "libdbus-1.so.3" fn dbus_message_get_interface(m: *void) -> *const u8
+extern "libdbus-1.so.3" fn dbus_message_get_no_reply(m: *void) -> i32
+extern "libdbus-1.so.3" fn dbus_message_iter_open_container(it: *Iter,kind: i32,sig: *const u8,sub: *Iter) -> i32
+extern "libdbus-1.so.3" fn dbus_message_iter_close_container(it: *Iter,sub: *Iter) -> i32
+extern "libc.so.6" fn syscall(number: i64,a: i64,b: i64) -> i64
+extern "libc.so.6" fn epoll_create1(flags: i32) -> i32
+extern "libc.so.6" fn epoll_ctl(set: i32,what: i32,fd: i32,event: *const u32) -> i32
+
+const NAME = "com.feralinteractive.GameMode"
+const ROOT = "/com/feralinteractive/GameMode"
+const GAMES = "/com/feralinteractive/GameMode/Games/"
+const GAME = "com.feralinteractive.GameMode.Game"
+const PROPERTIES = "org.freedesktop.DBus.Properties"
+const PIDFD_OPEN = 434
+const RETRY_MS = 5000
+
+// The answers of the interface.
+const DONE = 0i32
+const FAILED = -1i32
+const REJECTED = -2i32
+
+struct Bus {
+    c: *void, fd: i32, retry_ns: i64,
+    list: GameList,
+    // One descriptor for the handles of all games. One more, so that 0 is none.
+    ends: i32,
+    changed: bool,
+}
+
+fn close(b: *Bus) {
+    while b.list.count > 0 { forget(b,b.list.count-1) }
+    if b.c != null { close_bus(b.c) }
+    if b.ends != 0 { os_close((b.ends-1) as i64) }
+    *b = Bus {}
+}
+fn connect(b: *Bus) {
+    if b.c != null || os_clock_ns() < b.retry_ns { return }
+    b.retry_ns = os_clock_ns()+RETRY_MS*1000000
+    b.c = open_bus()
+    if b.c == null { return }
+    // When somebody else has the name, it comes here after them.
+    if dbus_connection_get_unix_fd(b.c,&b.fd) == 0 || dbus_bus_request_name(b.c,NAME,0,null) < 0 { close_bus(b.c); b.c = null }
+}
+
+// ---- The games ----
+
+fn game_path(pid: i32,out: *u8) {
+    var path: [64]u8
+    process.proc_path(pid,"",&path[0])
+    mem_copy_bytes(out,GAMES,str_len(GAMES))
+    mem_copy_bytes(out+str_len(GAMES),&path[6],str_len(&path[6])+1)
+}
+fn announce(b: *Bus,what: *const u8,pid: i32) {
+    if b.c == null { return }
+    let m = dbus_message_new_signal(ROOT,NAME,what)
+    if m == null { return }
+    defer dbus_message_unref(m)
+    var it: Iter
+    dbus_message_iter_init_append(m,&it)
+    if put_game(&it,pid) { dbus_connection_send(b.c,m,null) }
+}
+fn put_game(it: *Iter,pid: i32) -> bool {
+    var path: [96]u8
+    game_path(pid,&path[0])
+    return add(it,'i',pid) && add(it,'o',&path[0] as *const u8)
+}
+fn add[T](it: *Iter,kind: i32,x: T) -> bool { return dbus_message_iter_append_basic(it,kind,&x as *const void) != 0 }
+
+fn begin(b: *Bus,pid: i32) -> i32 {
+    if !process.ours(pid) { return REJECTED }
+    if find_client(&b.list,pid) >= 0 || b.list.count == CLIENTS { return FAILED }
+    let handle = syscall(PIDFD_OPEN,pid as i64,0) as i32
+    if handle < 0 { return FAILED }
+    if b.ends == 0 { b.ends = epoll_create1(0x80000)+1 }
+    let event: [3]u32 = [1,0,0]
+    if b.ends == 0 || epoll_ctl(b.ends-1,1,handle,&event[0]) != 0 { os_close(handle as i64); return FAILED }
+    add_client(&b.list,GameClient { pid:pid,handle:handle,steam:process.steam_number(pid) })
+    b.changed = true
+    announce(b,"GameRegistered",pid)
+    return DONE
+}
+fn forget(b: *Bus,i: i64) {
+    let one = b.list.all[i]
+    // Closing the handle takes it out of the set too.
+    os_close(one.handle as i64)
+    drop_client(&b.list,i)
+    b.changed = true
+    announce(b,"GameUnregistered",one.pid)
+}
+fn finish(b: *Bus,pid: i32) -> i32 {
+    let i = find_client(&b.list,pid)
+    if i < 0 { return FAILED }
+    forget(b,i)
+    return DONE
+}
+
+// ---- The messages ----
+
+// The process behind a handle that came with the message.
+fn pid_of(handle: i32) -> i32 {
+    var path: [64]u8
+    process.proc_path(handle,"",&path[0])
+    var name: [80]u8
+    mem_copy_bytes(&name,"/fdinfo/",8)
+    mem_copy_bytes(&name[8],&path[6],str_len(&path[6])+1)
+    let n = process.proc_text(process.getpid(),&name[0])
+    for i in 0..n {
+        if (i > 0 && process.text[i-1] != '\n') || mem_cmp_bytes(&process.text[i],"Pid:\t",5) != 0 { continue }
+        var pid: i32
+        for j in i+5..n { if process.text[j] < '0' || process.text[j] > '9' { break }; pid = pid*10+(process.text[j]-'0') as i32 }
+        return pid
+    }
+    return 0
+}
+// The game a call is about: the last number in it. False for other words.
+fn subject(m: *void,name: *const u8,pid: *i32,short: *i64) -> bool {
+    let size = str_len(name)
+    var it: Iter
+    if ends(name,"ByPIDFd") {
+        if dbus_message_has_signature(m,"hh") == 0 || dbus_message_iter_init(m,&it) == 0 { return false }
+        for _ in 0..2 {
+            var handle: i32
+            dbus_message_iter_get_basic(&it,&handle as *void)
+            *pid = pid_of(handle)
+            os_close(handle as i64)
+            dbus_message_iter_next(&it)
+        }
+        *short = size-7
+        return true
+    }
+    *short = size
+    var sig: *const u8 = "i"
+    if ends(name,"ByPID") { sig = "ii"; *short = size-5 }
+    if dbus_message_has_signature(m,sig) == 0 || dbus_message_iter_init(m,&it) == 0 { return false }
+    dbus_message_iter_get_basic(&it,pid as *void)
+    if sig[1] != 0 { dbus_message_iter_next(&it); dbus_message_iter_get_basic(&it,pid as *void) }
+    return true
+}
+fn is_word(name: *const u8,short: i64,word: *const u8) -> bool { return short == str_len(word) && mem_cmp_bytes(name,word,short) == 0 }
+
+fn status(b: *const Bus,pid: i32,playing: bool) -> i32 {
+    if find_client(&b.list,pid) >= 0 { return 2 }
+    return playing as i32
+}
+// The answer to one of the calls of games, or null when it is no such call.
+fn answer(b: *Bus,m: *void,name: *const u8,playing: bool) -> *void {
+    var result = DONE
+    var pid: i32
+    var short: i64
+    if str_equal(name,"ListGames") && dbus_message_has_signature(m,"") != 0 { return games(b,m) }
+    if str_equal(name,"RefreshConfig") && dbus_message_has_signature(m,"") != 0 { result = DONE }
+    else {
+        if !subject(m,name,&pid,&short) { return null }
+        if is_word(name,short,"RegisterGame") { result = begin(b,pid) }
+        else if is_word(name,short,"UnregisterGame") { result = finish(b,pid) }
+        else if is_word(name,short,"QueryStatus") { result = status(b,pid,playing) }
+        else { return null }
+    }
+    let reply = dbus_message_new_method_return(m)
+    if reply == null { return null }
+    var it: Iter
+    dbus_message_iter_init_append(reply,&it)
+    add(&it,'i',result)
+    return reply
+}
+fn games(b: *const Bus,m: *void) -> *void {
+    let reply = dbus_message_new_method_return(m)
+    if reply == null { return null }
+    var it: Iter
+    var list: Iter
+    dbus_message_iter_init_append(reply,&it)
+    dbus_message_iter_open_container(&it,'a',"(io)",&list)
+    for &one in b.list.all[..b.list.count] {
+        var row: Iter
+        dbus_message_iter_open_container(&list,'r',null,&row)
+        put_game(&row,one.pid)
+        dbus_message_iter_close_container(&list,&row)
+    }
+    dbus_message_iter_close_container(&it,&list)
+    return reply
+}
+
+// What there is to read: how many games, and of each its number and its file.
+fn put_value(it: *Iter,b: *const Bus,pid: i32,name: *const u8) -> bool {
+    var value: Iter
+    if pid == 0 && str_equal(name,"ClientCount") {
+        dbus_message_iter_open_container(it,'v',"i",&value)
+        add(&value,'i',b.list.count as i32)
+    } else if pid != 0 && str_equal(name,"ProcessId") {
+        dbus_message_iter_open_container(it,'v',"i",&value)
+        add(&value,'i',pid)
+    } else if pid != 0 && str_equal(name,"Executable") {
+        var file: [4096]u8
+        process.program_file(pid,file[..])
+        if g_utf8_validate(&file[0],-1,null) == 0 { file[0] = 0 }
+        dbus_message_iter_open_container(it,'v',"s",&value)
+        add(&value,'s',&file[0] as *const u8)
+    } else { return false }
+    return dbus_message_iter_close_container(it,&value) != 0
+}
+extern "libglib-2.0.so.0" fn g_utf8_validate(text: *const u8,n: i64,end: **u8) -> i32
+fn read(b: *const Bus,m: *void,name: *const u8) -> *void {
+    // 0 is the service itself.
+    var pid: i32
+    let path = dbus_message_get_path(m)
+    if !str_equal(path,ROOT) {
+        for &one in b.list.all[..b.list.count] {
+            var known: [96]u8
+            game_path(one.pid,&known[0])
+            if str_equal(path,&known) { pid = one.pid }
+        }
+        if pid == 0 { return null }
+    }
+    var of: *const u8
+    var want: *const u8
+    var it: Iter
+    let all = str_equal(name,"GetAll")
+    var sig: *const u8 = "ss"
+    if all { sig = "s" } else if !str_equal(name,"Get") { return null }
+    if dbus_message_has_signature(m,sig) == 0 || dbus_message_iter_init(m,&it) == 0 { return null }
+    dbus_message_iter_get_basic(&it,&of as *void)
+    if !all { dbus_message_iter_next(&it); dbus_message_iter_get_basic(&it,&want as *void) }
+    var iface: *const u8 = NAME
+    if pid != 0 { iface = GAME }
+    if !str_equal(of,iface) { return null }
+    let reply = dbus_message_new_method_return(m)
+    if reply == null { return null }
+    dbus_message_iter_init_append(reply,&it)
+    if !all {
+        if put_value(&it,b,pid,want) { return reply }
+        dbus_message_unref(reply)
+        return null
+    }
+    var list: Iter
+    dbus_message_iter_open_container(&it,'a',"{sv}",&list)
+    for key in ["ClientCount" as *const u8,"ProcessId","Executable"] {
+        if (pid == 0) != str_equal(key,"ClientCount") { continue }
+        var pair: Iter
+        dbus_message_iter_open_container(&list,'e',null,&pair)
+        add(&pair,'s',key)
+        put_value(&pair,b,pid,key)
+        dbus_message_iter_close_container(&list,&pair)
+    }
+    dbus_message_iter_close_container(&it,&list)
+    return reply
+}
+
+fn handle(b: *Bus,m: *void,playing: bool) {
+    if dbus_message_get_type(m) != 1 { return }
+    let path = dbus_message_get_path(m)
+    let name = dbus_message_get_member(m)
+    let iface = dbus_message_get_interface(m)
+    if path == null || name == null { return }
+    var reply: *void
+    if iface != null && str_equal(iface,PROPERTIES) { reply = read(b,m,name) }
+    else if str_equal(path,ROOT) && (iface == null || str_equal(iface,NAME)) { reply = answer(b,m,name,playing) }
+    if reply == null { reply = dbus_message_new_error(m,"org.freedesktop.DBus.Error.UnknownMethod","There is no such thing here") }
+    if reply == null { return }
+    if dbus_message_get_no_reply(m) == 0 { dbus_connection_send(b.c,reply,null) }
+    dbus_message_unref(reply)
+}
+
+// Playing is what QueryStatus says. True when the games are others than before.
+fn turn(b: *Bus,playing: bool) -> bool {
+    var i = b.list.count
+    while i > 0 { i -= 1; if late.unread(b.list.all[i].handle) { forget(b,i) } }
+    connect(b)
+    if b.c != null {
+        let there = dbus_connection_read_write(b.c,0) != 0
+        loop {
+            let m = dbus_connection_pop_message(b.c)
+            if m == null { break }
+            handle(b,m,playing)
+            dbus_message_unref(m)
+        }
+        if there { dbus_connection_flush(b.c) } else { close_bus(b.c); b.c = null; b.retry_ns = os_clock_ns()+RETRY_MS*1000000 }
+    }
+    let changed = b.changed
+    b.changed = false
+    return changed
+}
+fn watch(b: *const Bus,w: *wait.Wait) {
+    if b.ends != 0 { wait.add(w,b.ends-1,wait.READ) }
+    if b.c != null { wait.add(w,b.fd,wait.READ) } else { wait.before(w,b.retry_ns | 1) }
+}

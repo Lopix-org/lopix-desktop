@@ -211,6 +211,11 @@ if [ -d "$STAGE/desktop-src/session" ]; then
     cp -r "$STAGE/desktop-src/session" "$STAGE/desktop-pkg/share/lopix-desktop/session"
 fi
 
+# Widgets to copy from.
+if [ -d "$STAGE/desktop-src/samples" ]; then
+    cp -r "$STAGE/desktop-src/samples" "$STAGE/desktop-pkg/share/lopix-desktop/samples"
+fi
+
 PROGRAM_SOURCES='lopix-wm src/main.fsc
 lopix-session src/session/main.fsc
 lopix-settings src/settings/main.fsc

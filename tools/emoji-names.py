@@ -50,7 +50,7 @@ def entry(sign, name, version):
     bare = re.sub("[\1\2%s]" % VS, "", sign)
     known = set(re.split(r"[^\w]+", name.lower()))
     more = []
-    for phrase in words.get(bare, []) + [plain(name), points.get(bare, "")]:
+    for phrase in words.get(bare, []) + [plain(name), "" if version else points.get(bare, "")]:
         for w in re.split(r"[\s:,()]+", phrase.lower()):
             for form in (w, plain(w)):
                 if form and form not in known:

@@ -3,7 +3,7 @@ include ux-review.mk
 # The clipboard history in the real desktop, with apps of GTK and Qt, a real
 # terminal, the real lock screen, real keys and clicks and a screen reader. The
 # list without a screen is in quick.mk.
-CLIPBOARD_CASES := $(addprefix clipboard-panel-,apps sizes pictures slow secret bad keys many off settings lock terminal gone edges-top edges-left edges-right)
+CLIPBOARD_CASES := $(addprefix clipboard-panel-,apps sizes pictures slow emoji secret bad keys many off settings lock terminal gone edges-top edges-left edges-right)
 .PHONY: clipboard-panel-check clipboard-panel-test $(CLIPBOARD_CASES)
 clipboard-panel-test: clipboard-panel-check $(CLIPBOARD_CASES)
 clipboard-panel-check: $(LIB_INPUTS)

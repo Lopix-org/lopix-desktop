@@ -1,0 +1,445 @@
+// Programs that were open come back after login . This is the service of
+// the session: it keeps the list while the session runs, starts what is on it at
+// the next login, or has the Shell ask first, and lets programs save and ask
+// before the session ends.
+//
+// The list is written a few seconds after something changed, so a crash or a
+// power cut loses little. From a logout on it stays as it is.
+import lopix.config.file as config
+import lopix.x11.core
+import lopix.x11.events
+import session.idle_preferences
+import session.log_files as logs
+import session.open_entries as entries
+import session.open_list as list
+import session.open_programs as programs
+import session.open_rules as rules
+import session.open_start as start
+import session.session_protocol as protocol
+import shared.bus
+import shared.event_wait as wait
+import shared.layout_file as layout
+import shared.open_again as api
+import shared.returning_windows as back
+import shared.row
+import shared.text_sink
+import lopix.x11.properties
+import std.io
+import std.mem
+import std.os
+
+const CHOICE_FILE = "open-again.conf"
+const LIST_FILE = "/open-programs"
+const SECOND = 1000000000
+// After a change, and between two times.
+const QUIET_NS = 3*SECOND
+const PAUSE_NS = 15*SECOND
+// Between two starts, so that the computer keeps up.
+const STEP_NS = 120000000
+// A window that comes later is an ordinary new one.
+const COMING_NS = 90*SECOND
+const GOOD_NS = 60*SECOND
+// How long a caller of EndPrograms waits at a time, and how long the list stays
+// as it is when nobody ends the session after all.
+const ANSWER_NS = 40*SECOND
+const THAW_NS = 30*SECOND
+
+enum Leaving { No, Logout, Power, Closing }
+var on: bool
+var choice: i64
+var screen: *const Display
+var desktop: *const u8
+var places_key: u32
+// What was open at the last logout. It lasts until all is back or too late.
+var before: list.List
+var started: Row[bool]
+var next_start: i64 // the row that starts next, or behind the last one
+var step_due: i64
+var asks: bool
+var coming_until: i64
+var good_at: i64
+// The file as it was written last, without the titles.
+var last: Sink
+var kept: list.List
+var save_due: i64
+var saved_at: i64
+var frozen: bool
+var leaving: Leaving
+var thaw_at: i64
+var connection: *void
+var caller: *void // an EndPrograms that waits for its answer
+var answer_at: i64
+// The logout may go on.
+var done: bool
+
+fn stored_choice() -> i64 {
+    var path: [4096]u8
+    var data: [8]u8
+    if !sibling_path(desktop,CHOICE_FILE,&path) || config.read_file(&path,data[..]) != 2 || data[1] != '\n' { return api.Choice.Always }
+    let value = data[0] as i64-48
+    if value < 0 || value > api.Choice.Never { return api.Choice.Always }
+    return value
+}
+fn list_path(out: []u8) -> bool { return logs.folder(out,LIST_FILE) }
+fn load_list(l: *list.List) {
+    var path: [logs.PATH]u8
+    list.open_list(l)
+    if !list_path(path[..]) { return }
+    let fd = os_open(&path,0xa0000,0) // O_RDONLY | O_CLOEXEC | O_NOFOLLOW
+    if fd < 0 { return }
+    var data: Sink
+    defer close_sink(&data)
+    var part: [65536]u8
+    while true {
+        let n = os_read(fd,&part,65536)
+        if n <= 0 { break }
+        put(&data,part[..n])
+    }
+    os_close(fd)
+    if !data.failed && data.len > 0 && !list.decode(data.data[0..data.len],l) { io_eprintln("lopix-session: the list of open programs is damaged and counts as empty") }
+}
+fn write_list(l: *list.List) -> bool {
+    var path: [logs.PATH]u8
+    var data: Sink
+    defer close_sink(&data)
+    list.encode(l,&data,true)
+    // atomic_write makes a file that only this user can read.
+    return !data.failed && list_path(path[..]) && config.atomic_write(&path,data.data[0..data.len])
+}
+fn is_old(id: []const u8) -> bool {
+    for i in 0..before.programs.len {
+        let own = list.text(&before,before.programs.data[i].client)
+        if own.len == id.len && own.len > 0 && mem_cmp_bytes(own.ptr,id.ptr,id.len) == 0 { return true }
+    }
+    return false
+}
+
+// ---- Login ----
+
+// Before the name of the session is on the bus, because autostart begins with
+// it, and before the window manager is there. Nothing of the user in safe mode.
+fn prepare(d: *const Display, path: *const u8) {
+    screen = d
+    desktop = path
+    on = true
+    let _ = protocol.open_server(is_old)
+    if layout.safe_mode() { return }
+    choice = stored_choice()
+    load_list(&before)
+    if choice == api.Choice.Never { forget_before(); return }
+    for i in 0..before.programs.len {
+        before.programs.data[i].waiting = rules.tries_left(before.programs.data[i].tries)
+        push(&started,!before.programs.data[i].waiting)
+    }
+    next_start = before.programs.len
+    // Also when it asks first: what autostart starts gets its place.
+    if before.windows.len > 0 { let _ = start.announce(d,&before) }
+}
+fn forget_before() {
+    if coming_until != 0 || before.windows.len > 0 { start.silence(screen) }
+    list.close_list(&before)
+    list.open_list(&before)
+    close_row(&started)
+    next_start = 0
+    coming_until = 0
+}
+// When the desktop is up.
+fn begin() {
+    if !on { return }
+    places_key = atom(screen,back.PLACES_KEY[..])
+    if layout.safe_mode() { return }
+    list.open_list(&kept)
+    save_due = os_clock_ns()+PAUSE_NS
+    var left: i64
+    for i in 0..before.programs.len { if before.programs.data[i].waiting { left += 1 } }
+    match rules.at_login(choice,before.begun,left,false) {
+        rules.How.Start => { start_them() }
+        rules.How.Ask => { asks = true }
+        rules.How.Leave => { forget_before() }
+    }
+}
+fn start_them() {
+    asks = false
+    // Written down before anything starts, so that a crash is known afterwards.
+    for i in 0..before.programs.len { if !started.data[i] { before.programs.data[i].tries += 1 } }
+    start.leave_to_login(&before,started.data[0..started.len])
+    before.begun = 1
+    let now = os_clock_ns()
+    next_start = 0
+    if !write_list(&before) {
+        // Without that a program that ends the session would do it for ever.
+        io_eprintln("lopix-session: cannot save the list of open programs, so none is started")
+        forget_before()
+        return
+    }
+    step_due = now
+    good_at = now+GOOD_NS
+    coming_until = now+COMING_NS
+}
+fn start_next(now: i64) {
+    while next_start < before.programs.len && started.data[next_start] { next_start += 1 }
+    if next_start == before.programs.len { return }
+    started.data[next_start] = true
+    if !start.run(&before,next_start) { io_println("lopix-session: a program of the last session could not be started") }
+    next_start += 1
+    step_due = now+STEP_NS
+}
+
+// ---- The list ----
+
+fn same_words(a: *const list.List, x: list.Words, b: *const list.List, y: list.Words) -> bool {
+    if x.count != y.count { return false }
+    for i in 0..x.count { if !str_equal(list.word(a,x,i),list.word(b,y,i)) { return false } }
+    return true
+}
+fn same_program(a: *const list.List, p: *const list.Program, b: *const list.List, q: *const list.Program) -> bool {
+    if p.entry.len > 0 || q.entry.len > 0 { return str_equal(list.letters(a,p.entry),list.letters(b,q.entry)) }
+    return same_words(a,p.command,b,q.command)
+}
+// What did not come back yet stays on the list, unless it runs under another window.
+fn carry(l: *list.List) {
+    let own = l.programs.len
+    for i in 0..before.programs.len {
+        let p = &before.programs.data[i]
+        if !p.waiting { continue }
+        var runs = false
+        if !asks && coming_until == 0 { for j in 0..own { if same_program(&before,p,l,&l.programs.data[j]) { runs = true } } }
+        if !runs { list.copy_program(l,&before,i) }
+    }
+}
+// Files of a program that no list needs any more. It said itself how they go away.
+fn discard_old(l: *const list.List) {
+    for i in 0..kept.programs.len {
+        let p = &kept.programs.data[i]
+        if p.discard.count == 0 { continue }
+        var used = false
+        for j in 0..l.programs.len { if same_words(&kept,p.discard,l,l.programs.data[j].discard) { used = true } }
+        if !used { let _ = start.run_words(&kept,p.discard,null,0) }
+    }
+}
+fn save(always: bool) {
+    let now = os_clock_ns()
+    save_due = 0
+    if !on || frozen || choice == api.Choice.Never || layout.safe_mode() { return }
+    var l: list.List
+    list.open_list(&l)
+    programs.collect(screen,&l)
+    carry(&l)
+    if good_at != 0 && !always { l.begun = 1 }
+    if asks { l.begun = before.begun }
+    var text: Sink
+    list.encode(&l,&text,false)
+    let same = text.len == last.len && last.len > 0 && mem_cmp_bytes(text.data,last.data,text.len) == 0
+    if !list.whole(&l) || text.failed || (same && !always) || !write_list(&l) {
+        close_sink(&text)
+        list.close_list(&l)
+        return
+    }
+    saved_at = now
+    discard_old(&l)
+    close_sink(&last)
+    list.close_list(&kept)
+    last = text
+    kept = l
+}
+fn later() {
+    if save_due != 0 || frozen { return }
+    let now = os_clock_ns()
+    save_due = now+QUIET_NS
+    if save_due < saved_at+PAUSE_NS { save_due = saved_at+PAUSE_NS }
+}
+
+// ---- The end ----
+
+// done says when it may go on. A second time it does at once.
+fn log_out() {
+    if !on || leaving == Leaving.Logout || leaving == Leaving.Closing { done = true; return }
+    if leaving == Leaving.Power {
+        // All have been asked already. While they still are, nobody wants to wait.
+        if thaw_at == 0 { done = true; return }
+        leaving = Leaving.Closing
+        protocol.die_all()
+        return
+    }
+    save(true)
+    frozen = true
+    leaving = Leaving.Logout
+    protocol.ask_all()
+}
+fn answer(value: i64) {
+    if caller == null { return }
+    let reply = dbus_message_new_method_return(caller)
+    if reply != null {
+        if api.put_number(reply,value) { dbus_connection_send(connection,reply,null); dbus_connection_flush(connection) }
+        dbus_message_unref(reply)
+    }
+    dbus_message_unref(caller)
+    caller = null
+    answer_at = 0
+}
+extern "libdbus-1.so.3" fn dbus_message_ref(m: *void) -> *void
+fn end_programs(m: *void) {
+    // Whoever chooses it again does not want to wait any longer.
+    if caller != null { answer(api.Ending.Agreed) }
+    caller = dbus_message_ref(m)
+    answer_at = os_clock_ns()+ANSWER_NS
+    if leaving == Leaving.Power && thaw_at != 0 {
+        // All have agreed a moment ago, to another end that did not come.
+        thaw_at = os_clock_ns()+THAW_NS
+        answer(api.Ending.Agreed)
+        return
+    }
+    // While they are asked, follow_end answers.
+    if leaving == Leaving.Power { return }
+    if leaving != Leaving.No { answer(api.Ending.Agreed); return }
+    save(true)
+    frozen = true
+    leaving = Leaving.Power
+    protocol.ask_all()
+}
+fn thaw() {
+    frozen = false
+    leaving = Leaving.No
+    thaw_at = 0
+    later()
+}
+fn follow_end(now: i64) {
+    if leaving == Leaving.No { return }
+    if protocol.ending == protocol.End.Refused {
+        protocol.ending = protocol.End.None
+        answer(api.Ending.Refused)
+        thaw()
+        return
+    }
+    if protocol.ending == protocol.End.Agreed && thaw_at == 0 {
+        // What the programs said while they saved.
+        frozen = false
+        save(true)
+        frozen = true
+        if leaving == Leaving.Logout { leaving = Leaving.Closing; protocol.die_all() }
+        else { answer(api.Ending.Agreed); thaw_at = now+THAW_NS }
+    }
+    if leaving == Leaving.Closing && protocol.dead() { done = true }
+    if answer_at != 0 && now >= answer_at { answer(api.Ending.Waits) }
+    // Nobody ended the session, so the programs may go on.
+    if leaving == Leaving.Power && thaw_at != 0 && now >= thaw_at { protocol.cancel_end(); thaw() }
+}
+// The session is ending now, whatever the programs say.
+fn close_again() {
+    if !on { return }
+    if leaving == Leaving.Power { protocol.die_all() }
+    if good_at != 0 && !frozen && kept.programs.len > 0 {
+        // Somebody ended it in order, so the list is not to blame.
+        kept.begun = 0
+        let _ = write_list(&kept)
+    }
+    answer(api.Ending.Agreed)
+    protocol.close_server()
+    entries.close_entries()
+    list.close_list(&before)
+    list.close_list(&kept)
+    close_row(&started)
+    close_sink(&last)
+    on = false
+}
+
+// ---- In the loop of the session ----
+
+fn heard(e: *const Event) {
+    if on && e.kind == 28 && e.window == screen.screen.root && e.atom == places_key { later() }
+}
+fn tick() {
+    if !on { return }
+    for i in 0..8 { if !protocol.turn() { break } }
+    if protocol.changed { protocol.changed = false; later() }
+    let now = os_clock_ns()
+    follow_end(now)
+    if coming_until != 0 {
+        if now >= step_due && leaving == Leaving.No { start_next(now) }
+        if now >= coming_until { start.silence(screen); coming_until = 0; later() }
+    }
+    if good_at != 0 && now >= good_at { good_at = 0; later() }
+    if save_due != 0 && now >= save_due {
+        if programs.look_back(screen,&before) { later() }
+        save(false)
+    }
+}
+fn watch(w: *wait.Wait) {
+    if !on { return }
+    protocol.watch(w)
+    for due in [save_due,good_at,coming_until,thaw_at,answer_at] { wait.before(w,due) }
+    if coming_until != 0 && next_start < before.programs.len { wait.before(w,step_due) }
+}
+
+// ---- Messages ----
+
+fn say_question(out: *Sink) {
+    if !asks { return }
+    for i in 0..before.programs.len {
+        let p = &before.programs.data[i]
+        if !p.waiting { continue }
+        if out.len > 0 { say(out,"\n") }
+        let from = out.len
+        if p.entry.len > 0 && entries.say_name(list.letters(&before,p.entry),out) { }
+        else if p.command.count > 0 { let name = list.word(&before,p.command,0); put(out,rules.base(name[..str_len(name)])) }
+        // Nothing to call it by: no empty line.
+        if out.len == from { if from > 0 { out.len = from-1; out.data[out.len] = 0 }; continue }
+        // Once is enough, also with several windows of it.
+        var at: i64
+        while at < from {
+            var end = at
+            while out.data[end] != '\n' { end += 1 }
+            if end-at == out.len-from && mem_cmp_bytes(&out.data[at],&out.data[from],end-at) == 0 { out.len = from-1; out.data[out.len] = 0; break }
+            at = end+1
+        }
+    }
+}
+fn set_choice(m: *void) -> bool {
+    let value = api.number_in(m,api.Choice.Never)
+    var path: [4096]u8
+    if value < 0 || !sibling_path(desktop,CHOICE_FILE,&path) { return false }
+    let text = [(48+value) as u8,'\n']
+    if !config.atomic_write(&path,text[..]) { return false }
+    let was = choice
+    choice = value
+    if value == api.Choice.Never {
+        // Nobody needs it now, and it says what was open.
+        var file: [logs.PATH]u8
+        if !layout.safe_mode() && list_path(file[..]) { let _ = protocol.unlink(&file) }
+        close_sink(&last)
+    } else if was == api.Choice.Never { later() }
+    return true
+}
+// True when the message was for this.
+fn take_message(b: *void, m: *void) -> bool {
+    if !on || dbus_message_has_path(m,OBJECT) == 0 { return false }
+    connection = b
+    if dbus_message_is_method_call(m,SERVICE,api.END_PROGRAMS) != 0 { end_programs(m); return true }
+    let write = dbus_message_is_method_call(m,SERVICE,api.SET_CHOICE) != 0
+    let question = dbus_message_is_method_call(m,SERVICE,api.GET_QUESTION) != 0
+    let reply_to = dbus_message_is_method_call(m,SERVICE,api.ANSWER_QUESTION) != 0
+    if !write && !question && !reply_to && dbus_message_is_method_call(m,SERVICE,api.GET_CHOICE) == 0 { return false }
+    var good = true
+    if write { good = set_choice(m) }
+    if reply_to {
+        let yes = api.number_in(m,1)
+        good = yes >= 0
+        if good && asks { if yes == 1 { start_them() } else { asks = false; forget_before(); later() } }
+    }
+    var reply: *void
+    if good { reply = dbus_message_new_method_return(m) } else { reply = dbus_message_new_error(m,"org.freedesktop.DBus.Error.Failed","Cannot save this choice") }
+    if reply == null { return true }
+    defer dbus_message_unref(reply)
+    if good && question {
+        var text: Sink
+        defer close_sink(&text)
+        say_question(&text)
+        var it: Iter
+        let words = text_of(&text)
+        dbus_message_iter_init_append(reply,&it)
+        dbus_message_iter_append_basic(&it,115,&words as *const void)
+    } else if good && !reply_to { api.put_number(reply,choice) }
+    dbus_connection_send(b,reply,null)
+    dbus_connection_flush(b)
+    return true
+}

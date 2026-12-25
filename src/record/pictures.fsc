@@ -1,13 +1,18 @@
-// Where the pictures of the screen come from. This is the only file of the recorder
-// that knows it. It uses what every X server has, as other recorders do:
+// Where the pictures of the screen come from, for a recording and for sharing. This is
+// the only file that knows it. It uses what every X server has, as other recorders do:
 // DAMAGE says when something changed and where, so nothing is asked for while the
 // screen stands still. MIT-SHM GetImage brings the changed rows. A window is read from
 // its own memory (Composite), whatever covers it. The pointer is not in any of them:
-// XFIXES has its picture, and it is drawn in here.
+// XFIXES has its picture, and it is drawn in here, or told apart from the picture.
+// A recorder has one piece of memory for a picture and calls news. Who gives pictures away
+// has several, because others still read the last ones: it calls look for what is new, and fill
+// for the piece that is free. Each piece knows what changed since it was filled.
 // Only for the option --card the server copies the changed parts into a pixmap of
 // ours, which DRI3 gives to the card. When the memory of a window is on the card itself
 // and the pointer is elsewhere, the card reads it where it is.
 import record.card as cards
+import record.guard as guards
+import shared.room as rooms
 import shared.x11_extension as ext
 import shared.window_capture as probes
 import std.fs
@@ -69,7 +74,10 @@ const NEVER = 0x7fffffffffffffff
 const ROWS_BETWEEN = 16 // One request for two parts that are so near
 const XR24 = 0x34325258u32
 
-enum Kind { Output, Window, Area }
+// Whole is all monitors together.
+enum Kind { Output, Window, Area, Whole }
+// The pointer is not there, in the picture, or beside it: see Pictures.
+enum Arrow { None, Drawn, Apart }
 // What to record. A monitor has its name, a window its id. The rest is where that is
 // on the desktop, and for a window only its size.
 struct Place { kind: i64, id: u32, name: [256]u8, x: i64, y: i64, w: i64, h: i64 }
@@ -88,20 +96,35 @@ struct Shot {
 enum News { None, Picture, Size, Gone }
 
 struct Pointer { serial: u32, w: i64, h: i64, hot_x: i64, hot_y: i64, pixels: *const u32, reply: *u8, map: u32, picture: u32 }
+// Memory for one picture: shared with the server, or a pixmap of ours on the card.
+struct Target {
+    seg: u32, bytes: *u8, room: i64,
+    copy: u32, to: u32, memory: cards.Memory,
+    // What it misses since it was filled, from top to bottom.
+    late: [RECTS]Part, count: i64, whole: bool,
+    // Where the pointer was drawn, and what is below it.
+    drawn: Part, below: *u8,
+}
+const TARGETS = 16
+// How to read: at most `rate` pictures in a second. With `card` they stay in memory of the
+// graphics card. `guarded` is for a window that is shown to others, see record.guard.
+// With `shared` the memory is that of the caller: join, look and fill.
+struct How { arrow: Arrow, rate: i64, card: bool, guarded: bool, shared: bool }
 struct Pictures {
-    d: *const Display, on: bool, place: Place, card: bool,
+    d: *const Display, on: bool, place: Place, asked: Place, card: bool, shared: bool,
     probe: probes.Capture, watch: mon.Watch,
     // What is read, and what tells of changes.
-    source: u32, depth: u8, border: i64, damage: u32, region: u32,
+    source: u32, depth: u8, border: i64, inset: i64, damage: u32, region: u32,
     // Something changed, all of it is new, the size is another one.
     dirty: bool, whole: bool, resized: bool, hidden: bool, gone: bool, redirected: bool,
+    guard: guards.Guard,
     period: i64, due: i64,
-    seg: u32, bytes: *u8, room: i64,
-    // Our pixmap, and whether the card can read the window's own memory. The pixmap
-    // then misses what happened meanwhile.
-    copy: u32, gc: u32, to: u32, direct: bool, behind: bool, memory: [2]cards.Memory,
-    // The pointer, where it was drawn, and what is below it.
-    wanted: bool, pointer: Pointer, drawn: Part, below: [65536]u32, input: u8, moved: bool, reshaped: bool,
+    own: Target, all: [TARGETS]*Target, count: i64,
+    // Whether the card can read the window's own memory. Our pixmap then misses what
+    // happened meanwhile. memory[0] is that of `own`.
+    gc: u32, direct: bool, memory: [2]cards.Memory,
+    // The pointer, where its picture begins, and the part of it that is in the picture.
+    wanted: bool, apart: bool, pointer: Pointer, x: i64, y: i64, shown: Part, input: u8, moved: bool, reshaped: bool,
 }
 
 fn has(d: *const Display,name: *const u8) -> bool {
@@ -112,10 +135,11 @@ fn has(d: *const Display,name: *const u8) -> bool {
 }
 fn available(d: *const Display) -> bool { return has(d,"DAMAGE") && has(d,"MIT-SHM") && has(d,"XFIXES") }
 
-// `rate` is the most pictures in a second. With `card` they stay in memory of the
-// graphics card. Everything on the server goes with stop.
-fn start(p: *Pictures,d: *const Display,place: *const Place,pointer: bool,rate: i64,card: bool) -> bool {
-    *p = Pictures { d:d,place:*place,card:card,wanted:pointer,period:1000000000/rate,dirty:true,whole:true }
+// Everything on the server goes with stop.
+fn start(p: *Pictures,d: *const Display,place: *const Place,how: How) -> bool {
+    *p = Pictures { d:d,place:*place,asked:*place,card:how.card,shared:how.shared,wanted:how.arrow != Arrow.None,apart:how.arrow == Arrow.Apart,
+        period:1000000000/how.rate,dirty:true,whole:true }
+    p.guard.on = how.guarded && place.kind == Kind.Window
     probes.probe(d,&p.probe)
     p.on = p.probe.damage_ok && p.probe.xfixes_ok && begin(p)
     if !p.on { stop(p) }
@@ -131,6 +155,11 @@ fn begin(p: *Pictures) -> bool {
     if check(d,xcb_xfixes_create_region_checked(d.conn,region,0,null)) != 0 { return false }
     p.region = region
     var watched = d.screen.root
+    if p.guard.on {
+        if !p.probe.composite_ok || !guards.begin_guard(p) { return false }
+        if p.wanted { watch_pointer(p) }
+        return measure(p) && renew(p)
+    }
     if p.place.kind == Kind.Window {
         watched = p.place.id
         if !p.probe.composite_ok || select_events(d,watched,STRUCTURE) != 0 { return false }
@@ -154,6 +183,8 @@ fn stop(p: *Pictures) {
     if p.d == null { return }
     let d = p.d
     give_up_memory(p)
+    guards.end_guard(p)
+    drop_source(p)
     drop_pointer(p)
     if p.damage != 0 { let _ = check(d,probes.xcb_damage_destroy_checked(d.conn,p.damage)) }
     if p.region != 0 { let _ = check(d,xcb_xfixes_destroy_region_checked(d.conn,p.region)) }
@@ -166,6 +197,7 @@ fn stop(p: *Pictures) {
 }
 // As if everything had changed.
 fn afresh(p: *Pictures) { p.dirty = true; p.whole = true }
+fn set_rate(p: *Pictures,most: i64,seconds: i64) { if most > 0 && seconds > 0 { p.period = max_i64(1000000,1000000000*seconds/most) } }
 
 // ---- The source and its size ----
 
@@ -180,6 +212,14 @@ fn measure(p: *Pictures) -> bool {
     p.depth = g.depth
     match q.kind {
         Kind.Window => {
+            if p.guard.on {
+                // Without the border, because nobody tells what is in its memory.
+                p.inset = g.border as i64
+                p.border = p.inset
+                q.w = g.width as i64
+                q.h = g.height as i64
+                return true
+            }
             var a: win.Attributes
             if win.attributes(d,id,&a) != 0 { return false }
             p.border = g.border as i64
@@ -197,7 +237,8 @@ fn measure(p: *Pictures) -> bool {
             q.w = m.width as i64
             q.h = m.height as i64
         }
-        _ => {}
+        Kind.Whole => { q.w = g.width as i64; q.h = g.height as i64 }
+        _ => { q.w = p.asked.w; q.h = p.asked.h }
     }
     // Only what is on the desktop. Beyond it nothing can be read.
     p.source = id
@@ -206,30 +247,52 @@ fn measure(p: *Pictures) -> bool {
     return q.w >= 2 && q.h >= 2
 }
 // Where the source begins in what is read.
-fn left(p: *const Pictures) -> i64 { if p.place.kind == Kind.Window { return 0 } return p.place.x }
-fn top(p: *const Pictures) -> i64 { if p.place.kind == Kind.Window { return 0 } return p.place.y }
+fn left(p: *const Pictures) -> i64 { if p.place.kind == Kind.Window { return p.inset } return p.place.x }
+fn top(p: *const Pictures) -> i64 { if p.place.kind == Kind.Window { return p.inset } return p.place.y }
 
+fn drop_source(p: *Pictures) {
+    if p.place.kind == Kind.Window && p.source != 0 { let _ = check(p.d,pix.xcb_free_pixmap_checked(p.d.conn,p.source)); p.source = 0 }
+}
+fn drop_target(d: *const Display,t: *Target) {
+    if t.seg != 0 { let _ = check(d,xcb_shm_detach_checked(d.conn,t.seg)) }
+    if t.bytes != null { @syscall(11,t.bytes,t.room) }
+    if t.memory.fd > 0 { os_close(t.memory.fd) }
+    if t.to != 0 { let _ = check(d,xcb_render_free_picture_checked(d.conn,t.to)) }
+    if t.copy != 0 { let _ = check(d,pix.xcb_free_pixmap_checked(d.conn,t.copy)) }
+    if t.below != null { heap_free(t.below) }
+    *t = Target {}
+}
 fn give_up_memory(p: *Pictures) {
     let d = p.d
-    if p.seg != 0 { let _ = check(d,xcb_shm_detach_checked(d.conn,p.seg)) }
-    if p.bytes != null { @syscall(11,p.bytes,p.room) }
-    for &m in p.memory { if m.fd > 0 { os_close(m.fd) }; *m = cards.Memory {} }
-    if p.to != 0 { let _ = check(d,xcb_render_free_picture_checked(d.conn,p.to)) }
+    if !p.shared { leave(p,&p.own) }
+    drop_target(d,&p.own)
+    if p.memory[1].fd > 0 { os_close(p.memory[1].fd) }
+    for &m in p.memory { *m = cards.Memory {} }
     if p.gc != 0 { let _ = check(d,pix.xcb_free_gc_checked(d.conn,p.gc)) }
-    if p.copy != 0 { let _ = check(d,pix.xcb_free_pixmap_checked(d.conn,p.copy)) }
-    if p.place.kind == Kind.Window && p.source != 0 { let _ = check(d,pix.xcb_free_pixmap_checked(d.conn,p.source)); p.source = 0 }
-    p.seg = 0; p.bytes = null; p.room = 0; p.to = 0; p.gc = 0; p.copy = 0
+    if !p.guard.on { drop_source(p) }
+    p.gc = 0
     p.direct = false
-    p.drawn = Part {}
+}
+// Memory of the caller. It has to leave before it goes.
+fn join(p: *Pictures,t: *Target) -> bool {
+    if p.count == TARGETS { return false }
+    p.all[p.count] = t
+    p.count += 1
+    t.whole = true
+    return true
+}
+fn leave(p: *Pictures,t: *Target) {
+    for i in 0..p.count { if p.all[i] == t { p.count -= 1; p.all[i] = p.all[p.count]; return } }
 }
 // Memory for the size that was measured.
 fn renew(p: *Pictures) -> bool {
     give_up_memory(p)
     afresh(p)
     p.resized = false
-    if p.place.kind == Kind.Window && !p.hidden { name_window(p) }
-    if !p.card { return shared_memory(p,p.place.w*p.place.h*4) }
-    return card_memory(p)
+    if p.place.kind == Kind.Window && !p.guard.on && !p.hidden { name_window(p) }
+    if p.card { return card_memory(p) }
+    if p.shared { return true }
+    return shared_memory(p.d,&p.own,p.place.w*p.place.h*4) && join(p,&p.own)
 }
 // The memory that the window has now. It gets another one with each new size.
 fn name_window(p: *Pictures) {
@@ -238,35 +301,43 @@ fn name_window(p: *Pictures) {
     p.source = id
 }
 
-fn shared_memory(p: *Pictures,size: i64) -> bool {
-    let d = p.d
+// Segments with a descriptor came with version 1.2.
+fn has_segments(d: *const Display) -> bool {
     let v = xcb_shm_query_version_reply(d.conn,xcb_shm_query_version(d.conn),null)
     if v == null { return false }
-    // Segments with a descriptor came with version 1.2.
     let half = v as *const u16
     let new = half[4] > 1 || (half[4] == 1 && half[5] >= 2)
     d.release(v as *void)
-    if !new || size > 0xffffffff { return false }
+    return new
+}
+// The server writes into memory of ours, whose descriptor stays with the caller.
+fn attach(d: *const Display,t: *Target,fd: i64) -> bool {
+    let seg = xcb_generate_id(d.conn)
+    // xcb closes the one that it sends.
+    let theirs = @syscall(72,fd,1030,0) // F_DUPFD_CLOEXEC
+    if theirs < 0 || check(d,xcb_shm_attach_fd_checked(d.conn,seg,theirs as i32,0)) != 0 { return false }
+    t.seg = seg
+    return true
+}
+fn shared_memory(d: *const Display,t: *Target,size: i64) -> bool {
+    if !has_segments(d) || size > 0xffffffff { return false }
     let seg = xcb_generate_id(d.conn)
     var fd = -1
     let r = xcb_shm_create_segment_reply(d.conn,xcb_shm_create_segment(d.conn,seg,size as u32,0),null)
     if r != null {
-        if r[1] == 1 { fd = xcb_get_reply_fds(d.conn,r,32)[0] as i64 }
+        if r[1] == 1 { fd = xcb_get_reply_fds(d.conn,r,32)[0] as i64; t.seg = seg }
         d.release(r as *void)
     }
     if fd < 0 {
         fd = memfd_create("lopix-recorder",1) as i64
         if fd < 0 { return false }
-        // xcb closes the one that it sends.
-        let theirs = @syscall(72,fd,1030,0) // F_DUPFD_CLOEXEC
-        if ftruncate(fd as i32,size) != 0 || theirs < 0 || check(d,xcb_shm_attach_fd_checked(d.conn,seg,theirs as i32,0)) != 0 { os_close(fd); return false }
+        if ftruncate(fd as i32,size) != 0 || !attach(d,t,fd) { os_close(fd); return false }
     }
-    p.seg = seg
     let at = @syscall(9,0,size,3,1,fd,0) // Read and write, shared
     os_close(fd)
     if at <= 0 { return false }
-    p.bytes = at as *u8
-    p.room = size
+    t.bytes = at as *u8
+    t.room = size
     return true
 }
 
@@ -306,26 +377,33 @@ fn export(d: *const Display,id: u32,out: *cards.Memory) -> bool {
     if !good { os_close(out.fd); *out = cards.Memory {} }
     return good
 }
-fn card_memory(p: *Pictures) -> bool {
+// A pixmap of ours for one picture, and its memory.
+fn card_target(p: *Pictures,t: *Target) -> bool {
     let d = p.d
     let id = xcb_generate_id(d.conn)
     if check(d,pix.xcb_create_pixmap_checked(d.conn,p.depth,id,d.screen.root,p.place.w as u16,p.place.h as u16)) != 0 { return false }
-    p.copy = id
-    let gc = xcb_generate_id(d.conn)
-    // With the windows in the source, and without an event for each copy.
-    let how = [1u32,0u32]
-    if check(d,pix.xcb_create_gc_checked(d.conn,gc,id,0x18000,&how)) != 0 { return false }
-    p.gc = gc
+    t.copy = id
+    if p.gc == 0 {
+        let gc = xcb_generate_id(d.conn)
+        // With the windows in the source, and without an event for each copy.
+        let how = [1u32,0u32]
+        if check(d,pix.xcb_create_gc_checked(d.conn,gc,id,0x18000,&how)) != 0 { return false }
+        p.gc = gc
+    }
     let to = xcb_generate_id(d.conn)
     let format = picture_format(d,p.depth)
     if format == 0 || check(d,xcb_render_create_picture_checked(d.conn,to,id,format,0,null)) != 0 { return false }
-    p.to = to
-    if !export(d,id,&p.memory[0]) { return false }
-    p.behind = true
+    t.to = to
+    return export(d,id,&t.memory) && join(p,t)
+}
+fn card_memory(p: *Pictures) -> bool {
+    if p.shared { return true }
+    if !card_target(p,&p.own) { return false }
+    p.memory[0] = p.own.memory
     if p.place.kind == Kind.Window && p.source != 0 {
         let a = &p.memory[0]
         let b = &p.memory[1]
-        p.direct = export(d,p.source,b) && b.width == a.width && b.height == a.height
+        p.direct = export(p.d,p.source,b) && b.width == a.width && b.height == a.height
         if !p.direct && b.fd > 0 { os_close(b.fd); *b = cards.Memory {} }
     }
     return true
@@ -410,16 +488,18 @@ fn inside(p: *const Pictures,a: Part) -> Part {
 fn same(a: Part,b: Part) -> bool { return a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h }
 
 // In shared memory: what is below it comes back before the next change.
-fn lift(p: *Pictures) {
-    let b = p.drawn
-    for y in 0..b.h { mem_copy_bytes(p.bytes+((b.y+y)*p.place.w+b.x)*4,(&p.below[y*b.w]) as *const u8,b.w*4) }
-    p.drawn = Part {}
+fn lift(p: *const Pictures,t: *Target) {
+    let b = t.drawn
+    for y in 0..b.h { mem_copy_bytes(t.bytes+((b.y+y)*p.place.w+b.x)*4,t.below+y*b.w*4,b.w*4) }
+    t.drawn = Part {}
 }
-fn put_down(p: *Pictures,b: Part,x: i64,y: i64) {
+fn put_down(p: *const Pictures,t: *Target,b: Part) {
+    if t.below == null { t.below = rooms.room(256*256*4) }
+    if t.below == null { return }
     for row in 0..b.h {
-        let line = p.bytes+((b.y+row)*p.place.w+b.x)*4
-        mem_copy_bytes((&p.below[row*b.w]) as *u8,line,b.w*4)
-        let from = (p.pointer.pixels+(b.y+row-y)*p.pointer.w+b.x-x) as *const u8
+        let line = t.bytes+((b.y+row)*p.place.w+b.x)*4
+        mem_copy_bytes(t.below+row*b.w*4,line,b.w*4)
+        let from = (p.pointer.pixels+(b.y+row-p.y)*p.pointer.w+b.x-p.x) as *const u8
         for i in 0..b.w {
             let q = from+i*4
             let rest = 255-q[3] as u32
@@ -428,7 +508,7 @@ fn put_down(p: *Pictures,b: Part,x: i64,y: i64) {
             for k in 0..3 { line[i*4+k] = min_i64(255,q[k] as i64+(line[i*4+k] as i64*rest as i64+127)/255) as u8 }
         }
     }
-    p.drawn = b
+    t.drawn = b
 }
 
 // ---- Events, and when to be asked ----
@@ -439,6 +519,7 @@ fn event(p: *Pictures,e: *const Event) {
     if p.wanted && e.kind == p.probe.xfixes_event+1 { p.reshaped = true; p.dirty = true; return }
     if e.kind == 35 { if p.input != 0 && e.detail == p.input && e.raw.shorts[4] as i64 == RAW_MOTION { p.moved = true; p.dirty = true }; return }
     let changed = mon.update_monitors(p.d,&p.watch,e) == 1 || (e.kind == 22 && e.window == p.watch.root)
+    if p.guard.on { guards.guard_event(p,e); return }
     if p.place.kind != Kind.Window {
         if !changed { return }
         let old = p.place
@@ -459,30 +540,58 @@ fn event(p: *Pictures,e: *const Event) {
         _ => {}
     }
 }
-// When news has something to do, by os_clock_ns.
+// When there is something to do, by os_clock_ns.
 fn due(p: *const Pictures) -> i64 {
-    if !p.on || p.gone || p.resized { return 0 }
-    if p.dirty && !p.hidden { return p.due }
-    return NEVER
+    var at = follow_due(p)
+    if p.dirty { at = min_i64(at,max_i64(p.due,readable(p))) }
+    return at
+}
+// From when on the source can be read.
+fn readable(p: *const Pictures) -> i64 {
+    if p.guard.on { return guards.guard_readable(p) }
+    if p.hidden { return NEVER }
+    return 0
 }
 
 // Never waits for a change. Give it every event of the connection first.
 fn news(p: *Pictures,out: *Shot) -> News {
+    let r = look(p,out)
+    if r == News.Picture && !fill(p,&p.own,out) { return News.None }
+    return r
+}
+// Whether there is a new picture. What it needs is not read before fill, so with a Picture at
+// least one piece of memory has to be filled.
+fn look(p: *Pictures,out: *Shot) -> News {
+    let r = follow(p)
+    if r != News.None { return r }
+    if !p.dirty { return News.None }
+    let now = os_clock_ns()
+    if now < p.due || now < readable(p) { return News.None }
+    p.dirty = false
+    out.stamp = now
+    if !notice(p,out) { return News.None }
+    // In step, but not faster when one was late.
+    p.due = max_i64(p.due+p.period,now+p.period*3/4)
+    return News.Picture
+}
+// Only whether the source is there and has another size, also while nobody wants pictures.
+fn follow(p: *Pictures) -> News {
     if !p.on || p.gone { return News.Gone }
+    if p.guard.on {
+        let r = guards.guard_turn(p)
+        if r != News.None { return r }
+    }
     if p.resized {
         if !measure(p) { p.gone = true; return News.Gone }
         if !renew(p) { return News.Gone }
         return News.Size
     }
-    if !p.dirty || p.hidden { return News.None }
-    let now = os_clock_ns()
-    if now < p.due { return News.None }
-    p.dirty = false
-    out.stamp = now
-    if !shoot(p,out) { return News.None }
-    // In step, but not faster when one was late.
-    p.due = max_i64(p.due+p.period,now+p.period*3/4)
-    return News.Picture
+    return News.None
+}
+fn follow_due(p: *const Pictures) -> i64 {
+    if !p.on || p.gone || p.resized { return 0 }
+    if p.guard.on && p.guard.fresh { return p.guard.due }
+    return NEVER
 }
 
 // What changed since the last time, in places of the picture.
@@ -492,7 +601,7 @@ fn changes(p: *Pictures,out: *Shot) -> bool {
     // First, so that nothing painted from here on is missed.
     let _ = xcb_damage_subtract(d.conn,p.damage,0,p.region)
     let r = xcb_xfixes_fetch_region_reply(d.conn,xcb_xfixes_fetch_region(d.conn,p.region),null)
-    if r == null { return false }
+    if r == null { p.whole = true; return false }
     defer d.release(r as *void)
     if p.whole { out.parts[0] = Part { w:p.place.w,h:p.place.h }; out.count = 1; return true }
     let n = (r as *const u32)[1] as i64/2
@@ -506,76 +615,109 @@ fn changes(p: *Pictures,out: *Shot) -> bool {
     }
     return true
 }
-fn shoot(p: *Pictures,out: *Shot) -> bool {
+fn notice(p: *Pictures,out: *Shot) -> bool {
     out.width = p.place.w
     out.height = p.place.h
     out.stride = p.place.w*4
-    out.bytes = p.bytes
+    out.bytes = null
     out.buffer = 0
     if !changes(p,out) { return false }
-    var x: i64
-    var y: i64
     var now: Part
     let reshaped = p.reshaped
+    let x = p.x
+    let y = p.y
     if p.wanted {
         if p.reshaped { p.reshaped = false; read_pointer(p) }
-        if p.pointer.pixels != null && pointer_place(p,&x,&y) { now = inside(p,Part { x:x,y:y,w:p.pointer.w,h:p.pointer.h }) }
+        if p.pointer.pixels != null && pointer_place(p,&p.x,&p.y) { now = inside(p,Part { x:p.x,y:p.y,w:p.pointer.w,h:p.pointer.h }) }
     }
     p.moved = false
-    let before = p.drawn
-    if out.count == 0 && same(before,now) && (!reshaped || now.w == 0) { return false }
-    var ok: bool
-    if p.card { ok = by_card(p,out,now,x,y) } else { ok = by_processor(p,out,now,x,y) }
-    // The source is on its way out or to another size. An event tells which.
-    if !ok { p.whole = true; return false }
+    let before = p.shown
+    let stays = same(before,now) && (now.w == 0 || (!reshaped && x == p.x && y == p.y))
+    if out.count == 0 && stays { return false }
+    p.shown = now
+    for t in p.all[..p.count] {
+        if p.whole { t.whole = true }
+        for &part in out.parts[..out.count] { miss(t,*part) }
+    }
     p.whole = false
+    if p.apart { return true }
     if before.w > 0 { out.parts[out.count] = before; out.count += 1 }
     if now.w > 0 { out.parts[out.count] = now; out.count += 1 }
     return true
 }
-fn by_processor(p: *Pictures,out: *const Shot,now: Part,x: i64,y: i64) -> bool {
-    lift(p)
-    var i = 0
-    while i < out.count {
-        // Whole rows, so they arrive where they belong. The parts are in order.
-        let from = out.parts[i].y
-        var to = from+out.parts[i].h
-        i += 1
-        while i < out.count && out.parts[i].y >= from && out.parts[i].y <= to+ROWS_BETWEEN { to = max_i64(to,out.parts[i].y+out.parts[i].h); i += 1 }
-        let r = xcb_shm_get_image_reply(p.d.conn,xcb_shm_get_image(p.d.conn,p.source,left(p) as i16,(top(p)+from) as i16,
-            p.place.w as u16,(to-from) as u16,0xffffffff,2,p.seg,(from*p.place.w*4) as u32),null)
-        if r == null { return false }
-        p.d.release(r as *void)
+// In the order of the rows. With too many it is one part around all.
+fn miss(t: *Target,a: Part) {
+    if t.whole { return }
+    if t.count == RECTS {
+        var x0 = a.x
+        var y0 = a.y
+        var x1 = a.x+a.w
+        var y1 = a.y+a.h
+        for &b in t.late { x0 = min_i64(x0,b.x); y0 = min_i64(y0,b.y); x1 = max_i64(x1,b.x+b.w); y1 = max_i64(y1,b.y+b.h) }
+        t.late[0] = Part { x:x0,y:y0,w:x1-x0,h:y1-y0 }
+        t.count = 1
+        return
     }
-    if now.w > 0 { put_down(p,now,x,y) }
+    var i = t.count
+    while i > 0 && t.late[i-1].y > a.y { t.late[i] = t.late[i-1]; i -= 1 }
+    t.late[i] = a
+    t.count += 1
+}
+// The newest picture, in this memory. False when the source is on its way out or to
+// another size. An event tells which.
+fn fill(p: *Pictures,t: *Target,out: *Shot) -> bool {
+    if t.whole { t.late[0] = Part { w:p.place.w,h:p.place.h }; t.count = 1 }
+    var ok: bool
+    if t.copy != 0 { ok = by_card(p,t,out) } else { ok = by_processor(p,t) }
+    if !ok { t.whole = true; p.whole = true; return false }
+    out.bytes = t.bytes
+    t.whole = p.direct && out.buffer == 1
+    t.count = 0
     return true
 }
-fn by_card(p: *Pictures,out: *Shot,now: Part,x: i64,y: i64) -> bool {
+fn by_processor(p: *Pictures,t: *Target) -> bool {
+    if t.bytes == null || t.room != p.place.w*p.place.h*4 { return false }
+    lift(p,t)
+    var i = 0
+    while i < t.count {
+        // Whole rows, so they arrive where they belong. The parts are in order.
+        let from = t.late[i].y
+        var to = from+t.late[i].h
+        i += 1
+        while i < t.count && t.late[i].y <= to+ROWS_BETWEEN { to = max_i64(to,t.late[i].y+t.late[i].h); i += 1 }
+        // A window that never showed anything is black.
+        if p.source == 0 { mem_set_bytes(t.bytes+from*p.place.w*4,0,(to-from)*p.place.w*4); continue }
+        let r = xcb_shm_get_image_reply(p.d.conn,xcb_shm_get_image(p.d.conn,p.source,left(p) as i16,(top(p)+from) as i16,
+            p.place.w as u16,(to-from) as u16,0xffffffff,2,t.seg,(from*p.place.w*4) as u32),null)
+        if r == null { return false }
+        p.d.release(r as *void)
+        if p.guard.on { guards.black_out(p,t.bytes,from,to) }
+    }
+    if p.shown.w > 0 && !p.apart { put_down(p,t,p.shown) }
+    return true
+}
+fn by_card(p: *Pictures,t: *Target,out: *Shot) -> bool {
     let d = p.d
+    var now: Part
+    if !p.apart { now = p.shown }
     if p.direct && now.w == 0 {
-        p.behind = true
-        p.drawn = Part {}
+        t.drawn = Part {}
         out.buffer = 1
         return finished(d,p.memory[1].fd)
     }
-    if p.behind {
-        if !copy_part(p,Part { w:p.place.w,h:p.place.h }) { return false }
-        p.behind = false
-    } else {
-        for &part in out.parts[..out.count] { if !copy_part(p,*part) { return false } }
-        if p.drawn.w > 0 && !copy_part(p,p.drawn) { return false }
-    }
-    p.drawn = Part {}
+    for &part in t.late[..t.count] { if !copy_part(p,t,*part) { return false } }
+    if t.drawn.w > 0 && !copy_part(p,t,t.drawn) { return false }
+    t.drawn = Part {}
     if now.w > 0 && p.pointer.picture != 0 {
         // Over
-        let _ = xcb_render_composite(d.conn,3,p.pointer.picture,0,p.to,0,0,0,0,x as i16,y as i16,p.pointer.w as u16,p.pointer.h as u16)
-        p.drawn = now
+        let _ = xcb_render_composite(d.conn,3,p.pointer.picture,0,t.to,0,0,0,0,p.x as i16,p.y as i16,p.pointer.w as u16,p.pointer.h as u16)
+        t.drawn = now
     }
-    return finished(d,p.memory[0].fd)
+    return finished(d,t.memory.fd)
 }
-fn copy_part(p: *const Pictures,a: Part) -> bool {
+fn copy_part(p: *const Pictures,t: *const Target,a: Part) -> bool {
     let d = p.d
-    return p.source != 0 && check(d,xcb_copy_area_checked(d.conn,p.source,p.copy,p.gc,(left(p)+a.x) as i16,(top(p)+a.y) as i16,a.x as i16,a.y as i16,a.w as u16,a.h as u16)) == 0
+    return p.source != 0 && check(d,xcb_copy_area_checked(d.conn,p.source,t.copy,p.gc,(left(p)+a.x) as i16,(top(p)+a.y) as i16,a.x as i16,a.y as i16,a.w as u16,a.h as u16)) == 0
 }
 // The server has done everything that was asked, and then its card has. The memory
 // itself knows when nobody writes into it any more.

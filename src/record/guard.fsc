@@ -1,0 +1,275 @@
+// A window that is shown to others: no pixel of another window may be in its picture.
+//
+// A window gets new memory when it opens or changes its size, and the server fills
+// that with what was on the screen there: other windows. A window without a
+// background shows them until it paints. Nobody tells which pixels are painted, and
+// DAMAGE reports more than that. So the new memory is never read as it is. With the
+// server held, everything in it is painted over, it gets the name that all later
+// reads use, and the window is asked to paint again. The name stays with this
+// memory: after the next change it still shows only this window, so it can be read
+// also while the window is minimized.
+import record.pictures as pics
+import shared.on_screen as screen
+import shared.window_capture as probes
+import std.math
+import std.mem
+import std.os
+import lopix.x11.core
+import lopix.x11.events
+import lopix.x11.pixmap as pix
+import lopix.x11.properties
+import lopix.x11.windows as win
+
+extern "libxcb-composite.so.0" fn xcb_composite_redirect_window_checked(c: *void,id: u32,update: u8) -> u32
+extern "libxcb-composite.so.0" fn xcb_composite_unredirect_window_checked(c: *void,id: u32,update: u8) -> u32
+extern "libxcb-shape.so.0" fn xcb_shape_select_input_checked(c: *void,id: u32,on: u8) -> u32
+extern "libxcb-shape.so.0" fn xcb_shape_get_rectangles(c: *void,id: u32,kind: u8) -> u32
+extern "libxcb-shape.so.0" fn xcb_shape_get_rectangles_reply(c: *void,seq: u32,err: **u8) -> *u8
+extern "libxcb-shape.so.0" fn xcb_shape_get_rectangles_rectangles(r: *u8) -> *pix.Rectangle
+extern "libxcb-shape.so.0" fn xcb_shape_get_rectangles_rectangles_length(r: *u8) -> i32
+extern "libxcb.so.1" fn xcb_poly_fill_rectangle_checked(c: *void,id: u32,gc: u32,n: u32,r: *const pix.Rectangle) -> u32
+extern "libxcb.so.1" fn xcb_clear_area_checked(c: *void,exposures: u8,id: u32,x: i16,y: i16,w: u16,h: u16) -> u32
+extern "libcairo.so.2" fn cairo_region_create_rectangle(r: *const Area) -> *void
+extern "libcairo.so.2" fn cairo_region_destroy(r: *void)
+extern "libcairo.so.2" fn cairo_region_status(r: *void) -> i32
+extern "libcairo.so.2" fn cairo_region_subtract_rectangle(r: *void,a: *const Area) -> i32
+extern "libcairo.so.2" fn cairo_region_num_rectangles(r: *void) -> i32
+extern "libcairo.so.2" fn cairo_region_get_rectangle(r: *void,i: i32,out: *Area)
+
+struct Area { x: i32, y: i32, w: i32, h: i32 }
+
+const SECOND = 1000000000
+// The size stands still for so long before the picture goes on.
+const SETTLE = 150000000
+// So long the window has to paint itself again.
+const REPAINT = 150000000
+const AGAIN = 500000000
+// An event tells when a hidden window comes back. This is only for the case that none does.
+const HIDDEN = 5*SECOND
+// Without any picture until then, a black one is shown.
+const PATIENCE = 2*SECOND
+const TREE_LIMIT = 2048
+
+struct Guard {
+    // The window that was chosen, and the one around it that is read (Place.id).
+    on: bool, client: u32, shape_event: u8, clients_key: u32,
+    // Outside the shape of the window its memory is never painted.
+    outside: *void,
+    // Its memory is another one, when to look at that, and when it has painted itself.
+    fresh: bool, due: i64, live: i64,
+    began: i64, missing: i64,
+    // Older events are in what was read at that moment.
+    turned: i64, sequence: u32,
+}
+enum Turn { Ready, Hidden, Failed, Ended }
+var ids: [TREE_LIMIT]u32
+var known: [TREE_LIMIT]u32
+
+// Place.id is the window that the user chose, not its frame.
+fn begin_guard(p: *pics.Pictures) -> bool {
+    let d = p.d
+    let g = &p.guard
+    let e = win.xcb_query_extension_reply(d.conn,win.xcb_query_extension(d.conn,5,"SHAPE"),null)
+    if e == null { return false }
+    if e.bytes[8] != 0 { g.shape_event = e.bytes[10] }
+    d.release(e as *void)
+    g.client = p.place.id
+    g.clients_key = atom(d,"_NET_CLIENT_LIST"[..])
+    var a: win.Attributes
+    if g.shape_event == 0 || g.clients_key == 0 || win.attributes(d,d.screen.root,&a) != 0 ||
+       select_events(d,d.screen.root,a.your_events|PROPERTY) != 0 || select_events(d,g.client,STRUCTURE) != 0 { return false }
+    p.place.id = screen.frame_of(d,g.client)
+    g.fresh = true
+    g.began = os_clock_ns()
+    return true
+}
+fn end_guard(p: *pics.Pictures) {
+    let g = &p.guard
+    if !g.on { return }
+    leave_top(p)
+    if g.outside != null { cairo_region_destroy(g.outside); g.outside = null }
+}
+fn guard_readable(p: *const pics.Pictures) -> i64 {
+    let g = &p.guard
+    if p.source == 0 { return g.began+PATIENCE }
+    // What was asked for meanwhile is still there in the old memory.
+    if g.fresh && !p.whole { return pics.NEVER }
+    return g.live
+}
+
+fn renew_guard(g: *Guard) {
+    g.fresh = true
+    g.due = os_clock_ns()+SETTLE
+}
+fn guard_event(p: *pics.Pictures,e: *const Event) {
+    let g = &p.guard
+    let top = p.place.id
+    if e.synthetic { return }
+    if e.kind == 28 { if e.atom == g.clients_key && g.fresh { g.due = min_i64(g.due,os_clock_ns()+SETTLE) }; return }
+    if e.kind == 17 && e.window == g.client { p.gone = true; return }
+    // What happened before the server was held is in this already.
+    if os_clock_ns()-g.turned < SECOND && (e.raw.shorts[1]-g.sequence as u16) as i16 < 0 { return }
+    if e.kind == g.shape_event { if e.raw.words[1] == top { renew_guard(g) }; return }
+    match e.kind {
+        17 => { if e.window == top { p.damage = 0; renew_guard(g) } }
+        18,19 => { if e.window == g.client || e.window == top { renew_guard(g) } }
+        21 => { if e.window == g.client { renew_guard(g) } }
+        22 => {
+            if e.window == top && (e.width as i64 != p.place.w || e.height as i64 != p.place.h || e.border as i64 != p.inset) { renew_guard(g) }
+        }
+        _ => {}
+    }
+}
+
+// Every window inside the top one, itself first. -1 when there are too many.
+fn family(d: *const Display,top: u32) -> i64 {
+    ids[0] = top
+    var n = 1
+    var at = 0
+    while at < n {
+        var t: win.Tree
+        if win.query_tree(d,ids[at],ids[n..],&t) != 0 { return -1 }
+        n += t.count
+        at += 1
+    }
+    return n
+}
+// Nothing of what the memory held before stays in it.
+fn cover(d: *const Display,id: u32) -> bool {
+    var a: win.Attributes
+    if win.attributes(d,id,&a) != 0 { return false }
+    if a.class_id != 1 || a.map_state != 2 { return true }
+    let gc = xcb_generate_id(d.conn)
+    let black = 0xff000000u32
+    if check(d,pix.xcb_create_gc_checked(d.conn,gc,id,4,&black)) != 0 { return false }
+    let all = pix.Rectangle { w:65535,h:65535 }
+    let done = check(d,xcb_poly_fill_rectangle_checked(d.conn,id,gc,1,&all)) == 0
+    return check(d,pix.xcb_free_gc_checked(d.conn,gc)) == 0 && done
+}
+
+fn leave_top(p: *pics.Pictures) {
+    let d = p.d
+    let top = p.place.id
+    if !p.redirected { return }
+    if p.damage != 0 { let _ = check(d,probes.xcb_damage_destroy_checked(d.conn,p.damage)); p.damage = 0 }
+    // It may be gone already.
+    let _ = check(d,xcb_shape_select_input_checked(d.conn,top,0))
+    if top != p.guard.client { let _ = select_events(d,top,0) }
+    let _ = check(d,xcb_composite_unredirect_window_checked(d.conn,top,0))
+    p.redirected = false
+}
+// Redirected here as well, so its memory stays its own without a compositor too.
+fn enter_top(p: *pics.Pictures,top: u32) -> bool {
+    let d = p.d
+    if check(d,xcb_composite_redirect_window_checked(d.conn,top,0)) != 0 { return false }
+    p.place.id = top
+    p.redirected = true
+    let id = xcb_generate_id(d.conn)
+    // One event until the next subtract.
+    if select_events(d,top,STRUCTURE) != 0 || check(d,xcb_shape_select_input_checked(d.conn,top,1)) != 0 ||
+       check(d,probes.xcb_damage_create_checked(d.conn,id,top,3)) != 0 { return false }
+    p.damage = id
+    return true
+}
+fn read_shape(p: *pics.Pictures,w: i32,h: i32) -> bool {
+    let d = p.d
+    let g = &p.guard
+    if g.outside != null { cairo_region_destroy(g.outside); g.outside = null }
+    let r = xcb_shape_get_rectangles_reply(d.conn,xcb_shape_get_rectangles(d.conn,p.place.id,0),null)
+    if r == null { return false }
+    defer d.release(r as *void)
+    let all = Area { w:w,h:h }
+    g.outside = cairo_region_create_rectangle(&all)
+    let rects = xcb_shape_get_rectangles_rectangles(r)
+    for i in 0..xcb_shape_get_rectangles_rectangles_length(r) as i64 {
+        let q = rects[i]
+        let a = Area { x:q.x as i32,y:q.y as i32,w:q.w as i32,h:q.h as i32 }
+        if cairo_region_subtract_rectangle(g.outside,&a) != 0 { return false }
+    }
+    return cairo_region_status(g.outside) == 0
+}
+// Of the rows that were just read.
+fn black_out(p: *const pics.Pictures,bytes: *u8,from: i64,to: i64) {
+    let r = p.guard.outside
+    if r == null { return }
+    for i in 0..cairo_region_num_rectangles(r) as i64 {
+        var a: Area
+        cairo_region_get_rectangle(r,i as i32,&a)
+        for y in max_i64(from,a.y as i64)..min_i64(to,(a.y+a.h) as i64) { mem_set_bytes(bytes+(y*p.place.w+a.x as i64)*4,0,a.w as i64*4) }
+    }
+}
+
+// The window as it is now, with memory that holds nothing else.
+fn prepare(p: *pics.Pictures) -> Turn {
+    let d = p.d
+    let g = &p.guard
+    var a: win.Attributes
+    // Without holding the server for a window that is only minimized.
+    if win.attributes(d,g.client,&a) != 0 { return Turn.Ended }
+    if a.map_state != 2 { return Turn.Hidden }
+    if check(d,win.xcb_grab_server_checked(d.conn)) != 0 { return Turn.Failed }
+    defer { let _ = check(d,win.xcb_ungrab_server_checked(d.conn)); xcb_flush(d.conn) }
+    if win.attributes(d,g.client,&a) != 0 { return Turn.Ended }
+    if a.map_state != 2 { return Turn.Hidden }
+    let top = screen.frame_of(d,g.client)
+    let n = family(d,top)
+    if n < 0 { return Turn.Failed }
+    // A window that moved into the window of another app is not the one that was chosen.
+    let listed = get32(d,d.screen.root,g.clients_key,33,known[..])
+    for i in 0..listed { for id in ids[..n] { if id == known[i] && id != g.client { return Turn.Ended } } }
+    if top != p.place.id || p.damage == 0 {
+        leave_top(p)
+        if !enter_top(p,top) { leave_top(p); return Turn.Failed }
+    }
+    var size: win.Geometry
+    if win.geometry(d,top,&size) != 0 || (size.depth != 24 && size.depth != 32) { return Turn.Failed }
+    // Also when something fails: the window is never left painted over.
+    defer { for i in 0..n { let _ = check(d,xcb_clear_area_checked(d.conn,1,ids[i],0,0,0,0)) } }
+    for i in 0..n { if !cover(d,ids[i]) { return Turn.Failed } }
+    let id = xcb_generate_id(d.conn)
+    let named = probes.xcb_composite_name_window_pixmap_checked(d.conn,top,id)
+    if check(d,named) != 0 { return Turn.Failed }
+    pics.drop_source(p)
+    p.source = id
+    g.sequence = named
+    g.turned = os_clock_ns()
+    if !read_shape(p,size.width as i32,size.height as i32) { return Turn.Failed }
+    return Turn.Ready
+}
+// Closed, and not only minimized or on another workspace.
+fn withdrawn(p: *const pics.Pictures) -> bool {
+    let n = get32(p.d,p.d.screen.root,p.guard.clients_key,33,known[..])
+    if n <= 0 { return false }
+    for i in 0..n { if known[i] == p.guard.client { return false } }
+    return true
+}
+// News.None when there is nothing to say yet.
+fn guard_turn(p: *pics.Pictures) -> pics.News {
+    let g = &p.guard
+    let now = os_clock_ns()
+    if !g.fresh || now < g.due { return pics.News.None }
+    match prepare(p) {
+        Turn.Ready => {
+            g.fresh = false
+            g.live = now+REPAINT
+            g.missing = 0
+            let w = p.place.w
+            let h = p.place.h
+            pics.afresh(p)
+            if !pics.measure(p) { g.fresh = true; g.due = now+AGAIN; return pics.News.None }
+            if p.place.w == w && p.place.h == h { return pics.News.None }
+            if !pics.renew(p) { p.gone = true; return pics.News.Gone }
+            return pics.News.Size
+        }
+        Turn.Ended => { p.gone = true; return pics.News.Gone }
+        Turn.Hidden => {
+            g.due = now+HIDDEN
+            if !withdrawn(p) { g.missing = 0 }
+            else if g.missing == 0 { g.missing = now; g.due = now+SECOND }
+            else if now-g.missing >= SECOND { p.gone = true; return pics.News.Gone }
+            else { g.due = g.missing+SECOND }
+        }
+        Turn.Failed => { g.due = now+AGAIN }
+    }
+    return pics.News.None
+}

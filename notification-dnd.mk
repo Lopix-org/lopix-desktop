@@ -1,6 +1,6 @@
 include notifications.mk
 
-build/notification-dnd-test: tests/notification_dnd/run.fsc $(wildcard src/session/*.fsc) $(NOTIFICATION_INPUTS) notification-dnd.mk | build
+build/notification-dnd-test: tests/notification_dnd/run.fsc $(wildcard tests/notifications/*.fsc) $(wildcard src/session/*.fsc) $(NOTIFICATION_INPUTS) notification-dnd.mk | build
 	$(COMPILE) -I tests $< -o $@
 
 .PHONY: notification-dnd-check notification-dnd-test

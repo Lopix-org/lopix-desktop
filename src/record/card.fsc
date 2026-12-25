@@ -1,0 +1,331 @@
+// The encoder of the graphics card. The pictures of the screen never come to the
+// processor: the server draws them into memory of the card, the card turns them
+// into the colors of a video, scales them if need be, and makes the H.264 of them.
+// Only that comes back. The quality is fixed for each picture, see record.pace,
+// because every driver can do that in the same way.
+import record.bytes
+import record.h264 as h264
+import record.va as v
+import std.math
+import std.mem
+import std.os
+
+const BUFFERS = 8
+// Smaller pictures than this are too small for some cards. The rest is cut off
+// by the player.
+const LEAST_WIDE = 16
+const LEAST_TALL = 8
+const BASE_QP = 26
+
+struct Card {
+    display: *void, fd: i64,
+    config: u32, context: u32, convert_config: u32, convert_context: u32,
+    format: h264.Format, heads: u32,
+    // The picture as a video, and the last two as a player has them.
+    picture: u32, kept: [2]u32, black: u32, coded: u32,
+    // The memory of the screen's pictures, and its size.
+    screen: [BUFFERS]u32, screen_w: i64, screen_h: i64,
+    to: v.Rect, clean: bool,
+    number: i64, key_id: i64,
+}
+
+fn ok(status: i32) -> bool { return status == 0 }
+fn can(display: *void,profile: i32,entry: i32) -> bool {
+    var list: [64]i32
+    var n: i32
+    if !ok((v.va.entries)(display,profile,&list,&n)) { return false }
+    for i in 0..min_i64(n as i64,64) { if list[i] == entry { return true } }
+    return false
+}
+struct Can { profile: i32, entry: i32, heads: u32, wide: i64, tall: i64 }
+// The best way in which this card makes H.264, or profile 0.
+fn find_way(display: *void) -> Can {
+    let profiles = [v.MAIN,v.HIGH,v.SIMPLE]
+    let entries = [v.ENCODE,v.ENCODE_SMALL]
+    for profile in profiles { for entry in entries {
+        if !can(display,profile,entry) { continue }
+        var a: [5]v.ConfigAttrib
+        let kinds = [v.FORMATS,v.CONTROL,v.HEADERS,v.MOST_WIDE,v.MOST_TALL]
+        for i, k in kinds { a[i].kind = k; a[i].value = v.NOT_SUPPORTED }
+        if !ok((v.va.attributes)(display,profile,entry,&a,5)) { continue }
+        let bad = v.NOT_SUPPORTED
+        if a[0].value == bad || (a[0].value & v.YUV) == 0 || a[1].value == bad || (a[1].value & v.FIXED_QUALITY) == 0 { continue }
+        var way = Can { profile:profile,entry:entry,wide:4096,tall:4096 }
+        if a[2].value != bad { way.heads = a[2].value }
+        if a[3].value != bad && a[3].value > 0 { way.wide = a[3].value as i64 }
+        if a[4].value != bad && a[4].value > 0 { way.tall = a[4].value as i64 }
+        return way
+    } }
+    return Can {}
+}
+
+// The largest size with these proportions that the card can take. Even numbers.
+fn fit(w: i64,h: i64,most_w: i64,most_h: i64,out_w: *i64,out_h: *i64) {
+    var a = w
+    var b = h
+    if a > most_w { b = b*most_w/a; a = most_w }
+    if b > most_h { a = a*most_h/b; b = most_h }
+    *out_w = max_i64(2,a & ~1)
+    *out_h = max_i64(2,b & ~1)
+}
+
+// `fd` is the card, a file of /dev/dri, and is closed in the end. False when it
+// has no encoder, or none that works.
+fn open_card(c: *Card,fd: i64,width: i64,height: i64,rate: i64) -> bool {
+    *c = Card { fd:fd,config:v.NONE_ID,context:v.NONE_ID,convert_config:v.NONE_ID,convert_context:v.NONE_ID,
+        picture:v.NONE_ID,black:v.NONE_ID,coded:v.NONE_ID }
+    for &s in c.kept { *s = v.NONE_ID }
+    for &s in c.screen { *s = v.NONE_ID }
+    if fd < 0 || !v.load() || !start_card(c,width,height,rate) { close_card(c); return false }
+    return true
+}
+fn start_card(c: *Card,width: i64,height: i64,rate: i64) -> bool {
+    var major: i32
+    var minor: i32
+    c.display = (v.va.get_display)(c.fd as i32)
+    if c.display == null { return false }
+    if !ok((v.va.initialize)(c.display,&major,&minor)) { c.display = null; return false }
+    let d = c.display
+    let way = find_way(d)
+    if way.profile == 0 || !can(d,v.NO_PROFILE,v.CONVERT) { return false }
+    c.heads = way.heads
+    var w: i64
+    var h: i64
+    fit(width,height,way.wide,way.tall,&w,&h)
+    c.format = h264.format_for(w,h,max_i64(LEAST_WIDE,(w+15)/16),max_i64(LEAST_TALL,(h+15)/16),rate,way.profile != v.SIMPLE)
+    let wide = c.format.wide*16
+    let tall = c.format.tall*16
+    var a: [3]v.ConfigAttrib = [v.ConfigAttrib { kind:v.FORMATS,value:v.YUV },v.ConfigAttrib { kind:v.CONTROL,value:v.FIXED_QUALITY },v.ConfigAttrib { kind:v.HEADERS }]
+    // Only the headers that we make. The card adds the others itself.
+    c.heads = c.heads & (v.HEAD_SEQUENCE | v.HEAD_SLICE)
+    a[2].value = c.heads
+    if !ok((v.va.create_config)(d,way.profile,way.entry,&a,2+(c.heads != 0) as i32,&c.config)) ||
+       !ok((v.va.create_config)(d,v.NO_PROFILE,v.CONVERT,null,0,&c.convert_config)) { return false }
+    var like = v.SurfaceAttrib { kind:v.PIXELS,flags:v.SETTABLE,value_kind:v.NUMBER,value:v.NV12 as u64 }
+    var three: [3]u32
+    if !ok((v.va.create_surfaces)(d,v.YUV,wide as u32,tall as u32,&three,3,&like,1)) { return false }
+    c.picture = three[0]
+    c.kept[0] = three[1]
+    c.kept[1] = three[2]
+    // 1 says that pictures are whole ones, not lines for an old television.
+    return ok((v.va.create_context)(d,c.config,wide as i32,tall as i32,1,&three,3,&c.context)) &&
+        ok((v.va.create_context)(d,c.convert_config,wide as i32,tall as i32,1,&three,1,&c.convert_context)) &&
+        ok((v.va.create_buffer)(d,c.context,v.CODED,(wide*tall*3+65536) as u32,1,null,&c.coded))
+}
+fn drop_surface(c: *Card,id: *u32) {
+    if *id != v.NONE_ID { let _ = (v.va.destroy_surfaces)(c.display,id,1) }
+    *id = v.NONE_ID
+}
+fn forget_screen(c: *Card) { for &s in c.screen { drop_surface(c,s) } }
+fn close_card(c: *Card) {
+    let d = c.display
+    if d != null {
+        forget_screen(c)
+        if c.coded != v.NONE_ID { let _ = (v.va.destroy_buffer)(d,c.coded) }
+        if c.context != v.NONE_ID { let _ = (v.va.destroy_context)(d,c.context) }
+        if c.convert_context != v.NONE_ID { let _ = (v.va.destroy_context)(d,c.convert_context) }
+        drop_surface(c,&c.picture)
+        for &s in c.kept { drop_surface(c,s) }
+        drop_surface(c,&c.black)
+        if c.config != v.NONE_ID { let _ = (v.va.destroy_config)(d,c.config) }
+        if c.convert_config != v.NONE_ID { let _ = (v.va.destroy_config)(d,c.convert_config) }
+        let _ = (v.va.terminate)(d)
+    }
+    if c.fd > 0 { let _ = os_close(c.fd) }
+    *c = Card {}
+}
+
+// The ways in which the card can read the memory of a picture, best first. None
+// means plain rows, which every card can read.
+fn layouts(c: *const Card,out: []u64) -> i64 {
+    var a: [64]v.SurfaceAttrib
+    var n = 64u32
+    if !ok((v.va.surface_attributes)(c.display,c.convert_config,&a,&n)) { return 0 }
+    for i in 0..min_i64(n as i64,64) {
+        if a[i].kind != v.LAYOUTS || a[i].value_kind != v.POINTER || a[i].value == 0 { continue }
+        let list = a[i].value as *const v.Layouts
+        let count = min_i64(list.count as i64,out.len)
+        for k in 0..count { out[k] = list.list[k] }
+        return count
+    }
+    return 0
+}
+
+struct Memory { fds: [BUFFERS]i64, count: i64, width: i64, height: i64, format: u32, modifier: u64, planes: i64, strides: [4]u32, offsets: [4]u32, bytes: i64 }
+// The buffers in which the server draws. The size may be another one than before:
+// a smaller picture is in the middle on black, a larger one gets smaller.
+@allow(mem_indirect_call)
+fn use_memory(c: *Card,m: *const Memory) -> bool {
+    forget_screen(c)
+    c.screen_w = m.width
+    c.screen_h = m.height
+    for i in 0..m.count {
+        var s = v.Shared { fourcc:v.BGRX,width:m.width as u32,height:m.height as u32,objects:1,layers:1 }
+        s.object[0] = v.Object { fd:m.fds[i] as i32,size:m.bytes as u32,modifier:m.modifier }
+        s.layer[0] = v.Layer { format:m.format,planes:m.planes as u32,offset:m.offsets,pitch:m.strides }
+        var a: [2]v.SurfaceAttrib = [
+            v.SurfaceAttrib { kind:v.MEMORY,flags:v.SETTABLE,value_kind:v.NUMBER,value:v.DMABUF_2 },
+            v.SurfaceAttrib { kind:v.DESCRIPTOR,flags:v.SETTABLE,value_kind:v.POINTER,value:(&s) as u64 }]
+        if !ok((v.va.create_surfaces)(c.display,v.RGB,m.width as u32,m.height as u32,&c.screen[i],1,&a,2)) { c.screen[i] = v.NONE_ID; return false }
+    }
+    let r = place(m.width,m.height,c.format.width,c.format.height)
+    c.clean = r.x == 0 && r.y == 0 && r.w as i64 == c.format.width && r.h as i64 == c.format.height
+    c.to = r
+    return true
+}
+// Where a source of this size is in a picture of that size.
+fn place(w: i64,h: i64,wide: i64,tall: i64) -> v.Rect {
+    var a: i64
+    var b: i64
+    fit(w,h,wide,tall,&a,&b)
+    // A single line less at the edge is not worth making everything smaller.
+    if a == wide-1 { a = wide }
+    if b == tall-1 { b = tall }
+    return v.Rect { x:(((wide-a)/2) & ~1) as i16,y:(((tall-b)/2) & ~1) as i16,w:a as u16,h:b as u16 }
+}
+
+fn convert(c: *Card,from: u32,from_w: i64,from_h: i64,to: v.Rect) -> bool {
+    let a = v.Rect { w:from_w as u16,h:from_h as u16 }
+    let b = to
+    var p = v.Conversion { surface:from,from:&a,from_colors:v.SRGB,to:&b,to_colors:v.BT709,background:0xff000000 }
+    p.from_exact.range = v.FULL_RANGE
+    p.to_exact.range = v.SHORT_RANGE
+    var id: u32
+    if !ok((v.va.create_buffer)(c.display,c.convert_context,v.CONVERSION,sizeof(v.Conversion) as u32,1,(&p) as *const void,&id)) { return false }
+    let good = ok((v.va.begin)(c.display,c.convert_context,c.picture)) && ok((v.va.render)(c.display,c.convert_context,&id,1)) &&
+        ok((v.va.finish)(c.display,c.convert_context))
+    let _ = (v.va.destroy_buffer)(c.display,id)
+    return good
+}
+// Everything black, for the sides of a source with other proportions.
+fn blacken(c: *Card) -> bool {
+    if c.black == v.NONE_ID {
+        var like = v.SurfaceAttrib { kind:v.PIXELS,flags:v.SETTABLE,value_kind:v.NUMBER,value:v.BGRX as u64 }
+        if !ok((v.va.create_surfaces)(c.display,v.RGB,64,64,&c.black,1,&like,1)) { c.black = v.NONE_ID; return false }
+        var image: v.Image
+        if !ok((v.va.derive)(c.display,c.black,&image)) { return false }
+        var p: *void
+        if ok((v.va.map)(c.display,image.buffer,&p)) {
+            mem_set_bytes(p as *u8,0,image.size as i64)
+            let _ = (v.va.unmap)(c.display,image.buffer)
+        }
+        let _ = (v.va.destroy_image)(c.display,image.id)
+    }
+    return convert(c,c.black,64,64,v.Rect { w:(c.format.wide*16) as u16,h:(c.format.tall*16) as u16 }) && ok((v.va.sync)(c.display,c.picture))
+}
+
+// Takes a new picture of the screen. When this returns the server may draw into
+// that memory again.
+fn take_picture(c: *Card,buffer: i64) -> bool {
+    if buffer < 0 || buffer >= BUFFERS || c.screen[buffer] == v.NONE_ID { return false }
+    if !c.clean { let _ = blacken(c); c.clean = true }
+    return convert(c,c.screen[buffer],c.screen_w,c.screen_h,c.to) && ok((v.va.sync)(c.display,c.picture))
+}
+
+struct Parts { list: [8]u32, count: i64, good: bool }
+fn part(c: *Card,p: *Parts,kind: i32,data: *const void,size: i64) {
+    if !p.good { return }
+    var id: u32
+    if !ok((v.va.create_buffer)(c.display,c.context,kind,size as u32,1,data,&id)) { p.good = false; return }
+    p.list[p.count] = id
+    p.count += 1
+}
+fn head_part(c: *Card,p: *Parts,kind: u32,b: *Bytes,bits: i64) {
+    if b.failed { p.good = false; return }
+    let info = v.HeadInfo { kind:kind,bits:bits as u32,escaped:1 }
+    part(c,p,v.HEAD_INFO,(&info) as *const void,sizeof(v.HeadInfo))
+    part(c,p,v.HEAD_DATA,b.data as *const void,(bits+7)/8)
+}
+
+fn sequence_of(c: *const Card) -> v.Sequence {
+    let f = &c.format
+    var s = v.Sequence { level:f.level as u8,period:(f.rate*2) as u32,key_period:(f.rate*2) as u32,step:1,references:1,wide:f.wide as u16,tall:f.tall as u16 }
+    // Color with half the size, whole pictures, and how long the numbers are.
+    s.fields = (1 | 1 << 2 | 1 << 5 | (h264.FRAME_BITS-4) << 6 | (h264.FRAME_BITS-4) << 12) as u32
+    s.right = ((f.wide*16-f.width)/2) as u32
+    s.below = ((f.tall*16-f.height)/2) as u32
+    s.cropped = (s.right > 0 || s.below > 0) as u8
+    s.usable = 1
+    s.usability = 2
+    s.units = 1
+    s.clock = (2*f.rate) as u32
+    return s
+}
+fn nobody() -> v.Reference { return v.Reference { surface:v.NONE_ID,flags:v.PICTURE_NONE } }
+fn picture_of(c: *const Card,key: bool) -> v.Picture {
+    let now = c.number & 1
+    let mask = (1i64 << h264.FRAME_BITS)-1
+    var p = v.Picture { coded:c.coded,number:(c.number & mask) as u16,qp:BASE_QP as u8 }
+    p.now = v.Reference { surface:c.kept[now],number:(c.number & mask) as u32,top:(2*c.number) as i32,bottom:(2*c.number) as i32 }
+    for &r in p.earlier { *r = nobody() }
+    if !key { p.earlier[0] = before(c) }
+    p.fields = (key as i64 | 1 << 1 | (c.format.cabac as i64) << 3 | 1 << 9) as u32
+    return p
+}
+fn before(c: *const Card) -> v.Reference {
+    let n = c.number-1
+    return v.Reference { surface:c.kept[n & 1],number:(n & ((1i64 << h264.FRAME_BITS)-1)) as u32,flags:v.PICTURE_KEPT,top:(2*n) as i32,bottom:(2*n) as i32 }
+}
+fn slice_of(c: *const Card,key: bool,qp: i64) -> v.Slice {
+    var s = v.Slice { blocks:(c.format.wide*c.format.tall) as u32,info:v.NONE_ID,kind:2,key_id:c.key_id as u16,
+        order:((2*c.number) & ((1i64 << h264.FRAME_BITS)-1)) as u16,qp:(qp-BASE_QP) as i8 }
+    for &r in s.list0 { *r = nobody() }
+    for &r in s.list1 { *r = nobody() }
+    if !key { s.kind = 0; s.list0[0] = before(c) }
+    return s
+}
+
+// The picture that was taken last, as H.264 at the end of `out`.
+fn encode_card(c: *Card,key: bool,qp: i64,out: *Bytes) -> bool {
+    if key { c.number = 0; c.key_id = (c.key_id+1) & 1 }
+    var p = Parts { good:true }
+    let from = out.len
+    // For a card that leaves them out.
+    if key { h264.sequence(out,&c.format); h264.picture(out,&c.format,BASE_QP) }
+    if key {
+        let s = sequence_of(c)
+        part(c,&p,v.SEQUENCE,(&s) as *const void,sizeof(v.Sequence))
+    }
+    let picture = picture_of(c,key)
+    part(c,&p,v.PICTURE,(&picture) as *const void,sizeof(v.Picture))
+    if key && (c.heads & v.HEAD_SEQUENCE) != 0 {
+        var both = Bytes { data:out.data+from,len:out.len-from,failed:out.failed }
+        head_part(c,&p,1,&both,both.len*8)
+    }
+    var head: Bytes
+    defer close_bytes(&head)
+    if (c.heads & v.HEAD_SLICE) != 0 {
+        let s = h264.Slice { key:key,number:c.number,key_id:c.key_id,qp:qp,base_qp:BASE_QP }
+        h264.slice_head(&head,&c.format,&s)
+        let missing = (8-head.held) & 7
+        if missing > 0 { bits(&head,0,missing) }
+        h264.escape(&head,h264.START+1)
+        head_part(c,&p,3,&head,head.len*8-missing)
+    }
+    let s = slice_of(c,key,qp)
+    part(c,&p,v.SLICE,(&s) as *const void,sizeof(v.Slice))
+    var good = p.good && ok((v.va.begin)(c.display,c.context,c.picture))
+    if good {
+        good = ok((v.va.render)(c.display,c.context,&p.list,p.count as i32))
+        // Begun is begun: it has to end also when a part was refused.
+        if !ok((v.va.finish)(c.display,c.context)) { good = false }
+    }
+    for i in 0..p.count { let _ = (v.va.destroy_buffer)(c.display,p.list[i]) }
+    good = good && ok((v.va.sync)(c.display,c.picture)) && read_coded(c,out)
+    if good { c.number += 1 } else { out.len = from }
+    return good && !out.failed
+}
+fn read_coded(c: *Card,out: *Bytes) -> bool {
+    var p: *void
+    if !ok((v.va.map)(c.display,c.coded,&p)) { return false }
+    var s = p as *const v.Segment
+    var any = false
+    var good = true
+    while s != null {
+        if (s.status & (v.TOO_LARGE | v.BROKEN)) != 0 { good = false }
+        else if s.size > 0 { put_bytes(out,s.data,s.size as i64); any = true }
+        s = s.next
+    }
+    let _ = (v.va.unmap)(c.display,c.coded)
+    return good && any
+}

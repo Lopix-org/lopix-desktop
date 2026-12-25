@@ -8,7 +8,7 @@ EFFECTS ?=
 LOPIX_CONCEPT ?= build/references
 UX_OUT := build/ux
 UX_BIN := build/ux-bin
-UX_SCENES := $(patsubst tests/ux/%.fsc,%,$(filter-out tests/ux/app.fsc tests/ux/blue.fsc tests/ux/cards.fsc tests/ux/clock.fsc tests/ux/hardware.fsc tests/ux/hardware_check.fsc tests/ux/level.fsc tests/ux/moment.fsc tests/ux/named.fsc tests/ux/no_clock.fsc tests/ux/notes.fsc tests/ux/setup_files.fsc tests/ux/sounds.fsc tests/ux/stage.fsc tests/ux/stress.fsc tests/ux/zones_file.fsc,$(wildcard tests/ux/*.fsc)))
+UX_SCENES := $(patsubst tests/ux/%.fsc,%,$(filter-out tests/ux/app.fsc tests/ux/blue.fsc tests/ux/cards.fsc tests/ux/clock.fsc tests/ux/hardware.fsc tests/ux/hardware_check.fsc tests/ux/level.fsc tests/ux/moment.fsc tests/ux/named.fsc tests/ux/no_clock.fsc tests/ux/notes.fsc tests/ux/setup_files.fsc tests/ux/sounds.fsc tests/ux/stage.fsc tests/ux/stopped.fsc tests/ux/stress.fsc tests/ux/zones_file.fsc,$(wildcard tests/ux/*.fsc)))
 # Stand-in hardware, see tests/ux/hardware.fsc.
 UX_SERVICES := $(addprefix $(UX_BIN)/,fake-network full-network fake-bluetooth fake-audio fake-battery fake-power-profiles fake-printers fake-drives)
 UX_SUFFIX := $(if $(filter silver,$(THEME)),-silver)$(if $(filter 200,$(SCALE)),-200)$(addprefix -,$(EFFECTS))

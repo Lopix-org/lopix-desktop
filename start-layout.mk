@@ -11,7 +11,9 @@ $(UX_BIN)/start-layout-run: tests/start_layout/run.fsc tests/settings_frame_acce
 	$(COMPILE) -I tests $< -o $@
 
 $(START_LAYOUT_CASES) start-layout-time: private PRIVATE_EXTRA = --bind "$(CURDIR)/$(LIVE_STAGE)" /opt/lopix/bin --ro-bind "$(CURDIR)/$(UX_BIN)" /opt/ux --bind "$(CURDIR)/build/$@" /out --setenv UX_THEME $(THEME) --setenv UX_SCALE $(SCALE) $(if $(SHELL_BINARY),--ro-bind "$(SHELL_BINARY)" /opt/lopix/bin/lopix-shell)
-$(START_LAYOUT_CASES) start-layout-time: $(UX_DESKTOP) $(UX_BIN)/start-layout-run
+$(UX_BIN)/desktop-icon-clip: tests/desktop_icon_menus/clip.fsc $(LIVE_STAMP) | $(UX_BIN)
+	$(COMPILE) $< -o $@
+$(START_LAYOUT_CASES) start-layout-time: $(UX_DESKTOP) $(UX_BIN)/start-layout-run $(UX_BIN)/desktop-icon-clip
 	mkdir -p build/$@
 	rm -f build/$@/failed.png
 	$(PRIVATE) timeout 150 dbus-run-session -- $(call UX_RUN,start-layout-run $(patsubst start-layout-%,%,$@) $(if $(filter %-time,$@),$(APPS)))

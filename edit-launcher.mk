@@ -12,8 +12,8 @@ $(UX_BIN)/edit-launcher-file: tests/edit_launcher/file.fsc src/shell/edit_launch
 $(UX_BIN)/edit-launcher-test: tests/edit_launcher/run.fsc tests/settings_frame_access/reader.fsc tests/ux/stage.fsc tests/ux/hardware.fsc tests/live/harness.fsc $(wildcard tests/integration/*.fsc) $(SHARED_INPUTS) edit-launcher.mk $(LIVE_STAMP) | $(UX_BIN)
 	$(COMPILE) -I tests $< -o $@
 
-$(UX_BIN)/portal-fixture: tests/portal_client/fixture.fsc $(SHARED_INPUTS) edit-launcher.mk | $(UX_BIN)
-	$(COMPILE) -I tests $< -o $@
+$(UX_BIN)/portal-fixture: $(SHARED_INPUTS) edit-launcher.mk | $(UX_BIN)
+	$(COMPILE) $(PORTAL_FIXTURE) -o $@
 
 edit-launcher-file: private PRIVATE_EXTRA = --ro-bind "$(CURDIR)/$(UX_BIN)" /opt/ux --setenv LANGUAGE de --setenv XDG_DATA_DIRS /tmp/data
 edit-launcher-file: $(UX_BIN)/edit-launcher-file

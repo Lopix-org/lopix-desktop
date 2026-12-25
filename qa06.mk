@@ -10,7 +10,7 @@ build/qa06-cm: tests/app_clipboard_dnd/manager.fsc src/session/clipboard.fsc $(S
 	$(COMPILE) $< -o $@
 build/lopix-screenshot: src/shell/screenshot_tool.fsc src/shared/screenshot.fsc $(SHARED_INPUTS) | build
 	$(COMPILE) $< -o $@
-build/qa06-run: tests/qa06/run.fsc src/shared/portal_client.fsc $(SHARED_INPUTS) | build
+build/qa06-run: tests/qa06/run.fsc $(SHARED_INPUTS) | build
 	$(COMPILE) $< -o $@
 
 qa06-test: PRIVATE_EXTRA = --ro-bind "$(CURDIR)/session/lopix-portals.conf" /lopix-portals.conf

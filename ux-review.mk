@@ -51,6 +51,13 @@ ifneq ($(filter $(SCENE),settings-printers printing-message),)
 ux-shot: private PRIVATE_EXTRA += --overlay-src /usr/bin --tmp-overlay /usr/bin --ro-bind "$(CURDIR)/$(UX_BIN)/fake-printers" /usr/bin/lpstat --ro-bind "$(CURDIR)/$(UX_BIN)/fake-printers" /usr/bin/cancel --ro-bind "$(CURDIR)/$(UX_BIN)/fake-audio" /usr/bin/pw-dump --ro-bind "$(CURDIR)/$(UX_BIN)/fake-audio" /usr/bin/wpctl
 endif
 
+# A server that can have a touchscreen, a tablet and a touchpad with swipes.
+ifeq ($(SCENE),settings-touchscreen)
+SERVER = build/touch-server
+ux-shot: build/touch-server
+endif
+$(UX_BIN)/settings-touchscreen: private COMPILE += -I tests/shortcuts
+$(UX_BIN)/settings-touchscreen: tests/ux/named.fsc tests/displays/page.fsc tests/settings_collection_parity/ui.fsc tests/settings_frame_access/reader.fsc
 # Something that can lock the screen, or powerd offers neither that nor sleep.
 ifeq ($(SCENE),settings-power)
 ux-shot: $(UX_BIN)/fake-locker

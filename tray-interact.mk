@@ -7,6 +7,9 @@ build/tray-interact-menu-app: tests/tray_interact/menu_app.fsc $(TRAY_INTERACT_S
 	$(wildcard src/notifications/*.fsc) $(SHARED_INPUTS) | build
 	$(COMPILE) -I tests $< -o $@
 
+build/tray-clock.so: tests/ux/clock.fsc tray-interact.mk | build
+	$(COMPILE) --shared $< -o $@
+
 build/tray-interact-controls: tests/tray_interact/controls.fsc $(TRAY_INTERACT_SOURCES) \
 	$(wildcard src/shell/tray_*.fsc) $(wildcard src/notifications/*.fsc) $(SHARED_INPUTS) | build
 	$(COMPILE) -I tests $< -o $@
@@ -16,7 +19,7 @@ build/tray-interact-test: tests/tray_interact/run.fsc $(TRAY_INTERACT_SOURCES) \
 	$(COMPILE) -I tests $< -o $@
 
 TRAY_INTERACT_DEPS = build/lopix-wm build/lopix-shell build/tray-interact-menu-app \
-	build/tray-interact-controls build/tray-interact-test
+	build/tray-interact-controls build/tray-clock.so build/tray-interact-test
 
 .PHONY: tray-interact tray-interact-check tray-interact-controls \
 	tray-interact-controls-plain tray-interact-controls-composite \

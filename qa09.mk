@@ -3,7 +3,6 @@ include Makefile
 QA09_INPUTS = tests/qa09/run.fsc tests/qa09/reader.fsc qa09.mk \
 	src/shell/layout_recovery.fsc src/shared/panel_activation.fsc \
 	src/shared/widget_layout.fsc src/shared/widgets.fsc src/shared/layout.fsc \
-	src/settings/presets.fsc src/settings/profile_ctl.fsc src/shared/profile_bundle.fsc \
 	src/shared/snap_zones.fsc \
 	src/shared/extended_shortcuts.fsc src/shared/shortcuts.fsc \
 	src/settings/decoration_ctl.fsc src/shared/decoration_prefs.fsc \

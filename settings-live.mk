@@ -28,9 +28,11 @@ $(LIVE_POWER): settings-live.mk $(SHARED_INPUTS) | build
 settings-live-power: $(LIVE_POWER)
 LIVE_NETWORK := $(addprefix build/live-page-network/,service chooser nmcli)
 build/live-page-network/service: tests/network_ops/fixture.fsc
-build/live-page-network/chooser: tests/portal_client/fixture.fsc
 build/live-page-network/nmcli: tests/settings_live/nmcli.fsc
-$(LIVE_NETWORK): settings-live.mk $(LIB_INPUTS) | build
+build/live-page-network/chooser: settings-live.mk $(LIB_INPUTS) | build
+	mkdir -p $(@D)
+	$(COMPILE) $(PORTAL_FIXTURE) -o $@
+$(filter-out %/chooser,$(LIVE_NETWORK)): settings-live.mk $(LIB_INPUTS) | build
 	mkdir -p $(@D)
 	$(COMPILE) -I tests $(firstword $(filter tests/%,$^)) -o $@
 settings-live-network: $(LIVE_NETWORK)

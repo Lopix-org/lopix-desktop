@@ -1,0 +1,406 @@
+// lopix-finder knows the names of all files and folders of the user and answers
+// which ones fit a text. Session starts it, and stops it when the search is
+// turned off. The names are only in its memory: nothing is written to the disk.
+// lopix-finder [--config FILE] [--now] [--check-ms MS] [--watches N]
+// The last three are for tests: no wait at the start, a shorter time between two
+// looks at folders without a watch, and fewer watches.
+import shared.room as rooms
+import finder.block
+import finder.drives as drives
+import finder.find as find
+import finder.folder as disk
+import finder.index as tree
+import finder.saver as saver
+import shared.bus
+import shared.event_wait as wait
+import shared.find_choice as choices
+import shared.find_files as ask
+import std.env
+import std.io
+import std.math
+import std.mem
+import std.os
+import std.sync
+
+extern "libc.so.6" fn inotify_init1(flags: i32) -> i32
+extern "libc.so.6" fn signal(number: i32, handler: fn(i32)) -> *void
+extern "libc.so.6" fn lseek(fd: i32, to: i64, how: i32) -> i64
+extern "libc.so.6" fn setpriority(which: i32, who: u32, priority: i32) -> i32
+extern "libc.so.6" fn syscall(number: i64, a: i64, b: i64, c: i64) -> i64
+extern "libdbus-1.so.3" fn dbus_connection_get_unix_fd(c: *void, fd: *i32) -> i32
+extern "libdbus-1.so.3" fn dbus_connection_get_is_connected(c: *void) -> i32
+extern "libdbus-1.so.3" fn dbus_connection_has_messages_to_send(c: *void) -> i32
+extern "libdbus-1.so.3" fn dbus_connection_get_dispatch_status(c: *void) -> i32
+
+const SECOND = 1000000000
+// The desktop comes up first. A question ends this wait.
+const PATIENCE = 5*SECOND
+// Changes come in bunches. After one the next are taken together.
+const PAUSE = SECOND/2
+// Folders nobody watches are looked at when something is asked, but not more
+// often than this, and else twice an hour.
+var check_asked: i64 = 60*SECOND
+const CHECK_IDLE = 1800*SECOND
+
+// ---- The thread that reads --------------------------------------------------------
+
+const BATCH = 32
+struct Helper {
+    lock: Mutex, bell: CondVar, thread: Thread,
+    jobs: [BATCH]disk.Job, results: [BATCH]disk.Result, count: i64,
+    given: bool, done: bool, stop: bool,
+    reader: disk.Reader,
+}
+var helper: Helper
+
+fn read_folders(h: *Helper) {
+    // It takes only what others leave, of the processor and of the disk.
+    let _ = setpriority(0,0,19)
+    when arch == "aarch64" { let _ = syscall(30,1,0,3 << 13) } else { let _ = syscall(251,1,0,3 << 13) }
+    loop {
+        mutex_lock(&h.lock)
+        while !h.given && !h.stop { cond_wait(&h.bell,&h.lock) }
+        let stop = h.stop
+        h.given = false
+        mutex_unlock(&h.lock)
+        if stop { return }
+        for i in 0..h.count {
+            if @atomic_load(&h.stop,relaxed) { h.results[i] = disk.Result { state:disk.State.Gone }; continue }
+            h.results[i] = disk.read(&h.reader,&h.jobs[i])
+        }
+        mutex_lock(&h.lock)
+        h.done = true
+        mutex_unlock(&h.lock)
+        wait.wake()
+    }
+}
+
+// ---- The state --------------------------------------------------------------------
+
+struct Finder {
+    bus: *void, index: tree.Index, choice: choices.Choice, saver: saver.Saver,
+    home: [4096]u8, mounts: i32, plugged: drives.Drives, inside: drives.Drives,
+    begin: i64, quiet: i64, checked: i64,
+}
+var it: Finder
+var before: drives.Drives
+var stopping: i32
+fn stop(number: i32) { @atomic_store(&stopping,1,relaxed); wait.wake() }
+
+fn digits(text: *const u8) -> i64 {
+    var v: i64
+    var i: i64
+    while text[i] >= '0' && text[i] <= '9' && i < 15 { v = v*10+(text[i]-48) as i64; i += 1 }
+    return v
+}
+fn number(path: *const u8, other: i64) -> i64 {
+    var text: [32]u8
+    let fd = os_open(path,OS_O_RDONLY,0)
+    if fd < 0 { return other }
+    defer os_close(fd)
+    if os_read(fd,&text,31) <= 0 { return other }
+    return digits(&text)
+}
+
+fn read_mounts() {
+    if it.mounts < 0 { return }
+    var len: i64
+    var room = 65536
+    var text = rooms.room(room)
+    let _ = lseek(it.mounts,0,0)
+    while text != null {
+        let n = os_read(it.mounts as i64,text+len,room-len)
+        if n <= 0 { break }
+        len += n
+        if len == room {
+            room *= 2
+            let more = rooms.more_room(text,room)
+            if more == null { break }
+            text = more
+        }
+    }
+    if text == null { return }
+    defer heap_free(text)
+    let x = &it.index
+    before = it.plugged
+    drives.read(text[..len],&it.home,false,&it.plugged)
+    for i in 0..before.count {
+        if drives.has(&it.plugged,&before.paths[i]) { continue }
+        for k in 0..x.root_count { if x.roots[k].path != null && str_equal(x.roots[k].path,&before.paths[i]) { tree.drop_root(x,k) } }
+    }
+    for i in 0..it.plugged.count {
+        if !drives.has(&before,&it.plugged.paths[i]) && !choices.leaves_out(&it.choice,&it.plugged.paths[i]) { tree.add_root(x,&it.plugged.paths[i]) }
+    }
+    // A drive that is mounted over a folder is another folder now.
+    before = it.inside
+    drives.read(text[..len],&it.home,true,&it.inside)
+    for i in 0..it.inside.count {
+        if drives.has(&before,&it.inside.paths[i]) { continue }
+        let id = tree.lookup(x,&it.inside.paths[i])
+        if id != 0 { tree.unwatch(x,&x.folders[id],true); tree.want(x,id,true) }
+    }
+}
+
+fn read_news(x: *tree.Index) {
+    var data: [65536]u8
+    loop {
+        let n = os_read(x.news as i64,&data,65536)
+        if n <= 0 { return }
+        var at: i64
+        while at+16 <= n {
+            let e = (&data[at]) as *const u32
+            tree.changed(x,e[0] as i32,e[1])
+            at += 16+e[3] as i64
+        }
+    }
+}
+
+// Takes what the helper has read and gives it more. True when it has work.
+fn work(now: i64) -> bool {
+    let h = &helper
+    let x = &it.index
+    mutex_lock(&h.lock)
+    let done = h.done
+    h.done = false
+    mutex_unlock(&h.lock)
+    if done {
+        for i in 0..h.count { tree.merge(x,&h.jobs[i],&h.results[i],now) }
+        h.count = 0
+    }
+    if h.count > 0 { return true }
+    if it.saver.on || now < it.begin { return false }
+    var n: i64
+    while n < BATCH && tree.next_job(x,&h.jobs[n]) { n += 1 }
+    if n == 0 { return false }
+    h.count = n
+    mutex_lock(&h.lock)
+    h.given = true
+    cond_notify_one(&h.bell)
+    mutex_unlock(&h.lock)
+    return true
+}
+
+// ---- Questions ----------------------------------------------------------------------
+
+fn missing(x: *tree.Index, folder: i64) { tree.want(x,folder,true) }
+
+fn put_hits(list: *Iter, h: *const find.Hits, n: i64) -> bool {
+    let x = &it.index
+    for one in h.list[..n] {
+        var path: [4096]u8
+        if !find.path(x,&one,path[..]) { continue }
+        let names = x.folders[one.folder as i64].names
+        var folder = 0u32
+        if block.item(names,one.at as i64).folder { folder = 1 }
+        var item: Iter
+        var written = one.written
+        if ask.dbus_message_iter_open_container(list,'r',null,&item) == 0 || !ask.put_bytes(&item,path[..str_len(&path)]) ||
+           dbus_message_iter_append_basic(&item,'b',&folder as *const void) == 0 ||
+           dbus_message_iter_append_basic(&item,'x',&written as *const void) == 0 ||
+           ask.dbus_message_iter_close_container(list,&item) == 0 { return false }
+    }
+    return true
+}
+
+fn answer(m: *void, now: i64) -> *void {
+    let x = &it.index
+    var i: Iter
+    var text: *const u8
+    dbus_message_iter_init(m,&i)
+    dbus_message_iter_get_basic(&i,&text as *void)
+    let _ = dbus_message_iter_next(&i)
+    let below = ask.take_bytes(&i)
+    var many: u32
+    dbus_message_iter_get_basic(&i,&many as *void)
+
+    if it.begin > now { it.begin = now }
+    if !it.saver.on {
+        read_news(x)
+        if x.loose > 0 && now-it.checked >= check_asked { it.checked = now; tree.check(x,false) }
+    }
+    let reply = dbus_message_new_method_return(m)
+    if reply == null { return null }
+    var seconds: disk.Time
+    let _ = disk.clock_gettime(0,&seconds)
+    // A few more than asked for, because the time of the files decides at last.
+    var hits = find.Hits { most:max_i64(1,min_i64(max_i64(many as i64*4,256),x.names)) }
+    hits.list = rooms.room(hits.most*sizeof(find.Hit)) as *find.Hit
+    if hits.list == null { dbus_message_unref(reply); return null }
+    defer heap_free(hits.list as *u8)
+    var top: i64
+    var there = true
+    if below.len > 0 {
+        var folder: [4096]u8
+        there = below.len < 4096
+        if there { mem_copy_bytes(&folder,below.ptr,below.len); folder[below.len] = 0; top = tree.lookup(x,&folder); there = top != 0 }
+    }
+    var q: find.Asked
+    if there && find.ask(text,&q) {
+        find.collect(x,&q,top,seconds.seconds,&hits)
+        find.finish(x,seconds.seconds,&hits,missing)
+    }
+    find.answered(&q)
+    var out: Iter
+    var list: Iter
+    var ready = is_ready()
+    dbus_message_iter_init_append(reply,&out)
+    var ok = dbus_message_iter_append_basic(&out,'b',&ready as *const void) != 0 &&
+        ask.dbus_message_iter_open_container(&out,'a',"(aybx)",&list) != 0
+    ok = ok && put_hits(&list,&hits,min_i64(hits.count,many as i64))
+    if !ok || ask.dbus_message_iter_close_container(&out,&list) == 0 { dbus_message_unref(reply); return null }
+    return reply
+}
+// Whether every folder was read.
+fn is_ready() -> u32 { return (it.index.waiting == 0 && it.index.flying == 0 && it.begin <= os_clock_ns()) as u32 }
+
+fn state(m: *void) -> *void {
+    let x = &it.index
+    let reply = dbus_message_new_method_return(m)
+    if reply == null { return null }
+    var out: Iter
+    var flags = [is_ready(),it.saver.on as u32]
+    var counts = [x.names,x.live,x.loose]
+    dbus_message_iter_init_append(reply,&out)
+    for &f in flags { let _ = dbus_message_iter_append_basic(&out,'b',f as *const void) }
+    for &n in counts { let _ = dbus_message_iter_append_basic(&out,'t',n as *const void) }
+    return reply
+}
+
+fn questions(now: i64) {
+    loop {
+        let m = dbus_connection_pop_message(it.bus)
+        if m == null { return }
+        defer dbus_message_unref(m)
+        if dbus_message_get_type(m) != 1 { continue }
+        var reply: *void
+        if dbus_message_is_method_call(m,ask.FINDER,ask.FIND) != 0 && dbus_message_has_signature(m,ask.FIND_TAKES) != 0 { reply = answer(m,now) }
+        else if dbus_message_is_method_call(m,ask.FINDER,ask.STATE) != 0 && dbus_message_has_signature(m,"") != 0 { reply = state(m) }
+        if reply == null { reply = dbus_message_new_error(m,"org.lopix.Files1.Rejected","Not a question that can be answered") }
+        if reply == null { continue }
+        let _ = dbus_connection_send(it.bus,reply,null)
+        dbus_message_unref(reply)
+    }
+}
+
+// ---- Life -----------------------------------------------------------------------------
+
+fn read_choice(path: *const u8) -> bool {
+    let fd = os_open(path,OS_O_RDONLY,0)
+    if fd < 0 { return true }
+    defer os_close(fd)
+    var len: i64
+    var text = rooms.room(4096)
+    while text != null {
+        let n = os_read(fd,text+len,4095)
+        if n <= 0 { break }
+        len += n
+        let more = rooms.more_room(text,len+4096)
+        if more == null { heap_free(text); return false }
+        text = more
+    }
+    if text == null { return false }
+    text[len] = 0
+    let ok = choices.parse_choice(text,&it.choice)
+    heap_free(text)
+    return ok
+}
+
+fn begin(now: i64, watches: i64) -> bool {
+    let x = &it.index
+    x.news = inotify_init1(0x80800)
+    if x.news < 0 { return false }
+    // Other programs of the user need watches too.
+    x.most_watches = watches
+    if watches < 0 { x.most_watches = max_i64(1,number("/proc/sys/fs/inotify/max_user_watches",8192)/2) }
+    let h = &helper
+    h.reader.news = x.news
+    let outs = rooms.room((it.choice.count+1)*sizeof(*u8)) as **const u8
+    if outs == null { return false }
+    for i in 0..it.choice.count { outs[i] = choices.choice_path(&it.choice,i) }
+    h.reader.out = outs[..it.choice.count]
+    h.thread = thread_spawn(read_folders,h)
+    if !thread_valid(h.thread) { return false }
+    if !choices.leaves_out(&it.choice,&it.home) { tree.add_root(x,&it.home) }
+    it.mounts = os_open("/proc/self/mountinfo",OS_O_RDONLY | 0x80000,0) as i32
+    read_mounts()
+    it.checked = now
+    saver.start(&it.saver)
+    return true
+}
+fn end() {
+    let h = &helper
+    mutex_lock(&h.lock)
+    @atomic_store(&h.stop,true,relaxed)
+    cond_notify_one(&h.bell)
+    mutex_unlock(&h.lock)
+    let _ = thread_join(&h.thread)
+    for i in 0..h.count { heap_free(h.jobs[i].path); block.drop(&h.results[i].names) }
+    if h.reader.out.ptr != null { heap_free(h.reader.out.ptr as *u8) }
+    let news = it.index.news
+    tree.close(&it.index)
+    if news > 0 { let _ = disk.close(news) }
+    if it.mounts >= 0 { os_close(it.mounts as i64) }
+    saver.stop(&it.saver)
+    choices.close_choice(&it.choice)
+    close_bus(it.bus)
+    wait.close_signals()
+}
+
+fn main(argc: i64, argv: **u8) -> i64 {
+    var patience = PATIENCE
+    var watches: i64 = -1
+    var i = 1
+    while i < argc {
+        if str_equal(argv[i],"--now") { patience = 0 }
+        else if str_equal(argv[i],"--check-ms") && i+1 < argc { i += 1; check_asked = digits(argv[i])*1000000 }
+        else if str_equal(argv[i],"--watches") && i+1 < argc { i += 1; watches = digits(argv[i]) }
+        else if str_equal(argv[i],"--config") && i+1 < argc {
+            i += 1
+            // Better none than a folder that should stay out.
+            if !read_choice(argv[i]) { io_eprintln("lopix-finder: the list of folders cannot be read"); return 1 }
+        } else { io_eprintln("usage: lopix-finder [--config FILE] [--now] [--check-ms MS] [--watches N]"); return 2 }
+        i += 1
+    }
+    if it.choice.off { choices.close_choice(&it.choice); return 0 }
+    if env_get("HOME",it.home[..]) <= 0 || it.home[0] != '/' { return 1 }
+    if !wait.open_signals() { return 1 }
+    signal(15,stop); signal(2,stop); signal(1,stop)
+    it.bus = open_bus()
+    if it.bus == null { return 1 }
+    if dbus_bus_request_name(it.bus,ask.FINDER,4,null) != 1 { return 1 }
+    var bus_fd: i32
+    if dbus_connection_get_unix_fd(it.bus,&bus_fd) == 0 { return 1 }
+    it.begin = os_clock_ns()+patience
+    if !begin(os_clock_ns(),watches) { return 1 }
+    var w: wait.Wait
+    while @atomic_load(&stopping,relaxed) == 0 && dbus_connection_get_is_connected(it.bus) != 0 {
+        let _ = dbus_connection_read_write(it.bus,0)
+        let now = os_clock_ns()
+        questions(now)
+        wait.begin(&w)
+        saver.turn(&it.saver,&w)
+        let x = &it.index
+        if !it.saver.on {
+            if x.loose > 0 {
+                if now-it.checked >= CHECK_IDLE { it.checked = now; tree.check(x,false) }
+                wait.before(&w,it.checked+CHECK_IDLE)
+            }
+            wait.before(&w,tree.rested(x,now))
+            if now >= it.quiet { let _ = wait.add(&w,x.news,wait.READ) } else { wait.before(&w,it.quiet) }
+        }
+        let news_slot = w.count-1
+        let listens = !it.saver.on && now >= it.quiet
+        let _ = work(now)
+        if it.begin > now { wait.before(&w,it.begin) }
+        var events = wait.READ
+        if dbus_connection_has_messages_to_send(it.bus) != 0 { events = events | wait.WRITE }
+        let _ = wait.add(&w,bus_fd,events)
+        let mounts = wait.add(&w,it.mounts,2) // POLLPRI
+        if dbus_connection_get_dispatch_status(it.bus) == 0 { continue }
+        if !wait.block(&w) { break }
+        if listens && wait.ready(&w,news_slot) { read_news(x); it.quiet = os_clock_ns()+PAUSE }
+        if wait.ready(&w,mounts) { read_mounts() }
+    }
+    end()
+    return 0
+}

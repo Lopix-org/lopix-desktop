@@ -1,0 +1,496 @@
+// All folders that were read, what is still to be read, and who watches what.
+// One thread owns this. Another one reads the folders (folder.fsc) and gets only
+// jobs and gives only results. Every change is told in the same way: the folder
+// is read again, and what is not in it any more goes.
+import shared.room as rooms
+import finder.block
+import finder.folder as disk
+import std.math
+import std.mem
+
+extern "libc.so.6" fn inotify_rm_watch(fd: i32, watch: i32) -> i32
+
+const NONE = -1
+// A folder that took longer to read than this rests for twenty times as long.
+const SLOW_NS = 20000000
+
+struct Folder {
+    parent: i32, // NONE for a first one, or the next free one.
+    at: u32,     // Its item in the names of the parent, or its number in roots.
+    names: *u8, len: u32, device: u32,
+    watch: i32, stamp: u32,
+    changed: i64, written: u32, depth: u16,
+    live: bool, waits: bool, force: bool, busy: bool, loose: bool, slow: bool,
+}
+struct Root { path: *u8, folder: i64 }
+struct Rest { folder: i64, until: i64, waits: bool }
+
+struct Index {
+    folders: *Folder, room: i64, used: i64, free: i64,
+    roots: *Root, root_count: i64,
+    queue: *u32, queue_room: i64, first: i64, waiting: i64, // A ring.
+    owners: *Owner, owner_room: i64, owner_count: i64,      // Which folder has a watch.
+    lost: [64]i32, lost_count: i64, // Watches that told something before they were known here.
+    rests: *Rest, rest_count: i64, rest_room: i64,
+    names: i64, live: i64, loose: i64, watches: i64, flying: i64,
+    news: i32, most_watches: i64, full: bool, // No more watches to have.
+    moves: i64, // Every change of the folders counts.
+}
+struct Owner { watch: i32, folder: u32 }
+
+// ---- Watches ------------------------------------------------------------------
+
+fn place(x: *const Index, watch: i32) -> i64 { return (watch as i64*2654435769 & 0xffffffff)%x.owner_room }
+fn owner(x: *const Index, watch: i32) -> i64 {
+    if x.owner_room == 0 || watch <= 0 { return NONE }
+    var i = place(x,watch)
+    while x.owners[i].watch != 0 {
+        if x.owners[i].watch == watch { return x.owners[i].folder as i64 }
+        i = (i+1)%x.owner_room
+    }
+    return NONE
+}
+fn own(x: *Index, watch: i32, folder: i64) -> bool {
+    if x.owner_count*2 >= x.owner_room {
+        let old = x.owners
+        let room = x.owner_room
+        let p = rooms.room((room*2+1024)*sizeof(Owner)) as *Owner
+        if p == null { return false }
+        x.owners = p
+        x.owner_room = room*2+1024
+        x.owner_count = 0
+        for i in 0..room { if old[i].watch != 0 { let _ = own(x,old[i].watch,old[i].folder as i64) } }
+        if old != null { heap_free(old as *u8) }
+    }
+    var i = place(x,watch)
+    while x.owners[i].watch != 0 { i = (i+1)%x.owner_room }
+    x.owners[i] = Owner { watch:watch,folder:folder as u32 }
+    x.owner_count += 1
+    return true
+}
+fn disown(x: *Index, watch: i32) {
+    if x.owner_room == 0 { return }
+    var i = place(x,watch)
+    while x.owners[i].watch != watch { if x.owners[i].watch == 0 { return } i = (i+1)%x.owner_room }
+    x.owners[i] = Owner {}
+    x.owner_count -= 1
+    // Those that stand after it because of it come nearer.
+    var k = (i+1)%x.owner_room
+    while x.owners[k].watch != 0 {
+        let one = x.owners[k]
+        x.owners[k] = Owner {}
+        x.owner_count -= 1
+        let _ = own(x,one.watch,one.folder as i64)
+        k = (k+1)%x.owner_room
+    }
+}
+fn unwatch(x: *Index, f: *Folder, tell: bool) {
+    if f.watch == 0 { return }
+    if tell { let _ = inotify_rm_watch(x.news,f.watch) }
+    disown(x,f.watch)
+    f.watch = 0
+    x.watches -= 1
+}
+fn set_loose(x: *Index, f: *Folder, loose: bool) {
+    if f.loose == loose { return }
+    f.loose = loose
+    if loose { x.loose += 1 } else { x.loose -= 1 }
+}
+
+// ---- What is to be read -------------------------------------------------------
+
+// Force: also when its time of change is the same.
+fn want(x: *Index, id: i64, force: bool) {
+    let f = &x.folders[id]
+    if !f.live { return }
+    f.force = f.force || force
+    if f.waits { return }
+    if f.slow {
+        for i in 0..x.rest_count { if x.rests[i].folder == id { x.rests[i].waits = true; f.waits = true; return } }
+    }
+    push(x,id)
+}
+fn push(x: *Index, id: i64) {
+    if x.waiting == x.queue_room {
+        let room = x.queue_room*2+1024
+        let p = rooms.room(room*4) as *u32
+        if p == null { return }
+        for i in 0..x.waiting { p[i] = x.queue[(x.first+i)%x.queue_room] }
+        if x.queue != null { heap_free(x.queue as *u8) }
+        x.queue = p
+        x.queue_room = room
+        x.first = 0
+    }
+    x.queue[(x.first+x.waiting)%x.queue_room] = id as u32
+    x.waiting += 1
+    x.folders[id].waits = true
+}
+// Slow folders whose time has come. Returns when the next one has, or 0.
+fn rested(x: *Index, now: i64) -> i64 {
+    var next: i64
+    for i in 0..x.rest_count {
+        let r = &x.rests[i]
+        if !r.waits { continue }
+        if now >= r.until { r.waits = false; push(x,r.folder) }
+        else if next == 0 || r.until < next { next = r.until }
+    }
+    return next
+}
+fn rest(x: *Index, id: i64, took: i64, now: i64) {
+    let f = &x.folders[id]
+    if took < SLOW_NS && !f.slow { return }
+    var at = x.rest_count
+    for i in 0..x.rest_count { if x.rests[i].folder == id { at = i } }
+    if at == x.rest_count {
+        if at == x.rest_room {
+            let p = rooms.more_room(x.rests as *u8,(at*2+16)*sizeof(Rest)) as *Rest
+            if p == null { return }
+            x.rests = p
+            x.rest_room = at*2+16
+        }
+        x.rest_count += 1
+        x.rests[at] = Rest { folder:id }
+    }
+    x.rests[at].until = now+took*20
+    f.slow = true
+}
+fn no_rest(x: *Index, id: i64) {
+    for i in 0..x.rest_count {
+        if x.rests[i].folder == id { x.rest_count -= 1; x.rests[i] = x.rests[x.rest_count]; return }
+    }
+}
+
+// The next folder to read. The caller frees the path. False when there is none.
+fn next_job(x: *Index, out: *disk.Job) -> bool {
+    var text: [4096]u8
+    while x.waiting > 0 {
+        let id = x.queue[x.first] as i64
+        x.first = (x.first+1)%x.queue_room
+        x.waiting -= 1
+        let f = &x.folders[id]
+        f.waits = false
+        if !f.live { f.parent = x.free as i32; x.free = id; continue }
+        // Force stays, and merge comes back to it.
+        if f.busy { continue }
+        let n = path(x,id,text[..])
+        // The kernel takes no longer path either.
+        if n < 0 { set_loose(x,f,true); continue }
+        let copy = rooms.room(n+1)
+        if copy == null { return false }
+        mem_copy_bytes(copy,&text,n+1)
+        *out = disk.Job { folder:id,stamp:f.stamp,path:copy }
+        out.watch = f.watch == 0 && !x.full && x.watches+x.flying < x.most_watches
+        if !f.force { out.changed = f.changed }
+        if f.parent >= 0 { out.device = x.folders[f.parent as i64].device }
+        f.busy = true
+        f.force = false
+        x.flying += 1
+        return true
+    }
+    return false
+}
+
+// ---- Folders -------------------------------------------------------------------
+
+fn new_folder(x: *Index, parent: i64, at: i64, depth: i64) -> i64 {
+    var id = x.free
+    if id > 0 { x.free = x.folders[id].parent as i64 }
+    else {
+        // The number 0 stays unused, it means a folder that was not met yet.
+        if x.used == 0 { x.used = 1 }
+        if x.used >= x.room {
+            let room = x.room*3/2+256
+            let p = rooms.more_room(x.folders as *u8,room*sizeof(Folder)) as *Folder
+            if p == null { return 0 }
+            mem_set_bytes((p+x.room) as *u8,0,(room-x.room)*sizeof(Folder))
+            x.folders = p
+            x.room = room
+        }
+        id = x.used
+        x.used += 1
+    }
+    let stamp = x.folders[id].stamp
+    x.folders[id] = Folder { parent:parent as i32,at:at as u32,stamp:stamp+1,depth:depth as u16,live:true }
+    x.live += 1
+    return id
+}
+
+fn add_root(x: *Index, text: *const u8) {
+    for i in 0..x.root_count { if x.roots[i].path != null && str_equal(x.roots[i].path,text) { return } }
+    var at: i64 = NONE
+    for i in 0..x.root_count { if x.roots[i].path == null { at = i } }
+    if at < 0 {
+        let p = rooms.more_room(x.roots as *u8,(x.root_count+1)*sizeof(Root)) as *Root
+        if p == null { return }
+        x.roots = p
+        at = x.root_count
+        x.roots[at] = Root {}
+        x.root_count += 1
+    }
+    let n = str_len(text)
+    let copy = rooms.room(n+1)
+    if copy == null { return }
+    mem_copy_bytes(copy,text,n+1)
+    let id = new_folder(x,NONE,at,0)
+    if id == 0 { heap_free(copy); return }
+    x.roots[at] = Root { path:copy,folder:id }
+    x.moves += 1
+    want(x,id,true)
+}
+fn drop_root(x: *Index, i: i64) {
+    if x.roots[i].path == null { return }
+    drop(x,x.roots[i].folder)
+    heap_free(x.roots[i].path)
+    x.roots[i] = Root {}
+}
+
+fn empty(x: *Index, id: i64) {
+    let f = &x.folders[id]
+    if f.names == null { return }
+    var at: i64
+    while at < f.len as i64 { x.names -= 1; at = block.item(f.names,at).next }
+    x.moves += 1
+    heap_free(f.names)
+    f.names = null; f.len = 0
+}
+// With everything below. The folders below hang on their own list meanwhile, so
+// a deep tree needs no deep stack.
+fn drop(x: *Index, first: i64) {
+    var list: i64 = first
+    x.folders[first].at = 0
+    while list != 0 {
+        let f = &x.folders[list]
+        let id = list
+        list = f.at as i64
+        if !f.live { continue }
+        var at: i64
+        while at < f.len as i64 {
+            let i = block.item(f.names,at)
+            if i.folder && i.id != 0 && x.folders[i.id].live { x.folders[i.id].at = list as u32; list = i.id }
+            at = i.next
+        }
+        empty(x,id)
+        unwatch(x,f,true)
+        set_loose(x,f,false)
+        if f.slow { no_rest(x,id) }
+        x.live -= 1
+        f.live = false
+        f.stamp += 1
+        // One that waits is still in the queue, and next_job passes over it. So
+        // its number is used again only after that.
+        if !f.waits || f.slow { f.waits = false; f.parent = x.free as i32; x.free = id }
+    }
+}
+// Below: everything in it, but it stays itself.
+fn drop_below(x: *Index, id: i64) {
+    var at: i64
+    let f = &x.folders[id]
+    while at < f.len as i64 {
+        let i = block.item(f.names,at)
+        if i.folder && i.id != 0 { drop(x,i.id) }
+        at = i.next
+    }
+    empty(x,id)
+}
+
+// The whole path, or -1 when it is too long. The bytes of a path are as they are
+// on the disk, so not always UTF-8.
+fn path(x: *const Index, id: i64, out: []u8) -> i64 {
+    var chain: [2048]u32 // Each needs at least two bytes of a path.
+    var n: i64
+    var at = id
+    while x.folders[at].parent >= 0 {
+        if n == 2048 { return -1 }
+        chain[n] = at as u32
+        n += 1
+        at = x.folders[at].parent as i64
+    }
+    let root = x.roots[x.folders[at].at as i64].path
+    var len = str_len(root)
+    if len >= out.len { return -1 }
+    mem_copy_bytes(out.ptr,root,len)
+    for k in 0..n rev {
+        let f = &x.folders[chain[k] as i64]
+        let i = block.item(x.folders[f.parent as i64].names,f.at as i64)
+        if len+i.len+2 > out.len { return -1 }
+        if len > 0 && out[len-1] != '/' { out[len] = '/'; len += 1 }
+        mem_copy_bytes(out.ptr+len,i.name,i.len)
+        len += i.len
+    }
+    out[len] = 0
+    return len
+}
+// The folder with this path, or 0.
+fn lookup(x: *const Index, text: *const u8) -> i64 {
+    var n = str_len(text)
+    while n > 1 && text[n-1] == '/' { n -= 1 }
+    var id: i64
+    var from: i64
+    for i in 0..x.root_count {
+        let root = x.roots[i].path
+        if root == null { continue }
+        let k = str_len(root)
+        if k <= n && k >= from && mem_cmp_bytes(root,text,k) == 0 && (k == n || text[k] == '/') { id = x.roots[i].folder; from = k }
+    }
+    while id != 0 && from < n {
+        from += 1
+        var stop = from
+        while stop < n && text[stop] != '/' { stop += 1 }
+        let f = &x.folders[id]
+        id = 0
+        var at: i64
+        while at < f.len as i64 {
+            let i = block.item(f.names,at)
+            if i.folder && i.len == stop-from && mem_cmp_bytes(i.name,text+from,i.len) == 0 { id = i.id; break }
+            at = i.next
+        }
+        from = stop
+    }
+    return id
+}
+fn is_below(x: *const Index, id: i64, top: i64) -> bool {
+    var at = id
+    while at >= 0 { if at == top { return true } at = x.folders[at].parent as i64 }
+    return false
+}
+
+// ---- What was read --------------------------------------------------------------
+
+fn hash(name: *const u8, n: i64) -> i64 {
+    var h = 14695981039346656037u64
+    for i in 0..n { h = (h ^ name[i] as u64)*1099511628211u64 }
+    return ((h ^ h >> 32) & 0x7fffffff) as i64
+}
+
+// The folders that were here before keep their number and what is below them.
+fn adopt(x: *Index, id: i64, names: *block.Block) {
+    let old = x.folders[id].names
+    let old_len = x.folders[id].len as i64
+    var many: i64
+    var at: i64
+    while at < old_len { let i = block.item(old,at); if i.folder && i.id != 0 { many += 1 } at = i.next }
+    var table: *u32 // Where in the old names a folder is, one more.
+    let room = many*2+1
+    if many > 0 {
+        table = rooms.room(room*4) as *u32
+        at = 0
+        while at < old_len {
+            let i = block.item(old,at)
+            if table != null && i.folder && i.id != 0 {
+                var k = hash(i.name,i.len)%room
+                while table[k] != 0 { k = (k+1)%room }
+                table[k] = (at+1) as u32
+            }
+            at = i.next
+        }
+    }
+    let depth = x.folders[id].depth as i64
+    at = 0
+    while at < names.len {
+        let i = block.item(names.data,at)
+        if i.folder {
+            var here: i64
+            if table != null {
+                var k = hash(i.name,i.len)%room
+                while table[k] != 0 {
+                    let was = block.item(old,table[k] as i64-1)
+                    if was.len == i.len && mem_cmp_bytes(was.name,i.name,i.len) == 0 {
+                        here = was.id
+                        block.write_id(old+table[k] as i64,0) // Taken over.
+                        break
+                    }
+                    k = (k+1)%room
+                }
+            }
+            if here == 0 {
+                here = new_folder(x,id,at,depth+1)
+                if here != 0 { want(x,here,true) }
+            }
+            block.write_id(names.data+at+1,here)
+            if here != 0 { x.folders[here].at = at as u32 }
+        }
+        at = i.next
+    }
+    if table != null { heap_free(table as *u8) }
+    drop_below(x,id)
+    let f = &x.folders[id]
+    f.names = names.data
+    f.len = names.len as u32
+    x.names += names.count
+    x.moves += 1
+    *names = block.Block {}
+}
+
+// Takes the result of a job and frees the path.
+fn merge(x: *Index, j: *disk.Job, r: *disk.Result, now: i64) {
+    heap_free(j.path)
+    j.path = null
+    x.flying -= 1
+    defer block.drop(&r.names)
+    let id = j.folder
+    let f = &x.folders[id]
+    if r.no_room { x.full = true }
+    let gone = !f.live || f.stamp != j.stamp
+    if r.watch > 0 {
+        let has = owner(x,r.watch)
+        if gone { if has < 0 { let _ = inotify_rm_watch(x.news,r.watch) } }
+        // The same folder on two ways, or it was moved and the old place is not
+        // read again yet. This one is looked at from time to time.
+        else if has < 0 && own(x,r.watch,id) { f.watch = r.watch; x.watches += 1 }
+    }
+    if gone { return }
+    f.busy = false
+    set_loose(x,f,f.watch == 0)
+    for i in 0..x.lost_count { if x.lost[i] == f.watch && f.watch != 0 { f.force = true } }
+    if x.flying == 0 { x.lost_count = 0 }
+    if f.force { want(x,id,true) }
+    f.changed = r.changed
+    match r.state {
+        disk.State.Same => {}
+        disk.State.Read => {
+            f.written = max_i64(0,r.written) as u32
+            f.device = r.device
+            rest(x,id,r.took,now)
+            if r.names.len < 0xffffffff { adopt(x,id,&r.names) }
+        }
+        _ => {
+            drop_below(x,id)
+            if r.state == disk.State.Gone && f.parent >= 0 { want(x,f.parent as i64,true) }
+        }
+    }
+}
+
+// ---- Changes ---------------------------------------------------------------------
+
+const IGNORED = 0x8000u32
+const OVERFLOW = 0x4000u32
+const ITSELF = 0x0c00u32
+
+fn changed(x: *Index, watch: i32, what: u32) {
+    if (what & OVERFLOW) != 0 { check(x,true); return }
+    let id = owner(x,watch)
+    if id < 0 {
+        if (what & IGNORED) != 0 { return }
+        // It may be one that is just being read.
+        if x.flying > 0 && x.lost_count < 64 { x.lost[x.lost_count] = watch; x.lost_count += 1 }
+        else if x.flying > 0 { check(x,true) }
+        return
+    }
+    let f = &x.folders[id]
+    // The folder itself is gone or has another drive on it.
+    if (what & IGNORED) != 0 { unwatch(x,f,false); set_loose(x,f,true) }
+    if (what & (ITSELF | IGNORED)) != 0 && f.parent >= 0 { want(x,f.parent as i64,true) }
+    want(x,id,true)
+}
+// Looks at the time of folders without a watch, or of all. Only what has changed
+// is read again. Without a watch the next one may be free now.
+fn check(x: *Index, all: bool) {
+    x.full = false
+    for id in 1..x.used { if x.folders[id].live && (all || x.folders[id].loose) { want(x,id,false) } }
+}
+
+fn close(x: *Index) {
+    for i in 0..x.root_count { drop_root(x,i) }
+    for p in [x.folders as *u8,x.roots as *u8,x.queue as *u8,x.owners as *u8,x.rests as *u8] { if p != null { heap_free(p) } }
+    *x = Index {}
+}

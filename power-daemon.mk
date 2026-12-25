@@ -1,6 +1,6 @@
 include Makefile
 
-POWER_DAEMON_INPUTS = src/session/idle_lock.fsc src/session/power_switches.fsc src/session/power_settings.fsc src/session/power_daemon.fsc src/session/power_coordinator.fsc src/session/idle_source.fsc src/session/power_idle.fsc src/session/idle_settings.fsc src/session/idle_sleep.fsc src/session/sleep_hold.fsc src/session/idle_preferences.fsc src/session/notice.fsc src/session/lock_ctl.fsc src/session/lock_coordinator.fsc src/shared/idle_preferences.fsc src/shared/power_inhibitors.fsc src/shared/brightness.fsc src/shared/backlight.fsc src/session/autostart.fsc src/session/children.fsc power-daemon.mk $(SHARED_INPUTS)
+POWER_DAEMON_INPUTS = src/session/idle_lock.fsc src/session/power_switches.fsc src/session/power_settings.fsc src/session/power_daemon.fsc src/session/power_coordinator.fsc src/session/idle_source.fsc src/session/power_idle.fsc src/session/idle_settings.fsc src/session/idle_sleep.fsc src/session/sleep_hold.fsc src/shared/lock_mark.fsc src/session/idle_preferences.fsc src/session/notice.fsc src/session/lock_ctl.fsc src/session/lock_coordinator.fsc src/shared/idle_preferences.fsc src/shared/power_inhibitors.fsc src/shared/brightness.fsc src/shared/backlight.fsc src/session/autostart.fsc src/session/children.fsc power-daemon.mk $(SHARED_INPUTS)
 
 POWER_STAGE = build/power-daemon-stage
 .PHONY: power-daemon-check power-daemon-test
@@ -25,7 +25,7 @@ $(POWER_STAGE):
 $(POWER_STAGE)/lopix-powerd: build/lopix-powerd | $(POWER_STAGE)
 	cp $< $@
 
-$(POWER_STAGE)/lopix-locker: tests/power_daemon/locker.fsc power-daemon.mk | $(POWER_STAGE)
+$(POWER_STAGE)/lopix-locker: tests/power_daemon/locker.fsc src/shared/lock_mark.fsc power-daemon.mk $(LIB_INPUTS) | $(POWER_STAGE)
 	$(COMPILE) $< -o $@
 
 build/power-daemon-battery: tests/battery/mock.fsc power-daemon.mk $(LIB_INPUTS) | build

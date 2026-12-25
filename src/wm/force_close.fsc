@@ -1,0 +1,206 @@
+// Ends a program that does not answer: which process is behind a window, whether it
+// may be ended, and the end itself. Only Force close in the dialog comes here.
+import std.fs
+import std.mem
+import std.os
+import lopix.x11.core
+import lopix.x11.properties
+import lopix.x11.windows as win
+import wm.close_requests
+import wm.policy
+import wm.protocol
+import wm.registry
+import wm.x11
+
+extern "libc.so.6" fn getpid() -> i32
+extern "libc.so.6" fn getuid() -> u32
+extern "libc.so.6" fn uname(out: *u8) -> i32
+extern "libc.so.6" fn readlink(path: *const u8, buf: *u8, n: i64) -> i64
+extern "libc.so.6" fn clock_gettime(clock: i32, out: *i64) -> i32
+
+// Offered is false for the desktop's own programs and when the X server does not say
+// whose window it is. Without a process only the connection to the display is ended.
+struct Target { offered: bool, pid: i32, windows: i64 }
+// Start is in hundredths of a second since the computer started.
+struct Program { name: [64]u8, parent: i64, start: i64 }
+
+// The kernel keeps this many letters of a program's name.
+const SHORT = 15
+
+// The programs without which there is no desktop. Settings and the other tools may be ended.
+// The name comes from the file, or from the kernel when the file cannot be read.
+fn desktop_part(name: *const u8, short: bool) -> bool {
+    let parts = ["lopix-server","lopix-session","lopix-session-launcher","lopix-wm","lopix-shell",
+        "lopix-composite","lopix-locker","lopix-notifications","lopix-powerd","lopix-polkit-agent"]
+    for part in parts {
+        var n = str_len(part)
+        if short && n > SHORT { n = SHORT }
+        if str_len(name) == n && mem_cmp_bytes(name,part,n) == 0 { return true }
+    }
+    return false
+}
+
+fn digits(s: []const u8, from: i64) -> i64 {
+    var i = from
+    while i < s.len && (s[i] == ' ' || s[i] == '\t') { i += 1 }
+    if i >= s.len || s[i] < '0' || s[i] > '9' { return -1 }
+    var n: i64
+    while i < s.len && s[i] >= '0' && s[i] <= '9' && n < 100000000000000 { n = n*10+(s[i]-'0') as i64; i += 1 }
+    return n
+}
+// "pid (name) state parent ...". The name may hold spaces and brackets.
+fn parse_stat(s: []const u8, out: *Program) -> bool {
+    *out = Program {}
+    var end = s.len-1
+    while end > 0 && s[end] != ')' { end -= 1 }
+    var open: i64
+    while open < end && s[open] != '(' { open += 1 }
+    if end <= open || end-open > 63 { return false }
+    for i in open+1..end { out.name[i-open-1] = s[i] }
+    // The state is field 3, the parent 4 and the start 22.
+    var field = 2
+    for i in end+1..s.len {
+        if s[i] != ' ' { continue }
+        field += 1
+        if field == 4 { out.parent = digits(s,i) }
+        if field == 22 { out.start = digits(s,i); return out.parent >= 0 && out.start >= 0 }
+    }
+    return false
+}
+// The user who started the program.
+fn parse_user(s: []const u8) -> i64 {
+    for i in 0..s.len-5 {
+        if s[i] == '\n' && s[i+1] == 'U' && s[i+2] == 'i' && s[i+3] == 'd' && s[i+4] == ':' { return digits(s,i+5) }
+    }
+    return -1
+}
+
+fn proc_path(pid: i64, file: *const u8, out: *u8) {
+    var number: [20]u8
+    var n = 20
+    var rest = pid
+    while rest > 0 && n > 0 { n -= 1; number[n] = (rest%10) as u8+'0'; rest /= 10 }
+    mem_copy_bytes(out,"/proc/",6)
+    mem_copy_bytes(&out[6],&number[n],20-n)
+    mem_copy_bytes(&out[26-n],file,str_len(file)+1)
+}
+fn read_file(pid: i64, file: *const u8, out: []u8) -> i64 {
+    var path: [48]u8
+    proc_path(pid,file,&path)
+    let fd = os_open(&path,0x80000,0) // O_RDONLY | O_CLOEXEC
+    if fd < 0 { return 0 }
+    defer os_close(fd)
+    return os_read(fd,out.ptr,out.len)
+}
+fn read_program(pid: i64, out: *Program) -> bool {
+    var data: [1024]u8
+    let n = read_file(pid,"/stat",data[..])
+    return n > 0 && parse_stat(data[..n],out)
+}
+// The name of its file. After an update the kernel adds " (deleted)".
+fn file_name(pid: i64, out: []u8) -> bool {
+    var path: [48]u8
+    var file: [4097]u8
+    proc_path(pid,"/exe",&path)
+    var n = readlink(&path,&file,4096)
+    if n <= 0 { return false }
+    let gone = " (deleted)"
+    let tail = str_len(gone)
+    if n > tail && mem_cmp_bytes(&file[n-tail],gone,tail) == 0 { n -= tail }
+    var from = n
+    while from > 0 && file[from-1] != '/' { from -= 1 }
+    if n-from >= out.len { return false }
+    mem_copy_bytes(out.ptr,&file[from],n-from)
+    out[n-from] = 0
+    return true
+}
+
+// Hundredths of a second since the computer started, also while it slept.
+fn uptime() -> i64 {
+    var now: [2]i64
+    if clock_gettime(7,&now[0]) != 0 { return 0 }
+    return now[0]*100+now[1]/10000000
+}
+
+// The X server, the compositor, this program, what started it, and the other parts by name.
+fn keeps_desktop(id: u32, pid: i64, p: *const Program) -> bool {
+    if same_connection(id,support) { return true }
+    if pid == server_process() { return true }
+    var other: u32
+    if owner(&display,intern("_NET_WM_CM_S0"),&other) && other != 0 {
+        var painter: i64
+        if same_connection(id,other) || (process_of(other,&painter) && painter == pid) { return true }
+    }
+    var up = getpid() as i64
+    for i in 0..64 {
+        if up == pid { return true }
+        var q: Program
+        if up <= 1 || !read_program(up,&q) { break }
+        up = q.parent
+    }
+    var file: [64]u8
+    if file_name(pid,file[..]) { return desktop_part(&file,false) }
+    return desktop_part(&p.name,true)
+}
+
+// Is the window's program really that process, here and of this user? The names in the
+// window are the program's own words, so they can only say no.
+fn may_end(c: *const Client, pid: i64, p: *const Program) -> bool {
+    // A number that was given out again belongs to a younger process than the window.
+    if p.start > c.since+1 { return false }
+    var status: [2048]u8
+    let n = read_file(pid,"/status",status[..])
+    if n <= 5 || parse_user(status[..n]) != getuid() as i64 { return false }
+    // ssh passes on the windows of another computer, and holds a whole login.
+    if str_equal(&p.name,"ssh") { return false }
+    var here: [390]u8 // struct utsname, six texts of 65
+    var machine: [256]u8
+    var size = get8(&display,c.id,intern("WM_CLIENT_MACHINE"),31,machine[..255])
+    if size > 0 {
+        while machine[size-1] == 0 && size > 1 { size -= 1 }
+        machine[size] = 0
+        return uname(&here) == 0 && str_equal(&machine,&here[65])
+    }
+    var said: [1]u32
+    return get32(&display,c.id,intern("_NET_WM_PID"),CARDINAL,said[..]) == 1 && said[0] as i64 == pid
+}
+
+fn target_of(c: *const Client) -> Target {
+    var own: i64
+    var pid: i64
+    // Numbers of another process namespace would mean other programs here.
+    if !process_of(support,&own) || own != getpid() as i64 || !process_of(c.id,&pid) || pid == 1 { return Target {} }
+    var p: Program
+    let known = pid > 0 && read_program(pid,&p)
+    if keeps_desktop(c.id,pid,&p) { return Target {} }
+    var t = Target { offered:true }
+    if known && may_end(c,pid,&p) { t.pid = pid as i32 }
+    for i in 0..clients.len {
+        let d = &clients.data[i]
+        if d.popup || d.dock { continue }
+        var other: i64
+        if same_connection(c.id,d.id) || (t.pid > 0 && process_of(d.id,&other) && other == pid) { t.windows += 1 }
+    }
+    return t
+}
+
+// The handle stays with one process, so everything is read again after it is opened:
+// if that process has ended by then, the signal reaches nobody.
+fn end_program(c: *const Client) {
+    if check(&display,win.xcb_grab_server_checked(display.conn)) != 0 { return }
+    defer check(&display,win.xcb_ungrab_server_checked(display.conn))
+    if !live(c) { return }
+    var t = target_of(c)
+    if !t.offered { return }
+    if t.pid > 0 {
+        let fd = @syscall(434,t.pid as i64,0) // pidfd_open
+        if fd >= 0 {
+            let again = target_of(c)
+            if again.offered && again.pid == t.pid { @syscall(424,fd,9,null,0) } // pidfd_send_signal, SIGKILL
+            os_close(fd)
+            if !again.offered { return }
+        }
+    }
+    // Also closes the windows of a program that cannot be reached from here.
+    check(&display,win.xcb_kill_client_checked(display.conn,c.id))
+}

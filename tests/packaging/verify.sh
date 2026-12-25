@@ -74,6 +74,7 @@ for f in share/lopix-libs/src share/lopix-libs/VERSION share/lopix-libs/manifest
          share/lopix-desktop/VERSION share/lopix-desktop/manifest.toml share/lopix-desktop/dependencies.lock share/lopix-desktop/README.md \
          share/lopix-desktop/programs.txt \
          share/lopix-desktop/session/lopix.desktop share/lopix-desktop/session/lopix-portals.conf \
+         share/lopix-desktop/session/lopix-session.target \
          share/lopix-desktop/session/greetd.conf.example share/lopix-desktop/session/pam-greetd-keyring.example \
          share/lopix-desktop/session/pam-lopix-locker.example \
          share/lopix-desktop/session/lopix-screenshot-overlay.desktop.example; do

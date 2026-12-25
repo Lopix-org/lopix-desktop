@@ -9,8 +9,9 @@ session-launcher-check: $(LIB_INPUTS)
 	$(COMPILE) -I tests --check tests/session_launcher/run.fsc
 	$(COMPILE) -I tests --check tests/session_launcher/crash_app.fsc
 	$(COMPILE) -I tests --check tests/session_launcher/crash.fsc
+	$(COMPILE) -I tests --check tests/session_launcher/units.fsc
 
-build/lopix-session-launcher: src/session/launcher.fsc src/session/autostart.fsc src/session/children.fsc src/session/restart.fsc src/session/process_tree.fsc src/shared/bus.fsc $(SHARED_INPUTS) | build
+build/lopix-session-launcher: src/session/launcher.fsc src/session/autostart.fsc src/session/children.fsc src/session/restart.fsc src/session/process_tree.fsc src/session/user_units.fsc src/shared/bus.fsc $(SHARED_INPUTS) | build
 	$(COMPILE) $< -o $@
 
 build/sl-fake-session: tests/session_launcher/fake_session.fsc src/shared/bus.fsc $(SHARED_INPUTS) | build
@@ -39,3 +40,15 @@ build/session-launcher-crash-test: tests/session_launcher/crash.fsc tests/sessio
 .PHONY: session-launcher-crash-test
 session-launcher-crash-test: session-launcher-check build/lopix-session-launcher build/sl-crash-app build/session-launcher-crash-test build/lopix-session build/lopix-wm build/lopix-shell
 	$(PRIVATE) timeout 300 /build/session-launcher-crash-test
+
+# Services of the user's systemd , with a stand-in for systemctl.
+build/sl-fake-systemctl: tests/session_launcher/fake_systemctl.fsc tests/session_launcher/procs.fsc | build
+	$(COMPILE) -I tests $< -o $@
+
+build/session-launcher-units-test: tests/session_launcher/units.fsc tests/session_launcher/procs.fsc | build
+	$(COMPILE) -I tests $< -o $@
+
+.PHONY: session-launcher-units-test
+session-launcher-units-test: private PRIVATE_EXTRA = --ro-bind "$(CURDIR)/build/sl-fake-systemctl" /usr/bin/systemctl
+session-launcher-units-test: build/lopix-session-launcher build/sl-fake-session build/sl-fake-server build/sl-fake-systemctl build/session-launcher-units-test
+	$(PRIVATE) timeout 90 /build/session-launcher-units-test

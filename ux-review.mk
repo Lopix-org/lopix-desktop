@@ -12,10 +12,13 @@ UX_SCENES := $(patsubst tests/ux/%.fsc,%,$(filter-out tests/ux/app.fsc tests/ux/
 # Stand-in hardware, see tests/ux/hardware.fsc.
 UX_SERVICES := $(addprefix $(UX_BIN)/,fake-network full-network fake-bluetooth fake-audio fake-battery fake-power-profiles fake-printers fake-drives)
 UX_SUFFIX := $(if $(filter silver,$(THEME)),-silver)$(if $(filter 200,$(SCALE)),-200)$(addprefix -,$(EFFECTS))
-UX_DESKTOP = $(addprefix $(LIVE_STAGE)/,lopix-wm lopix-session lopix-shell lopix-settings lopix-notifications lopix-powerd lopix-composite lopix-open-with lopix-screenshot lopix-screenshot-overlay lopix-screen-share) build/live-logind $(UX_BIN)/ux-app $(UX_BIN)/clock.so $(UX_BIN)/moment.so $(UX_BIN)/no_clock.so $(UX_SERVICES)
+UX_DESKTOP = $(addprefix $(LIVE_STAGE)/,lopix-wm lopix-session lopix-shell lopix-settings lopix-notifications lopix-powerd lopix-composite lopix-open-with lopix-screenshot lopix-screenshot-overlay lopix-screen-share lopix-finder) build/live-logind $(UX_BIN)/ux-app $(UX_BIN)/clock.so $(UX_BIN)/moment.so $(UX_BIN)/no_clock.so $(UX_SERVICES)
 UX_RUN = bash -c 'DBUS_SYSTEM_BUS_ADDRESS="$$DBUS_SESSION_BUS_ADDRESS" exec /opt/ux/$(1)'
 
 # Programs that the live session tests do not need.
+$(LIVE_STAGE)/lopix-finder: src/finder/main.fsc $(wildcard src/finder/*.fsc) $(SHARED_INPUTS) $(LIVE_STAMP) $(LIB_INPUTS) | $(LIVE_STAGE)
+	$(COMPILE) $< -o $@
+
 $(LIVE_STAGE)/lopix-open-with: src/shell/open_with/main.fsc $(wildcard src/shell/open_with/*.fsc) src/settings/apps.fsc src/settings/placement.fsc $(SHARED_INPUTS) $(LIVE_STAMP) $(LIB_INPUTS) | $(LIVE_STAGE)
 	$(COMPILE) $< -o $@
 

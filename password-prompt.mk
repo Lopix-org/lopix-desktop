@@ -10,13 +10,15 @@ build/prompt-helper: tests/polkit_agent/fake_helper.fsc $(SHARED_INPUTS) passwor
 	$(COMPILE) $< -o $@
 build/lock-check: tests/lock_screen/check.fsc password-prompt.mk | build
 	$(COMPILE) $< -o $@
+build/prompt-waits: tests/password_prompt/waits.fsc password-prompt.mk | build
+	$(COMPILE) $< -o $@
 build/password-prompt-test: tests/password_prompt/run.fsc $(PROMPT_INPUTS) | build
 	$(COMPILE) -I tests $< -o $@
 
-PROMPT_PARTS = pictures controls tries quiet monitors locked secrets voice words
+PROMPT_PARTS = pictures controls tries quiet monitors locked secrets voice words root faked
 .PHONY: password-prompt-test $(addprefix password-prompt-,$(PROMPT_PARTS))
 password-prompt-test: $(addprefix password-prompt-,$(PROMPT_PARTS))
-$(addprefix password-prompt-,$(PROMPT_PARTS)): password-prompt-%: build/lopix-polkit-agent build/lopix-locker build/prompt-helper build/lock-check build/password-prompt-test
+$(addprefix password-prompt-,$(PROMPT_PARTS)): password-prompt-%: build/lopix-polkit-agent build/lopix-locker build/prompt-helper build/lock-check build/prompt-waits build/password-prompt-test
 	mkdir -p build/password-prompt
 	$(PRIVATE) timeout 90 dbus-run-session -- /build/password-prompt-test $*
 $(addprefix password-prompt-,$(PROMPT_PARTS)): PRIVATE_EXTRA = --setenv LOCK_FIXTURE 1 --setenv LANG en_US.UTF-8 \
@@ -24,6 +26,8 @@ $(addprefix password-prompt-,$(PROMPT_PARTS)): PRIVATE_EXTRA = --setenv LOCK_FIX
 	$(PROMPT_EXTRA) --ro-bind tests/lock_screen/etc/pam.d /etc/pam.d --ro-bind tests/lock_screen/etc/passwd /etc/passwd
 # The search in memory needs what the agent denies to every other program.
 password-prompt-secrets: PROMPT_EXTRA = --cap-add CAP_SYS_PTRACE
+# Names what pkexec runs only for a process with the rights of root.
+password-prompt-root: PROMPT_EXTRA = --uid 0 --gid 0
 # The dialog darkens the desktop when there is a compositor.
 password-prompt-pictures: PROMPT_EXTRA = --ro-bind "$(abspath $(COMPOSITE))" /composite
 

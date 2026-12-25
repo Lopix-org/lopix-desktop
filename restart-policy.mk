@@ -34,7 +34,8 @@ $(RESTART_CASES): restart-real-%: restart-policy-check $(RESTART_PROGRAMS)
 build/restart-channel-test: tests/session_restart/channels.fsc $(wildcard tests/live/*.fsc tests/integration/*.fsc) $(SHARED_INPUTS) restart-policy.mk | build
 	$(COMPILE) -I tests $< -o $@
 
+# The session starts every program it finds, so none may still be in the making.
 .PHONY: restart-channel-test
-restart-channel-test: restart-policy-check build/lopix-session-short build/lopix-wm build/lopix-shell build/lopix-notifications build/restart-channel-test
+restart-channel-test: restart-policy-check build/lopix-session-short build/lopix-wm build/lopix-shell build/lopix-notifications build/lopix-powerd build/restart-channel-test
 	$(COMPILE) -I tests --check tests/session_restart/channels.fsc
 	$(PRIVATE) timeout 80 dbus-run-session -- /build/restart-channel-test

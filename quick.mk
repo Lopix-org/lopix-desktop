@@ -28,6 +28,9 @@ $(QUICK_TESTS:%=build/quick/%): build/quick/%: tests/%.fsc $(wildcard tests/*/*.
 	@mkdir -p $(@D)
 	@$(COMPILE) -I tests -I tools $< -o $@
 
+# It gets stand-in monitors in the place of the kernel's devices.
+build/quick/ddc/run: private COMPILE += --overlay src/shared/ddc_line.fsc tests/ddc/line.fsc
+
 define QUICK_HELPER
 build/$(1): tests/$(2).fsc $(QUICK_SOURCES) | build
 	@$$(COMPILE) -I tests $$< -o $$@

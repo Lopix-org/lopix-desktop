@@ -1,0 +1,498 @@
+// Brightness of monitors on a cable, over DDC/CI (VESA, MCCS code 0x10).
+//
+// shared.backlight offers them beside laptop panels, so nobody else needs this
+// file. Which line belongs to which monitor comes from sysfs alone, and no other
+// line is ever opened. Nothing here waits: one thread looks at sysfs, and every
+// monitor has a thread of its own, because each question takes a tenth of a second
+// and a broken monitor takes longer. The threads sleep until somebody asks.
+//
+// The rules:
+// - A monitor is written to only after it has answered correctly, and only code
+//   0x10. Right before each question sysfs must still name the same monitor.
+// - A question has a time limit. Three that fail in a row, and the monitor is
+//   left alone until something is plugged.
+// - One process at a time talks to a monitor (flock).
+import shared.ddc_line as line
+import std.fs
+import std.io
+import std.mem
+import std.os
+import std.sync
+
+const ROOT = "/sys/class/drm"
+const PLACES = 8
+const BRIGHTNESS = 0x10u8
+const HOST = 0x51u8
+const TO_MONITOR = 0x6eu8
+const TO_HOST = 0x50u8 // Counts in the checksum of an answer, but is not sent.
+const REPLY = 11
+// The standard wants 40 ms before an answer is read and 50 ms before the next message.
+const REST_MS = 50
+const TRIES = 2
+const CHANCES = 3
+const MS = 1000000
+const FRESH = 1000*MS // A value this old is read again before somebody uses it.
+const LONGEST = 1200*MS // No new message after this.
+const STUCK = 2500*MS // The kernel has not come back. Do not wait for it.
+
+// No line: the driver does not say it. Shared: two connected monitors claim it.
+const NO_LINE = -1
+const SHARED_LINE = -2
+enum Job { None, Read, Write }
+enum Answer { Ok, Silent, Wrong, Ignored, Refused, Taken, Gone, Busy }
+enum Change { None, Waiting, Done, Failed }
+
+struct Monitor { name: [32]u8, bus: i64, mark: u64 }
+struct Level { current: u32, maximum: u32 }
+struct Cable {
+    who: Monitor, there: bool, thread: bool,
+    // Another number each time it is plugged. 0 for none.
+    turn: u64,
+    // It answered correctly, and this is what it said.
+    good: bool, level: Level, read_at: i64,
+    silent: i64, ignored: i64, given_up: bool, told: *const u8,
+    // What it shall do next, and the turn that its thread is busy with.
+    wanted: Job, to: u32, at_work: u64, asked_at: i64,
+    bell: CondVar,
+}
+struct Shared {
+    lock: Mutex, bell: CondVar, thread: bool, look: bool, looking: bool, look_at: i64,
+    cables: [PLACES]Cable, turns: u64,
+    // Goes up when what is offered has changed.
+    revision: u64,
+    change: Change, changing: u64, change_at: i64,
+}
+// What shared.backlight gets.
+struct Offer { name: [32]u8, turn: u64, current: u32, maximum: u32, mark: u64 }
+var S: Shared
+
+// ---- The messages -----------------------------------------------------------
+
+fn sum(start: u8, bytes: []const u8) -> u8 {
+    var x = start
+    for b in bytes { x ^= b }
+    return x
+}
+fn question(m: []u8) {
+    m[0] = HOST; m[1] = 0x82; m[2] = 0x01; m[3] = BRIGHTNESS
+    m[4] = sum(TO_MONITOR,m[..4])
+}
+fn command(m: []u8, level: u32) {
+    m[0] = HOST; m[1] = 0x84; m[2] = 0x03; m[3] = BRIGHTNESS
+    m[4] = (level >> 8) as u8; m[5] = (level & 255) as u8
+    m[6] = sum(TO_MONITOR,m[..6])
+}
+fn understand(m: []const u8, out: *Level) -> Answer {
+    if m.len != REPLY || m[0] != TO_MONITOR || m[1] != 0x88 || m[2] != 0x02 || sum(TO_HOST,m[..REPLY-1]) != m[REPLY-1] || m[4] != BRIGHTNESS { return Answer.Wrong }
+    if m[3] == 1 { return Answer.Refused } // It has no such code.
+    let most = (m[6] as u32) << 8 | m[7] as u32
+    let now = (m[8] as u32) << 8 | m[9] as u32
+    if m[3] != 0 || m[5] > 1 || most == 0 || now > most { return Answer.Wrong }
+    *out = Level { current:now,maximum:most }
+    return Answer.Ok
+}
+
+// ---- What sysfs says --------------------------------------------------------
+
+fn join(out: []u8, parts: []const *const u8) -> bool {
+    var n = 0
+    for p in parts {
+        let m = str_len(p)
+        if n+m >= out.len { return false }
+        mem_copy_bytes(out.ptr+n,p,m)
+        n += m
+    }
+    out[n] = 0
+    return true
+}
+fn begins(text: *const u8, head: *const u8) -> bool { return mem_cmp_bytes(text,head,str_len(head)) == 0 }
+fn read_file(name: *const u8, file: *const u8, out: []u8) -> i64 {
+    var path: [128]u8
+    if !join(path[..],[ROOT,"/",name,"/",file][..]) { return -1 }
+    let fd = os_open(&path,OS_O_RDONLY,0)
+    if fd < 0 { return -1 }
+    defer os_close(fd)
+    var n = 0
+    while n < out.len {
+        let got = os_read(fd,&out[n],out.len-n)
+        if got <= 0 { break }
+        n += got
+    }
+    return n
+}
+// "i2c-5" is 5, anything else is less than 0.
+fn bus_number(name: []const u8) -> i64 {
+    if name.len < 5 || name.len > 10 || mem_cmp_bytes(name.ptr,"i2c-",4) != 0 { return NO_LINE }
+    var n = 0
+    for c in name[4..] {
+        if c < '0' || c > '9' { return NO_LINE }
+        n = n*10+(c-'0') as i64
+    }
+    return n
+}
+// DisplayPort talks to its monitor over a line of its own below the connector. The
+// link beside it can lead to pins that nothing is connected to, so it comes second.
+fn line_of(name: *const u8) -> i64 {
+    var path: [128]u8
+    if !join(path[..],[ROOT,"/",name][..]) { return NO_LINE }
+    let dir = fs_dir_open(&path)
+    if dir == null { return NO_LINE }
+    defer fs_dir_close(dir)
+    var found = NO_LINE
+    var e: FsDirEntry
+    while fs_dir_next(dir,&e) {
+        let n = bus_number(e.name[..e.name_len])
+        if n < 0 || e.kind != FS_KIND_DIR { continue }
+        if found >= 0 { return NO_LINE }
+        found = n
+    }
+    if found >= 0 { return found }
+    var to: [512]u8
+    if !join(path[..],[ROOT,"/",name,"/ddc"][..]) { return NO_LINE }
+    let n = readlink(&path,&to,512)
+    if n <= 0 || n >= 512 { return NO_LINE }
+    var at = n
+    while at > 0 && to[at-1] != '/' { at -= 1 }
+    return bus_number(to[at..n])
+}
+extern "libc.so.6" fn readlink(path: *const u8, out: *u8, room: i64) -> i64
+
+// The same number as shared.variable_refresh.read_mark gives for the display.
+fn mark_of(name: *const u8) -> u64 {
+    var edid: [128]u8
+    if read_file(name,"edid",edid[..]) != 128 { return 0 }
+    var out = 14695981039346656037u64
+    for b in edid { out = (out^b as u64)*1099511628211u64 }
+    return out
+}
+fn connected(name: *const u8) -> bool {
+    var state: [16]u8
+    return read_file(name,"status",state[..]) >= 9 && begins(&state,"connected")
+}
+// "card1-DP-2" is a connector for a cable. Those of laptop panels are not.
+fn on_cable(name: *const u8) -> bool {
+    if !begins(name,"card") { return false }
+    var i = 4
+    while name[i] >= '0' && name[i] <= '9' { i += 1 }
+    if i == 4 || name[i] != '-' { return false }
+    for kind in ["DP-","HDMI-","DVI-","VGA-"] { if begins(name+i+1,kind) { return true } }
+    return false
+}
+fn still(who: *const Monitor) -> bool {
+    return connected(&who.name) && mark_of(&who.name) == who.mark && line_of(&who.name) == who.bus
+}
+fn find_monitors(out: *Monitor) -> i64 {
+    let dir = fs_dir_open(ROOT)
+    if dir == null { return 0 }
+    defer fs_dir_close(dir)
+    var n = 0
+    var e: FsDirEntry
+    while n < PLACES && fs_dir_next(dir,&e) {
+        if e.name_len >= 32 { continue }
+        e.name[e.name_len] = 0
+        if !on_cable(&e.name) || !connected(&e.name) { continue }
+        let mark = mark_of(&e.name)
+        // Without a description nobody could tell later that it is still the same.
+        if mark == 0 { continue }
+        out[n] = Monitor { bus:line_of(&e.name),mark:mark }
+        mem_copy_bytes(&out[n].name,&e.name,e.name_len)
+        n += 1
+    }
+    for i in 0..n {
+        for k in 0..i {
+            if out[i].bus < 0 || out[i].bus != out[k].bus { continue }
+            for j in i+1..n { if out[j].bus == out[k].bus { out[j].bus = SHARED_LINE } }
+            out[i].bus = SHARED_LINE; out[k].bus = SHARED_LINE
+        }
+    }
+    return n
+}
+
+// ---- The thread that looks ---------------------------------------------------
+
+// Everything in S belongs to its lock. The checker does not see a lock that the
+// caller holds, so the functions around such a call have mem_race. Each of them has it.
+
+// Once for each reason and plug. The lock is held.
+fn tell(c: *Cable, why: *const u8) {
+    if c.told == why { return }
+    c.told = why
+    var text: [256]u8
+    if join(text[..],["lopix: no brightness for ",&c.who.name,": ",why,"\n"][..]) { io_eprint(&text) }
+}
+fn want(c: *Cable, job: Job, now: i64) {
+    c.wanted = job
+    c.asked_at = now
+    cond_notify_one(&c.bell)
+}
+@allow(mem_race)
+fn lost(c: *Cable) {
+    if S.change == Change.Waiting && S.changing == c.turn { S.change = Change.Failed }
+}
+@allow(mem_race)
+fn plug(c: *Cable) {
+    lost(c)
+    if c.good { S.revision += 1 }
+    S.turns += 1
+    c.turn = S.turns
+    c.there = true; c.good = false; c.given_up = false
+    c.silent = 0; c.ignored = 0; c.told = null; c.wanted = Job.None
+}
+@allow(mem_race)
+fn unplug(c: *Cable) {
+    lost(c)
+    if c.good { S.revision += 1 }
+    c.there = false; c.good = false; c.turn = 0; c.wanted = Job.None
+}
+fn same(a: *const Monitor, b: *const Monitor) -> bool { return a.bus == b.bus && a.mark == b.mark && str_equal(&a.name,&b.name) }
+
+@allow(mem_race)
+fn look_once() {
+    let news = line.plugged()
+    var found: [PLACES]Monitor
+    var rights: [PLACES]i64
+    let n = find_monitors(&found[0])
+    for i in 0..n { if found[i].bus >= 0 { rights[i] = line.rights(found[i].bus) } }
+    mutex_lock(&S.lock)
+    let now = os_clock_ns()
+    for &c in S.cables {
+        if !c.there { continue }
+        var here = false
+        for &m in found[..n] { here = here || same(m,&c.who) }
+        if !here { unplug(c) } else if news { plug(c) }
+    }
+    for i in 0..n {
+        var c: *Cable = null
+        for &x in S.cables { if x.there && same(&x.who,&found[i]) { c = x } }
+        if c == null {
+            // A thread that still waits for its old monitor keeps its place.
+            for &x in S.cables { if c == null && !x.there && x.at_work == 0 { c = x } }
+            if c == null { continue }
+            c.who = found[i]
+            plug(c)
+        }
+        if c.who.bus < 0 || rights[i] != 0 {
+            if c.who.bus == SHARED_LINE { tell(c,"another monitor claims the same line") }
+            else if c.who.bus < 0 { tell(c,"the graphics driver does not say which line is its own") }
+            else if rights[i] == -2 { tell(c,"the kernel has no i2c-dev") }
+            else { tell(c,"no rights to its line, see 60-lopix-monitors.rules") }
+            if c.good { c.good = false; S.revision += 1 }
+            continue
+        }
+        if c.given_up || c.at_work == c.turn || c.wanted != Job.None || c.good && now-c.read_at < FRESH { continue }
+        if !c.thread {
+            var t = thread_spawn(serve,c)
+            if !thread_valid(t) { continue }
+            thread_detach(&t)
+            c.thread = true
+        }
+        want(c,Job.Read,now)
+    }
+    mutex_unlock(&S.lock)
+}
+fn keep_looking(s: *Shared) {
+    loop {
+        mutex_lock(&s.lock)
+        while !s.look { cond_wait(&s.bell,&s.lock) }
+        s.look = false
+        s.looking = true
+        mutex_unlock(&s.lock)
+        look_once()
+        mutex_lock(&s.lock)
+        s.looking = false
+        mutex_unlock(&s.lock)
+    }
+}
+
+// ---- The thread of one monitor ----------------------------------------------
+
+fn ask(fd: i64, out: *Level) -> Answer {
+    var m: [5]u8
+    question(m[..])
+    if line.send(fd,m[..]) != 5 { return Answer.Silent }
+    os_sleep_ms(REST_MS)
+    var reply: [REPLY]u8
+    let n = line.receive(fd,reply[..])
+    if n < 0 { return Answer.Silent }
+    return understand(reply[..n],out)
+}
+// Fd stays open, and with it the lock, until the monitor has had its rest.
+fn talk(who: *const Monitor, job: Job, to: u32, end: i64, fd: *i64, out: *Level) -> Answer {
+    *fd = line.open(who.bus)
+    if *fd < 0 { return Answer.Gone }
+    while !line.hold(*fd) {
+        if os_clock_ns() >= end { return Answer.Busy }
+        os_sleep_ms(10)
+    }
+    // The number of the line may belong to something else by now. What is open
+    // stays what it was, so this look comes after opening.
+    if !still(who) { return Answer.Gone }
+    let rc = line.address(*fd)
+    if rc == -16 { return Answer.Taken }
+    if rc < 0 { return Answer.Silent }
+    if job == Job.Read { return ask(*fd,out) }
+    var m: [7]u8
+    command(m[..],to)
+    if line.send(*fd,m[..]) != 7 { return Answer.Silent }
+    os_sleep_ms(REST_MS)
+    var got = ask(*fd,out)
+    if got == Answer.Ok && out.current != to && os_clock_ns() < end {
+        // Some take their time.
+        os_sleep_ms(2*REST_MS)
+        got = ask(*fd,out)
+    }
+    if got == Answer.Ok && out.current != to { return Answer.Ignored }
+    return got
+}
+fn leave(fd: *i64) {
+    if *fd < 0 { return }
+    os_sleep_ms(REST_MS)
+    line.close(*fd)
+    *fd = -1
+}
+
+fn settle(c: *Cable, job: Job, got: Answer, level: Level) {
+    let before = c.level
+    let was = c.good
+    c.read_at = os_clock_ns()
+    c.good = got == Answer.Ok || got == Answer.Ignored
+    if c.good { c.level = level }
+    match got {
+        Answer.Ok => { c.silent = 0; if job == Job.Write { c.ignored = 0 } }
+        Answer.Ignored => { c.ignored += 1; if c.ignored >= CHANCES { c.given_up = true; tell(c,"it says yes and changes nothing") } }
+        Answer.Silent, Answer.Wrong => {
+            c.silent += 1
+            if c.silent >= CHANCES {
+                c.given_up = true
+                if got == Answer.Silent { tell(c,"it does not answer") } else { tell(c,"its answers make no sense") }
+            }
+        }
+        Answer.Refused => { c.given_up = true; tell(c,"it does not offer this") }
+        Answer.Taken => { c.given_up = true; tell(c,"a driver of the kernel uses its line") }
+        // Sysfs or the rights tell the rest at the next look.
+        Answer.Gone, Answer.Busy => {}
+    }
+    if c.given_up { c.good = false }
+    if was != c.good || c.good && (before.current != level.current || before.maximum != level.maximum) { S.revision += 1 }
+}
+fn serve(c: *Cable) {
+    loop {
+        mutex_lock(&S.lock)
+        while c.wanted == Job.None { cond_wait(&c.bell,&S.lock) }
+        let job = c.wanted
+        let to = c.to
+        let turn = c.turn
+        let who = c.who
+        c.wanted = Job.None
+        c.at_work = turn
+        mutex_unlock(&S.lock)
+        let end = os_clock_ns()+LONGEST
+        var fd = -1
+        var level: Level
+        var got = Answer.Silent
+        for i in 0..TRIES {
+            leave(&fd)
+            if i > 0 && os_clock_ns() >= end { break }
+            got = talk(&who,job,to,end,&fd,&level)
+            if got != Answer.Silent && got != Answer.Wrong { break }
+        }
+        mutex_lock(&S.lock)
+        c.at_work = 0
+        // The same connector may have a new monitor meanwhile.
+        if c.turn == turn { settle(c,job,got,level) }
+        if job == Job.Write && S.change == Change.Waiting && S.changing == turn {
+            if got == Answer.Ok && c.turn == turn { S.change = Change.Done } else { S.change = Change.Failed }
+        }
+        mutex_unlock(&S.lock)
+        leave(&fd)
+    }
+}
+
+// ---- For shared.backlight. None of these waits. ------------------------------
+
+fn look() {
+    mutex_lock(&S.lock)
+    if !S.thread {
+        var t = thread_spawn(keep_looking,&S)
+        S.thread = thread_valid(t)
+        if S.thread { thread_detach(&t) }
+    }
+    if S.thread && !S.look {
+        S.look = true
+        if !S.looking { S.look_at = os_clock_ns() }
+        cond_notify_one(&S.bell)
+    }
+    mutex_unlock(&S.lock)
+}
+// Is there something to wait for? Mark 0 asks about all monitors.
+fn asking(mark: u64) -> bool {
+    mutex_lock(&S.lock)
+    let now = os_clock_ns()
+    var yes = (S.look || S.looking) && now-S.look_at < STUCK
+    for &c in S.cables {
+        if (mark == 0 || c.who.mark == mark) && (c.at_work != 0 || c.wanted != Job.None) && now-c.asked_at < STUCK { yes = true }
+    }
+    mutex_unlock(&S.lock)
+    return yes
+}
+fn revision() -> u64 {
+    mutex_lock(&S.lock)
+    let n = S.revision
+    mutex_unlock(&S.lock)
+    return n
+}
+// How many connected monitors describe themselves like this, offered or not.
+fn known(mark: u64) -> i64 {
+    var n = 0
+    mutex_lock(&S.lock)
+    for &c in S.cables { if c.there && c.who.mark == mark { n += 1 } }
+    mutex_unlock(&S.lock)
+    return n
+}
+fn offered(list: *Offer, seen: *u64) -> i64 {
+    var n = 0
+    mutex_lock(&S.lock)
+    for &c in S.cables {
+        if !c.there || !c.good || c.at_work != 0 && os_clock_ns()-c.asked_at >= STUCK { continue }
+        list[n] = Offer { name:c.who.name,turn:c.turn,current:c.level.current,maximum:c.level.maximum,mark:c.who.mark }
+        n += 1
+    }
+    *seen = S.revision
+    mutex_unlock(&S.lock)
+    return n
+}
+// One change at a time. A newer one takes the place of one that has not begun.
+@allow(mem_race)
+fn change(turn: u64, level: u32) -> bool {
+    mutex_lock(&S.lock)
+    var ok = false
+    for &c in S.cables {
+        if turn == 0 || c.turn != turn || !c.good || level > c.level.maximum { continue }
+        let now = os_clock_ns()
+        c.to = level
+        want(c,Job.Write,now)
+        S.change = Change.Waiting; S.changing = turn; S.change_at = now
+        ok = true
+    }
+    mutex_unlock(&S.lock)
+    return ok
+}
+@allow(mem_race)
+fn drop_change() {
+    for &c in S.cables { if c.turn == S.changing && c.wanted == Job.Write { c.wanted = Job.None } }
+    S.change = Change.None
+}
+fn changed() -> Change {
+    mutex_lock(&S.lock)
+    var now = S.change
+    if now == Change.Waiting && os_clock_ns()-S.change_at >= STUCK { drop_change(); now = Change.Failed }
+    if now != Change.Waiting { S.change = Change.None }
+    mutex_unlock(&S.lock)
+    return now
+}
+// One that is on its way arrives all the same.
+fn forget() {
+    mutex_lock(&S.lock)
+    if S.change == Change.Waiting { drop_change() }
+    mutex_unlock(&S.lock)
+}

@@ -50,6 +50,20 @@ quick-run/reachable/run: private PRIVATE_EXTRA = --ro-bind "$(CURDIR)/src" /tree
 quick-run/settings_files/run: private PRIVATE_EXTRA = --ro-bind "$(CURDIR)/src" /tree/src --ro-bind "$(CURDIR)/tests" /tree/tests
 # It reads what there is to install, and the tables that say where it goes.
 quick-run/package_tree/run: private PRIVATE_EXTRA = $(foreach d,src packaging session themes samples docs README.md,--ro-bind "$(CURDIR)/$(d)" /tree/desktop/$(d))
+# The certificate and the addresses of a weather service of the test. It stands in the
+# place of all certificates of the system, and only inside the sandbox.
+WEATHER_CERTS = build/weather-certs
+WEATHER_NAMES = api.open-meteo.com geocoding-api.open-meteo.com
+$(WEATHER_CERTS)/.ready: quick.mk | build
+	@mkdir -p $(@D)
+	@printf '127.0.0.1 %s\n' localhost $(WEATHER_NAMES) >$(@D)/hosts
+	@for name in good other; do openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 3650 -subj "/CN=Lopix test" \
+		-addext "subjectAltName=DNS:$(word 1,$(WEATHER_NAMES)),DNS:$(word 2,$(WEATHER_NAMES))" -keyout $(@D)/$$name.key -out $(@D)/$$name.pem 2>/dev/null || exit 1; done
+	@touch $@
+quick-run/weather/run: $(WEATHER_CERTS)/.ready
+quick-run/weather/run: private PRIVATE_EXTRA = --uid 0 --gid 0 --cap-add CAP_NET_BIND_SERVICE --ro-bind "$(CURDIR)/$(WEATHER_CERTS)" /certs \
+	--ro-bind "$(CURDIR)/$(WEATHER_CERTS)/hosts" "$(realpath /etc/hosts)" \
+	--ro-bind "$(CURDIR)/$(WEATHER_CERTS)/good.pem" "$(realpath /etc/ssl/certs/ca-certificates.crt)"
 $(QUICK_TESTS:%=quick-run/%): quick-run/%:
 	@log=build/quick/$*.log; from=$$(date +%s%3N); \
 	$(PRIVATE) timeout 30 dbus-run-session -- /build/quick/$* >$$log 2>&1; code=$$?; \

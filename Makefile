@@ -40,7 +40,7 @@ PRIVATE = bwrap --unshare-all --die-with-parent --new-session --clearenv \
 	--symlink usr/lib /lib --symlink usr/lib64 /lib64 --dev /dev --proc /proc \
 	--tmpfs /tmp --perms 1777 --dir /tmp/.X11-unix --dir /tmp/home \
 	--setenv PATH /usr/bin:/bin --setenv HOME /tmp/home --setenv LANG C.UTF-8 \
-	--setenv DISPLAY :91 --setenv XAUTHORITY /tmp/auth \
+	--setenv DISPLAY :91 --setenv XAUTHORITY /tmp/auth --setenv LOPIX_APP_MOTION 0 \
 	--setenv GST_PLUGIN_SYSTEM_PATH_1_0 /none \
 	--ro-bind "$(abspath $(SERVER))" /server --ro-bind "$(CURDIR)/build" /build \
 	$(PRIVATE_EXTRA) --chdir /tmp --

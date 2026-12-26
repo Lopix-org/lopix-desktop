@@ -6,7 +6,7 @@ DESKTOP_DRAG_CASES := $(addprefix desktop-drag-,folder place drive readonly full
 .PHONY: desktop-drag-test $(DESKTOP_DRAG_CASES)
 desktop-drag-test: $(DESKTOP_DRAG_CASES)
 
-$(UX_BIN)/desktop-drag-test: tests/desktop_drag/run.fsc tests/desktop_icons/home.fsc tests/settings_frame_access/reader.fsc tests/ux/stage.fsc tests/ux/named.fsc tests/ux/hardware.fsc tests/live/harness.fsc $(wildcard tests/integration/*.fsc) $(SHARED_INPUTS) desktop-drag.mk $(LIVE_STAMP) | $(UX_BIN)
+$(UX_BIN)/desktop-drag-test: tests/desktop_drag/run.fsc tests/widget_boxes/folders.fsc tests/desktop_icons/home.fsc tests/settings_frame_access/reader.fsc tests/ux/stage.fsc tests/ux/named.fsc tests/ux/hardware.fsc tests/live/harness.fsc $(wildcard tests/integration/*.fsc) $(SHARED_INPUTS) desktop-drag.mk $(LIVE_STAMP) | $(UX_BIN)
 	$(COMPILE) -I tests $< -o $@
 
 $(DESKTOP_DRAG_CASES): private PRIVATE_EXTRA = --bind "$(CURDIR)/$(LIVE_STAGE)" /opt/lopix/bin --ro-bind "$(CURDIR)/$(UX_BIN)" /opt/ux --bind "$(CURDIR)/build/$@" /out --ro-bind "$(CURDIR)/tests/desktop_drag" /peers

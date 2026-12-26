@@ -1,0 +1,284 @@
+// The folders of the Folder widget, and how full the trash is. Each folder that
+// somebody can see is read by a thread of its own, because it can be large or on a
+// slow drive: the loop of the Shell never asks the file system about it. The thread
+// sleeps until something changes in the folder, and ends when nobody can see it.
+// What one entry is and how the kernel is asked are in desktop_files, and what is
+// in the trash is in file_work.
+import lopix.draw.canvas
+import shared.widgets as w
+import shell.desktop_files as files
+import shell.file_work as work
+import std.fs
+import std.math
+import std.mem
+import std.os as os
+import std.sync
+
+extern "libglib-2.0.so.0" fn g_utf8_collate_key(text: *const u8, size: i64) -> *u8
+extern "libglib-2.0.so.0" fn g_realloc(p: *void, size: i64) -> *void
+extern "libglib-2.0.so.0" fn g_strdup(text: *const u8) -> *u8
+extern "libc.so.6" fn qsort(base: *void, count: i64, size: i64, order: fn(*const Light, *const Light) -> i32)
+
+const SLOTS = w.TOTAL
+const PLACES = 8            // The trash of so many drives is watched.
+const QUIET_MS = 200
+const LONGEST_MS = 1000
+const BLIND_MS = 10000      // Only while the kernel gives no watch.
+const SHARE = 4             // A slow folder rests so many times as long as it took.
+const REST_MS = 60000
+
+// Belongs to the thread and to the loop, and the last of the two frees it. An empty
+// path is the trash.
+struct Reader {
+    path: [files.PATH_BYTES]u8, by_name: bool, wake: i32, owners: i32, stopping: i32,
+    lock: Mutex, fresh: *files.Snapshot,
+    watches: [PLACES]files.Watch, watched: i64, worker: Thread,
+}
+// One entry before it is known whether it is among those that are kept.
+struct Light { name: *u8, key: *u8, changed: i64, folder: bool }
+
+// ---- The thread --------------------------------------------------------------
+
+fn leave(r: *Reader) {
+    if @atomic_fetch_sub(&r.owners,1,seq_cst) > 1 { return }
+    os.os_close(r.wake as i64)
+    files.release(r.fresh)
+    files.g_free(r as *void)
+}
+fn quitting(r: *Reader) -> bool { return @atomic_load(&r.stopping,acquire) != 0 }
+
+fn newest(a: *const Light, b: *const Light) -> i32 {
+    if a.changed != b.changed { if a.changed > b.changed { return -1 } return 1 }
+    return by_bytes(a.name,b.name)
+}
+// Folders first, as on the desktop.
+fn by_name(a: *const Light, b: *const Light) -> i32 {
+    if a.folder != b.folder { if a.folder { return -1 } return 1 }
+    let order = by_bytes(a.key,b.key)
+    if order != 0 { return order }
+    return by_bytes(a.name,b.name)
+}
+fn by_bytes(a: *const u8, b: *const u8) -> i32 {
+    let order = files.str_compare(a,b)
+    if order < 0 { return -1 }
+    if order > 0 { return 1 }
+    return 0
+}
+
+fn whole(out: []u8, dir: *const u8, name: *const u8) {
+    let n = str_len(dir)
+    mem_copy_bytes(out.ptr,dir,n)
+    out[n] = '/'
+    mem_copy_bytes(&out[n+1],name,str_len(name)+1)
+}
+
+// All entries are looked at, and only the first ones by the order are read.
+fn scan(r: *Reader, s: *files.Snapshot) {
+    let dir = fs_dir_open(&s.path)
+    if dir == null { s.state = files.State.Missing; return }
+    s.state = files.State.Ready
+    var list: *Light
+    var room: i64
+    var path: [files.PATH_BYTES+files.NAME_BYTES]u8
+    var entry: FsDirEntry
+    while !quitting(r) && fs_dir_next(dir,&entry) {
+        if entry.name[0] == '.' || entry.name_len <= 0 || entry.name_len >= files.NAME_BYTES { continue }
+        if s.total == room { room = room*2+64; list = g_realloc(list as *void,room*sizeof(Light)) as *Light }
+        let one = &list[s.total]
+        *one = Light { name:g_strdup(&entry.name) }
+        s.total += 1
+        whole(path[..],&s.path,&entry.name)
+        var info: FsStat
+        if fs_stat(&path,&info) == 0 { one.changed = info.mtime_ns; one.folder = info.kind == FS_KIND_DIR }
+        if r.by_name {
+            var label: [files.LABEL_BYTES]u8
+            files.readable(label[..],&entry.name)
+            one.key = g_utf8_collate_key(&label,-1)
+        }
+    }
+    fs_dir_close(dir)
+    var order: fn(*const Light, *const Light) -> i32 = newest
+    if r.by_name { order = by_name }
+    if s.total > 1 { qsort(list as *void,s.total,sizeof(Light),order) }
+    for i in 0..s.total {
+        let one = &list[i]
+        if s.count < files.FILES && !quitting(r) {
+            let f = &s.files[s.count]
+            mem_copy_bytes(&f.name,one.name,str_len(one.name)+1)
+            whole(path[..],&s.path,one.name)
+            files.read_file(f,&path)
+            s.count += 1
+        }
+        files.g_free(one.name as *void)
+        files.g_free(one.key as *void)
+    }
+    files.g_free(list as *void)
+}
+
+fn watch(r: *Reader, folder: *const u8) {
+    if r.watched == PLACES { return }
+    let one = &r.watches[r.watched]
+    *one = files.Watch { fd:files.inotify_init1(files.NONBLOCK_CLOEXEC),folder:-1,near:-1,setting:-1,dots:r.path[0] == 0 }
+    if one.fd < 0 { return }
+    r.watched += 1
+    files.watch_folder(one,folder)
+}
+fn watch_trash(data: *void, trash_dir: *const u8) {
+    let folder = work.join([trash_dir,"/files"][..])
+    watch(data as *Reader,folder)
+    work.g_free(folder as *void)
+}
+fn unwatch(r: *Reader) {
+    for &one in r.watches[..r.watched] { os.os_close(one.fd as i64) }
+    r.watched = 0
+}
+
+// Watches first and reads then, so that no change is missed in between.
+fn look(r: *Reader) {
+    let s = files.g_malloc0(sizeof(files.Snapshot)) as *files.Snapshot
+    if r.path[0] == 0 {
+        work.each_trash(watch_trash,r as *void)
+        let j = work.make(work.Act.Count,null,null)
+        work.count_trash(j)
+        s.state = files.State.Ready
+        s.total = j.count
+        work.drop(j)
+    } else {
+        mem_copy_bytes(&s.path,&r.path,str_len(&r.path)+1)
+        watch(r,&s.path)
+        scan(r,s)
+    }
+    mutex_lock(&r.lock)
+    let old = r.fresh
+    r.fresh = s
+    mutex_unlock(&r.lock)
+    files.release(old)
+    files.g_idle_add(files.wake_main,null)
+}
+
+// Sleeps until there is a reason to read again. False at the end.
+fn rest(r: *Reader, mounts: i32, spent: i64) -> bool {
+    let quiet = min_i64(REST_MS,max_i64(QUIET_MS,spent*SHARE))
+    let longest = max_i64(LONGEST_MS,2*quiet)
+    var since: i64
+    loop {
+        var wait = -1
+        if r.watched == 0 { wait = max_i64(BLIND_MS,quiet) }
+        if since != 0 { wait = quiet }
+        var fds: [PLACES+2]files.PollFd
+        fds[0] = files.PollFd { fd:r.wake,events:1 }
+        fds[1] = files.PollFd { fd:mounts,events:2 }
+        for i in 0..r.watched { fds[i+2] = files.PollFd { fd:r.watches[i].fd,events:1 } }
+        let ready = files.poll(&fds[0],r.watched+2,wait as i32)
+        if quitting(r) { return false }
+        if ready < 0 { continue }
+        if ready == 0 { return true }
+        if fds[0].ready != 0 {
+            var count: i64
+            let _ = os.os_read(r.wake as i64,&count as *u8,8)
+            return true
+        }
+        let now = os.os_clock_ns()/1000000
+        if fds[1].ready != 0 && since == 0 { since = now }
+        for i in 0..r.watched { if fds[i+2].ready != 0 && files.changed(&r.watches[i]) && since == 0 { since = now } }
+        if since != 0 && now-since > longest { return true }
+    }
+}
+
+fn run(r: *Reader) {
+    let mounts = os.os_open("/proc/self/mounts",0x80000,0)
+    loop {
+        let began = os.os_clock_ns()
+        look(r)
+        let again = !quitting(r) && rest(r,mounts as i32,(os.os_clock_ns()-began)/1000000)
+        unwatch(r)
+        if !again { break }
+    }
+    if mounts >= 0 { os.os_close(mounts) }
+    leave(r)
+}
+
+// ---- For the loop ------------------------------------------------------------
+
+fn start(path: *const u8, by_name: bool) -> *Reader {
+    let fd = files.eventfd(0,files.NONBLOCK_CLOEXEC)
+    if fd < 0 { return null }
+    let r = files.g_malloc0(sizeof(Reader)) as *Reader
+    mem_copy_bytes(&r.path,path,str_len(path)+1)
+    r.by_name = by_name
+    r.wake = fd
+    r.owners = 2
+    let worker = thread_spawn(run,r)
+    if !thread_valid(worker) { r.owners = 1; leave(r); return null }
+    r.worker = worker
+    thread_detach(&r.worker)
+    return r
+}
+fn nudge(r: *Reader) { let one = 1i64; let _ = os.os_write(r.wake as i64,&one as *const u8,8) }
+fn end(r: *Reader) {
+    if r == null { return }
+    @atomic_store(&r.stopping,1,release)
+    nudge(r)
+    leave(r)
+}
+
+// One folder in one order, for everybody who shows it. List is null until it was
+// read for the first time, and stays while nobody can see it.
+struct Folder { path: [files.PATH_BYTES]u8, by_name: bool, reader: *Reader, list: *files.Snapshot, kept: bool, seen: bool, tried: bool }
+var folders: [SLOTS]*Folder
+var count: i64
+
+fn find(path: *const u8, by_name: bool) -> *Folder {
+    for f in folders[..count] { if f.by_name == by_name && str_equal(&f.path,path) { return f } }
+    return null
+}
+// Once per turn of the loop: begin, then want for each widget, then turn.
+fn begin() { for f in folders[..count] { f.kept = false; f.seen = false } }
+fn want(path: *const u8, by_name: bool, seen: bool) -> *Folder {
+    var f = find(path,by_name)
+    if f == null {
+        if count == SLOTS || str_len(path) >= files.PATH_BYTES { return null }
+        f = files.g_malloc0(sizeof(Folder)) as *Folder
+        mem_copy_bytes(&f.path,path,str_len(path)+1)
+        f.by_name = by_name
+        folders[count] = f
+        count += 1
+    }
+    f.kept = true
+    if seen { f.seen = true }
+    return f
+}
+// True when a folder has news.
+fn turn() -> bool {
+    var news = false
+    var i: i64
+    while i < count {
+        let f = folders[i]
+        if !f.seen { end(f.reader); f.reader = null; f.tried = false }
+        if !f.kept {
+            files.release(f.list)
+            files.g_free(f as *void)
+            count -= 1
+            folders[i] = folders[count]
+            continue
+        }
+        i += 1
+        if f.seen && f.reader == null && !f.tried { f.reader = start(&f.path,f.by_name); f.tried = true }
+        if f.reader == null { continue }
+        mutex_lock(&f.reader.lock)
+        let s = f.reader.fresh
+        f.reader.fresh = null
+        mutex_unlock(&f.reader.lock)
+        if s == null { continue }
+        files.release(f.list)
+        f.list = s
+        news = true
+    }
+    return news
+}
+// Somebody asks for it now. A drive on the network does not tell what others change.
+fn again(path: *const u8, by_name: bool) {
+    let f = find(path,by_name)
+    if f != null && f.reader != null { nudge(f.reader) }
+}
+fn stop() { begin(); let _ = turn() }

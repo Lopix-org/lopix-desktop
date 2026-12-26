@@ -8,14 +8,19 @@ EFFECTS ?=
 LOPIX_CONCEPT ?= build/references
 UX_OUT := build/ux
 UX_BIN := build/ux-bin
-UX_SCENES := $(patsubst tests/ux/%.fsc,%,$(filter-out tests/ux/app.fsc tests/ux/blue.fsc tests/ux/cards.fsc tests/ux/clock.fsc tests/ux/folders.fsc tests/ux/hardware.fsc tests/ux/hardware_check.fsc tests/ux/level.fsc tests/ux/moment.fsc tests/ux/named.fsc tests/ux/no_clock.fsc tests/ux/notes.fsc tests/ux/own_files.fsc tests/ux/setup_files.fsc tests/ux/sounds.fsc tests/ux/stage.fsc tests/ux/stopped.fsc tests/ux/stress.fsc tests/ux/zones_file.fsc,$(wildcard tests/ux/*.fsc)))
+UX_SCENES := $(patsubst tests/ux/%.fsc,%,$(filter-out tests/ux/app.fsc tests/ux/blue.fsc tests/ux/cards.fsc tests/ux/clock.fsc tests/ux/folders.fsc tests/ux/hardware.fsc tests/ux/hardware_check.fsc tests/ux/level.fsc tests/ux/moment.fsc tests/ux/named.fsc tests/ux/no_clock.fsc tests/ux/notes.fsc tests/ux/own_files.fsc tests/ux/setup_files.fsc tests/ux/sounds.fsc tests/ux/stage.fsc tests/ux/stopped.fsc tests/ux/stress.fsc tests/ux/weather_items.fsc tests/ux/zones_file.fsc,$(wildcard tests/ux/*.fsc)))
 # Stand-in hardware, see tests/ux/hardware.fsc.
-UX_SERVICES := $(addprefix $(UX_BIN)/,fake-network full-network fake-bluetooth fake-audio fake-battery fake-power-profiles fake-printers fake-drives)
+UX_SERVICES := $(addprefix $(UX_BIN)/,fake-network full-network fake-bluetooth fake-audio fake-battery fake-power-profiles fake-printers fake-drives fake-weather)
 UX_SUFFIX := $(if $(filter silver,$(THEME)),-silver)$(if $(filter 200,$(SCALE)),-200)$(addprefix -,$(EFFECTS))
-UX_DESKTOP = $(addprefix $(LIVE_STAGE)/,lopix-wm lopix-session lopix-shell lopix-settings lopix-notifications lopix-powerd lopix-composite lopix-open-with lopix-screenshot lopix-screenshot-overlay lopix-recorder lopix-screen-share lopix-finder) build/live-logind $(UX_BIN)/ux-app $(UX_BIN)/clock.so $(UX_BIN)/moment.so $(UX_BIN)/no_clock.so $(UX_SERVICES)
+UX_DESKTOP = $(addprefix $(LIVE_STAGE)/,lopix-wm lopix-session lopix-shell lopix-settings lopix-notifications lopix-powerd lopix-composite lopix-open-with lopix-screenshot lopix-screenshot-overlay lopix-recorder lopix-screen-share lopix-finder lopix-weather) build/live-logind $(UX_BIN)/ux-app $(UX_BIN)/clock.so $(UX_BIN)/moment.so $(UX_BIN)/no_clock.so $(UX_SERVICES)
 UX_RUN = bash -c 'DBUS_SYSTEM_BUS_ADDRESS="$$DBUS_SESSION_BUS_ADDRESS" exec /opt/ux/$(1)'
 
 # Programs that the live session tests do not need.
+$(LIVE_STAGE)/lopix-weather: src/weather/main.fsc $(wildcard src/weather/*.fsc) VERSION $(SHARED_INPUTS) $(LIVE_STAMP) $(LIB_INPUTS) | $(LIVE_STAGE)
+	$(COMPILE) $< -o $@
+# There is no network in a sandbox, so this answers in its place.
+UX_WEATHER = --ro-bind "$(CURDIR)/$(UX_BIN)/fake-weather" /opt/lopix/bin/lopix-weather
+
 $(LIVE_STAGE)/lopix-finder: src/finder/main.fsc $(wildcard src/finder/*.fsc) $(SHARED_INPUTS) $(LIVE_STAMP) $(LIB_INPUTS) | $(LIVE_STAGE)
 	$(COMPILE) $< -o $@
 
@@ -46,6 +51,7 @@ $(UX_BIN)/fake-battery: tests/battery/mock.fsc
 $(UX_BIN)/fake-printers: tests/customization/cups_fixture.fsc
 $(UX_BIN)/fake-power-profiles: tests/power_profiles/fixture.fsc
 $(UX_BIN)/fake-drives: tests/removable_media/fixture.fsc
+$(UX_BIN)/fake-weather: tests/weather/stand_in.fsc $(SHARED_INPUTS)
 $(UX_SERVICES): ux-review.mk $(LIB_INPUTS) $(LIVE_STAMP) | $(UX_BIN)
 	$(COMPILE) -I tests $(firstword $(filter tests/%,$^)) -o $@
 
@@ -56,7 +62,7 @@ ux-words:
 	@build/quick/words/run src list
 
 # The recipe sets the shell variable out to the directory the pictures go to.
-ux-shot ux-review-test: private PRIVATE_EXTRA = --bind "$(CURDIR)/$(LIVE_STAGE)" /opt/lopix/bin --ro-bind "$(CURDIR)/$(UX_BIN)" /opt/ux --bind "$$out" /out --ro-bind "$(CURDIR)/$(UX_BIN)/fake-audio" /usr/bin/pw-dump --ro-bind "$(CURDIR)/$(UX_BIN)/fake-audio" /usr/bin/wpctl --setenv UX_THEME $(THEME) --setenv UX_SCALE $(SCALE) --setenv UX_EFFECTS "$(EFFECTS)"
+ux-shot ux-review-test: private PRIVATE_EXTRA = --bind "$(CURDIR)/$(LIVE_STAGE)" /opt/lopix/bin --ro-bind "$(CURDIR)/$(UX_BIN)" /opt/ux --bind "$$out" /out --ro-bind "$(CURDIR)/$(UX_BIN)/fake-audio" /usr/bin/pw-dump --ro-bind "$(CURDIR)/$(UX_BIN)/fake-audio" /usr/bin/wpctl --setenv UX_THEME $(THEME) --setenv UX_SCALE $(SCALE) --setenv UX_EFFECTS "$(EFFECTS)" $(UX_WEATHER)
 # Two printers that are not real, for the page and the messages about them.
 ifneq ($(filter $(SCENE),settings-printers printing-message),)
 ux-shot: private PRIVATE_EXTRA += --overlay-src /usr/bin --tmp-overlay /usr/bin --ro-bind "$(CURDIR)/$(UX_BIN)/fake-printers" /usr/bin/lpstat --ro-bind "$(CURDIR)/$(UX_BIN)/fake-printers" /usr/bin/cancel --ro-bind "$(CURDIR)/$(UX_BIN)/fake-audio" /usr/bin/pw-dump --ro-bind "$(CURDIR)/$(UX_BIN)/fake-audio" /usr/bin/wpctl
@@ -106,7 +112,8 @@ $(UX_BIN)/settings-sound: tests/ux/sounds.fsc
 $(UX_BIN)/now-playing $(UX_BIN)/edit-drag-in: tests/ux/sounds.fsc tests/ux/named.fsc tests/settings_frame_access/reader.fsc | $(UX_BIN)/sound-player
 $(UX_BIN)/desktop-widgets $(UX_BIN)/desktop-widgets-edit $(UX_BIN)/desktop-widgets-drag $(UX_BIN)/desktop-widgets-keys: tests/ux/cards.fsc tests/ux/sounds.fsc tests/ux/named.fsc tests/settings_frame_access/reader.fsc | $(UX_BIN)/sound-player
 $(UX_BIN)/own-widgets $(UX_BIN)/own-widgets-edit: tests/ux/own_files.fsc tests/ux/named.fsc tests/settings_frame_access/reader.fsc
-$(UX_BIN)/folder $(UX_BIN)/folder-side $(UX_BIN)/trash-box: tests/ux/folders.fsc tests/ux/named.fsc tests/settings_frame_access/reader.fsc
+$(UX_BIN)/folder $(UX_BIN)/folder-side $(UX_BIN)/folder-options $(UX_BIN)/trash-box: tests/ux/folders.fsc tests/ux/named.fsc tests/settings_frame_access/reader.fsc
+$(UX_BIN)/weather $(UX_BIN)/weather-side $(UX_BIN)/weather-options: tests/ux/weather_items.fsc tests/ux/named.fsc tests/settings_frame_access/reader.fsc
 $(UX_BIN)/system-load: tests/ux/named.fsc tests/settings_frame_access/reader.fsc
 $(UX_BIN)/desktop-icons $(UX_BIN)/desktop-icons-drive $(UX_BIN)/desktop-icons-menu $(UX_BIN)/desktop-icons-rename $(UX_BIN)/start-drives: tests/desktop_icons/home.fsc src/shared/icon_places.fsc
 

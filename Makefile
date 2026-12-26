@@ -99,6 +99,10 @@ build/lopix-screen-share: src/session/screen_share_cli.fsc $(wildcard src/sessio
 build/lopix-recorder: $(wildcard src/record/*.fsc) $(SHARED_INPUTS) | build
 	$(COMPILE) src/record/main.fsc -o $@
 
+# The weather for its widget.
+build/lopix-weather: $(wildcard src/weather/*.fsc) VERSION $(SHARED_INPUTS) | build
+	$(COMPILE) src/weather/main.fsc -o $@
+
 # The names of the files of the user.
 build/lopix-finder: $(wildcard src/finder/*.fsc) $(SHARED_INPUTS) | build
 	$(COMPILE) src/finder/main.fsc -o $@

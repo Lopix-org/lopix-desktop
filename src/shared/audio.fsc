@@ -2,7 +2,8 @@
 // library that PulseAudio and PipeWire both answer. Apps play through the same one,
 // so where they are heard, this works too. The library is loaded when it is first
 // needed. A Controller belongs to one thread, keeps its connection between two
-// readings and waits for each answer, at most timeout_ms.
+// readings and waits for each answer, at most timeout_ms. One that follows also hears
+// from the service when something changed.
 import std.env as env
 import std.fs
 import std.math
@@ -12,6 +13,7 @@ import std.os
 extern "libc.so.6" fn dlopen(name: *const u8, flags: i32) -> *void
 extern "libc.so.6" fn dlsym(handle: *void, symbol: *const u8) -> *void
 extern "libc.so.6" fn getuid() -> u32
+extern "libc.so.6" fn poll(fds: *Poll, n: i64, timeout: i32) -> i32
 
 enum DeviceKind { Sink, Source, StreamOutput, StreamInput }
 enum Status { Closed, Absent, Ready, Failed, Denied }
@@ -21,6 +23,7 @@ const MAX_NODES = 64
 const MAX_VOLUME = 1500
 const LIBRARY = "libpulse.so.0"
 
+struct Poll { fd: i32, events: i16, ready: i16 }
 struct Config { library: *const u8, timeout_ms: i64 }
 struct Node {
     id: u32, name: [128]u8, description: [128]u8, kind: DeviceKind,
@@ -38,6 +41,12 @@ struct Controller {
     cfg: Config, status: Status, snapshot: Snapshot, has_snapshot: bool,
     generation: u64, authority: u64, error: Status,
     lib: Library, loop_: *void, context: *void,
+    // It wants to hear of changes, and the service tells them on this connection.
+    follow: bool, told: bool,
+    // Something changed, or the connection ended, since the last reading began.
+    stale: bool,
+    // What await waits for beside the service.
+    extra: []Poll,
 }
 
 // ---- The library -----------------------------------------------------------
@@ -67,6 +76,7 @@ type Word = extern fn(*const void,*const u8) -> *const u8
 type List = extern fn(*void,*void,*Reading) -> *void
 type Loud = extern fn(*void,u32,*const Volume,*void,*Reading) -> *void
 type Mute = extern fn(*void,u32,i32,*void,*Reading) -> *void
+type One = extern fn(*void,u32,*void,*Reading) -> *void
 type Choose = extern fn(*void,*const u8,*void,*Reading) -> *void
 struct Library {
     tried: bool, there: bool,
@@ -78,7 +88,10 @@ struct Library {
     operation: Tell, cancel: Plain, operation_free: Plain,
     word: Word,
     server: extern fn(*void,*void,*Reading) -> *void,
-    lists: [4]List, loud: [4]Loud, mute: [4]Mute, choose: [2]Choose,
+    lists: [4]List, one: [4]One, loud: [4]Loud, mute: [4]Mute, choose: [2]Choose,
+    // Only for one that follows.
+    tells: bool, subscribe: One, on_change: extern fn(*void,*void,*Controller),
+    on_poll: extern fn(*void,*void,*Controller),
 }
 
 // Each Controller looks it up for itself, so threads share nothing.
@@ -97,8 +110,10 @@ fn load(lib: *Library, name: *const u8) -> bool {
         "pa_context_set_sink_input_volume","pa_context_set_source_output_volume",
         "pa_context_set_sink_mute_by_index","pa_context_set_source_mute_by_index",
         "pa_context_set_sink_input_mute","pa_context_set_source_output_mute",
-        "pa_context_set_default_sink","pa_context_set_default_source"]
-    var at: [30]*void
+        "pa_context_set_default_sink","pa_context_set_default_source",
+        "pa_context_get_sink_info_by_index","pa_context_get_source_info_by_index",
+        "pa_context_get_sink_input_info","pa_context_get_source_output_info"]
+    var at: [34]*void
     for i, one in names {
         at[i] = dlsym(h,one)
         if at[i] == null { return false }
@@ -123,8 +138,18 @@ fn load(lib: *Library, name: *const u8) -> bool {
         lib.lists[i] = at[16+i] as List
         lib.loud[i] = at[20+i] as Loud
         lib.mute[i] = at[24+i] as Mute
+        lib.one[i] = at[30+i] as One
     }
     for i in 0..2 { lib.choose[i] = at[28+i] as Choose }
+    let subscribe = dlsym(h,"pa_context_subscribe")
+    let on_change = dlsym(h,"pa_context_set_subscribe_callback")
+    let on_poll = dlsym(h,"pa_mainloop_set_poll_func")
+    if subscribe != null && on_change != null && on_poll != null {
+        lib.subscribe = subscribe as One
+        lib.on_change = on_change as extern fn(*void,*void,*Controller)
+        lib.on_poll = on_poll as extern fn(*void,*void,*Controller)
+        lib.tells = true
+    }
     lib.there = true
     return true
 }
@@ -171,6 +196,7 @@ fn open_default(c: *Controller) -> bool { let cfg = default_config(); return ope
 fn hang_up(c: *Controller) {
     if c.context != null { c.lib.disconnect(c.context); c.lib.context_free(c.context); c.context = null }
     if c.loop_ != null { c.lib.loop_free(c.loop_); c.loop_ = null }
+    c.told = false
 }
 fn close(c: *Controller) {
     hang_up(c)
@@ -195,7 +221,7 @@ fn dial(c: *Controller) -> Status {
     if c.context != null && c.lib.connect(c.context,server,1,null) >= 0 {
         let end = os_clock_ns()+c.cfg.timeout_ms*1000000
         while c.lib.state(c.context) < READY && turn(c,end) {}
-        if c.lib.state(c.context) == READY { return Status.Ready }
+        if c.lib.state(c.context) == READY { listen(c); return Status.Ready }
     }
     hang_up(c)
     return Status.Failed
@@ -209,6 +235,50 @@ fn wait_for(c: *Controller, op: *void) -> bool {
     if !done { c.lib.cancel(op) }
     c.lib.operation_free(op)
     return done
+}
+
+// ---- Changes that others make -----------------------------------------------
+
+// PA_SUBSCRIPTION_MASK of the four lists, and of the server with its default devices.
+const LISTS_AND_SERVER: u32 = 143
+
+fn on_change(context: *void, what: u32, index: u32, c: *Controller) { c.stale = true }
+// Our own descriptors wait together with those of the library.
+fn on_poll(fds: *Poll, n: u64, timeout: i32, c: *Controller) -> i32 {
+    var all: [32]Poll
+    let own = n as i64
+    if own+c.extra.len > 32 { return poll(fds,own,timeout) }
+    for i in 0..own { all[i] = fds[i] }
+    for i in 0..c.extra.len { all[own+i] = c.extra[i] }
+    let rc = poll(&all,own+c.extra.len,timeout)
+    if rc < 0 { return rc }
+    for i in 0..own { fds[i].ready = all[i].ready }
+    for i in 0..c.extra.len { c.extra[i].ready = all[own+i].ready }
+    return rc
+}
+// Without an answer it stays as it was: who wants to know has to read now and then.
+fn listen(c: *Controller) {
+    if !c.follow || !c.lib.tells { return }
+    c.lib.on_poll(c.loop_,on_poll as *void,c)
+    c.lib.on_change(c.context,on_change as *void,c)
+    var r: Reading
+    c.told = wait_for(c,c.lib.subscribe(c.context,LISTS_AND_SERVER,on_done as *void,&r)) && r.accepted
+}
+// True while the service says by itself when something changed. The Controller must
+// not move from open to close.
+fn hears(c: *const Controller) -> bool { return c.told }
+// Sleeps until one of these is ready, the time is over (-1 is never), or the service
+// has something to say.
+fn await(c: *Controller, fds: []Poll, timeout_ms: i32) {
+    if !c.told { let _ = poll(fds.ptr,fds.len,timeout_ms); return }
+    var us: i32 = -1
+    if timeout_ms >= 0 { us = (min_i64(timeout_ms as i64,2000000)*1000) as i32 }
+    c.extra = fds
+    let good = c.lib.prepare(c.loop_,us) >= 0 && c.lib.wait(c.loop_) >= 0
+    c.extra = fds[..0]
+    if good && c.lib.dispatch(c.loop_) >= 0 && c.lib.state(c.context) == READY { return }
+    hang_up(c)
+    c.stale = true
 }
 
 // ---- Reading ---------------------------------------------------------------
@@ -334,6 +404,8 @@ fn failed(c: *Controller, why: Status) -> bool {
 }
 fn refresh(c: *Controller) -> bool {
     var r: Reading
+    // What changes from here on may be missed by this reading.
+    c.stale = false
     let status = read(c,&r)
     if status != Status.Ready { return failed(c,status) }
     take(c,&r)
@@ -370,28 +442,51 @@ fn on_done(context: *void, success: i32, r: *Reading) { r.accepted = success != 
 // The service said yes. PipeWire may still show the old state for a moment, and a
 // sound card may round, so this waits a little and then takes what there is.
 const SETTLE = 12
-fn settle(c: *Controller, id: u32, volume: i64, mute: i64, chosen: bool) -> bool {
+fn settle(c: *Controller, obs: *const Observation, volume: i64, mute: i64) -> bool {
+    for i in 0..SETTLE {
+        var r: Reading
+        if !read_one(c,&r,obs) { break }
+        let n = &r.all.nodes[0]
+        if (volume < 0 || abs_i64(n.volume_permille as i64-volume) <= 2) && (mute < 0 || n.muted == (mute != 0)) { break }
+        if i+1 < SETTLE { os_sleep_ms(15) }
+    }
+    return refresh(c)
+}
+// Which one is the default is said by the server and not by the device.
+fn settle_default(c: *Controller, id: u32) -> bool {
     for i in 0..SETTLE {
         if !refresh(c) { return false }
         let n = node_of(c,id)
-        if n == null { break }
-        if (volume < 0 || abs_i64(n.volume_permille as i64-volume) <= 2) && (mute < 0 || n.muted == (mute != 0)) && (!chosen || n.is_default) { break }
+        if n == null || n.is_default { break }
         if i+1 < SETTLE { os_sleep_ms(15) }
     }
     return true
 }
+// Only this device or app, as it is now. False when it is gone.
+fn read_one(c: *Controller, r: *Reading, obs: *const Observation) -> bool {
+    r.word = c.lib.word
+    r.kind = obs.kind
+    r.look_for = obs.id
+    if c.context == null || !wait_for(c,c.lib.one[obs.kind as i64](c.context,index_of(obs.id,obs.kind),on_node as *void,r)) { return false }
+    // Another one can have its number by now.
+    return !r.failed && r.all.count == 1 && str_equal(&r.all.nodes[0].name,&obs.name)
+}
 // A change is sent once and never again by itself.
-fn finish(c: *Controller, r: *Reading, op: *void, id: u32, volume: i64, mute: i64, chosen: bool) -> bool {
+fn accepted(c: *Controller, r: *Reading, op: *void) -> bool {
     if !wait_for(c,op) { hang_up(c); return failed(c,Status.Failed) }
     if !r.accepted { c.error = Status.Denied; return false }
-    return settle(c,id,volume,mute,chosen)
+    return true
 }
 fn set_volume(c: *Controller, obs: *const Observation, permille: u32) -> bool {
     if permille > MAX_VOLUME || !obs_valid(c,obs) { c.error = Status.Failed; return false }
     // The channels as they are now, so that left and right keep their difference.
-    var r = Reading { look_for:obs.id }
-    let status = read(c,&r)
-    if status != Status.Ready { return failed(c,status) }
+    var r: Reading
+    if !read_one(c,&r,obs) {
+        // Gone, or the connection is.
+        r = Reading { look_for:obs.id }
+        let status = read(c,&r)
+        if status != Status.Ready { return failed(c,status) }
+    }
     if r.volume.channels == 0 || r.volume.channels > 32 { c.error = Status.Failed; return false }
     let now = loudest(&r.volume) as i64
     let next = (permille as i64*FULL+500)/1000
@@ -401,14 +496,14 @@ fn set_volume(c: *Controller, obs: *const Observation, permille: u32) -> bool {
     }
     let k = obs.kind as i64
     let op = c.lib.loud[k](c.context,index_of(obs.id,obs.kind),&r.volume,on_done as *void,&r)
-    return finish(c,&r,op,obs.id,permille as i64,-1,false)
+    return accepted(c,&r,op) && settle(c,obs,permille as i64,-1)
 }
 fn set_mute(c: *Controller, obs: *const Observation, muted: bool) -> bool {
     if !obs_valid(c,obs) || c.context == null { c.error = Status.Failed; return false }
     var r: Reading
     let k = obs.kind as i64
     let op = c.lib.mute[k](c.context,index_of(obs.id,obs.kind),muted as i32,on_done as *void,&r)
-    return finish(c,&r,op,obs.id,-1,muted as i64,false)
+    return accepted(c,&r,op) && settle(c,obs,-1,muted as i64)
 }
 fn set_default(c: *Controller, obs: *const Observation) -> bool {
     if !obs_valid(c,obs) || c.context == null || (obs.kind != DeviceKind.Sink && obs.kind != DeviceKind.Source) { c.error = Status.Failed; return false }
@@ -416,5 +511,5 @@ fn set_default(c: *Controller, obs: *const Observation) -> bool {
     let name = obs.name
     let choose = c.lib.choose[obs.kind as i64]
     let op = choose(c.context,&name,on_done as *void,&r)
-    return finish(c,&r,op,obs.id,-1,-1,true)
+    return accepted(c,&r,op) && settle_default(c,obs.id)
 }

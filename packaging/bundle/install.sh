@@ -146,6 +146,8 @@ systemctl reload dbus-broker.service 2>/dev/null || systemctl reload dbus.servic
 
 say "Lopix is installed"
 [ ${#left[@]} = 0 ] || printf 'Not installed, and only a part of Lopix misses it: %s\n' "${left[*]}"
+[ -d "/usr/lib/modules/$(uname -r)" ] || [ -d "/lib/modules/$(uname -r)" ] ||
+    printf '\033[1mRestart the computer first: the update brought a new kernel.\033[0m\n'
 manager=$(basename "$(readlink -f /etc/systemd/system/display-manager.service 2>/dev/null || true)" .service)
 if [ -n "$manager" ] && [ "$manager" != display-manager ]; then
     echo "Log out. At the login screen ($manager) choose \"Lopix Desktop\" in the list of sessions, and log in."

@@ -1,0 +1,272 @@
+// The brightness of every monitor that lets it be changed, from 1 to 100. The
+// Shell has one controller of shared.brightness, and it is here: for the icon
+// Brightness with its panel, and for the one slider in Power and screen. It is open
+// only while a panel shows it, for a moment after the wheel turned, and once to
+// learn which monitors there are. Closed it asks no monitor and wakes nobody.
+import lopix.service.client as svc
+import shared.backlight as bl
+import shared.brightness as br
+import shell.platform
+import shell.status_live as sl
+import shell.status_menu as own_menu
+import shell.widget_live as widgets
+import shell.widget_options as options
+import std.fs
+import std.math
+import std.mem
+import std.os
+
+const NONE_HERE = "No monitor here lets its brightness be changed"
+const SEARCHING = "Looking for monitors with a brightness…"
+const RETRY_MS = 2000
+const LOOK_MS = 3000 // So long a monitor may take to answer.
+const HOLD_MS = 2000 // After the wheel it stays open, as more turns often follow.
+const STEP = 5
+const NEVER = 0x7fffffffffffffffi64
+enum User { Panel = 1, Power = 2 }
+
+// Want is a percentage, -1 for nothing. Sent is the value on its way.
+// Mark is 0 for the panel of a laptop, see shared.backlight.
+struct Screen { name: [128]u8, mark: u64, there: bool, raw: u32, most: u32, want: i64, sent: i64 }
+struct Live {
+    users: i64, until: i64, look_until: i64, open: bool, opened: i64, retry_at: i64,
+    // Every monitor has answered, or had its time.
+    settled: bool,
+    // It stays when the controller closes. Fresh says that the levels are those of now.
+    list: [bl.MAX_DEVICES]Screen, count: i64, fresh: bool,
+    // The display that Power and screen is about, by its mark, and its place in the
+    // list or that of the laptop's own panel. -1 for neither.
+    display: u64, near: i64,
+    // Somebody asked which ones there are, and that has an answer.
+    asked: bool, known: bool,
+    // Turns of the wheel from before the levels are known, in percent.
+    owed: i64, turn: i64,
+    // The last change failed, until the next one.
+    trouble: bool,
+    // Goes up when anything can look different.
+    revision: i64, watch: u32, timer: u32,
+}
+var live: Live
+// Large, and it must not move while it is open.
+var control: br.Controller
+
+fn now() -> i64 { return os_clock_ns()/1000000 }
+fn readable(fd: i32, events: i32, data: *void) -> i32 { live.watch = 0; return 0 }
+fn due(data: *void) -> i32 { live.timer = 0; return 0 }
+fn disarm() {
+    if live.watch != 0 { g_source_remove(live.watch); live.watch = 0 }
+    if live.timer != 0 { g_source_remove(live.timer); live.timer = 0 }
+}
+
+// ---- Who needs it -----------------------------------------------------------
+
+fn use(who: i64, on: bool) {
+    if on { live.users |= who; live.retry_at = 0; live.trouble = false } else { live.users &= ~who }
+    live.revision += 1
+    step()
+}
+// Which monitors are there now?
+fn look() {
+    live.asked = true
+    live.look_until = now()+LOOK_MS
+    if live.open { live.opened = now(); live.settled = false }
+    live.retry_at = 0
+    step()
+}
+// Only when nobody has asked yet.
+fn find() { if !live.known { look() } }
+fn monitors_changed() { live.asked = false; live.known = false }
+fn shutdown() { live.users = 0; live.until = 0; live.look_until = 0; disarm(); shut() }
+
+fn wanted() -> bool {
+    if live.owed != 0 { return true }
+    for &s in live.list[..live.count] { if s.want >= 0 { return true } }
+    return false
+}
+fn forget() {
+    live.owed = 0
+    for &s in live.list[..live.count] { s.want = -1; s.sent = -1 }
+}
+fn shut() {
+    if live.open { br.close(&control) }
+    live.open = false
+    forget()
+    if live.fresh { live.fresh = false; live.revision += 1 }
+}
+
+// Once per turn of the Shell's loop, and after every request.
+fn step() {
+    if !live.asked && options.chosen(&widgets.saved.view,sl.Kind.Light) { live.asked = true; live.look_until = now()+LOOK_MS }
+    disarm()
+    if live.open && !live.settled && now() >= live.opened+LOOK_MS { settle() }
+    if live.users == 0 && now() >= live.until && now() >= live.look_until && (!live.open || !wanted()) {
+        shut()
+        if live.asked && !live.known { live.known = true; live.revision += 1 }
+        return
+    }
+    if !live.open && now() >= live.retry_at { connect() }
+    if live.open { advance() }
+    arm()
+}
+fn connect() {
+    live.retry_at = now()+RETRY_MS
+    if !fs_exists("/run/dbus/system_bus_socket") || !br.open_default(&control) { return }
+    live.open = true; live.opened = now(); live.settled = false
+    for &s in live.list[..live.count] { s.there = false }
+}
+// What has not answered until now is gone.
+fn settle() {
+    live.settled = true
+    // That was all somebody wanted to know.
+    live.look_until = 0
+    if !live.fresh { return }
+    var n = 0
+    for i in 0..live.count {
+        if !live.list[i].there { if live.near == i { live.near = -1 }; continue }
+        if live.near == i { live.near = n }
+        live.list[n] = live.list[i]; n += 1
+    }
+    if n != live.count { live.count = n; live.revision += 1 }
+    if n == 0 { live.owed = 0 }
+}
+fn arm() {
+    var at = NEVER
+    var want: svc.Interest
+    if live.open && br.interest(&control,&want) {
+        live.watch = g_unix_fd_add(want.fd,want.events as i32 | 56,readable,null)
+        if want.deadline_us != bl.NO_DEADLINE { at = (want.deadline_us/1000) as i64+1 }
+    }
+    if live.open && !live.settled { at = min_i64(at,live.opened+LOOK_MS) }
+    if !live.open { at = min_i64(at,live.retry_at) }
+    if live.users == 0 { let end = max_i64(live.until,live.look_until); if now() < end { at = min_i64(at,end) } }
+    if at != NEVER { live.timer = g_timeout_add(max_i64(0,at-now()) as u32,due,null) }
+}
+
+// ---- Reading ----------------------------------------------------------------
+
+fn advance() {
+    for i in 0..64 {
+        let rc = br.dispatch(&control)
+        if rc < 0 { if wanted() { failed() }; shut(); return }
+        if rc == 0 { break }
+    }
+    match br.status(&control) {
+        br.Status.Ready => {
+            var all: bl.Snapshot
+            if !br.devices(&control,&all) { return }
+            take(&all)
+            send()
+            // It was only a look, and that is over.
+            if live.users == 0 && live.look_until == 0 && now() >= live.until && !wanted() { live.known = true; shut() }
+        }
+        br.Status.Absent => { unknown() }
+        br.Status.Failed, br.Status.Uncertain => {
+            if !wanted() { unknown(); return }
+            // Of several only the one on its way was refused.
+            var one = false
+            for &s in live.list[..live.count] { if s.sent >= 0 { s.want = -1; s.sent = -1; one = true } }
+            if !one { forget() }
+            failed()
+            // The real value comes back.
+            let _ = br.refresh(&control)
+        }
+        _ => {}
+    }
+}
+fn unknown() { if live.fresh { live.fresh = false; live.revision += 1 } }
+
+fn place_of(name: *const u8) -> i64 {
+    for i, &s in live.list[..live.count] { if str_equal(&s.name,name) { return i } }
+    return -1
+}
+fn take(all: *const bl.Snapshot) {
+    var other = !live.fresh
+    for &s in live.list[..live.count] { s.there = false }
+    for &d in all.devices[..all.count] {
+        if d.maximum == 0 { continue }
+        var i = place_of(&d.name)
+        if i < 0 {
+            if live.count == bl.MAX_DEVICES { continue }
+            i = live.count
+            live.count += 1
+            // In the order of the controller, also when one answers late.
+            while i > 0 && (d.mark == 0 && live.list[i-1].mark != 0 || d.mark != 0 && live.list[i-1].mark != 0 && bl.str_cmp(&live.list[i-1].name,&d.name) > 0) { live.list[i] = live.list[i-1]; i -= 1 }
+            live.list[i] = Screen { name:d.name,want:-1,sent:-1 }
+            other = true
+        }
+        let s = &live.list[i]
+        if s.raw != d.current || s.most != d.maximum { other = true }
+        s.there = true; s.mark = d.mark; s.raw = d.current; s.most = d.maximum
+    }
+    live.fresh = true
+    if live.count > 0 { live.known = true }
+    // A monitor on a cable takes its time, so one that is missing is gone only later.
+    if live.settled || br.settled(&control,0) { settle() }
+    var which = br.device_for(&control,all,live.display)
+    // Never another monitor on a cable.
+    if which < 0 && all.count > 0 && all.devices[0].mark == 0 { which = 0 }
+    var near = -1
+    if which >= 0 { near = place_of(&all.devices[which].name) }
+    if near != live.near { live.near = near; other = true }
+    if other { live.revision += 1 }
+    if live.owed != 0 && live.count > 0 { let by = live.owed; live.owed = 0; turn_all(by) }
+}
+
+// A panel begins with the last levels, until the monitors have told those of now.
+fn lost() -> bool { return live.settled && !live.fresh }
+fn shown(i: i64) -> bool { return live.fresh && i >= 0 && i < live.count }
+fn level(i: i64) -> i64 {
+    let s = &live.list[i]
+    if s.want >= 0 { return s.want }
+    if s.most == 0 { return 0 }
+    return max_i64(1,(s.raw as i64*100+s.most as i64/2)/s.most as i64)
+}
+
+// ---- Changing ---------------------------------------------------------------
+
+fn failed() {
+    live.trouble = true
+    live.revision += 1
+    if live.users == 0 { own_menu.say("The brightness could not be changed.") }
+}
+// Never dark, as then nobody finds the way back.
+fn wish(i: i64, percent: i64) {
+    let next = max_i64(1,min_i64(100,percent))
+    if next == level(i) { return }
+    live.list[i].want = next
+    live.trouble = false
+    live.revision += 1
+}
+fn want(i: i64, percent: i64) { if shown(i) { wish(i,percent); step() } }
+fn turn_all(by: i64) { for i in 0..live.count { wish(i,level(i)+by) } }
+// The wheel over the icon or over the panel: all of them by the same step.
+fn scroll(up: bool) -> bool {
+    if live.count == 0 { return false }
+    var by = STEP
+    if !up { by = -STEP }
+    if live.fresh { turn_all(by) } else { live.owed += by }
+    live.until = now()+HOLD_MS
+    sl.scrolled(sl.Kind.Light)
+    step()
+    return true
+}
+// One request goes out at a time, and the newest wish counts.
+fn send() {
+    for k in 0..live.count {
+        let i = (live.turn+k)%live.count
+        let s = &live.list[i]
+        if s.want < 0 || !s.there { continue }
+        let raw = max_i64(1,(s.most as i64*s.want+50)/100)
+        if s.raw as i64 == raw { s.want = -1; s.sent = -1; live.revision += 1; continue }
+        // It answered, and yet the monitor is not as asked.
+        if s.sent == raw || !br.select(&control,&s.name) || !br.request_selected(&control,raw as u32) {
+            s.want = -1; s.sent = -1
+            failed()
+            let _ = br.refresh(&control)
+            return
+        }
+        s.sent = raw
+        live.turn = i+1
+        return
+    }
+}

@@ -14,7 +14,7 @@ PICKER_TESTS = task-picker-controls-plain task-picker-controls-composite \
 $(PICKER_TESTS): PRIVATE_EXTRA = --setenv LOPIX_ISOLATED 1 --bind "$(CURDIR)/build/$@" /gallery
 task-picker-controls-composite task-picker-baseline-composite: PRIVATE_EXTRA += --ro-bind "$(abspath $(COMPOSITE))" /composite
 
-$(PICKER_TESTS): build/task-picker-live build/lopix-shell build/lopix-wm | build
+$(PICKER_TESTS): build/task-picker-live build/lopix-shell build/lopix-wm build/lopix-session | build
 	mkdir -p build/$@
 	$(PRIVATE) timeout 90 dbus-run-session -- /build/task-picker-live $(if $(filter task-picker-controls-%,$@),controls,preview) $(if $(filter %-composite,$@),composite,plain)
 

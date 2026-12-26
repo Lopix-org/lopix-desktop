@@ -1,0 +1,232 @@
+// One set of client observations for Start and all task strips. The WM list
+// determines enumeration order. Slots survive a reorder, never a withdrawal.
+// Only the projections keep references after the snapshot has been checked,
+// and they copy the bytes they need.
+import lopix.x11.core
+import lopix.x11.events as ev
+import lopix.x11.properties as prop
+import lopix.x11.windows as win
+import shared.workareas as wa
+import shared.window_title as titles
+import shared.workspaces as ws
+import shell.task_source as source
+import shell.tasks as tasks
+import shell.spaces as spaces
+import shell.docks as docks
+import shell.question as question
+import shell.edit_launcher as launcher
+import std.mem
+
+const LIMIT = 4096
+const BATCH = 32
+struct Client {
+    id: u32, frame: u32, bounds: wa.Bounds,
+    kept: bool, watched: bool, dirty: bool, moved: bool, local: bool,
+    dock: bool, reserves: bool, iconic: bool, modal: bool, skip: bool, owner: u32,
+    home: u32, sticky: bool, ordinal: i64,
+    pair: [513]u8, length: i64, title: [512]u8,
+}
+var rows: [LIMIT]Client
+var order: [LIMIT]i64
+var count: i64
+var index: [8192]i64
+var home_key: u32
+var legacy: u32
+var active: u32
+
+fn slot(id: u32) -> i64 {
+    var at = source.hash_slot(id)
+    while index[at] != 0 && rows[index[at]-1].id != id { at = (at+1)&8191 }
+    return at
+}
+fn find(id: u32) -> *Client {
+    let i = index[slot(id)]-1
+    if i < 0 { return null }
+    return &rows[i]
+}
+
+// Rebuild the bounded index using the old one to match survivors. The list
+// may be completely replaced, even when every slot was in use.
+fn arrange(ids: []const u32, reset: bool) -> bool {
+    if ids.len > LIMIT { return false }
+    var used: [LIMIT]bool
+    for i,id in ids {
+        if id == 0 { return false }
+        let old = index[slot(id)]-1
+        if old >= 0 {
+            if used[old] { return false }
+            used[old] = true
+        }
+        order[i] = old
+    }
+    for &entry in index { *entry = 0 }
+    var free = 0
+    for i,id in ids {
+        if order[i] < 0 {
+            while used[free] { free += 1 }
+            order[i] = free
+            rows[free] = Client { id:id,dirty:true }
+            free += 1
+        }
+        let at = slot(id)
+        if index[at] != 0 { return false }
+        index[at] = order[i]+1
+        if reset { rows[order[i]] = Client { id:id,dirty:true } }
+    }
+    count = ids.len
+    return true
+}
+
+// Observe before popup dispatch can consume an event. Both a frame and
+// its client may move. A new parent needs a new structure subscription.
+fn note(e: *const ev.Event) -> bool {
+    if e.kind == 28 {
+        let c = find(e.window)
+        if c == null { return false }
+        if e.atom == tasks.atoms.strut || e.atom == legacy { return c.dock }
+        if e.atom != tasks.atoms.state && e.atom != tasks.atoms.net_state &&
+           e.atom != tasks.atoms.transient && e.atom != tasks.atoms.kind &&
+           e.atom != 67 && e.atom != spaces.client_key && e.atom != home_key { return false }
+        c.dirty = true
+        return true
+    }
+    if e.kind != 17 && e.kind != 18 && e.kind != 19 && e.kind != 21 && e.kind != 22 { return false }
+    var any = false
+    for i in order[..count] {
+        let c = &rows[i]
+        if e.window != c.id && e.window != c.frame { continue }
+        if e.kind == 17 || e.kind == 21 {
+            c.watched = false
+            c.dirty = true
+            c.frame = 0
+        } else if !c.dock { c.moved = true }
+        any = true
+    }
+    return any
+}
+
+fn read_title(d: *const Display, c: *Client) {
+    if titles.window_title(d,c.id,tasks.atoms.name,tasks.atoms.utf8,c.title[..]) == 0 {
+        mem_copy_bytes(&c.title,"Window",7)
+    }
+}
+
+struct Queries {
+    select: u32, kind: u32, state: u32, flags: u32, owner: u32, class_key: u32,
+    home: u32, desk: u32, parent: u32, geometry: u32,
+}
+fn ask(d: *const Display,c: *Client,multi: bool) -> Queries {
+    let id = c.id
+    let local = id == tasks.own || id == question.window_id() || id == launcher.window_id() || docks.owns(id)
+    if c.local != local { *c = Client { id:id,local:local,dirty:true } }
+    var q: Queries
+    if !c.dirty { return q }
+    // Do not replace the Shell's own input masks.
+    if !c.watched && !local {
+        let mask = ev.PROPERTY | ev.STRUCTURE
+        q.select = xcb_change_window_attributes_checked(d.conn,id,0x800,&mask)
+    }
+    q.kind = prop.ask32(d,id,tasks.atoms.kind,4,64)
+    q.state = prop.ask32(d,id,tasks.atoms.state,tasks.atoms.state,2)
+    q.flags = prop.ask32(d,id,tasks.atoms.net_state,4,64)
+    q.owner = prop.ask32(d,id,tasks.atoms.transient,33,1)
+    q.class_key = prop.xcb_get_property(d.conn,0,id,67,31,0,128)
+    if multi {
+        q.home = prop.ask32(d,id,home_key,6,5)
+        q.desk = prop.ask32(d,id,spaces.client_key,6,1)
+    }
+    q.parent = win.xcb_query_tree(d.conn,id)
+    return q
+}
+
+fn take(d: *const Display,c: *Client,q: Queries,next: *const spaces.Applied) -> bool {
+    var kinds: [64]u32
+    let n = prop.take32(d,q.kind,4,kinds[..])
+    if !c.local && !c.watched { c.watched = check(d,q.select) == 0 }
+    c.dock = false
+    for i in 0..n { if kinds[i] == tasks.atoms.dock { c.dock = true } }
+    // monitor_query accepts complete type lists of at most 32 entries.
+    c.reserves = c.dock && n <= 32
+    var state: [2]u32
+    c.iconic = prop.take32(d,q.state,tasks.atoms.state,state[..]) > 0 && state[0] == 3
+    var flags: [64]u32
+    let size = prop.take32(d,q.flags,4,flags[..])
+    c.modal = false; c.skip = false
+    for j in 0..size {
+        if flags[j] == tasks.atoms.modal { c.modal = true }
+        if flags[j] == tasks.atoms.skip { c.skip = true }
+    }
+    var owner: [1]u32
+    c.owner = 0
+    if prop.take32(d,q.owner,33,owner[..]) == 1 { c.owner = owner[0] }
+    c.length = prop.take_property(d,q.class_key,31,8,&c.pair,512)
+    if c.length < 0 { c.length = 0 }
+    c.pair[c.length] = 0
+    var placed = true
+    if next.spaces.count > 1 {
+        var marker: [5]u32
+        var desk: [1]u32
+        let got = prop.take32(d,q.home,6,marker[..])
+        let desktop = prop.take32(d,q.desk,6,desk[..])
+        c.home = marker[1]
+        c.sticky = marker[2] == 1
+        c.ordinal = desk[0] as i64
+        let at = ws.index(&next.spaces,c.home)
+        placed = got == 5 && desktop == 1 && marker[0] == next.revision && marker[2] <= 1 &&
+                 at >= 0 && ((c.sticky && desk[0] == ws.ALL_DESKTOPS) || (!c.sticky && c.ordinal == at))
+    }
+    let tree = win.xcb_query_tree_reply(d.conn,q.parent,null)
+    if tree == null { return false }
+    defer d.release(tree as *void)
+    if !c.local && !c.watched { return false }
+    if c.dock || docks.by_window(c.id) != null { c.frame = 0; return true }
+    if !placed || tree.shorts[8] as i64 > tree.words[1] as i64 { return false }
+    var frame = tree.words[3]
+    if frame == d.screen.root || frame == 0 { frame = c.id }
+    if frame != c.id && frame != c.frame {
+        var a: win.Attributes
+        if win.attributes(d,frame,&a) != 0 || select_events(d,frame,a.your_events | ev.STRUCTURE) != 0 { return false }
+    }
+    c.frame = frame
+    read_title(d,c)
+    return true
+}
+
+fn take_bounds(d: *const Display,c: *Client,seq: u32) -> bool {
+    let r = win.xcb_get_geometry_reply(d.conn,seq,null)
+    if r == null { return false }
+    defer d.release(r as *void)
+    let border = 2*r.shorts[10] as i32
+    c.bounds = wa.Bounds { x:r.shorts[6] as i16 as i32,y:r.shorts[7] as i16 as i32,
+        w:r.shorts[8] as i32+border,h:r.shorts[9] as i32+border }
+    return wa.valid(c.bounds)
+}
+
+fn read(d: *const Display,next: *const spaces.Applied) -> bool {
+    var start = 0
+    while start < count {
+        var end = start+BATCH
+        if end > count { end = count }
+        let batch = order[start..end]
+        var q: [BATCH]Queries
+        var ok = true
+        for j,i in batch { q[j] = ask(d,&rows[i],next.spaces.count > 1) }
+        for j,i in batch {
+            let c = &rows[i]
+            if c.dirty && !take(d,c,q[j],next) { ok = false }
+        }
+        if !ok { return false }
+        for j,i in batch {
+            let c = &rows[i]
+            if (c.dirty || c.moved) && c.frame != 0 { q[j].geometry = win.xcb_get_geometry(d.conn,c.frame) }
+        }
+        for j,i in batch {
+            let c = &rows[i]
+            if (c.dirty || c.moved) && c.frame != 0 && !take_bounds(d,c,q[j].geometry) { ok = false }
+            c.dirty = false; c.moved = false
+        }
+        if !ok { return false }
+        start = end
+    }
+    return true
+}

@@ -3,6 +3,7 @@
 // capture of the taskbar previews and Alt+Tab.
 import lopix.draw.canvas
 import lopix.x11.core
+import lopix.x11.events as ev
 import lopix.x11.properties
 import shared.on_screen as places
 import shared.overview_layout as lay
@@ -33,6 +34,8 @@ var window_count: i64
 struct Tile {
     id: u32, window: i64, title: [512]u8, rename: bool,
     picture: *void, w: i64, h: i64, wanted: bool, failed: bool,
+    frame: u32, damage: u32, changed: bool, retry: bool, hidden: bool,
+    room_w: i64, room_h: i64,
 }
 var tiles: [LIMIT]Tile
 var tile_count: i64
@@ -114,8 +117,21 @@ fn renamed(d: *const Display,t: *Tile) -> bool {
     return !str_equal(&old,&t.title)
 }
 
-fn drop(t: *Tile) {
-    if t.picture != null { cairo_surface_destroy(t.picture) }
+// The shared still capture owns no persistent server resources. The tile
+// owns its DAMAGE subscription from before the first read until retirement.
+fn unwatch(d: *const Display,t: *Tile) {
+    if t.damage != 0 { check(d,wc.xcb_damage_destroy_checked(d.conn,t.damage)); t.damage = 0 }
+}
+fn clear_picture(d: *const Display,t: *Tile) {
+    unwatch(d,t)
+    if t.picture != null { cairo_surface_destroy(t.picture); t.picture = null }
+    t.changed = false
+    t.hidden = false
+    t.retry = false
+    t.wanted = true
+}
+fn drop(d: *const Display,t: *Tile) {
+    clear_picture(d,t)
     *t = Tile {}
 }
 fn read_name(d: *const Display, t: *Tile) {
@@ -131,7 +147,7 @@ fn read(d: *const Display) -> bool {
     for i in 0..tile_count {
         var at = -1
         for j in 0..window_count { if windows[j].id == tiles[i].id { at = j; break } }
-        if at < 0 || !here(&windows[at]) { drop(&tiles[i]); continue }
+        if at < 0 || !here(&windows[at]) { drop(d,&tiles[i]); continue }
         if i != count { tiles[count] = tiles[i]; tiles[i] = Tile {} }
         tiles[count].window = at
         count += 1
@@ -150,20 +166,65 @@ fn read(d: *const Display) -> bool {
         read_name(d,t)
         let w = window_of(i)
         shapes[i] = lay.Shape { w:w.box.w,h:w.box.h }
-        if w.iconic && t.picture != null { cairo_surface_destroy(t.picture); t.picture = null }
-        if w.iconic { t.failed = true } else if t.picture == null { t.wanted = true }
+        if w.iconic || t.frame != w.frame { clear_picture(d,t) }
+        t.frame = w.frame
+        if w.iconic { t.failed = true; t.wanted = false } else if t.picture == null && !t.retry { t.wanted = true }
     }
     return true
 }
 
 // Nothing of it stays while the Overview is closed.
 fn forget(d: *const Display) {
-    for i in 0..tile_count { drop(&tiles[i]) }
+    for i in 0..tile_count { drop(d,&tiles[i]) }
     tile_count = 0
     window_count = 0
     leaving = 0
     kept_by = 0
     if capture_ready { wc.shutdown(d,&capture); capture_ready = false }
+}
+
+// A compositor handoff invalidates even stills with the same frame XID.
+// XFixes is shared on this connection, so only destroy our DAMAGE objects.
+fn notice(d: *const Display,e: *const ev.Event) -> bool {
+    if !capture_ready { return false }
+    wc.on_event(&capture,e)
+    if capture.selection_changed {
+        capture.selection_changed = false
+        for &t in tiles[..tile_count] { clear_picture(d,t) }
+        wc.service(d,&capture)
+        return true
+    }
+    if capture.damage_event != 0 && e.kind == capture.damage_event {
+        for &t in tiles[..tile_count] {
+            if t.damage != 0 && e.raw.words[2] == t.damage { t.changed = true; break }
+        }
+    }
+    if e.kind == 17 || e.kind == 18 || e.kind == 19 || e.kind == 21 {
+        for &t in tiles[..tile_count] {
+            if t.frame != e.window && t.id != e.window { continue }
+            if e.kind != 19 || t.hidden { clear_picture(d,t); return true }
+        }
+    }
+    return false
+}
+
+fn needs_tick(t: *const Tile) -> bool {
+    if t.hidden { return false }
+    if !capture_ready { return t.retry }
+    if !capture.composite_ok { return false }
+    if capture.subscribed && !capture.available { return false }
+    return t.changed || t.retry || t.damage == 0 || !capture.subscribed
+}
+
+fn watch(d: *const Display,t: *Tile) {
+    if !capture.damage_ok || capture.damage_event == 0 || !capture.composite_ok { return }
+    if t.damage == 0 {
+        let id = xcb_generate_id(d.conn)
+        if id == 0 || check(d,wc.xcb_damage_create_checked(d.conn,id,t.frame,wc.NON_EMPTY)) != 0 { return }
+        t.damage = id
+    }
+    // Changes during the read produce the next NonEmpty notification.
+    if check(d,wc.xcb_damage_subtract_checked(d.conn,t.damage,0,0)) != 0 { unwatch(d,t) }
 }
 
 fn same(s: *void, shot: *const wc.Still) -> bool {
@@ -180,18 +241,31 @@ fn take(d: *const Display, i: i64, room: Box) -> bool {
     let t = &tiles[i]
     t.wanted = false
     if window_of(i).iconic || room.w <= 0 || room.h <= 0 { return false }
-    if !capture_ready { capture_ready = wc.init(d,&capture) }
+    t.room_w = room.w; t.room_h = room.h
+    t.changed = false
+    t.hidden = false
+    t.retry = false
+    if !capture_ready {
+        capture_ready = wc.init(d,&capture)
+        if capture_ready { wc.service(d,&capture) }
+    }
+    if capture_ready { watch(d,t) }
     var shot: wc.Still
     if !capture_ready || !wc.picture(d,&capture,window_of(i).frame,
         min_i64(room.w,wc.MAX_PICTURE_W),min_i64(room.h,wc.MAX_PICTURE_H),&shot) {
         let was = t.failed
+        let lost = t.picture != null && shot.reason != wc.Reason.Unreadable
+        if lost { clear_picture(d,t); t.wanted = false }
+        t.hidden = shot.reason == wc.Reason.NotShown || shot.reason == wc.Reason.Gone
+        t.retry = !t.hidden
         t.failed = t.picture == null
-        return t.failed != was
+        return lost || t.failed != was
     }
+    capture.available = true
     if t.picture != null && t.w == shot.width && t.h == shot.height && same(t.picture,&shot) { return false }
     let s = cairo_image_surface_create(0,shot.width as i32,shot.height as i32)
     let to = cairo_image_surface_get_data(s)
-    if to == null { cairo_surface_destroy(s); t.failed = t.picture == null; return true }
+    if to == null { cairo_surface_destroy(s); t.failed = t.picture == null; t.retry = true; return true }
     cairo_surface_flush(s)
     let stride = cairo_image_surface_get_stride(s) as i64
     for y in 0..shot.height { mem_copy_bytes(to+y*stride,capture.pixels+y*capture.stride,shot.width*4) }

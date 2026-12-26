@@ -57,7 +57,6 @@ $(WEATHER_CERTS)/.ready: quick.mk | build
 	@for name in good other; do openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 3650 -subj "/CN=Lopix test" \
 		-addext "subjectAltName=DNS:$(word 1,$(WEATHER_NAMES)),DNS:$(word 2,$(WEATHER_NAMES))" -keyout $(@D)/$$name.key -out $(@D)/$$name.pem 2>/dev/null || exit 1; done
 	@touch $@
-build/quick/weather/run: tests/weather/ask.sh
 quick-run/weather/run: $(WEATHER_CERTS)/.ready
 quick-run/weather/run: private PRIVATE_EXTRA = --uid 0 --gid 0 --cap-add CAP_NET_BIND_SERVICE --ro-bind "$(CURDIR)/$(WEATHER_CERTS)" /certs \
 	--ro-bind "$(CURDIR)/$(WEATHER_CERTS)/hosts" "$(realpath /etc/hosts)" \

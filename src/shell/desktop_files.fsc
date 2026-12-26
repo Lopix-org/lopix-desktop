@@ -8,7 +8,16 @@
 // are plain files, whatever they contain.
 import lopix.draw.canvas
 import lopix.files.app_icons as pictures
+import lopix.files.kinds as kinds
 import lopix.files.looks as looks
+import lopix.files.pictures as art
+import lopix.icons.cache as icache
+import lopix.icons.decode as idec
+import lopix.icons.directory as idir
+import lopix.icons.dirs as idirs
+import lopix.icons.lookup as ilook
+import lopix.icons.naming as naming
+import lopix.ui.paint
 import shared.bluetooth as marks
 import shared.window_title as titles
 import std.fs
@@ -41,6 +50,7 @@ extern "libc.so.6" fn eventfd(initial: u32, flags: i32) -> i32
 extern "libc.so.6" fn poll(fds: *PollFd, n: i64, timeout: i32) -> i32
 extern "libc.so.6" fn inotify_init1(flags: i32) -> i32
 extern "libc.so.6" fn inotify_add_watch(fd: i32, path: *const u8, mask: u32) -> i32
+extern "libc.so.6" fn inotify_rm_watch(fd: i32, wd: i32) -> i32
 extern "libc.so.6" fn fstat(fd: i32, out: *RawStat) -> i32
 extern "libc.so.6" fn getuid() -> u32
 
@@ -48,11 +58,13 @@ struct PollFd { fd: i32, events: i16, ready: i16 }
 // As the kernel writes it on x86-64, for the owner.
 struct RawStat { dev: u64, ino: u64, links: u64, mode: u32, uid: u32, gid: u32, pad: u32, rest: [16]i64 }
 
-// App belongs to the snapshot, and so does Picture. A file without App is
-// opened, never run.
+// App belongs to the snapshot. A file without App is opened, never run.
+// Icons are resolved lazily through lopix.icons.cache so theme & override changes
+// take effect immediately without re-scanning drives.
 struct File {
     name: [NAME_BYTES]u8, label: [LABEL_BYTES]u8, mime: [96]u8, folder: bool,
-    app: *void, kind: i64, picture: *void, symbolic: bool, changed: i64, mode: u32,
+    app: *void, kind: i64, changed: i64, mode: u32,
+    custom_icon: [512]u8, special: naming.PlaceKind,
 }
 enum State { Off, Missing, Ready }
 // Total also counts the files behind the last one that is kept.
@@ -66,16 +78,21 @@ var ended: bool
 var wake: i32 = -1
 var worker: Thread
 var token: i64
+var override_changed: AtomicBool
 
 fn wake_main(data: *void) -> i32 { return 0 }
+
+fn take_override_changed() -> bool {
+    var expected = true
+    return abool_cas(&override_changed, &expected, false)
+}
 
 fn release(s: *Snapshot) {
     if s == null { return }
     for &f in s.files[..s.count] {
         if f.app != null { g_object_unref(f.app) }
-        if f.picture != null { cairo_surface_destroy(f.picture) }
     }
-    g_free(s as *void)
+    heap_free(s as *u8)
 }
 
 // The newest list of files, or null when it is the one that was taken before.
@@ -169,11 +186,128 @@ fn read_file(f: *File, path: *const u8) {
     if there && info.kind == FS_KIND_FILE && ends(&f.name,".desktop") { f.app = read_launcher(path) }
     if f.app != null {
         f.kind = pictures.kind_of(f.app)
-        f.picture = pictures.picture_of(f.app,&f.symbolic)
         let name = g_app_info_get_display_name(f.app)
         if name != null && name[0] != 0 { readable(f.label[..],name); return }
-    } else if !f.folder { looks.type_of(&f.name,path,there && info.kind == FS_KIND_FILE,f.mime[..]) }
+    } else if f.folder {
+        f.special = naming.special_folder_kind(path)
+        var loc: [64]u8
+        let _ = idirs.current_locale(loc[..])
+        var di: idir.DirIcon
+        if idir.read_directory_icon(path, &loc[0], &di) && di.kind != idir.DirIconKind.None {
+            let n = str_len(&di.value[0])
+            if n > 0 && n < 512 { mem_copy_bytes(&f.custom_icon[0], &di.value[0], n + 1) }
+        }
+    } else { looks.type_of(&f.name,path,there && info.kind == FS_KIND_FILE,f.mime[..]) }
     readable(f.label[..],&f.name)
+}
+
+// Non-blocking icon resolution for a GAppInfo via lopix.icons.cache.
+// Returns refcounted cairo_surface_t* (caller calls cairo_surface_destroy) or null on miss
+// (scheduling async decode on the background worker thread).
+fn acquire_app_cached(app: *void, logical_size: i64, percent: i64, colors: idec.SymbolicColors, out_symbolic: *bool) -> *void {
+    if out_symbolic != null { *out_symbolic = false }
+    if app == null { return null }
+    let icon = pictures.g_app_info_get_icon(app)
+    if icon == null { return null }
+    let store = icache.default_store()
+    if store == null { return null }
+
+    if pictures.g_type_check_instance_is_a(icon, pictures.g_file_icon_get_type()) != 0 {
+        let path = pictures.g_file_get_path(pictures.g_file_icon_get_file(icon))
+        if path == null { return null }
+        defer g_free(path as *void)
+        let one: [1]*const u8 = [path]
+        return icache.store_acquire_cached_ex(store, one[..], null, logical_size, percent, 0u32, colors, true, out_symbolic)
+    }
+    if pictures.g_type_check_instance_is_a(icon, pictures.g_themed_icon_get_type()) == 0 { return null }
+    let raw_names = pictures.g_themed_icon_get_names(icon)
+    if raw_names == null { return null }
+
+    var all_names: [pictures.MAX_GICON_NAMES]*const u8
+    var all_count: i64 = 0
+    var idx: i64 = 0
+    while raw_names[idx] != null && all_count < pictures.MAX_GICON_NAMES {
+        let nm = raw_names[idx]
+        idx += 1
+        if nm[0] == 0 { continue }
+        all_names[all_count] = nm
+        all_count += 1
+    }
+    if all_count == 0 { return null }
+    return icache.store_acquire_cached_ex(store, all_names[..all_count], null, logical_size, percent,
+        ilook.ICON_FLAG_DESKTOP_NAME | ilook.ICON_FLAG_ALLOW_SYMBOLIC_FALLBACK, colors, true, out_symbolic)
+}
+
+// Paints an icon resolved from candidate names via lopix.icons.cache, respecting
+// the current Cairo CTM cleanly. Falls back to Tier 7 compiled-in Lopix artwork on miss.
+fn paint_names_themed(c: *const Canvas, names: []const *const u8, x: f64, y: f64, draw_size: f64,
+                      logical_size: i64, percent: i64, ink: u32, colors: idec.SymbolicColors,
+                      fallback_thing: i64, fallback_device: bool) {
+    let store = icache.default_store()
+    if store != null && names.len > 0 {
+        var is_sym = false
+        let surf = icache.store_acquire_cached_ex(store, names, null, logical_size, percent, 0u32, colors, true, &is_sym)
+        if surf != null {
+            art.paint_app_picture(c, surf, false, ink, x, y, draw_size)
+            cairo_surface_destroy(surf)
+            return
+        }
+    }
+    if fallback_thing < 0 || fallback_thing >= art.THINGS { return }
+    if fallback_device {
+        art.paint_thing(c, fallback_thing, x as i64, y as i64, draw_size as i64)
+    } else {
+        let px = ilook.physical_px(logical_size, percent)
+        let img = art.picture(fallback_thing, px)
+        if img != null {
+            paint_picture(c, img, Box { x: x as i64, y: y as i64, w: draw_size as i64, h: draw_size as i64 }, true)
+        }
+    }
+}
+
+fn paint_file_themed(c: *const Canvas, f: *const File, x: f64, y: f64, draw_size: f64,
+                     logical_size: i64, percent: i64, ink: u32, colors: idec.SymbolicColors,
+                     fallback_device: bool) {
+    if f == null { return }
+    if f.app != null {
+        var is_sym = false
+        let surf = acquire_app_cached(f.app, logical_size, percent, colors, &is_sym)
+        if surf != null {
+            art.paint_app_picture(c, surf, false, ink, x, y, draw_size)
+            cairo_surface_destroy(surf)
+            return
+        }
+        let fb = art.of_app(f.kind)
+        if fallback_device {
+            art.paint_thing(c, fb, x as i64, y as i64, draw_size as i64)
+        } else {
+            let img = art.picture(fb, ilook.physical_px(logical_size, percent))
+            if img != null {
+                paint_picture(c, img, Box { x: x as i64, y: y as i64, w: draw_size as i64, h: draw_size as i64 }, true)
+            }
+        }
+        return
+    }
+    if f.folder {
+        var list: naming.IconNameList
+        naming.place_icons(f.special, &list)
+        var ptrs: [naming.MAX_ICON_NAMES + 1]*const u8
+        var n: i64 = 0
+        if f.custom_icon[0] != 0 {
+            ptrs[0] = &f.custom_icon[0]
+            n = 1
+        }
+        n += naming.list_ptrs(&list, ptrs[n..])
+        paint_names_themed(c, ptrs[..n], x, y, draw_size, logical_size, percent, ink, colors, list.fallback_thing, fallback_device)
+        return
+    }
+    var list: naming.IconNameList
+    let fb = kinds.thing_of(&f.name, &f.mime, f.mode)
+    if f.mime[0] != 0 { naming.mime_icons(&f.mime[0], false, &list) }
+    else { naming.thing_icons(fb, &list) }
+    var ptrs: [naming.MAX_ICON_NAMES]*const u8
+    let n = naming.list_ptrs(&list, ptrs[..])
+    paint_names_themed(c, ptrs[..n], x, y, draw_size, logical_size, percent, ink, colors, fb, fallback_device)
 }
 
 // ---- The folder --------------------------------------------------------------
@@ -246,7 +380,12 @@ const LONGEST_MS = 1000
 // Folder is the folder itself, near the one above it or, when that is missing
 // too, the nearest one there is. Step is what has to appear or change there.
 // Dots: a name that begins with a dot counts too.
-struct Watch { fd: i32, folder: i32, near: i32, setting: i32, step: [NAME_BYTES]u8, dots: bool }
+// ovr_* watches $XDG_DATA_HOME/lopix/icon-overrides (or its nearest ancestor)
+// on a dedicated inotify fd so watch descriptors never collide with w.fd.
+struct Watch {
+    fd: i32, folder: i32, near: i32, setting: i32, step: [NAME_BYTES]u8, dots: bool,
+    ovr_fd: i32, ovr_dir: i32, ovr_near: i32, ovr_step: [NAME_BYTES]u8,
+}
 
 fn quitting() -> bool {
     mutex_lock(&lock)
@@ -255,31 +394,53 @@ fn quitting() -> bool {
     return stop
 }
 
-fn watch_folder(w: *Watch, folder: *const u8) {
+fn watch_target(fd: i32, folder: *const u8, out_dir: *i32, out_near: *i32, step: []u8) {
+    *out_dir = -1
+    *out_near = -1
+    step[0] = 0
     var path: [PATH_BYTES]u8
     var n = str_len(folder)
+    if n <= 0 || n >= PATH_BYTES { return }
     mem_copy_bytes(&path,folder,n+1)
-    w.folder = inotify_add_watch(w.fd,&path,MASK)
+    *out_dir = inotify_add_watch(fd,&path,MASK)
     while n > 1 {
         var cut = n
         while cut > 0 && path[cut-1] != '/' { cut -= 1 }
-        if n-cut >= NAME_BYTES { return }
-        mem_copy_bytes(&w.step,&path[cut],n-cut)
-        w.step[n-cut] = 0
+        if n-cut >= step.len { return }
+        mem_copy_bytes(step.ptr,&path[cut],n-cut)
+        step[n-cut] = 0
         n = cut
         while n > 1 && path[n-1] == '/' { n -= 1 }
         path[n] = 0
-        w.near = inotify_add_watch(w.fd,&path,MASK)
-        if w.near >= 0 { return }
+        *out_near = inotify_add_watch(fd,&path,MASK)
+        if *out_near >= 0 { return }
     }
+}
+
+fn watch_folder(w: *Watch, folder: *const u8) {
+    watch_target(w.fd,folder,&w.folder,&w.near,w.step[..])
+}
+
+fn watch_overrides(w: *Watch) {
+    if w.ovr_fd < 0 { return }
+    if w.ovr_dir >= 0 { let _ = inotify_rm_watch(w.ovr_fd,w.ovr_dir); w.ovr_dir = -1 }
+    if w.ovr_near >= 0 { let _ = inotify_rm_watch(w.ovr_fd,w.ovr_near); w.ovr_near = -1 }
+    w.ovr_step[0] = 0
+    var bd: idirs.BaseDirs
+    idirs.dirs_from_env(&bd)
+    if !bd.has_overrides { return }
+    watch_target(w.ovr_fd,&bd.overrides[0],&w.ovr_dir,&w.ovr_near,w.ovr_step[..])
 }
 
 // Watches first and reads then, so that no change is missed in between.
 fn look(w: *Watch) {
-    *w = Watch { fd:inotify_init1(NONBLOCK_CLOEXEC),folder:-1,near:-1,setting:-1 }
+    *w = Watch { fd:inotify_init1(NONBLOCK_CLOEXEC),folder:-1,near:-1,setting:-1,
+        ovr_fd:inotify_init1(NONBLOCK_CLOEXEC),ovr_dir:-1,ovr_near:-1 }
     let config = g_get_user_config_dir()
     if w.fd >= 0 && config != null { w.setting = inotify_add_watch(w.fd,config,MASK) }
-    let s = g_malloc0(sizeof(Snapshot)) as *Snapshot
+    watch_overrides(w)
+    let s = heap_alloc_zeroed(sizeof(Snapshot)) as *Snapshot
+    if s == null { return }
     g_reload_user_special_dirs_cache()
     let path = g_get_user_special_dir(0)
     let home = g_get_home_dir()
@@ -297,7 +458,7 @@ fn look(w: *Watch) {
     publish(s)
 }
 
-// True when one of the waiting events is about the folder.
+// True when one of the waiting events on w.fd is about the folder.
 fn changed(w: *Watch) -> bool {
     var data: [8192]u8
     var found = false
@@ -309,11 +470,38 @@ fn changed(w: *Watch) -> bool {
             var head: [4]u32
             mem_copy_bytes(&head as *u8,&data[at],16)
             let from = head[0] as i32
+            let mask = head[1] as i64
             var name: *const u8 = ""
             if head[3] > 0 { name = &data[at+16] }
             at += 16+head[3] as i64
-            if (head[1] as i64 & LOST) != 0 || (from == w.folder && (w.dots || name[0] != '.')) ||
-               (from == w.near && str_equal(name,&w.step)) || (from == w.setting && str_equal(name,DIRS)) { found = true }
+            if (mask & LOST) != 0 || (w.folder >= 0 && from == w.folder && (w.dots || name[0] != '.')) ||
+               (w.near >= 0 && from == w.near && str_equal(name,&w.step[0])) ||
+               (w.setting >= 0 && from == w.setting && str_equal(name,DIRS)) { found = true }
+        }
+    }
+}
+
+// True when $XDG_DATA_HOME/lopix/icon-overrides (or its ancestor) changed on w.ovr_fd.
+fn changed_overrides(w: *Watch, ovr_lost: *bool) -> bool {
+    var data: [8192]u8
+    var hit = false
+    *ovr_lost = false
+    if w.ovr_fd < 0 { return false }
+    loop {
+        let n = os.os_read(w.ovr_fd as i64,&data,8192)
+        if n <= 0 { return hit }
+        var at: i64
+        while at+16 <= n {
+            var head: [4]u32
+            mem_copy_bytes(&head as *u8,&data[at],16)
+            let from = head[0] as i32
+            let mask = head[1] as i64
+            var name: *const u8 = ""
+            if head[3] > 0 { name = &data[at+16] }
+            at += 16+head[3] as i64
+            if (mask & LOST) != 0 { *ovr_lost = true; hit = true; continue }
+            if w.ovr_dir >= 0 && from == w.ovr_dir { hit = true; continue }
+            if w.ovr_near >= 0 && from == w.ovr_near && str_equal(name,&w.ovr_step[0]) { hit = true }
         }
     }
 }
@@ -326,8 +514,8 @@ fn rest(w: *Watch, stop: i32, mounts: i32) -> bool {
         if w.fd < 0 { wait = BLIND_MS }
         // A copy of many files is read once, at its end or after a while.
         if since != 0 { wait = QUIET_MS }
-        var fds = [PollFd { fd:stop,events:1 },PollFd { fd:w.fd,events:1 },PollFd { fd:mounts,events:2 }]
-        let ready = poll(&fds[0],3,wait as i32)
+        var fds = [PollFd { fd:stop,events:1 },PollFd { fd:w.fd,events:1 },PollFd { fd:mounts,events:2 },PollFd { fd:w.ovr_fd,events:1 }]
+        let ready = poll(&fds[0],4,wait as i32)
         if quitting() { return false }
         if ready < 0 { continue }
         if ready == 0 { return true }
@@ -335,6 +523,15 @@ fn rest(w: *Watch, stop: i32, mounts: i32) -> bool {
         // Another drive can have come over the folder, or left it.
         if fds[2].ready != 0 && since == 0 { since = now }
         if fds[1].ready != 0 && changed(w) && since == 0 { since = now }
+        if fds[3].ready != 0 {
+            var ovr_lost = false
+            if changed_overrides(w,&ovr_lost) {
+                if w.ovr_dir < 0 || ovr_lost { watch_overrides(w) }
+                let _ = icache.default_invalidate()
+                abool_store(&override_changed, true)
+                g_idle_add(wake_main,null)
+            }
+        }
         if since != 0 && now-since > LONGEST_MS { return true }
     }
 }
@@ -356,6 +553,7 @@ fn run(data: *i64) {
         mark(false)
         let again = rest(&w,stop,mounts as i32)
         if w.fd >= 0 { os.os_close(w.fd as i64) }
+        if w.ovr_fd >= 0 { os.os_close(w.ovr_fd as i64) }
         if !again { break }
     }
     if mounts >= 0 { os.os_close(mounts) }

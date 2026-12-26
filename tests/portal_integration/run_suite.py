@@ -9,10 +9,12 @@ SERVER = "/server"
 PROBE = "/build/app-portal-probe"
 SESSION_BIN = "/build/lopix-session"
 CONF_SRC = "/lopix-portals.conf"
+SETTINGS_PORTAL_SRC = "/lopix-settings.portal"
 XAUTH = "/tmp/pi.auth"
 DISP = ":91"
 CFG_HOME = "/tmp/pi-xdg"
 RT_DIR = "/tmp/pi-rt"
+PORTAL_DIR = "/tmp/pi-portals"
 PORTAL_BIN = "/usr/lib/xdg-desktop-portal"
 GTK_BACKEND = "/usr/lib/xdg-desktop-portal-gtk"
 
@@ -46,6 +48,7 @@ def portal_env():
     env["XAUTHORITY"] = XAUTH
     env["XDG_CONFIG_HOME"] = CFG_HOME
     env["XDG_RUNTIME_DIR"] = RT_DIR
+    env["XDG_DESKTOP_PORTAL_DIR"] = PORTAL_DIR
     env["XDG_CURRENT_DESKTOP"] = "LOPIX"
     env["XDG_SESSION_TYPE"] = "x11"
     env["GDK_BACKEND"] = "x11"
@@ -94,8 +97,15 @@ def dbus_wait_owner(name, env, timeout=5.0):
 
 def main():
     os.makedirs(os.path.join(CFG_HOME, "xdg-desktop-portal"), exist_ok=True)
+    os.makedirs(os.path.join(CFG_HOME, "lopix"), exist_ok=True)
     os.makedirs(RT_DIR, mode=0o700, exist_ok=True)
+    os.makedirs(PORTAL_DIR, exist_ok=True)
     shutil.copyfile(CONF_SRC, os.path.join(CFG_HOME, "xdg-desktop-portal", "lopix-portals.conf"))
+    if os.path.exists("/usr/share/xdg-desktop-portal/portals/gtk.portal"):
+        shutil.copyfile("/usr/share/xdg-desktop-portal/portals/gtk.portal", os.path.join(PORTAL_DIR, "gtk.portal"))
+    shutil.copyfile(SETTINGS_PORTAL_SRC, os.path.join(PORTAL_DIR, "lopix-settings.portal"))
+    with open(os.path.join(CFG_HOME, "lopix", "app-appearance.conf"), "w", encoding="utf-8") as f:
+        f.write("icon_theme=Papirus-Dark\n")
     # Also disable systemd activation side effects in private bus.
     env = portal_env()
 
@@ -139,6 +149,7 @@ def main():
         # and verify it does NOT claim org.freedesktop.portal.Desktop.
         sess_p = subprocess.Popen([SESSION_BIN, "--preferences-only"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         check(dbus_wait_owner("org.lopix.Session1", env, 5.0), "lopix-session registered org.lopix.Session1")
+        check(dbus_wait_owner("org.freedesktop.impl.portal.desktop.lopix-settings", env, 5.0), "lopix-session registered lopix-settings portal backend")
         check(not dbus_wait_owner("org.freedesktop.portal.Desktop", env, 0.5), "lopix-session leaves org.freedesktop.portal.Desktop unowned")
 
         # Start GTK backend first, then portal frontend.
@@ -164,7 +175,7 @@ def main():
         check(supported.get("org.freedesktop.portal.OpenURI") is not None, "OpenURI exposed by portal")
         check(supported.get("org.freedesktop.portal.Settings") is not None, "Settings exposed by gtk backend")
 
-        # 4. Theme lookup via org.freedesktop.portal.Settings ReadOne (color-scheme).
+        # 4. Theme lookup via real xdg-desktop-portal routed to lopix-settings backend.
         r_th = subprocess.run(
             [
                 "dbus-send", "--session", "--print-reply",
@@ -176,8 +187,46 @@ def main():
             ],
             env=env, capture_output=True, text=True, timeout=5,
         )
-        check(r_th.returncode == 0 and "variant" in r_th.stdout, f"Settings.ReadOne(color-scheme) rc={r_th.returncode}")
+        check(r_th.returncode == 0 and "variant" in r_th.stdout and "uint32 1" in r_th.stdout, f"Settings.ReadOne(color-scheme=1) rc={r_th.returncode}")
         print("    color-scheme reply:", " ".join(r_th.stdout.strip().splitlines()))
+
+        r_ic = subprocess.run(
+            [
+                "dbus-send", "--session", "--print-reply",
+                "--dest=org.freedesktop.portal.Desktop",
+                "/org/freedesktop/portal/desktop",
+                "org.freedesktop.portal.Settings.ReadOne",
+                "string:org.gnome.desktop.interface",
+                "string:icon-theme",
+            ],
+            env=env, capture_output=True, text=True, timeout=5,
+        )
+        check(r_ic.returncode == 0 and '"Papirus-Dark"' in r_ic.stdout, f"Settings.ReadOne(gnome icon-theme=Papirus-Dark) rc={r_ic.returncode}")
+
+        r_kde = subprocess.run(
+            [
+                "dbus-send", "--session", "--print-reply",
+                "--dest=org.freedesktop.portal.Desktop",
+                "/org/freedesktop/portal/desktop",
+                "org.freedesktop.portal.Settings.ReadOne",
+                "string:org.kde.kdeglobals.Icons",
+                "string:Theme",
+            ],
+            env=env, capture_output=True, text=True, timeout=5,
+        )
+        check(r_kde.returncode == 0 and '"Papirus-Dark"' in r_kde.stdout, f"Settings.ReadOne(kde Theme=Papirus-Dark) rc={r_kde.returncode}")
+
+        r_all = subprocess.run(
+            [
+                "dbus-send", "--session", "--print-reply",
+                "--dest=org.freedesktop.portal.Desktop",
+                "/org/freedesktop/portal/desktop",
+                "org.freedesktop.portal.Settings.ReadAll",
+                "array:string:org.freedesktop.*,org.unknown.namespace",
+            ],
+            env=env, capture_output=True, text=True, timeout=5,
+        )
+        check(r_all.returncode == 0 and "accent-color" in r_all.stdout and "contrast" in r_all.stdout and "reduced-motion" in r_all.stdout, f"Settings.ReadAll(glob + unknown) rc={r_all.returncode}")
 
         # 5. Exercise lopix.service.portal_client live (probe, bad URI reject, OpenFile, Request.Close cancel).
         r_live = subprocess.run([PROBE, "live"], env=env, capture_output=True, text=True, timeout=20)

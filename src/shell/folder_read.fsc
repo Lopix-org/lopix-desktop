@@ -31,8 +31,8 @@ const REST_MS = 60000
 // path is the trash.
 struct Reader {
     path: [files.PATH_BYTES]u8, by_name: bool, wake: i32, owners: i32, stopping: i32,
-    lock: Mutex, fresh: *files.Snapshot,
-    watches: [PLACES]files.Watch, watched: i64, worker: Thread,
+    reading: bool, lock: Mutex, fresh: *files.Snapshot,
+    watches: [PLACES]files.Watch, watched: i64,
 }
 // One entry before it is known whether it is among those that are kept.
 struct Light { name: *u8, key: *u8, changed: i64, folder: bool }
@@ -40,10 +40,14 @@ struct Light { name: *u8, key: *u8, changed: i64, folder: bool }
 // ---- The thread --------------------------------------------------------------
 
 fn leave(r: *Reader) {
-    if @atomic_fetch_sub(&r.owners,1,seq_cst) > 1 { return }
+    mutex_lock(&r.lock)
+    r.owners -= 1
+    let last = r.owners == 0
+    mutex_unlock(&r.lock)
+    if !last { return }
     os.os_close(r.wake as i64)
     files.release(r.fresh)
-    files.g_free(r as *void)
+    heap_free(r as *u8)
 }
 fn quitting(r: *Reader) -> bool { return @atomic_load(&r.stopping,acquire) != 0 }
 
@@ -118,7 +122,8 @@ fn scan(r: *Reader, s: *files.Snapshot) {
 fn watch(r: *Reader, folder: *const u8) {
     if r.watched == PLACES { return }
     let one = &r.watches[r.watched]
-    *one = files.Watch { fd:files.inotify_init1(files.NONBLOCK_CLOEXEC),folder:-1,near:-1,setting:-1,dots:r.path[0] == 0 }
+    *one = files.Watch { fd:files.inotify_init1(files.NONBLOCK_CLOEXEC),folder:-1,near:-1,setting:-1,dots:r.path[0] == 0,
+        ovr_fd:-1,ovr_dir:-1,ovr_near:-1 }
     if one.fd < 0 { return }
     r.watched += 1
     files.watch_folder(one,folder)
@@ -135,7 +140,8 @@ fn unwatch(r: *Reader) {
 
 // Watches first and reads then, so that no change is missed in between.
 fn look(r: *Reader) {
-    let s = files.g_malloc0(sizeof(files.Snapshot)) as *files.Snapshot
+    let s = heap_alloc_zeroed(sizeof(files.Snapshot)) as *files.Snapshot
+    if s == null { return }
     if r.path[0] == 0 {
         work.each_trash(watch_trash,r as *void)
         let j = work.make(work.Act.Count,null,null)
@@ -188,45 +194,75 @@ fn rest(r: *Reader, mounts: i32, spent: i64) -> bool {
 fn run(r: *Reader) {
     let mounts = os.os_open("/proc/self/mounts",0x80000,0)
     loop {
+        mutex_lock(&r.lock)
+        if quitting(r) { mutex_unlock(&r.lock); break }
+        r.reading = true
+        mutex_unlock(&r.lock)
         let began = os.os_clock_ns()
         look(r)
+        mutex_lock(&r.lock)
+        r.reading = false
+        mutex_unlock(&r.lock)
         let again = !quitting(r) && rest(r,mounts as i32,(os.os_clock_ns()-began)/1000000)
         unwatch(r)
         if !again { break }
     }
     if mounts >= 0 { os.os_close(mounts) }
     leave(r)
+    let _ = @atomic_fetch_sub(&active_workers,1,seq_cst)
 }
 
 // ---- For the loop ------------------------------------------------------------
 
-fn start(path: *const u8, by_name: bool) -> *Reader {
+var active_workers: i32
+
+fn start(path: *const u8, by_name: bool, out_worker: *Thread) -> *Reader {
     let fd = files.eventfd(0,files.NONBLOCK_CLOEXEC)
     if fd < 0 { return null }
-    let r = files.g_malloc0(sizeof(Reader)) as *Reader
+    let r = heap_alloc_zeroed(sizeof(Reader)) as *Reader
+    if r == null { os.os_close(fd as i64); return null }
     mem_copy_bytes(&r.path,path,str_len(path)+1)
     r.by_name = by_name
     r.wake = fd
     r.owners = 2
+    let _ = @atomic_fetch_add(&active_workers,1,seq_cst)
     let worker = thread_spawn(run,r)
-    if !thread_valid(worker) { r.owners = 1; leave(r); return null }
-    r.worker = worker
-    thread_detach(&r.worker)
+    if !thread_valid(worker) {
+        let _ = @atomic_fetch_sub(&active_workers,1,seq_cst)
+        os.os_close(r.wake as i64)
+        heap_free(r as *u8)
+        return null
+    }
+    *out_worker = worker
     return r
 }
 fn nudge(r: *Reader) { let one = 1i64; let _ = os.os_write(r.wake as i64,&one as *const u8,8) }
-fn end(r: *Reader) {
+fn end(r: *Reader, worker: *Thread) {
     if r == null { return }
+    mutex_lock(&r.lock)
+    let busy = r.reading
     @atomic_store(&r.stopping,1,release)
+    mutex_unlock(&r.lock)
     nudge(r)
+    if thread_valid(*worker) {
+        if busy { thread_detach(worker) }
+        else { let _ = thread_join(worker) }
+    }
     leave(r)
 }
 
 // One folder in one order, for everybody who shows it. List is null until it was
 // read for the first time, and stays while nobody can see it.
-struct Folder { path: [files.PATH_BYTES]u8, by_name: bool, reader: *Reader, list: *files.Snapshot, kept: bool, seen: bool, tried: bool }
+struct Folder { path: [files.PATH_BYTES]u8, by_name: bool, reader: *Reader, worker: Thread, list: *files.Snapshot, kept: bool, seen: bool, tried: bool }
 var folders: [SLOTS]*Folder
 var count: i64
+var keep_trash: bool
+
+fn trash_count() -> i64 {
+    let f = find("",false)
+    if f == null || f.list == null { return -1 }
+    return f.list.total
+}
 
 fn find(path: *const u8, by_name: bool) -> *Folder {
     for f in folders[..count] { if f.by_name == by_name && str_equal(&f.path,path) { return f } }
@@ -254,7 +290,7 @@ fn turn() -> bool {
     var i: i64
     while i < count {
         let f = folders[i]
-        if !f.seen { end(f.reader); f.reader = null; f.tried = false }
+        if !f.seen { end(f.reader,&f.worker); f.reader = null; f.tried = false }
         if !f.kept {
             files.release(f.list)
             files.g_free(f as *void)
@@ -263,7 +299,7 @@ fn turn() -> bool {
             continue
         }
         i += 1
-        if f.seen && f.reader == null && !f.tried { f.reader = start(&f.path,f.by_name); f.tried = true }
+        if f.seen && f.reader == null && !f.tried { f.reader = start(&f.path,f.by_name,&f.worker); f.tried = true }
         if f.reader == null { continue }
         mutex_lock(&f.reader.lock)
         let s = f.reader.fresh
@@ -281,4 +317,13 @@ fn again(path: *const u8, by_name: bool) {
     let f = find(path,by_name)
     if f != null && f.reader != null { nudge(f.reader) }
 }
-fn stop() { begin(); let _ = turn() }
+fn stop() {
+    begin()
+    let _ = turn()
+    // Idle watchers were joined deterministically above; give any mid-scan local reader
+    // a brief window to close its fd before exit without blocking on hung network mounts.
+    for _ in 0..100 {
+        if @atomic_load(&active_workers,seq_cst) == 0 { break }
+        os.os_sleep_ms(1)
+    }
+}

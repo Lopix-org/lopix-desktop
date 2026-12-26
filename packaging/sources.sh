@@ -124,8 +124,12 @@ rpm_wants() { names fedora "$1" wants 'Recommends: %s\n'; }
 rpm_about() { printf 'Summary: %s\n' "$(describe "$1")"; }
 rpm_files() {
     sh "$here/tree.sh" list fedora "$1" | awk '
-        { n = split($2, p, "/"); d = ""
-          for (i = 2; i < n; i++) { d = d "/" p[i]; if (p[i] == "lopix" || p[i] ~ /^lopix-/) { if (!(d in seen)) print "%dir " d; seen[d] } }
+        { n = split($2, p, "/"); d = ""; own = 0
+          for (i = 2; i < n; i++) {
+            d = d "/" p[i]
+            if (p[i] == "lopix" || p[i] ~ /^lopix-/ || p[i] == "Lopix") own = 1
+            if (own) { if (!(d in seen)) print "%dir " d; seen[d] }
+          }
           if ($1 == "config") print "%config(noreplace) " $2
           else if ($2 ~ /\/man\//) print $2 "*"
           else print $2 }'

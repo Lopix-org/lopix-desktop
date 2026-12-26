@@ -1,7 +1,7 @@
 include ux-review.mk
 
 # The previews of the apps on the taskbar in the real desktop.
-TASKBAR_PREVIEW_CASES := taskbar-preview-app taskbar-preview-edges
+TASKBAR_PREVIEW_CASES := taskbar-preview-app taskbar-preview-edges taskbar-preview-full
 .PHONY: taskbar-preview-test $(TASKBAR_PREVIEW_CASES)
 taskbar-preview-test: $(TASKBAR_PREVIEW_CASES)
 

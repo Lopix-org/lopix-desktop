@@ -1,0 +1,393 @@
+// The Photo frame: a picture on the desktop, or the pictures of a folder one after the
+// other. The helper of lopix.pictures.decoder decodes each one, one at a time, and only
+// the dots that the frame shows are kept. A change waits while windows cover the frame,
+// while the screen is locked or dark, and nothing wakes the Shell for it: the time is
+// looked at when the Shell is awake anyway.
+import lopix.draw.canvas
+import lopix.draw.icons as icons
+import lopix.draw.text
+import lopix.pictures.decoder as decoder
+import lopix.pictures.kinds as kinds
+import lopix.theme.index
+import lopix.theme.metrics
+import lopix.ui.layout
+import lopix.ui.paint
+import shared.desktop_place as places
+import shared.layout as l
+import shared.on_screen as windows
+import shared.process_gate as gate
+import shared.widgets as w
+import shared.window_capture as capture
+import shell.desktop_faces as faces
+import shell.desktop_widgets as cards
+import shell.live_edit as live_edit
+import shell.photo_files as finder
+import shell.photo_pick as pick
+import shell.photo_rules as rules
+import shell.platform as platform
+import shell.screen_power as screen
+import shell.shell_state as st
+import shell.status_parts as parts
+import shell.tasks as tasks
+import shell.widget_box as boxes
+import shell.widget_live as live
+import std.math
+import std.mem
+import std.os
+
+extern "libcairo.so.2" fn cairo_image_surface_create_for_data(data: *u8, format: i32, w: i32, h: i32, stride: i32) -> *void
+extern "libcairo.so.2" fn cairo_set_source_surface(cr: *void, s: *void, x: f64, y: f64)
+extern "libcairo.so.2" fn cairo_get_source(cr: *void) -> *void
+extern "libcairo.so.2" fn cairo_pattern_set_filter(pattern: *void, filter: i32)
+extern "libcairo.so.2" fn cairo_create(s: *void) -> *void
+extern "libcairo.so.2" fn cairo_translate(cr: *void, x: f64, y: f64)
+
+extern "libc.so.6" fn lseek(fd: i32, to: i64, how: i32) -> i64
+
+const WORD = 24
+const GOOD = 1i32          // CAIRO_FILTER_GOOD
+const REST_MS = 300        // A frame that is being resized gets a new picture after it.
+const AGAIN_MS = 60000     // Until it looks again for a file that was away.
+const SLOW_MS = 20000
+const LOOK_MS = 2000       // Between two looks at the windows, while a change waits.
+const TRIES = 8            // Broken pictures of a folder in a row, before it says so.
+const NONE = "Choose a picture"
+const LATER = "Click it after Done to choose a picture"
+
+// How a frame wants its picture. Wide and high are dots of the screen.
+struct Wish { from: [WORD]u8, all: bool, whole: bool, time: i64, wide: i64, high: i64 }
+struct Frame {
+    id: i64, wish: Wish, since: i64,
+    // What it shows, and for which wish that was made.
+    image: *void, wide: i64, high: i64, made: Wish, format: kinds.Format,
+    path: [finder.PATH]u8, name: i64, place: i64, count: i64, number: i64,
+    // Added to the number that is due. Begun is when the user chose one, or zero.
+    shift: i64, begun: i64, first: bool, now: bool,
+    why: kinds.Why, tries: i64, again: i64, looked: i64, hidden: bool,
+    words: [300]u8,
+}
+var frames: [w.CAPACITY]Frame
+var count: i64
+var revision: i64
+
+// The one that a picture is on its way for.
+struct Work { id: i64, wish: Wish, number: i64, ask: *finder.Ask, fine: bool, busy: bool, begun: i64 }
+var W: Work
+var job: decoder.Job
+var source: u32
+var timer: u32
+
+fn frame(id: i64) -> *Frame {
+    for &f in frames[..count] { if f.id == id { return f } }
+    return null
+}
+fn has(f: *const Frame) -> bool { return f != null && f.wish.from[0] != 0 }
+fn title(f: *const Frame) -> *const u8 { return &f.path[f.name] }
+fn several(f: *const Frame) -> bool { return f != null && f.wish.all && f.count > 1 }
+fn trouble(f: *const Frame) -> *const u8 {
+    match f.why {
+        kinds.Why.None => { return null }
+        kinds.Why.Missing => { if f.wish.all { return "There are no pictures in this folder" } return "The picture is not there any more" }
+        kinds.Why.Denied => { return "You may not open this picture" }
+        kinds.Why.TooLarge => { return "This picture is too large" }
+        _ => { return "This picture cannot be shown" }
+    }
+}
+
+// ---- The clock ------------------------------------------------------------------
+
+fn now_ms() -> i64 { return os_clock_ns()/1000000 }
+// Seconds of the clock on the wall.
+fn wall() -> i64 {
+    let now = platform.time(null)
+    var tm: [16]i32
+    if platform.localtime_r(&now,&tm[0] as *i64) == null { return now }
+    return now+*(&tm[10] as *i64)
+}
+fn number_of(f: *const Frame) -> i64 { return rules.due(max_i64(0,wall()-f.begun),f.wish.time)+f.shift }
+
+// ---- Seen or not ------------------------------------------------------------------
+
+fn outside(f: *const Frame) -> bool {
+    let c = cards.card_of(f.id)
+    if c == null || c.spot.area < 0 { return true }
+    // The mode lies over the windows.
+    if live_edit.editing() { return false }
+    var rest = rules.whole_box(places.box(&cards.grid,c.spot,c.size))
+    for &one in tasks.clients[..tasks.count] {
+        if one.iconic { continue }
+        let id = windows.frame_of(&st.d,one.id)
+        var b: Box
+        if !capture.viewable(&st.d,id) || !windows.outer_box(&st.d,id,&b) { continue }
+        rules.cover(&rest,b)
+        if rest.count == 0 { return true }
+    }
+    return false
+}
+fn hidden(f: *Frame, now: i64) -> bool {
+    if boxes.locked || screen.dark(&st.d,now) { return true }
+    if f.now { return false }
+    if f.looked == 0 || now-f.looked >= LOOK_MS { f.looked = now; f.hidden = outside(f) }
+    return f.hidden
+}
+
+// ---- One picture after the other ------------------------------------------------------
+
+fn same_wish(a: *const Wish, b: *const Wish) -> bool {
+    return str_equal(&a.from,&b.from) && a.all == b.all && a.whole == b.whole && a.wide == b.wide && a.high == b.high
+}
+fn needs(f: *const Frame, now: i64) -> bool {
+    if !has(f) { return false }
+    if f.now { return true }
+    if f.why != kinds.Why.None { return now >= f.again }
+    if !same_wish(&f.wish,&f.made) { return f.image == null || now-f.since >= REST_MS }
+    return f.wish.all && f.count > 1 && number_of(f) != f.number
+}
+
+fn ready(fd: i32, events: i32, data: *void) -> i32 { source = 0; return 0 }
+fn late(data: *void) -> i32 { timer = 0; return 0 }
+fn quiet() {
+    if source != 0 { platform.g_source_remove(source); source = 0 }
+    if timer != 0 { platform.g_source_remove(timer); timer = 0 }
+}
+fn end_work() {
+    quiet()
+    decoder.job_stop(&job)
+    finder.drop(W.ask)
+    W = Work {}
+}
+fn begin(f: *Frame) {
+    let link = pick.link_of(f.wish.from[..str_len(&f.wish.from)])
+    defer pick.free(link)
+    // Another size or fit is the same picture, not the next one.
+    let other = !str_equal(&f.wish.from,&f.made.from) || f.wish.all != f.made.all
+    W = Work { id:f.id,wish:f.wish,number:number_of(f),busy:true,begun:now_ms() }
+    if !f.now && !other && f.image != null && f.why == kinds.Why.None && !same_wish(&f.wish,&f.made) { W.number = f.number }
+    f.now = false
+    if !finder.ask(link,f.wish.all,f.first,W.number) { W = Work {}; failed(f,kinds.Why.Broken) }
+}
+fn failed(f: *Frame, why: kinds.Why) {
+    f.again = now_ms()+AGAIN_MS
+    f.tries += 1
+    // The next one of the folder may be good.
+    if f.wish.all && f.count > 1 && f.tries < min_i64(TRIES,f.count) { f.shift += 1; f.now = true; return }
+    f.tries = 0
+    f.why = why
+    if !str_equal(&f.made.from,&f.wish.from) { clear(f) }
+    name(f)
+    revision += 1
+}
+fn decode(order: *const kinds.Order) -> bool {
+    // The Shell starts programs from a second thread, too.
+    decoder.decoder_spawn = gate.spawn
+    decoder.decoder_leave = gate.close
+    quiet()
+    let _ = lseek(W.ask.fd as i32,0,0)
+    return decoder.job_start(&job,W.ask.fd,order)
+}
+
+fn work_on() {
+    if W.ask == null {
+        let a = finder.take()
+        if a == null {
+            if now_ms()-W.begun < SLOW_MS { return }
+            // A drive that does not answer. The others go on.
+            let late_one = frame(W.id)
+            finder.leave(); end_work()
+            if late_one != null { late_one.count = 0; failed(late_one,kinds.Why.Missing); late_one.again = now_ms()+10*AGAIN_MS }
+            return
+        }
+        W.ask = a
+        let f = frame(W.id)
+        if f == null { end_work(); return }
+        f.path = a.path; f.name = a.name; f.place = a.place; f.count = a.count
+        f.number = W.number
+        if f.first { f.shift += a.place-rules.place(W.number,a.count); f.number = W.number+a.place-rules.place(W.number,a.count); f.first = false }
+        let order = kinds.Order { wide:W.wish.wide,high:W.wish.high }
+        if a.fd < 0 { let why = a.why; end_work(); failed(f,why); return }
+        if !decode(&order) { end_work(); failed(f,kinds.Why.NoHelper); return }
+    }
+    loop {
+        let news = decoder.job_look(&job)
+        if news == 0 { break }
+        let f = frame(W.id)
+        if f == null { end_work(); return }
+        if news == kinds.FAILED { let why = job.why; end_work(); failed(f,why); return }
+        if news == kinds.READY {
+            let good = keep(f)
+            end_work()
+            if !good { failed(f,kinds.Why.Broken) }
+            return
+        }
+        // To fill the frame takes a finer one, and of a drawing only the part that shows.
+        let t = &job.told
+        let lies = rules.fit(t.whole_wide,t.whole_high,W.wish.wide,W.wish.high,W.wish.whole)
+        let drawing = t.format == kinds.Format.Svg as i64
+        if W.fine || (W.wish.whole && !drawing) { continue }
+        W.fine = true
+        let order = kinds.Order { zoom:lies.zoom,wide:lies.wide,high:lies.high,x:lies.x,y:lies.y }
+        if !decode(&order) { end_work(); failed(f,kinds.Why.NoHelper); return }
+    }
+    if source == 0 { source = platform.g_unix_fd_add(job.talk as i32,17,ready,null) }
+    if timer == 0 { timer = platform.g_timeout_add(max_i64(1,decoder.job_deadline(&job)-decoder.now_ms()) as u32,late,null) }
+}
+// Only the dots that the frame shows.
+fn keep(f: *Frame) -> bool {
+    var p: decoder.Picture
+    if !decoder.job_take(&job,&p) { return false }
+    defer decoder.picture_free(&p)
+    if p.count < 1 || p.memory == null { return false }
+    let lies = rules.fit(p.whole_wide,p.whole_high,W.wish.wide,W.wish.high,W.wish.whole)
+    if lies.wide < 1 { return false }
+    // With its own opacity.
+    let to = cairo_image_surface_create(0,lies.wide as i32,lies.high as i32)
+    let cr = cairo_create(to)
+    if cairo_status(cr) != 0 { cairo_destroy(cr); cairo_surface_destroy(to); return false }
+    var lead_x = 0.0; var lead_y = 0.0
+    var step = lies.zoom
+    var level = p.levels[0]
+    if p.format == kinds.Format.Svg {
+        if !(p.zoom > 0.0) { cairo_destroy(cr); cairo_surface_destroy(to); return false }
+        step = lies.zoom/p.zoom
+        lead_x = p.x as f64*step; lead_y = p.y as f64*step
+    } else {
+        level = p.levels[decoder.best_level(&p,lies.zoom)]
+        step = lies.zoom*p.whole_wide as f64/level.wide as f64
+    }
+    let from = cairo_image_surface_create_for_data(p.memory+4*level.at,0,level.wide as i32,level.high as i32,level.wide as i32*4)
+    cairo_translate(cr,lead_x-lies.x as f64,lead_y-lies.y as f64)
+    cairo_scale(cr,step,step)
+    cairo_set_source_surface(cr,from,0.0,0.0)
+    cairo_pattern_set_filter(cairo_get_source(cr),GOOD)
+    cairo_paint(cr)
+    cairo_destroy(cr)
+    cairo_surface_destroy(from)
+    if f.image != null { cairo_surface_destroy(f.image) }
+    f.image = to; f.wide = lies.wide; f.high = lies.high
+    f.made = W.wish; f.format = p.format
+    f.why = kinds.Why.None; f.tries = 0
+    name(f)
+    revision += 1
+    return true
+}
+fn name(f: *Frame) {
+    var tail: *const u8 = NONE
+    if has(f) { tail = title(f); if trouble(f) != null { tail = trouble(f) } }
+    parts.join(f.words[..],["Photo frame: " as *const u8,tail][..])
+}
+
+fn clear(f: *Frame) {
+    if f.image != null { cairo_surface_destroy(f.image); f.image = null }
+}
+// Once per turn of the Shell's loop. True when a frame looks different now.
+fn turn() -> bool {
+    pick.service()
+    if count == 0 { return false }
+    let before = revision
+    var i: i64
+    while i < count {
+        let f = &frames[i]
+        if w.find(&live.saved.view,f.id) >= 0 { i += 1; continue }
+        if W.id == f.id { finder.leave(); end_work() }
+        clear(f)
+        count -= 1
+        frames[i] = frames[count]
+        frames[count] = Frame {}
+    }
+    if W.busy { work_on() }
+    if !W.busy {
+        let now = now_ms()
+        for &f in frames[..count] { if needs(f,now) && !hidden(f,now) { begin(f); break } }
+    }
+    return revision != before
+}
+fn stop() {
+    pick.stop()
+    finder.leave()
+    end_work()
+    for &f in frames[..count] { clear(f); *f = Frame {} }
+    count = 0
+}
+
+// The chosen picture comes first, and then those after it.
+fn chosen(f: *Frame) { f.begun = wall(); f.shift = 0; f.first = true; f.now = true; f.why = kinds.Why.None; f.tries = 0 }
+// The user wants the one before or after it.
+fn go(id: i64, by: i64) {
+    let f = frame(id)
+    if !several(f) { return }
+    f.begun = wall(); f.shift = f.place+by; f.now = true; f.tries = 0
+}
+
+// ---- What there is to see -------------------------------------------------------------
+
+// The wish of the item is known when it is drawn, with its size.
+fn wished(item: *const w.Instance, wide: i64, high: i64) -> *Frame {
+    var f = frame(item.id)
+    var fresh = false
+    if f == null {
+        if item.id == 0 || count == w.CAPACITY { return null }
+        f = &frames[count]; count += 1
+        *f = Frame { id:item.id }
+        fresh = true
+    }
+    var next = Wish { all:rules.all(item),whole:rules.whole(item),time:rules.time_of(item),wide:wide,high:high }
+    let from = rules.from(item)
+    if from.len < WORD { mem_copy_bytes(&next.from,from.ptr,from.len) }
+    if same_wish(&next,&f.wish) && next.time == f.wish.time && f.words[0] != 0 { return f }
+    // From here on the pictures of the folder, beginning with the one that was chosen.
+    if f.wish.from[0] != 0 && next.all && !f.wish.all { chosen(f) }
+    // The same picture for another time.
+    if next.time != f.wish.time && f.image != null { f.begun = wall(); f.shift = f.place; f.number = f.place }
+    let other = !str_equal(&next.from,&f.wish.from)
+    f.wish = next
+    f.since = now_ms()
+    // One that is there from the start goes on by the clock.
+    if other && !fresh { chosen(f) }
+    if next.from[0] == 0 { clear(f); f.now = false }
+    name(f)
+    return f
+}
+
+// True when the picture reaches the edge of the card, which needs its line again then.
+fn paint_card(c: *const Canvas, t: *const Theme, item: *const w.Instance, b: Box) -> bool {
+    let p = theme_percent(t)
+    let s = snapped(b,p)
+    let f = wished(item,s.w,s.h)
+    if f == null || f.image == null || !has(f) { empty(c,t,f,b); return false }
+    var x = s.w as f64/f.wide as f64
+    let y = s.h as f64/f.high as f64
+    if (y < x) == f.wish.whole { x = y }
+    if f.wide == s.w && f.high <= s.h || f.high == s.h && f.wide <= s.w { x = 1.0 }
+    cairo_save(c.cr)
+    cairo_scale(c.cr,100.0/p as f64,100.0/p as f64)
+    round_path(c,s.x as f64,s.y as f64,s.w as f64,s.h as f64,snap_edge(t.popup_radius,p) as f64)
+    cairo_clip(c.cr)
+    // Whole dots, or a picture of the right size would be blurred.
+    let left = (s.w-(f.wide as f64*x) as i64)/2
+    let top = (s.h-(f.high as f64*x) as i64)/2
+    cairo_translate(c.cr,(s.x+left) as f64,(s.y+top) as f64)
+    cairo_scale(c.cr,x,x)
+    cairo_set_source_surface(c.cr,f.image,0.0,0.0)
+    cairo_paint(c.cr)
+    cairo_restore(c.cr)
+    return true
+}
+fn empty(c: *const Canvas, t: *const Theme, f: *const Frame, b: Box) {
+    var words: *const u8 = NONE
+    if live_edit.editing() { words = LATER }
+    // Nothing to say for the short time until the first one is there.
+    if has(f) { words = trouble(f); if words == null { return } }
+    let a = faces.inner(b)
+    let font = faces.font(t,t.text_size,400)
+    let line = parts.high(c,font)
+    let size = 24
+    let options = TextOptions { width:a.w,align:TextAlign.Center,wrap:true }
+    let high = measure_text(c,words,font,options).logical.h
+    // A small one has the sign only, and says the rest to a screen reader and in its box.
+    let room = a.h >= size+8+high && a.w >= 5*line
+    var y = b.y+(b.h-size)/2
+    if room { y = b.y+(b.h-size-8-high)/2 }
+    parts.glyph(c,t,icons.Icon.Mountain,Box { x:b.x+(b.w-size)/2,y:y,w:size,h:size },t.sub)
+    if !room { return }
+    paint_text_centered(c,Box { x:a.x,y:y+size+8,w:a.w,h:high },a.x,words,font,options,t.sub)
+}

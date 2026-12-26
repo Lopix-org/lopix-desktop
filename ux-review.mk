@@ -62,6 +62,11 @@ ifneq ($(filter $(SCENE),settings-printers printing-message),)
 ux-shot: private PRIVATE_EXTRA += --overlay-src /usr/bin --tmp-overlay /usr/bin --ro-bind "$(CURDIR)/$(UX_BIN)/fake-printers" /usr/bin/lpstat --ro-bind "$(CURDIR)/$(UX_BIN)/fake-printers" /usr/bin/cancel --ro-bind "$(CURDIR)/$(UX_BIN)/fake-audio" /usr/bin/pw-dump --ro-bind "$(CURDIR)/$(UX_BIN)/fake-audio" /usr/bin/wpctl
 endif
 
+# Two real pictures for the frames.
+ifeq ($(SCENE),photo-frame)
+ux-shot: private PRIVATE_EXTRA += --ro-bind "$(CURDIR)/themes/index" /pictures
+endif
+
 # A server that can have a touchscreen, a tablet and a touchpad with swipes.
 ifeq ($(SCENE),settings-touchscreen)
 SERVER = build/touch-server
@@ -104,9 +109,9 @@ $(UX_BIN)/sound-player: tests/mpris/player.fsc ux-review.mk $(LIB_INPUTS) $(LIVE
 $(UX_BIN)/tray-sound $(UX_BIN)/tray-sound-output $(UX_BIN)/tray-power: tests/ux/sounds.fsc | $(UX_BIN)/sound-player
 $(UX_BIN)/settings-sound: tests/ux/sounds.fsc
 $(UX_BIN)/now-playing $(UX_BIN)/edit-drag-in: tests/ux/sounds.fsc tests/ux/named.fsc tests/settings_frame_access/reader.fsc | $(UX_BIN)/sound-player
-$(UX_BIN)/desktop-widgets $(UX_BIN)/desktop-widgets-edit $(UX_BIN)/desktop-widgets-drag $(UX_BIN)/desktop-widgets-keys: tests/ux/cards.fsc tests/ux/sounds.fsc tests/ux/named.fsc tests/settings_frame_access/reader.fsc | $(UX_BIN)/sound-player
+$(UX_BIN)/desktop-widgets $(UX_BIN)/photo-frame-edit $(UX_BIN)/desktop-widgets-edit $(UX_BIN)/desktop-widgets-drag $(UX_BIN)/desktop-widgets-keys: tests/ux/cards.fsc tests/ux/sounds.fsc tests/ux/named.fsc tests/settings_frame_access/reader.fsc | $(UX_BIN)/sound-player
 $(UX_BIN)/own-widgets $(UX_BIN)/own-widgets-edit: tests/ux/own_files.fsc tests/ux/named.fsc tests/settings_frame_access/reader.fsc
-$(UX_BIN)/system-load $(UX_BIN)/battery-levels: tests/ux/named.fsc tests/settings_frame_access/reader.fsc
+$(UX_BIN)/system-load $(UX_BIN)/battery-levels $(UX_BIN)/photo-frame: tests/ux/named.fsc tests/settings_frame_access/reader.fsc
 $(UX_BIN)/desktop-icons $(UX_BIN)/desktop-icons-drive $(UX_BIN)/desktop-icons-menu $(UX_BIN)/desktop-icons-rename $(UX_BIN)/start-drives: tests/desktop_icons/home.fsc src/shared/icon_places.fsc
 
 # The apps in the scene with their icons on the taskbar.

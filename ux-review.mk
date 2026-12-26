@@ -115,6 +115,7 @@ $(UX_BIN)/sound-player: tests/mpris/player.fsc ux-review.mk $(LIB_INPUTS) $(LIVE
 	$(COMPILE) $< -o $@
 $(UX_BIN)/tray-sound $(UX_BIN)/tray-sound-output $(UX_BIN)/tray-power: tests/ux/sounds.fsc | $(UX_BIN)/sound-player
 $(UX_BIN)/settings-sound: tests/ux/sounds.fsc
+$(UX_BIN)/power-screen $(UX_BIN)/power-screen-unsaved: tests/power_screen/desk.fsc
 $(UX_BIN)/now-playing $(UX_BIN)/edit-drag-in: tests/ux/sounds.fsc tests/ux/named.fsc tests/settings_frame_access/reader.fsc | $(UX_BIN)/sound-player
 $(UX_BIN)/desktop-widgets $(UX_BIN)/photo-frame-edit $(UX_BIN)/desktop-widgets-edit $(UX_BIN)/desktop-widgets-drag $(UX_BIN)/desktop-widgets-keys: tests/ux/cards.fsc tests/ux/sounds.fsc tests/ux/named.fsc tests/settings_frame_access/reader.fsc | $(UX_BIN)/sound-player
 $(addprefix $(UX_BIN)/,notes-cards notes-edit notes-box todo-box todo-side): tests/ux/note_files.fsc tests/ux/named.fsc tests/settings_frame_access/reader.fsc

@@ -1,0 +1,453 @@
+// The power button shows this over the whole screen: Lock, Sleep, Log out, Restart and
+// Shut down, with the desktop out of focus behind them. What closes the apps asks first,
+// in the same place, and names those with something unsaved. How it looks is in
+// power_screen_paint, what the actions do in power_ask.
+//
+// Like the Overview it takes the pointer and the keyboard with grabs, so the window from
+// before keeps the focus.
+import lopix.draw.canvas
+import lopix.platform.popup_menu as pops
+import lopix.ui.control
+import lopix.ui.layout
+import lopix.ui.paint
+import lopix.x11.core as x
+import lopix.x11.events as ev
+import lopix.x11.grabs
+import lopix.x11.keyboard as kb
+import lopix.x11.properties as prop
+import lopix.x11.windows as win
+import session.clock_format as clock
+import session.date_words
+import lopix.i18n.locale
+import shared.power_inhibitors as pi
+import shell.access as ax
+import shell.actions as actions
+import shell.calendar_panel as calendar
+import shell.catalog as catalog
+import shell.clipboard_paste as pasting
+import shell.desktop_menu as desktop_menu
+import shell.edit_mode as edit_mode
+import shell.menus as menus
+import shell.notice_live as notices
+import shell.overview as overview
+import shell.overview_fade as soft
+import shell.platform as libc
+import shell.power_ask as ask
+import shell.power_screen_paint as view
+import shell.power_state as login
+import shell.question as question
+import shell.quick_shell as qs
+import shell.shell_state as st
+import shell.start_menu as start_menu
+import shell.start_picture as face
+import shell.start_power as sp
+import shell.status_panel as panel
+import shell.tasks as tasks
+import std.math
+import std.mem
+import std.os as os
+
+const NAME = "Power options"
+// The key itself has a grab of powerd until it is up, so the first try can fail.
+const TRY_MS = 1500
+const AGAIN_MS = 30
+const POWER_KEY = 0x1008ff2a
+
+struct State {
+    open: bool, window: u32, w: i64, h: i64, grabs: ActiveGrabs, watched: u32,
+    stale: bool, words: bool, // Paint again. With words the places too.
+    // The key or the button that closed it and is still down.
+    key: u8, button: u8, held: [256]bool,
+    pointer: bool, px: i64, py: i64,
+    until: i64, timer: u32, // While it waits for the keyboard.
+    epoch: i64, minute: i64, dates: DateWords, dates_read: bool,
+}
+var S: State
+
+fn is_open() -> bool { return S.open }
+fn L() -> *view.Look { return &view.L }
+fn now_ms() -> i64 { return os.os_clock_ns()/1000000 }
+
+// ---- What it shows ----------------------------------------------------------
+
+fn read_actions() -> bool {
+    var list: [view.ACTIONS]i64
+    var n: i64
+    list[n] = sp.PowerAction.Lock; n += 1
+    if !login.refused(login.Ask.Sleep) { list[n] = sp.PowerAction.Suspend; n += 1 }
+    list[n] = sp.PowerAction.Logout; n += 1
+    if !login.refused(login.Ask.Restart) { list[n] = sp.PowerAction.Restart; n += 1 }
+    if !login.refused(login.Ask.ShutDown) { list[n] = sp.PowerAction.PowerOff; n += 1 }
+    let l = L()
+    var same = n == l.count
+    for i in 0..n { if list[i] != l.actions[i] { same = false } }
+    if same { return false }
+    l.actions = list
+    l.count = n
+    return true
+}
+
+fn read_clock() -> bool {
+    var now: i64
+    var tm: [18]i32
+    libc.time(&now)
+    if now/60 == S.minute || libc.localtime_r(&now,&tm as *i64) == null { return false }
+    S.minute = now/60
+    var date: [DATE_MAX]u8
+    format_time(&S.dates.style,tm[2] as i64,tm[1] as i64,L().clock[..32])
+    day_in_words(&S.dates,&tm[0],date[..])
+    sp.append(L().clock[..]," · ")
+    sp.append(L().clock[..],&date)
+    return true
+}
+
+fn add_row(app: i64, at_work: bool, name: *const u8, note: *const u8, about: *const u8) {
+    let l = L()
+    for &one in l.rows[..l.row_count] { if str_equal(&one.name,name) { return } }
+    if l.row_count == view.ROWS { l.more += 1; return }
+    let row = &l.rows[l.row_count]
+    *row = view.Row { app:app,at_work:at_work }
+    sp.append(row.name[..],name)
+    sp.append(row.note[..],note)
+    if about != null { sp.append(row.note[..],about) }
+    l.row_count += 1
+}
+fn read_rows(action: i64) {
+    let l = L()
+    l.row_count = 0
+    l.more = 0
+    for &one in tasks.clients[..tasks.count] {
+        if !ask.unsaved(&one.title) { continue }
+        var about: [160]u8
+        ask.document(&one.title,about[..])
+        var app = -1
+        var name: *const u8 = &about
+        if one.app >= 0 && one.app < catalog.installed { app = one.app; name = catalog.apps[one.app].name }
+        if app < 0 { add_row(app,false,name,"Not saved",null) } else { add_row(app,false,name,"Not saved: ",&about) }
+    }
+    if action == sp.PowerAction.Logout { return }
+    var i: i64
+    while true {
+        let h = login.holder(pi.TOKEN_SHUTDOWN,&i)
+        if h == null { break }
+        var app = -1
+        for k in 0..catalog.installed { if str_equal(catalog.apps[k].name,&h.who) { app = k; break } }
+        var why: *const u8 = "Is not finished"
+        if h.why[0] != 0 { why = &h.why }
+        add_row(app,app < 0,&h.who,why,null)
+    }
+}
+
+fn ask_about(action: i64) {
+    let l = L()
+    l.asked = action
+    S.epoch += 1
+    S.stale = true
+    S.words = true
+    l.held = view.Spot {}
+    if action == sp.PowerAction.None { return }
+    read_rows(action)
+    // Enter twice is enough while nothing gets lost.
+    l.chosen = view.Spot { part:view.Part.Yes }
+    l.body[0] = 0
+    if l.row_count > 0 {
+        l.chosen.part = view.Part.Back
+        sp.append(l.body[..],"These apps are not finished. What is not saved will be lost.")
+        return
+    }
+    match action {
+        sp.PowerAction.Logout => { sp.append(l.body[..],"Closes all apps and logs you out.") }
+        sp.PowerAction.Restart => { sp.append(l.body[..],"Closes all apps and restarts this computer.") }
+        _ => { sp.append(l.body[..],"Closes all apps and turns off this computer.") }
+    }
+}
+
+// ---- Open and close ---------------------------------------------------------
+
+fn due(data: *void) -> i32 { S.timer = 0; return 0 }
+fn again_soon(ms: i64) { if S.timer == 0 { S.timer = libc.g_timeout_add(ms as u32,due,null) } }
+
+// The power button, also a second time.
+fn toggle() {
+    if S.open { shut(); return }
+    if S.until != 0 { S.until = 0; return }
+    S.until = now_ms()+TRY_MS
+    try_open()
+}
+fn try_open() {
+    let d = &st.d
+    if pasting.locked(d) || !pops.popup_viewable(d,st.desktop) { S.until = 0; return }
+    // Everything else that has the keyboard lets it go.
+    if edit_mode.on() { edit_mode.hide() }
+    if overview.is_open() { overview.close() }
+    if menus.menu_shown() { menus.close_all() }
+    if st.open_menu || actions.view.visible { start_menu.dismiss() }
+    if qs.is_active() { qs.dismiss() }
+    if panel.shown() { panel.close() }
+    calendar.close()
+    if S.grabs.connection != null { let_go() }
+    if !acquire_grabs(d,&S.grabs,st.desktop,0) {
+        if now_ms() >= S.until { S.until = 0 } else { again_soon(AGAIN_MS) }
+        return
+    }
+    S.until = 0
+    if !open() { shut() }
+}
+
+fn open() -> bool {
+    let d = &st.d
+    if !pops.popup_watch(d,&S.watched,true) { return false }
+    let l = L()
+    *l = view.Look { theme:st.surfaces.desktop }
+    let room = st.room
+    l.monitor = desktop_menu.place_at(&st.watch.current,Box { w:st.width,h:st.height },room.x+room.w/2,room.y+room.h/2).monitor
+    l.percent = theme_percent(&l.theme)
+    l.w = l.monitor.w*100/l.percent
+    l.h = l.monitor.h*100/l.percent
+    if l.w <= 0 || l.h <= 0 { return false }
+    if S.dates_read { let _ = clock.follow(&S.dates) } else { read_date_words(&S.dates); S.dates_read = true }
+    S.minute = 0
+    read_clock()
+    read_actions()
+    l.chosen = view.Spot { part:view.Part.Tile,action:l.actions[l.count-1] }
+    face.look()
+    view.arrange()
+    S.w = st.width
+    S.h = st.height
+    S.epoch += 1
+    S.stale = false; S.words = false; S.pointer = false
+    S.key = 0; S.button = 0
+    for i in 0..256 { S.held[i] = false }
+    // The picture of the desktop comes first, without any message on it.
+    if st.notifications { notices.pause(d) }
+    if !view.lay_ground(d,S.w,S.h) || !view.paint() { return false }
+    S.window = x.window(d,d.screen.root,0,0,S.w as u16,S.h as u16,view.veil(),ev.EXPOSURE,true)
+    if S.window == 0 { return false }
+    S.open = true
+    ask.watched = true
+    prop.put8(d,S.window,39,31,"Lopix Power"[..])
+    soft.come(d,S.window,0,0,l.theme.motion_ms)
+    if !x.map_window(d,S.window) || !show(true) { return false }
+    st.dirty = true
+    return true
+}
+fn show(whole: bool) -> bool { return view.show(&st.d,S.window,S.w,S.h,whole) }
+
+// It is gone from the screen, but the grabs stay until let_go.
+fn hide() {
+    S.until = 0
+    ask.watched = false
+    if S.window != 0 { soft.go(&st.d,S.window,L().theme.motion_ms); S.window = 0 }
+    view.finish_all()
+    if S.open { S.open = false; st.dirty = true }
+}
+fn let_go() {
+    S.key = 0
+    S.button = 0
+    if S.grabs.connection != null { release_grabs(&st.d,&S.grabs) }
+    if S.watched != 0 { pops.popup_watch(&st.d,&S.watched,false) }
+}
+fn shut() { hide(); let_go() }
+fn close() { shut() }
+fn stop() {
+    shut()
+    if S.timer != 0 { libc.g_source_remove(S.timer); S.timer = 0 }
+}
+fn restyle() {
+    if !S.open { return }
+    // The ground has the colors of before, and only a new start makes another one.
+    shut()
+}
+
+// ---- What it does -----------------------------------------------------------
+
+fn choose(s: view.Spot, keys: bool) {
+    let l = L()
+    if s.part == view.Part.None || (view.same(s,l.chosen) && l.keys == keys) { return }
+    l.chosen = s
+    l.keys = keys
+    S.stale = true
+}
+fn use(s: view.Spot, stamp: u32) {
+    let l = L()
+    match s.part {
+        view.Part.Tile => {
+            if ask.asks(s.action) { ask_about(s.action); l.keys = true; return }
+            // The lock screen needs the keyboard for itself.
+            shut()
+            ask.choose(s.action,st.room,stamp)
+        }
+        view.Part.Back => { back() }
+        view.Part.Yes => {
+            let action = l.asked
+            shut()
+            ask.end_with(action)
+        }
+        _ => {}
+    }
+}
+// One step back. True when that was the last one.
+fn back() -> bool {
+    let l = L()
+    if l.asked == sp.PowerAction.None { return true }
+    l.chosen = view.Spot { part:view.Part.Tile,action:l.asked }
+    ask_about(sp.PowerAction.None)
+    return false
+}
+fn step(by: i64) {
+    let l = L()
+    if l.asked != sp.PowerAction.None {
+        var part: i64 = view.Part.Back
+        if by > 0 { part = view.Part.Yes }
+        choose(view.Spot { part:part },true)
+        return
+    }
+    let i = view.tile_of(l.chosen.action)
+    choose(view.Spot { part:view.Part.Tile,action:l.actions[max_i64(0,min_i64(l.count-1,i+by))] },true)
+}
+// Tab goes round.
+fn round(back_: bool) {
+    let l = L()
+    if l.asked != sp.PowerAction.None {
+        if l.chosen.part == view.Part.Yes { step(-1) } else { step(1) }
+        return
+    }
+    let i = view.tile_of(l.chosen.action)
+    var next = i+1
+    if back_ { next = i-1+l.count }
+    choose(view.Spot { part:view.Part.Tile,action:l.actions[next%l.count] },true)
+}
+
+fn typed(e: *const ev.Event) {
+    let again = S.held[e.detail]
+    S.held[e.detail] = e.kind == 2
+    if e.kind != 2 { return }
+    var key: kb.Key
+    if !kb.resolve(&st.keys,e,&key) { return }
+    match panel.plain_key(key.sym) {
+        0xff1b => { if !again && back() { hide(); S.key = e.detail } }
+        POWER_KEY => { if !again { hide(); S.key = e.detail } }
+        0xff0d,0xff8d,0x20 => { if !again { use(L().chosen,e.time) } }
+        0xff51 => { step(-1) }
+        0xff53 => { step(1) }
+        0xff50 => { step(-view.ACTIONS) }
+        0xff57 => { step(view.ACTIONS) }
+        0xff09 => { round((key.mods & 1) != 0) }
+        _ => {}
+    }
+}
+
+fn pointed(e: *const ev.Event) {
+    let l = L()
+    let px = e.root_x as i64
+    let py = e.root_y as i64
+    var spot: view.Spot
+    if contains(l.monitor,px,py) { spot = view.hit((px-l.monitor.x)*100/l.percent,(py-l.monitor.y)*100/l.percent) }
+    match e.kind {
+        6 => {
+            // Something that comes up below the pointer is not chosen by that.
+            let moves = S.pointer && (px != S.px || py != S.py)
+            S.pointer = true; S.px = px; S.py = py
+            if moves && S.button == 0 { choose(spot,false) }
+        }
+        4 => {
+            if e.detail != 1 { return }
+            S.button = 1
+            l.held = spot
+            choose(spot,false)
+            S.stale = true
+        }
+        5 => {
+            if e.detail != 1 || S.button == 0 { return }
+            S.button = 0
+            let held = l.held
+            l.held = view.Spot {}
+            S.stale = true
+            if !view.same(held,spot) { return }
+            if spot.part != view.Part.None { use(spot,e.time) } else if back() { shut() }
+        }
+    }
+}
+
+// ---- Events -----------------------------------------------------------------
+
+var wanted_key: u32
+// Before anything else sees it. True when the event was for this screen.
+fn event(e: *const ev.Event) -> bool {
+    if S.grabs.connection == null { return false }
+    let d = &st.d
+    let root = d.screen.root
+    if e.kind == 28 {
+        if wanted_key == 0 { wanted_key = prop.atom(d,"_LOPIX_PROMPT_WAITS"[..]) }
+        if e.window == root && e.atom == wanted_key { shut(); return true }
+        return false
+    }
+    if e.kind >= 16 && e.kind <= 27 {
+        if S.window != 0 && e.window == S.window {
+            if e.kind == 17 { S.window = 0; shut() }
+            return true
+        }
+        let cover = e.kind == 19 && e.parent == root && e.override_redirect && pops.popup_covered(d,L().monitor,e.window)
+        let gone = (e.kind == 17 || e.kind == 18) && e.window == st.desktop
+        if cover || gone { shut() }
+        // A window that opens now belongs below.
+        if S.open && e.parent == root && (e.kind == 19 || e.kind == 22) && !e.override_redirect { win.stack(d,S.window,0,0) }
+        return e.parent == root && e.window != root && (S.watched & ev.SUBSTRUCTURE) != 0
+    }
+    if e.kind == 12 && S.window != 0 && e.window == S.window { show(true); return true }
+    if e.window != st.desktop || e.kind < 2 || e.kind > 8 { return false }
+    if !S.open {
+        if (e.kind == 3 && e.detail == S.key) || (e.kind == 5 && S.button != 0) { let_go() }
+        return true
+    }
+    if e.kind == 2 || e.kind == 3 { if !e.synthetic { typed(e) } } else if e.kind != 7 && e.kind != 8 { pointed(e) }
+    return true
+}
+
+// The key can be up without an event, for example after another program had it.
+fn still_down() -> bool {
+    let d = &st.d
+    if S.key == 0 { return false }
+    let r = question.xcb_query_keymap_reply(d.conn,question.xcb_query_keymap(d.conn),null)
+    if r == null { return false }
+    defer d.release(r as *void)
+    return (r[8+S.key as i64/8] >> (S.key%8) & 1) != 0
+}
+
+// Once per turn of the Shell's loop. The Overview turns the fades of both. True when
+// there is more to do at once.
+var photo: *void
+fn service() -> bool {
+    if S.until != 0 && S.timer == 0 { try_open(); return S.open }
+    if !S.open {
+        if S.grabs.connection != null && !still_down() { let_go() }
+        return false
+    }
+    if pasting.locked(&st.d) || S.w != st.width || S.h != st.height { shut(); return true }
+    let l = L()
+    if read_actions() {
+        S.words = true
+        S.epoch += 1
+        if l.asked == sp.PowerAction.None && view.tile_of(l.chosen.action) < 0 { l.chosen.action = l.actions[l.count-1] }
+        if l.asked != sp.PowerAction.None && view.tile_of(l.asked) < 0 { l.chosen.action = l.actions[l.count-1]; l.chosen.part = view.Part.Tile; ask_about(sp.PowerAction.None) }
+    }
+    if read_clock() { S.stale = true }
+    if face.picture() != photo { photo = face.picture(); S.stale = true }
+    if S.words { S.words = false; S.stale = true; view.arrange() }
+    if !S.stale { return false }
+    S.stale = false
+    st.dirty = true
+    if !view.paint() || !show(false) { shut() }
+    return true
+}
+
+// ---- A screen reader --------------------------------------------------------
+
+fn reach(s: view.Spot, press: bool) -> bool {
+    let l = L()
+    if !S.open || (s.part == view.Part.Tile) != (l.asked == sp.PowerAction.None) { return false }
+    if s.part == view.Part.Tile && view.tile_of(s.action) < 0 { return false }
+    choose(s,true)
+    if press { use(s,0) }
+    return true
+}

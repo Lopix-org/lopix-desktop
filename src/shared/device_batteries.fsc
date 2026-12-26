@@ -1,0 +1,243 @@
+// The batteries of a mouse, a keyboard and other devices, from UPower. Those that
+// run the computer itself are in shared.battery, and stay out here. It reads all
+// once, and after that only what UPower says has changed: there is no clock in it.
+// Call step() when interest() says so.
+import lopix.service.bus as sd
+import lopix.service.client as svc
+import shared.reopen
+import std.math
+import std.mem
+
+extern "libsystemd.so.0" fn sd_bus_message_skip(m: *void, types: *const u8) -> i32
+extern "libsystemd.so.0" fn sd_bus_message_get_path(m: *void) -> *const u8
+extern "libsystemd.so.0" fn sd_bus_message_get_member(m: *void) -> *const u8
+
+const SERVICE = "org.freedesktop.UPower"
+const ROOT = "/org/freedesktop/UPower"
+const DEVICES = "/org/freedesktop/UPower/devices/"
+const ONE = "org.freedesktop.UPower.Device"
+const PROPS = "org.freedesktop.DBus.Properties"
+const CHANGED = "type='signal',sender='org.freedesktop.UPower',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',arg0='org.freedesktop.UPower.Device'"
+const CAME = "type='signal',sender='org.freedesktop.UPower',path='/org/freedesktop/UPower',interface='org.freedesktop.UPower'"
+const MOST = 24
+const PATH = 256
+const WAIT_MS = 3000
+
+// What UPower calls these.
+const LINE_POWER = 1
+const CHARGING = 1
+const FULL = 4
+const LEVEL_NONE = 1 // It gives a real percentage.
+
+// Level is above LEVEL_NONE when it only knows words such as low and good. The
+// percentage is a guess then.
+struct Device {
+    path: [PATH]u8, name: [128]u8, serial: [64]u8,
+    kind: i64, percent: i64, state: i64, level: i64, supply: bool, present: bool,
+    read: bool, stale: bool,
+}
+enum Ask { None, List, One }
+struct Reader {
+    client: svc.Client, open: bool, again: Reopen, changed: *void, came: *void,
+    generation: u64, asking: Ask, asked: [PATH]u8, list_stale: bool, tries: i64,
+    list: [MOST]Device, count: i64,
+    fresh: bool,
+}
+
+fn find(r: *Reader, path: *const u8) -> *Device {
+    for &one in r.list[..r.count] { if str_equal(&one.path,path) { return one } }
+    return null
+}
+// Whether there is a battery to show. A device that sleeps has none of its numbers.
+fn shows(d: *const Device) -> bool {
+    return d.read && d.present && !d.supply && d.kind != LINE_POWER && (d.state != 0 || d.percent > 0)
+}
+
+// ---- Signals ----------------------------------------------------------------
+
+fn ours(r: *Reader, m: *void) -> bool {
+    let from = sd.sd_bus_message_get_sender(m)
+    return from != null && str_equal(from,&r.client.owner)
+}
+fn on_change(m: *void, data: *void, err: *void) -> i32 {
+    let r = data as *Reader
+    let path = sd_bus_message_get_path(m)
+    if path == null || !ours(r,m) { return 0 }
+    let d = find(r,path)
+    // What runs the computer changes often and is not from here.
+    if d != null && !(d.read && (d.supply || d.kind == LINE_POWER)) { d.stale = true }
+    return 0
+}
+fn on_come(m: *void, data: *void, err: *void) -> i32 {
+    let r = data as *Reader
+    let what = sd_bus_message_get_member(m)
+    var path: *const u8
+    if what == null || !ours(r,m) || sd.sd_bus_message_read_basic(m,'o',&path) <= 0 { return 0 }
+    if str_equal(what,"DeviceAdded") { add(r,path) }
+    if str_equal(what,"DeviceRemoved") {
+        for i in 0..r.count {
+            if !str_equal(&r.list[i].path,path) { continue }
+            r.count -= 1
+            r.list[i] = r.list[r.count]
+            r.fresh = true
+            break
+        }
+    }
+    return 0
+}
+fn installed(m: *void, data: *void, err: *void) -> i32 { return 1 }
+
+fn add(r: *Reader, path: *const u8) {
+    let n = str_len(path)
+    let head = str_len(DEVICES)
+    if n >= PATH || n <= head || mem_cmp_bytes(path,DEVICES,head) != 0 || str_equal(path+head,"DisplayDevice") { return }
+    let old = find(r,path)
+    if old != null { old.stale = true; return }
+    if r.count == MOST { return }
+    r.list[r.count] = Device { stale:true }
+    mem_copy_bytes(&r.list[r.count].path,path,n+1)
+    r.count += 1
+}
+
+// ---- One request at a time --------------------------------------------------
+
+fn path_of(m: *void, data: *void) -> bool { return sd.sd_bus_message_append_basic(m,'s',ONE) >= 0 }
+
+fn ask(r: *Reader) {
+    if r.asking != Ask.None || !svc.available(&r.client) { return }
+    if r.list_stale {
+        r.list_stale = false
+        let list = svc.Method { path:ROOT,interface:SERVICE,member:"EnumerateDevices",signature:"ao" }
+        if svc.request(&r.client,list,WAIT_MS) == svc.Error.None { r.asking = Ask.List }
+        return
+    }
+    for &one in r.list[..r.count] {
+        if !one.stale { continue }
+        one.stale = false
+        r.asked = one.path
+        let get = svc.Method { path:&r.asked,interface:PROPS,member:"GetAll",signature:"a{sv}",encode:path_of }
+        if svc.request(&r.client,get,WAIT_MS) == svc.Error.None { r.asking = Ask.One }
+        return
+    }
+}
+fn answer(r: *Reader) {
+    let what = r.asking
+    r.asking = Ask.None
+    let good = r.client.error == svc.Error.None
+    if what == Ask.List {
+        if good { read_list(r,r.client.reply); return }
+        // Once more, and then not until the service is a new one.
+        r.tries += 1
+        r.list_stale = r.tries < 2
+        return
+    }
+    let d = find(r,&r.asked)
+    if d == null { return }
+    var next = Device { path:d.path,stale:d.stale,present:true,level:LEVEL_NONE }
+    next.read = good && read_one(r.client.reply,&next)
+    if mem_cmp_bytes(d as *const u8,&next as *const u8,sizeof(Device)) != 0 { *d = next; r.fresh = true }
+}
+fn read_list(r: *Reader, m: *void) {
+    if sd.sd_bus_message_enter_container(m,'a',"o") <= 0 { return }
+    var path: *const u8
+    while sd.sd_bus_message_read_basic(m,'o',&path) > 0 { add(r,path) }
+}
+
+// ---- The properties of one --------------------------------------------------
+
+fn number(m: *void, code: u8, sign: *const u8, out: *void) -> bool {
+    return sd.sd_bus_message_enter_container(m,'v',sign) > 0 && sd.sd_bus_message_read_basic(m,code,out) > 0 &&
+        sd.sd_bus_message_exit_container(m) >= 0
+}
+fn small(m: *void, out: *i64) -> bool {
+    var n: u32
+    if !number(m,'u',"u",&n) { return false }
+    *out = n as i64
+    return true
+}
+fn yes(m: *void, out: *bool) -> bool {
+    var n: i32
+    if !number(m,'b',"b",&n) { return false }
+    *out = n != 0
+    return true
+}
+// Cut at a whole character.
+fn words(m: *void, out: []u8) -> bool {
+    var text: *const u8
+    if !number(m,'s',"s",&text) { return false }
+    var n = min_i64(str_len(text),out.len-1)
+    while n > 0 && text[n] != 0 && (text[n] & 0xc0) == 0x80 { n -= 1 }
+    mem_copy_bytes(out.ptr,text,n)
+    out[n] = 0
+    return true
+}
+fn read_one(m: *void, d: *Device) -> bool {
+    if sd.sd_bus_message_enter_container(m,'a',"{sv}") <= 0 { return false }
+    var share: f64
+    loop {
+        let more = sd.sd_bus_message_enter_container(m,'e',"sv")
+        if more == 0 { break }
+        var key: *const u8
+        if more < 0 || sd.sd_bus_message_read_basic(m,'s',&key) <= 0 { return false }
+        var ok = true
+        if str_equal(key,"Type") { ok = small(m,&d.kind) }
+        else if str_equal(key,"State") { ok = small(m,&d.state) }
+        else if str_equal(key,"BatteryLevel") { ok = small(m,&d.level) }
+        else if str_equal(key,"PowerSupply") { ok = yes(m,&d.supply) }
+        else if str_equal(key,"IsPresent") { ok = yes(m,&d.present) }
+        else if str_equal(key,"Percentage") { ok = number(m,'d',"d",&share) }
+        else if str_equal(key,"Model") { ok = words(m,d.name[..]) }
+        else if str_equal(key,"Serial") { ok = words(m,d.serial[..]) }
+        else { ok = sd_bus_message_skip(m,"v") >= 0 }
+        if !ok || sd.sd_bus_message_exit_container(m) < 0 { return false }
+    }
+    if !(share >= 0.0 && share <= 100.0) { return false }
+    d.percent = (share+0.5) as i64
+    if d.level == 0 { d.level = LEVEL_NONE }
+    return true
+}
+
+// ---- In and out -------------------------------------------------------------
+
+fn start(r: *Reader) { if !r.open && r.again.due_ms == 0 { at_once(&r.again) } }
+fn shut(r: *Reader) {
+    if r.changed != null { r.changed = sd.sd_bus_slot_unref(r.changed) }
+    if r.came != null { r.came = sd.sd_bus_slot_unref(r.came) }
+    if r.open { svc.close(&r.client) }
+    r.open = false
+    r.asking = Ask.None
+    if r.count > 0 { r.count = 0; r.fresh = true }
+}
+fn stop(r: *Reader) { shut(r); r.again = Reopen {}; r.generation = 0 }
+
+// True when a battery is another one than before. Never waits.
+fn step(r: *Reader) -> bool {
+    r.fresh = false
+    if !r.open && due_now(&r.again) {
+        r.open = svc.open(&r.client,SERVICE,true) == svc.Error.None
+        r.generation = 0
+        if r.open {
+            let _ = sd.sd_bus_add_match_async(r.client.bus,&r.changed,CHANGED,on_change,installed,r)
+            let _ = sd.sd_bus_add_match_async(r.client.bus,&r.came,CAME,on_come,installed,r)
+        } else { shut(r); lost(&r.again) }
+    }
+    if !r.open { return r.fresh }
+    for i in 0..64 {
+        let more = svc.dispatch(&r.client)
+        if more < 0 { shut(r); lost(&r.again); return r.fresh }
+        if heard(&r.client) { answered(&r.again) }
+        if r.client.generation != r.generation {
+            r.generation = r.client.generation
+            r.asking = Ask.None
+            if r.count > 0 { r.count = 0; r.fresh = true }
+            r.list_stale = true
+            r.tries = 0
+        }
+        if r.asking != Ask.None && r.client.state == svc.State.Complete { answer(r) }
+        ask(r)
+        if more == 0 { break }
+    }
+    return r.fresh
+}
+// False while there is no connection. Then wait_ms(&r.again) says when to step.
+fn interest(r: *Reader, out: *svc.Interest) -> bool { return r.open && svc.interest(&r.client,out) }

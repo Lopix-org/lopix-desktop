@@ -106,7 +106,7 @@ $(UX_BIN)/settings-sound: tests/ux/sounds.fsc
 $(UX_BIN)/now-playing $(UX_BIN)/edit-drag-in: tests/ux/sounds.fsc tests/ux/named.fsc tests/settings_frame_access/reader.fsc | $(UX_BIN)/sound-player
 $(UX_BIN)/desktop-widgets $(UX_BIN)/desktop-widgets-edit $(UX_BIN)/desktop-widgets-drag $(UX_BIN)/desktop-widgets-keys: tests/ux/cards.fsc tests/ux/sounds.fsc tests/ux/named.fsc tests/settings_frame_access/reader.fsc | $(UX_BIN)/sound-player
 $(UX_BIN)/own-widgets $(UX_BIN)/own-widgets-edit: tests/ux/own_files.fsc tests/ux/named.fsc tests/settings_frame_access/reader.fsc
-$(UX_BIN)/system-load: tests/ux/named.fsc tests/settings_frame_access/reader.fsc
+$(UX_BIN)/system-load $(UX_BIN)/battery-levels: tests/ux/named.fsc tests/settings_frame_access/reader.fsc
 $(UX_BIN)/desktop-icons $(UX_BIN)/desktop-icons-drive $(UX_BIN)/desktop-icons-menu $(UX_BIN)/desktop-icons-rename $(UX_BIN)/start-drives: tests/desktop_icons/home.fsc src/shared/icon_places.fsc
 
 # The apps in the scene with their icons on the taskbar.

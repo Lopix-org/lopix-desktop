@@ -16,7 +16,11 @@ FLAGS ?= -O2 --memory=fast
 JOBS ?= 4
 export FICSH_ROOT LOPIX_LIBS_REPO COMPOSITE_REPO LOPIX_SERVER_REPO LOPIX_APPS_REPO FLAGS JOBS
 
-.PHONY: recipes programs stage package-test package-clean
+# make -f package.mk bundle       one zip with everything and an installer, to try it elsewhere
+LOPIX_WEB_REPO ?= $(dir $(abspath $(LOPIX_LIBS_REPO)))lopix-web
+export LOPIX_WEB_REPO
+
+.PHONY: recipes programs stage package-test package-clean bundle
 recipes:
 	sh packaging/sources.sh "$(OUT)"
 programs: recipes
@@ -28,3 +32,5 @@ package-test: programs
 	sh tests/packaging/verify.sh "$(OUT)/$$(cat "$(OUT)/current")"
 package-clean:
 	rm -rf "$(OUT)"
+bundle: programs
+	sh packaging/bundle/make.sh "$(OUT)/$$(cat "$(OUT)/current")" "$(OUT)/bundle"

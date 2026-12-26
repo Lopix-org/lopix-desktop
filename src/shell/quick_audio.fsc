@@ -9,8 +9,6 @@ import std.sync
 extern "libc.so.6" fn eventfd(initial: u32, flags: i32) -> i32
 @link_name("close")
 extern "libc.so.6" fn fd_close(fd: i32) -> i32
-extern "libc.so.6" fn poll(fds: *PollFd, n: i64, timeout: i32) -> i32
-struct PollFd { fd: i32, events: i16, ready: i16 }
 
 const CMD_NONE = 0
 const CMD_REFRESH = 1
@@ -21,6 +19,10 @@ const CMD_SET_DEFAULT = 6
 const CMD_MEDIA = 7
 
 const POLL_INTERVAL_MS = 1500
+// While the service says itself what changed, everything is read again only so often.
+const RESYNC_MS = 60000
+// Many changes in a row are one reading, this part of the pace after the last one.
+const HURRY = 10
 
 enum Status {
     Idle = 0,
@@ -60,7 +62,9 @@ struct Controller {
     has_cfg: bool,
     cfg: au.Config,
     enable_mpris: bool,
-    poll_ms: i64, // How often sound is read, 0 for POLL_INTERVAL_MS.
+    // How often sound is read, 0 for POLL_INTERVAL_MS. Only for a service that does not
+    // say when something changed.
+    poll_ms: i64,
     cmd_active: bool,
     cmd_kind: i64,
     cmd_token: u64,
@@ -141,15 +145,15 @@ fn same_song(a: *const Song, b: *const Song) -> bool {
     return a.status == b.status && str_equal(&a.name, &b.name) && str_equal(&a.title, &b.title)
 }
 
+// Whether both look the same and allow the same. Every reading has its own numbers and
+// token. A request always takes the token of now, so a new one is no news.
 fn qau_pub_eq(a: *const Snapshot, b: *const Snapshot) -> bool {
-    if a.generation != b.generation || a.revision != b.revision || a.token != b.token ||
-        a.status != b.status || a.has_audio != b.has_audio || a.has_mpris != b.has_mpris ||
+    if (a.token == 0) != (b.token == 0) || a.status != b.status || a.has_audio != b.has_audio || a.has_mpris != b.has_mpris ||
         a.pending != b.pending || a.reading != b.reading || a.recoverable != b.recoverable {
         return false
     }
     if a.has_audio {
-        if a.audio.authority != b.audio.authority || a.audio.generation != b.audio.generation ||
-            a.audio.default_sink_id != b.audio.default_sink_id ||
+        if a.audio.default_sink_id != b.audio.default_sink_id ||
             a.audio.default_source_id != b.audio.default_source_id ||
             a.audio.count != b.audio.count { return false }
         for i in 0..a.audio.count {
@@ -157,7 +161,7 @@ fn qau_pub_eq(a: *const Snapshot, b: *const Snapshot) -> bool {
             let y = &b.audio.nodes[i]
             if x.id != y.id || x.kind != y.kind || x.volume_permille != y.volume_permille ||
                 x.muted != y.muted || x.is_default != y.is_default ||
-                mem_cmp_bytes(&x.name, &y.name, 128) != 0 { return false }
+                !str_equal(&x.name, &y.name) || !str_equal(&x.description, &y.description) { return false }
         }
     }
     if a.has_mpris && !same_song(&a.mpris, &b.mpris) { return false }
@@ -324,6 +328,18 @@ fn qau_do_command(c: *Controller, w: *Worker, kind: i64, token: u64, node_id: u3
     qau_publish(c, w)
 }
 
+// When everything is read again, in nanoseconds. Not after a failure, which the host
+// ends when it asks again.
+const NEVER = 0x7fffffffffffffffi64
+fn qau_due(w: *const Worker, last_ns: i64, pace: i64) -> i64 {
+    if w.bad_status >= 0 { return NEVER }
+    if last_ns == 0 { return 0 }
+    var ms = pace
+    if au.hears(&w.ctrl) { ms = RESYNC_MS }
+    if w.ctrl.stale { ms = pace / HURRY }
+    return last_ns + ms * 1000000
+}
+
 fn qau_worker(ctx: *Controller) {
     let c = ctx
     var w: Worker
@@ -341,7 +357,9 @@ fn qau_worker(ctx: *Controller) {
     mutex_lock(&qau_kept_lock)
     w.players.kept = qau_kept
     mutex_unlock(&qau_kept_lock)
+    w.ctrl.follow = true
     var last_poll_ns: i64 = 0
+    var last_pace: i64 = 0
     loop {
         mutex_lock(&c.mutex)
         let stop = c.stopping
@@ -369,34 +387,41 @@ fn qau_worker(ctx: *Controller) {
             last_poll_ns = os.os_clock_ns()
             continue
         }
-        let now_ns = os.os_clock_ns()
+        // Somebody looks now, and must not see what is older than before.
+        if pace < last_pace && os.os_clock_ns() - last_poll_ns >= pace * 1000000 { w.ctrl.stale = true }
+        last_pace = pace
         // Without its socket the service is gone, and its last state too.
-        if w.bad_status < 0 &&
-            (last_poll_ns == 0 || now_ns - last_poll_ns >= pace * 1000000) {
+        if os.os_clock_ns() >= qau_due(&w, last_poll_ns, pace) {
+            last_poll_ns = os.os_clock_ns()
             qau_sync_audio(&w)
-            last_poll_ns = now_ns
         }
         qau_dispatch_mpris(c, &w)
         qau_publish(c, &w)
-        var fds: [2]PollFd
+        var fds: [2]au.Poll
         var n: i64 = 1
-        fds[0] = PollFd { fd: c.wake, events: 1 }
-        var timeout = pace as i32
+        fds[0] = au.Poll { fd: c.wake, events: 1 }
+        var timeout: i32 = -1
+        let due = qau_due(&w, last_poll_ns, pace)
+        if due != NEVER {
+            let left = due - os.os_clock_ns()
+            timeout = 0
+            if left > 0 { timeout = ((left + 999999) / 1000000) as i32 }
+        }
         var mi: svc.Interest
         if mp.players_interest(&w.players, &mi) {
-            fds[n] = PollFd { fd: mi.fd, events: mi.events }
+            fds[n] = au.Poll { fd: mi.fd, events: mi.events }
             n += 1
             if mi.deadline_us != mp.PLAYERS_NEVER {
                 let now_us = (os.os_clock_ns() / 1000) as u64
                 if mi.deadline_us <= now_us { timeout = 0 }
                 else {
                     let ms = ((mi.deadline_us - now_us + 999) / 1000) as i32
-                    if ms < timeout { timeout = ms }
+                    if timeout < 0 || ms < timeout { timeout = ms }
                 }
             }
         }
-        let rc = poll(&fds[0], n, timeout)
-        if rc >= 0 && (fds[0].ready & 1) != 0 { qau_drain_fd(c.wake) }
+        au.await(&w.ctrl, fds[..n], timeout)
+        if (fds[0].ready & 1) != 0 { qau_drain_fd(c.wake) }
     }
     mp.players_stop(&w.players)
     mutex_lock(&qau_kept_lock)

@@ -440,7 +440,12 @@ fn end_mean(m: *Mean, cap: *Capture, y: i64, tw: i64, total: i64) {
 // Shrink by averaging, so that text in a preview looks like text. A window
 // more than PICTURE_ROWS times as high gives that many rows for each row of the
 // picture, evenly spread. The largest sum, 255*4096*4096, fits in 32 bits.
-fn read_mean(d: *const Display, cap: *Capture, drawable: u32, w: i64, h: i64, box_w: i64, box_h: i64) -> bool {
+// A reader keeps only the reducer and cursor across input checks. Each call
+// to read_batch consumes all replies it issued, even after a failure.
+struct Reader {
+    mean: Mean, w: i64, h: i64, tw: i64, th: i64, rows: i64, y: i64,
+}
+fn begin_mean(cap: *Capture, w: i64, h: i64, box_w: i64, box_h: i64, r: *Reader) -> bool {
     if w <= 0 || h <= 0 || w > MAX_SOURCE_DIM || h > MAX_SOURCE_DIM ||
        box_w <= 0 || box_h <= 0 || box_w > MAX_PICTURE_W || box_h > MAX_PICTURE_H { return false }
     var tw: i64
@@ -455,58 +460,92 @@ fn read_mean(d: *const Display, cap: *Capture, drawable: u32, w: i64, h: i64, bo
         cap.pixels = more
         cap.capacity = size
     }
-    let spread = h > th*PICTURE_ROWS
-    var rows = h
-    if spread { rows = th*PICTURE_ROWS }
-    var m: Mean
-    var y: i64
-    while y < rows {
-        var count = rows-y
-        if count > PICTURE_BATCH { count = PICTURE_BATCH }
-        var cookies: [PICTURE_BATCH]u32
-        for i in 0..count {
-            var sy = y+i
-            if spread { sy = ((2*sy+1)*h)/(2*rows) }
-            cookies[i] = xcb_get_image(d.conn, 2, drawable, 0, sy as i16, w as u16, 1, 0xffffffff)
+    r.w = w; r.h = h; r.tw = tw; r.th = th; r.y = 0
+    r.rows = h
+    if h > th*PICTURE_ROWS { r.rows = th*PICTURE_ROWS }
+    mem_set_bytes(&r.mean.sums as *u8,0,tw*16)
+    return true
+}
+struct Strip { start: i64, lines: i64, cookie: u32 }
+
+// At most PICTURE_BATCH source rows in flight, no gaps read. For a
+// sparse thumbnail the centers are exactly the ones used for single rows.
+fn plan_strips(r: *const Reader, strips: []Strip) -> i64 {
+    var count = r.rows-r.y
+    if count > PICTURE_BATCH { count = PICTURE_BATCH }
+    var n: i64
+    for i in 0..count {
+        let row = r.y+i
+        let sy = ((2*row+1)*r.h)/(2*r.rows)
+        if n > 0 && sy == strips[n-1].start+strips[n-1].lines {
+            strips[n-1].lines += 1
+        } else {
+            strips[n] = Strip { start:sy,lines:1 }
+            n += 1
         }
-        var ok = true
-        // Collect every answer, also after one that failed.
-        for i in 0..count {
-            var err: *u8
-            let raw = xcb_get_image_reply(d.conn, cookies[i], &err)
-            if raw == null {
-                if err != null { d.release(err as *void) }
-                ok = false
-                continue
-            }
-            defer d.release(raw as *void)
-            let depth = (raw as *ImageReply).depth
-            let data = xcb_get_image_data(raw as *const void)
-            if (depth != 24 && depth != 32) || data == null ||
-               xcb_get_image_data_length(raw as *const void) as i64 < w*4 { ok = false }
-            if !ok { continue }
-            m.opaque = depth == 24
-            sum_row(&m.line[0], data, w, tw)
-            let at = y+i
-            if spread {
-                add_mean(&m, tw, 1)
-                if at%PICTURE_ROWS == PICTURE_ROWS-1 { end_mean(&m, cap, at/PICTURE_ROWS, tw, w*PICTURE_ROWS) }
-                continue
-            }
-            let line = at*th/h
-            let left = (line+1)*h-at*th
-            if left > th { add_mean(&m, tw, th as u32); continue }
-            add_mean(&m, tw, left as u32)
-            end_mean(&m, cap, line, tw, w*h)
-            if left < th { add_mean(&m, tw, (th-left) as u32) }
-        }
-        if !ok { return false }
-        y += count
     }
-    cap.width = tw
-    cap.height = th
-    cap.stride = tw*4
+    return n
+}
+
+fn reduce_strip(cap: *Capture, r: *Reader, lines: i64, depth: u8, data: *const u8, bytes: i64) -> bool {
+    let w = r.w; let h = r.h; let tw = r.tw; let th = r.th
+    if (depth != 24 && depth != 32) || data == null || bytes != lines*w*4 { return false }
+    let m = &r.mean
+    m.opaque = depth == 24
+    for i in 0..lines {
+        sum_row(&m.line[0], data+i*w*4, w, tw)
+        let at = r.y+i
+        if r.rows < h {
+            add_mean(m, tw, 1)
+            if at%PICTURE_ROWS == PICTURE_ROWS-1 { end_mean(m, cap, at/PICTURE_ROWS, tw, w*PICTURE_ROWS) }
+            continue
+        }
+        let line = at*th/h
+        let left = (line+1)*h-at*th
+        if left > th { add_mean(m, tw, th as u32); continue }
+        add_mean(m, tw, left as u32)
+        end_mean(m, cap, line, tw, w*h)
+        if left < th { add_mean(m, tw, (th-left) as u32) }
+    }
+    r.y += lines
+    return true
+}
+fn read_batch(d: *const Display, cap: *Capture, drawable: u32, r: *Reader) -> bool {
+    var strips: [PICTURE_BATCH]Strip
+    let count = plan_strips(r,strips[..])
+    for &strip in strips[..count] {
+        strip.cookie = xcb_get_image(d.conn,2,drawable,0,strip.start as i16,r.w as u16,strip.lines as u16,0xffffffff)
+    }
+    var ok = true
+    // Collect every answer, also after one that failed.
+    for i in 0..count {
+        var err: *u8
+        let raw = xcb_get_image_reply(d.conn, strips[i].cookie, &err)
+        if raw == null {
+            if err != null { d.release(err as *void) }
+            ok = false
+            continue
+        }
+        defer d.release(raw as *void)
+        let reply = raw as *ImageReply
+        let lines = strips[i].lines
+        if ok && (reply.length as i64 != lines*r.w ||
+            !reduce_strip(cap,r,lines,reply.depth,xcb_get_image_data(raw as *const void),
+                xcb_get_image_data_length(raw as *const void) as i64)) { ok = false }
+    }
+    if !ok { return false }
+    if r.y < r.rows { return true }
+    cap.width = r.tw
+    cap.height = r.th
+    cap.stride = r.tw*4
     cap.valid = true
+    return true
+}
+
+fn read_mean(d: *const Display, cap: *Capture, drawable: u32, w: i64, h: i64, box_w: i64, box_h: i64) -> bool {
+    var r: Reader
+    if !begin_mean(cap,w,h,box_w,box_h,&r) { return false }
+    while r.y < r.rows { if !read_batch(d,cap,drawable,&r) { return false } }
     return true
 }
 
@@ -609,9 +648,20 @@ fn acquire(d: *const Display, cap: *Capture, target: groups.Target, source: i64,
     return true
 }
 
-fn read_still(d: *const Display, cap: *Capture, window: u32, box_w: i64, box_h: i64) -> bool {
-    var g: win.Geometry
-    if win.geometry(d, window, &g) != 0 || g.width == 0 || g.height == 0 { return false }
+fn name_still(d: *const Display, cap: *Capture, window: u32, g: *win.Geometry, out: *Still) -> bool {
+    out[0] = Still {}
+    cap.requests += 1
+    discard(d, cap)
+    out.reason = no_image(d, window)
+    if out.reason != Reason.None { return false }
+    probe(d, cap)
+    var owner: u32
+    if !cap.composite_ok || !manager_of(d, cap, &owner) || owner == 0 {
+        out.reason = Reason.NoCompositor
+        return false
+    }
+    out.reason = Reason.Unreadable
+    if win.geometry(d, window, g) != 0 || g.width == 0 || g.height == 0 { return false }
     let pixmap = xcb_generate_id(d.conn)
     if pixmap == 0 || pixmap == NO_PIXEL { return false }
     let status = check(d, xcb_composite_name_window_pixmap_checked(d.conn, window, pixmap))
@@ -621,11 +671,30 @@ fn read_still(d: *const Display, cap: *Capture, window: u32, box_w: i64, box_h: 
     }
     cap.pixmap = pixmap
     cap.created_pixmaps += 1
-    var ok: bool
-    if box_w > 0 { ok = read_mean(d, cap, pixmap, g.width as i64, g.height as i64, box_w, box_h) }
-    else { ok = read_pixels(d, cap, pixmap, g.width as i64, g.height as i64) }
-    release_pixmap(d, cap)
-    return ok
+    out.reason = Reason.None
+    return true
+}
+
+// For the switcher. The caller owns cap.pixmap until the last batch, or
+// calls discard immediately when the card goes away.
+fn begin_picture(d: *const Display, cap: *Capture, window: u32, box_w: i64, box_h: i64, r: *Reader) -> bool {
+    var g: win.Geometry
+    var out: Still
+    if !name_still(d,cap,window,&g,&out) { return false }
+    if !begin_mean(cap,g.width as i64,g.height as i64,box_w,box_h,r) {
+        discard(d,cap)
+        return false
+    }
+    cap.window = window
+    return true
+}
+fn advance_picture(d: *const Display, cap: *Capture, r: *Reader) -> bool {
+    if cap.pixmap == 0 || !read_batch(d,cap,cap.pixmap,r) {
+        discard(d,cap)
+        return false
+    }
+    if cap.valid { release_pixmap(d,cap) }
+    return true
 }
 
 // One picture that does not follow the window: Alt+Tab and Overview take one
@@ -645,18 +714,16 @@ fn picture(d: *const Display, cap: *Capture, window: u32, box_w: i64, box_h: i64
 }
 
 fn take_still(d: *const Display, cap: *Capture, window: u32, box_w: i64, box_h: i64, out: *Still) -> bool {
-    out[0] = Still {}
-    cap.requests += 1
-    discard(d, cap)
-    out.reason = no_image(d, window)
-    if out.reason != Reason.None { return false }
-    probe(d, cap)
-    var owner: u32
-    if !cap.composite_ok || !manager_of(d, cap, &owner) || owner == 0 {
-        out.reason = Reason.NoCompositor
-        return false
+    var g: win.Geometry
+    let named = name_still(d,cap,window,&g,out)
+    if !named && out.reason != Reason.Unreadable { return false }
+    var ok: bool
+    if named {
+        if box_w > 0 { ok = read_mean(d,cap,cap.pixmap,g.width as i64,g.height as i64,box_w,box_h) }
+        else { ok = read_pixels(d,cap,cap.pixmap,g.width as i64,g.height as i64) }
+        release_pixmap(d,cap)
     }
-    if !read_still(d, cap, window, box_w, box_h) {
+    if !ok {
         blank(cap)
         // The window may have closed or been hidden meanwhile.
         out.reason = no_image(d, window)

@@ -4,8 +4,8 @@
 // after it.
 //
 // Nothing is on the screen for the first DELAY_MS, so a quick Alt+Tab only
-// switches. The pictures are taken meanwhile, one in each turn, so that a key
-// never waits for more than one. They come from the compositor, never from the
+// switches. Prefetch starts partway through that delay, with at most one batch
+// between input checks. Pictures come from the compositor, never from the
 // application, so a program that hangs holds up nothing.
 import wm.x11
 import wm.frame
@@ -44,6 +44,7 @@ import std.mem
 import std.os as os
 
 const DELAY_MS = 120
+const PREFETCH_MS = 55
 // In logical pixels, from the concept. EDGE includes the border.
 const EDGE = 17
 const GAP = 12
@@ -174,6 +175,8 @@ fn line_height() -> i64 {
 // Give every window in view a card. One that had a card keeps it.
 var spare: [CARDS]Card
 fn arrange() {
+    // The box or page may change. A partial card is still wanted.
+    cancel_picture()
     percent = theme_percent(&theme)
     let head = max_i64(ICON,line_height())
     plan = plan_cards(cycle.count,area.w as i64*95/percent,area.h as i64*95/percent,head)
@@ -202,6 +205,8 @@ fn arrange() {
             y:EDGE+r*(card_h(&plan)+GAP),w:card_w(&plan),h:card_h(&plan) }
         cards[i] = spare[i]
         spare[i] = Card {}
+        // Scrolling, a removal and a relayout can all bring in new cards.
+        if preview != 0 { learn(&cards[i]) }
         let now = snapped(thumb_box(cards[i].box),percent)
         if cards[i].picture != null && (cards[i].w > now.w || cards[i].h > now.h || (cards[i].w < now.w && cards[i].h < now.h)) {
             cards[i].wanted = true
@@ -218,12 +223,16 @@ extern "libcairo.so.2" fn cairo_image_surface_get_data(s: *void) -> *u8
 extern "libcairo.so.2" fn cairo_image_surface_get_stride(s: *void) -> i32
 extern "libcairo.so.2" fn cairo_surface_mark_dirty(s: *void)
 
-fn read_name(c: *Card) {
-    read_title(c.id,c.title[..])
-    if c.title[0] == 0 {
+fn read_name(c: *Card) -> bool {
+    var title: [TITLE_BYTES]u8
+    read_title(c.id,title[..])
+    if title[0] == 0 {
         let none = "Untitled window"
-        mem_copy_bytes(&c.title[0],none,str_len(none)+1)
+        mem_copy_bytes(&title,none,str_len(none)+1)
     }
+    if str_equal(&c.title,&title) { return false }
+    c.title = title
+    return true
 }
 fn learn(c: *Card) {
     if c.known { return }
@@ -265,29 +274,53 @@ fn invalidate_icons() {
     }
 }
 
-fn take_picture(c: *Card) {
-    c.wanted = false
+var reader: wc.Reader
+var pending: u32
+
+fn cancel_picture() {
+    if pending == 0 { return }
+    wc.discard(&display,&capture)
+    pending = 0
+}
+
+// True when a picture or a fallback is ready to paint.
+fn take_picture(c: *Card) -> bool {
     let client = find(c.id)
-    if client == null || client.hidden { c.failed = true; return }
-    if !capture_ready { capture_ready = wc.init(&display,&capture) }
-    let room = snapped(thumb_box(c.box),percent)
-    var shot: wc.Still
-    if !capture_ready || !wc.picture(&display,&capture,outer(client),
-        min_i64(room.w,wc.MAX_PICTURE_W),min_i64(room.h,wc.MAX_PICTURE_H),&shot) {
-        c.failed = c.picture == null
-        return
+    if client == null || client.hidden || client.suppressed {
+        cancel_picture()
+        c.failed = true
+        return true
     }
-    let s = cairo_image_surface_create(0,shot.width as i32,shot.height as i32)
+    if pending != c.id || capture.window != outer(client) { cancel_picture() }
+    if pending == 0 {
+        if !capture_ready { capture_ready = wc.init(&display,&capture) }
+        let room = snapped(thumb_box(c.box),percent)
+        if !capture_ready || !wc.begin_picture(&display,&capture,outer(client),
+            min_i64(room.w,wc.MAX_PICTURE_W),min_i64(room.h,wc.MAX_PICTURE_H),&reader) {
+            c.failed = c.picture == null
+            return true
+        }
+        pending = c.id
+    }
+    let ok = wc.advance_picture(&display,&capture,&reader)
+    if ok && !capture.valid { return false }
+    pending = 0
+    if ok { store_picture(c) } else { c.failed = c.picture == null }
+    return true
+}
+
+fn store_picture(c: *Card) {
+    let s = cairo_image_surface_create(0,capture.width as i32,capture.height as i32)
     let to = cairo_image_surface_get_data(s)
     if to == null { cairo_surface_destroy(s); c.failed = c.picture == null; return }
     cairo_surface_flush(s)
     let stride = cairo_image_surface_get_stride(s) as i64
-    for y in 0..shot.height { mem_copy_bytes(to+y*stride,capture.pixels+y*capture.stride,shot.width*4) }
+    for y in 0..capture.height { mem_copy_bytes(to+y*stride,capture.pixels+y*capture.stride,capture.width*4) }
     cairo_surface_mark_dirty(s)
     if c.picture != null { cairo_surface_destroy(c.picture) }
     c.picture = s
-    c.w = shot.width
-    c.h = shot.height
+    c.w = capture.width
+    c.h = capture.height
     c.failed = false
 }
 
@@ -430,10 +463,25 @@ fn repaint(i: i64) {
     show_part(b)
 }
 
-// A title, the theme or the decoration has changed.
+// WM_NAME and _NET_WM_NAME often change together. Repaint only when
+// the effective name changes, including on a card learned before show().
+fn title_changed(id: u32) {
+    for i in 0..card_count {
+        let c = &cards[i]
+        if c.id == id && c.known && read_name(c) { repaint(i) }
+    }
+}
+fn icon_changed(id: u32) {
+    if preview == 0 { return }
+    for i in 0..card_count {
+        let c = find(cards[i].id)
+        if c != null && (c.id == id || c.owner == id) { repaint(i) }
+    }
+}
+
+// The theme or the decoration has changed.
 fn render() {
     if preview == 0 { return }
-    for i in 0..card_count { if cards[i].known { read_name(&cards[i]) } }
     arrange()
     fit_window()
     paint_all()
@@ -483,6 +531,7 @@ fn show() {
 }
 
 fn hide() {
+    cancel_picture()
     if preview != 0 { destroy(&display,preview); preview = 0 }
     finish(&sheet)
     if visual.owned { close_popup_visual(&display,&visual) }
@@ -562,8 +611,6 @@ fn choose(to: i64) {
     cursor = to
     if card_count == 0 || to < first_row*plan.cols || to >= (first_row+plan.visible)*plan.cols {
         arrange()
-        // Cards that came into view have no title yet.
-        if preview != 0 { for i in 0..card_count { learn(&cards[i]) } }
         paint_all()
         return
     }
@@ -681,8 +728,25 @@ fn take(e: *const Event) -> bool {
     return true
 }
 
-// After every event and every stroke: show the popup when it is time, and take
-// one picture.
+// Do not start a batch on the stroke that selected a card, or while
+// receive is still draining queued events. The popup has its own deadline.
+fn prefetch(now: i64, idle: bool) {
+    if show_at == 0 { return }
+    let due = show_at-(DELAY_MS-PREFETCH_MS)*1000000
+    var worked = false
+    for i in 0..card_count {
+        let c = &cards[i]
+        if !c.wanted { continue }
+        if now < due { wake_at(due); return }
+        if !idle || worked { wake_at(now); return }
+        learn(c)
+        if !take_picture(c) { wake_at(now); return }
+        c.wanted = false
+        repaint(i)
+        worked = true
+    }
+}
+
 fn turn() {
     switch_deadline = 0
     if cycle.count != 0 {
@@ -693,15 +757,7 @@ fn turn() {
             if c.waiting { if learn_icon(c) { repaint(i) } else { icons_due = true } }
         }
         if icons_due { wake_in(ICON_MS) }
-        for i in 0..card_count {
-            let c = &cards[i]
-            if !c.wanted { continue }
-            learn(c)
-            take_picture(c)
-            repaint(i)
-            wake_in(0)
-            break
-        }
+        prefetch(os.os_clock_ns(),switch_idle)
         if preview == 0 && show_at != 0 { wake_at(show_at) }
     }
     if reading { read(); if reading { wake_in(READER_MS) } }

@@ -1,0 +1,464 @@
+// The Weather widget: a sign and the temperature. This part starts lopix-weather,
+// keeps its answers for all taskbars, cards and the box, and says when to ask again:
+// only for a city that the user chose, only while the widget can be seen, and at most
+// every half hour.
+//
+// Options of the item: city and spot are the place, see shared.weather, and unit is c
+// or f. Without unit it is that of the region.
+import lopix.config.file as store
+import lopix.draw.canvas
+import lopix.draw.text
+import lopix.theme.index
+import lopix.theme.metrics
+import lopix.ui.control
+import shared.layout
+import shared.locales as locales
+import shared.network as nm
+import shared.process_gate as gate
+import shared.weather
+import shared.widgets as w
+import shell.access as ax
+import shell.bar_paint as bars
+import shell.desktop_widgets as cards
+import shell.docks as docks
+import shell.live_edit as live_edit
+import shell.panel as panel
+import shell.platform
+import shell.screen_power as screen
+import shell.shell_state as st
+import shell.status_live as status
+import shell.status_parts as parts
+import shell.task_paint as tp
+import shell.weather_signs as signs
+import shell.widget_box as boxes
+import shell.widget_live as live
+import shell.widget_table as table
+import std.fs
+import std.math
+import std.mem
+import std.os
+import std.process
+
+extern "libglib-2.0.so.0" fn g_get_user_cache_dir() -> *const u8
+
+const PROGRAM = "lopix-weather"
+const PAD = 10
+const GAP = 7
+const SIGN = 20
+const CHOOSE = "Choose a city"
+const NOTHING = "–"
+// More cities than this at once get no weather.
+const MOST = 12
+const SAMPLE = 74 // As wide as it is in the list of the widgets.
+const TOLD = 8192
+// lopix-weather ends itself after 20 seconds. This is for one that hangs.
+const PATIENCE_MS = 30000
+const FILE_MOST = 32768
+
+// The weather of one place. Used: a widget has it. One without a widget stays until
+// its room is needed, so that nobody has to ask twice after a change of mind.
+struct One { spot: Position, used: bool, seen: bool, has: bool, data: Forecast, tries: Tries }
+// One run of lopix-weather.
+struct Job { child: *Process, since: i64, spot: Position, text: [TOLD]u8, len: i64, source: u32, late: u32 }
+struct Named { id: i64, words: [200]u8 }
+struct State {
+    all: [MOST]One, loaded: bool, any: bool, online: i64, timer: u32, wake: i64, turn: i64,
+    asking: Job, finding: Job,
+    found: Cities, find_answer: i64, find_turn: i64, // Grows with each end of a search.
+    names: [MOST]Named, aged: i64,
+    unit_known: bool, imperial: bool,
+}
+var S: State
+
+fn now_s() -> i64 { return time(null) }
+fn now_ms() -> i64 { return os_clock_ns()/1000000 }
+fn here() -> bool { var path: [4096]u8; return beside(PROGRAM,path[..]) }
+
+// ---- The program ----------------------------------------------------------------
+
+fn came(fd: i32, events: i32, data: *void) -> i32 { return 1 }
+fn late(data: *void) -> i32 { let j = data as *Job; j.late = 0; return 0 }
+fn quiet(j: *Job) {
+    if j.source != 0 { g_source_remove(j.source); j.source = 0 }
+    if j.late != 0 { g_source_remove(j.late); j.late = 0 }
+}
+fn begin(j: *Job, question: *const Out) -> bool {
+    var path: [4096]u8
+    if j.child != null || question.full || !beside(PROGRAM,path[..]) { return false }
+    let args = [&path as *const u8]
+    var how = ProcOpts { stdin_mode:PROC_STDIO_PIPE,stdout_mode:PROC_STDIO_PIPE,stderr_mode:PROC_STDIO_NULL }
+    let child = gate.spawn(args[..],&how)
+    if child == null { return false }
+    // The question is shorter than any pipe, so this never waits.
+    let _ = proc_write_stdin(child,question.text.ptr,question.n)
+    proc_close_stdin(child)
+    let _ = gate.fcntl(child.stdout_fd as i32,4,2048)
+    j.child = child; j.since = now_ms(); j.len = 0
+    j.source = g_unix_fd_add(child.stdout_fd as i32,25,came,j as *void)
+    j.late = g_timeout_add(PATIENCE_MS as u32,late,j as *void)
+    return true
+}
+fn end(j: *Job) {
+    quiet(j)
+    if j.child == null { return }
+    let _ = proc_kill(j.child)
+    gate.close(j.child)
+    j.child = null
+}
+// True when it has ended, with an Answer.
+fn collect(j: *Job, answer: *i64) -> bool {
+    if j.child == null { return false }
+    while j.len < TOLD {
+        let n = os_read(j.child.stdout_fd,&j.text[j.len],TOLD-j.len)
+        if n == 0 { break }
+        if n < 0 {
+            // Nothing yet. One that says nothing for so long never will.
+            if now_ms()-j.since < PATIENCE_MS { return false }
+            end(j)
+            *answer = Answer.Silent
+            return true
+        }
+        j.len += n
+    }
+    // Its output is closed, so it is about to end, or it says too much.
+    var status_of: ProcStatus
+    if j.len == TOLD { end(j); *answer = Answer.Broken; return true }
+    if proc_try_wait(j.child,&status_of) == 0 {
+        if now_ms()-j.since >= PATIENCE_MS { end(j); *answer = Answer.Failed; return true }
+        if j.source != 0 { g_source_remove(j.source); j.source = 0 }
+        // The kernel needs a moment between the two.
+        if j.late != 0 { g_source_remove(j.late) }
+        j.late = g_timeout_add(5,late,j as *void)
+        return false
+    }
+    *answer = Answer.Failed
+    if status_of.exited && status_of.exit_code >= 0 && status_of.exit_code <= Answer.Failed { *answer = status_of.exit_code }
+    quiet(j)
+    gate.close(j.child)
+    j.child = null
+    return true
+}
+
+// Looks for a city, only when the user asks for it. False while a search goes on.
+fn find(name: []const u8) -> bool {
+    var data: [NAME_MOST+8]u8
+    var o = Out { text:data[..] }
+    var plain_name: [NAME_MOST]u8
+    clean_name(name,plain_name[..])
+    put_words(&o,"find "); put_words(&o,&plain_name); put_byte(&o,'\n')
+    if S.finding.child != null { return false }
+    S.find_answer = Answer.Ok; S.found = Cities {}
+    if !begin(&S.finding,&o) { S.find_answer = Answer.Failed; S.find_turn += 1 }
+    return true
+}
+fn looking() -> bool { return S.finding.child != null }
+fn forget_search() { end(&S.finding); S.found = Cities {}; S.find_answer = Answer.Ok; S.find_turn += 1 }
+
+fn ask(one: *One) {
+    var data: [64]u8
+    var o = Out { text:data[..] }
+    put_words(&o,"forecast "); put_number(&o,one.spot.lat); put_byte(&o,' '); put_number(&o,one.spot.lon); put_byte(&o,'\n')
+    S.asking.spot = one.spot
+    if !begin(&S.asking,&o) { ended(one,Answer.Failed) }
+}
+fn ended(one: *One, answer: i64) {
+    let now = now_s()
+    one.tries.tried = now
+    one.tries.answer = answer
+    S.turn += 1
+    if answer != Answer.Ok { one.tries.failures += 1; return }
+    one.tries.failures = 0; one.tries.fetched = now
+    one.has = true
+}
+fn take() -> bool {
+    var answer: i64
+    var changed = false
+    if collect(&S.finding,&answer) {
+        if answer == Answer.Ok && !read_places(S.finding.text[..S.finding.len],&S.found) { answer = Answer.Broken; S.found = Cities {} }
+        S.find_answer = answer
+        S.find_turn += 1
+        changed = true
+    }
+    if collect(&S.asking,&answer) {
+        let one = of(S.asking.spot)
+        if one == null { return changed }
+        if answer == Answer.Ok {
+            var fresh: Forecast
+            var r = In { text:S.asking.text[..S.asking.len] }
+            if read_forecast(&r,&fresh) && same_spot(fresh.spot,one.spot) { fresh.fetched = now_s(); one.data = fresh }
+            else { answer = Answer.Broken }
+        }
+        ended(one,answer)
+        if answer == Answer.Ok { keep() }
+        changed = true
+    }
+    return changed
+}
+
+// ---- The kept file ----------------------------------------------------------------
+
+// The last weather of each place, so that a new login does not ask again.
+fn path_of(out: *Out) -> bool {
+    let base = g_get_user_cache_dir()
+    if base == null || base[0] != '/' { return false }
+    put_words(out,base); put_words(out,"/lopix")
+    return !out.full
+}
+var file_text: [FILE_MOST]u8
+fn keep() {
+    var path: [1024]u8
+    var p = Out { text:path[..] }
+    if !path_of(&p) || fs_mkdir_p(&path,448) != 0 { return }
+    put_words(&p,"/weather")
+    var o = Out { text:file_text[..] }
+    for &one in S.all { if one.used && one.has { write_forecast(&o,&one.data) } }
+    if !o.full && !p.full { let _ = store.atomic_write_checked(&path,file_text[..o.n]) }
+}
+fn drop_file() {
+    var path: [1024]u8
+    var p = Out { text:path[..] }
+    if !path_of(&p) { return }
+    put_words(&p,"/weather")
+    if !p.full { let _ = fs_unlink(&path) }
+}
+fn load() {
+    S.loaded = true
+    var path: [1024]u8
+    var p = Out { text:path[..] }
+    if !path_of(&p) { return }
+    put_words(&p,"/weather")
+    var n: i64
+    if p.full || store.read_file_checked(&path,file_text[..],&n) != store.FileError.None { return }
+    var r = In { text:file_text[..n] }
+    var f: Forecast
+    while r.at < n && read_forecast(&r,&f) {
+        let one = room_for(f.spot)
+        if one == null { return }
+        one.data = f; one.has = true
+        one.tries = Tries { fetched:f.fetched,tried:f.fetched }
+    }
+}
+
+// ---- Which places --------------------------------------------------------------------
+
+fn of(spot: Position) -> *One {
+    for &one in S.all { if (one.used || one.has || one.tries.tried != 0) && same_spot(one.spot,spot) { return one } }
+    return null
+}
+fn room_for(spot: Position) -> *One {
+    let old_one = of(spot)
+    if old_one != null { return old_one }
+    var free: *One = null
+    for &one in S.all { if !one.used && (free == null || one.tries.tried < free.tries.tried) { free = one } }
+    if free != null { *free = One { spot:spot } }
+    return free
+}
+fn want_place(item: *const w.Instance, seen: bool) {
+    var city: City
+    if !city_of(item,&city) { return }
+    let one = room_for(city.spot)
+    if one == null { return }
+    one.used = true
+    if seen { one.seen = true }
+}
+
+fn disarm() { if S.timer != 0 { g_source_remove(S.timer); S.timer = 0 } }
+fn ring(data: *void) -> i32 { S.timer = 0; return 0 }
+fn stop() { disarm(); end(&S.asking); end(&S.finding) }
+
+fn online() -> i64 {
+    let n = &status.live.net_now
+    if !n.has_network { return 0 }
+    return n.network.connectivity as i64
+}
+
+// Once per turn of the Shell's loop.
+fn turn() -> boxes.Change {
+    var change: boxes.Change
+    var any = false
+    let v = &live.saved.view
+    for &item in v.items[..v.count] { if item.kind == WidgetId.Weather { any = true } }
+    if !any {
+        // The last widget went, and with it what it had kept. Not at the start, when
+        // the layout may not be there yet.
+        if S.any { stop(); drop_file(); S = State {} }
+        return change
+    }
+    S.any = true
+    if !S.loaded { load(); change = boxes.Change { layout:true,paint:true } }
+    let before = S.turn
+    for &one in S.all { one.used = false; one.seen = false }
+    for &item in v.items[..v.count] {
+        if item.kind != WidgetId.Weather { continue }
+        want_place(item,cards.seen(item) || (boxes.open_seen(WidgetId.Weather) && item.id == boxes.item_of_box()))
+    }
+    for &d in docks.live {
+        if !boxes.seen_on(d,WidgetId.Weather) { continue }
+        want_place(&v.items[boxes.slot_of(d,WidgetId.Weather).index],true)
+    }
+    if take() { change.paint = true }
+    // The network came back, so where it was missing there is an answer now.
+    let link = online()
+    if link != S.online {
+        if link > S.online { for &one in S.all { if one.tries.answer == Answer.Away { one.tries.tried = min_i64(one.tries.tried,now_s()-60); one.tries.failures = 1 } } }
+        S.online = link
+    }
+    let now = now_s()
+    var wait = -1
+    // Nobody sees a dark screen. The server has to be asked for that, so only when there
+    // is something to do: a question, or the next wakeup.
+    var pressing = S.timer == 0
+    for &one in S.all { if one.used && one.seen && due_now(&one.tries,now) { pressing = true } }
+    let dark = pressing && screen.dark(&st.d,now_ms())
+    for &one in S.all {
+        if dark || !one.used || !one.seen { continue }
+        if due_now(&one.tries,now) {
+            if S.asking.child == null { ask(one) }
+            if S.asking.child != null { continue } // Its end wakes the loop.
+        }
+        var next = max_i64(1,next_try(&one.tries)-now)
+        if one.has {
+            // The hour at which the words about its age change.
+            let past = max_i64(0,now-one.data.fetched)
+            if past < OLD { next = min_i64(next,OLD-past) } else { next = min_i64(next,3600-past%3600) }
+        }
+        if wait < 0 || next < wait { wait = next }
+    }
+    if wait < 0 { disarm() }
+    else if S.timer == 0 || S.wake != now+wait {
+        disarm()
+        S.wake = now+wait
+        S.timer = g_timeout_add((wait*1000+200) as u32,ring,null)
+    }
+    if S.turn != before { change = boxes.Change { layout:true,paint:true } }
+    // Old data gets its age beside it, which takes room.
+    var aged = 0
+    for &one in S.all { if one.used && one.has && old(one.data.fetched,now) { aged += 1+(now-one.data.fetched)/3600 } }
+    if aged != S.aged { S.aged = aged; change = boxes.Change { layout:true,paint:true } }
+    return change
+}
+
+// ---- What there is to see -----------------------------------------------------------
+
+// The unit of the login, once: it cannot change while the Shell runs.
+fn fahrenheit(item: *const w.Instance) -> bool {
+    match unit_of(item) {
+        Unit.Celsius => { return false }
+        Unit.Fahrenheit => { return true }
+        _ => {}
+    }
+    return imperial()
+}
+fn imperial() -> bool {
+    if !S.unit_known {
+        S.unit_known = true
+        var name: [128]u8
+        locales.from_env("LC_MEASUREMENT",name[..])
+        let l = locales.open(&name)
+        S.imperial = l != null && locales.imperial(l)
+        locales.close(l)
+    }
+    return S.imperial
+}
+
+// Chosen: it has a city. Has: there is weather for it. Age is empty while it is new.
+struct Shown { chosen: bool, has: bool, city: City, one: *One, kind: Sight, day: bool, text: [24]u8, age: [24]u8, old: bool }
+fn shown(item: *const w.Instance) -> Shown {
+    var out: Shown
+    out.day = true
+    out.kind.sign = Sign.Partly
+    out.chosen = city_of(item,&out.city)
+    if !out.chosen { return out }
+    out.one = of(out.city.spot)
+    out.kind.sign = Sign.Cloud
+    if out.one == null || !out.one.has { parts.join(out.text[..],[NOTHING][..]); return out }
+    let f = &out.one.data
+    out.has = true
+    out.kind = sight(f.now.code)
+    out.day = f.now.day
+    temperature(f.now.tenths,fahrenheit(item),out.text[..])
+    out.old = old(f.fetched,now_s())
+    if out.old { age(now_s()-f.fetched,out.age[..]) }
+    return out
+}
+// "Weather in Paris: −3 °C, Light snow, 3 h old". Each item has its own, as a screen
+// reader compares it with the last one.
+fn name_of(item: *const w.Instance, s: *const Shown) -> *const u8 {
+    var slot = &S.names[max_i64(0,item.id)%MOST]
+    for &one in S.names { if one.id == item.id { slot = one; break } }
+    slot.id = item.id
+    if !s.chosen { parts.join(slot.words[..],["Weather: choose a city" as *const u8][..]); return &slot.words }
+    if !s.has { parts.join(slot.words[..],["Weather in " as *const u8,&s.city.name,": not known yet"][..]); return &slot.words }
+    var unit = "C, "
+    if fahrenheit(item) { unit = "F, " }
+    var tail = ""
+    var comma = ""
+    if s.old { comma = ", "; tail = " old" }
+    parts.join(slot.words[..],["Weather in " as *const u8,&s.city.name,": ",&s.text,unit,s.kind.words,comma,&s.age,tail][..])
+    return &slot.words
+}
+
+fn style(t: *const Theme) -> TextStyle {
+    var s = parts.style(t,0,400)
+    s.tabular = true
+    return s
+}
+fn usual_length(f: *const panel.Flow) -> i64 { return panel.start_length(f) }
+fn length(item: *const w.Instance, f: *const panel.Flow) -> i64 {
+    if !panel.roomy(f) { return panel.start_length(f) }
+    let t = &st.surfaces.panel
+    var c: Canvas
+    if !image(1,1,t.scale,&c) { return panel.start_length(f) }
+    defer finish(&c)
+    let s = shown(item)
+    let bare = 2*PAD+SIGN+GAP
+    if !s.chosen { return bare+parts.wide(&c,style(t),CHOOSE)+1 }
+    // As wide as two digits, so that the neighbors seldom move.
+    var n = bare+max_i64(parts.wide(&c,style(t),"88°"),parts.wide(&c,style(t),&s.text))+1
+    if s.old { n += GAP+parts.wide(&c,parts.style(t,-1,400),&s.age)+1 }
+    return n
+}
+
+fn draw(f: *const table.Face) -> bool {
+    let c = f.c; let t = f.t
+    let control = &f.slot.control
+    let b = control.bounds
+    var s = shown(f.item)
+    // In the list of the widgets, where it is no button, it shows what it will be.
+    let sample = f.s.panel_id < 0
+    if sample { s.chosen = true; s.has = true; s.kind.sign = Sign.Partly; s.old = false; temperature(210,imperial(),s.text[..]) }
+    var opener = Control { role:Role.Button,name:"Weather",bounds:b,hovered:control.hovered,armed:control.armed }
+    if !sample {
+        opener.name = name_of(f.item,&s)
+        opener.selected = boxes.open_for(f.s.panel_id,WidgetId.Weather)
+        opener.focused = ax.offer(ax.Route { kind:ax.Kind.Box,panel:f.s.panel_id,widget:f.item.id },opener,f.s.frame,f.s.scale)
+        control.focused = opener.focused
+    }
+    let back = tp.shape(b,bars.edge_of(f.s.panel_id))
+    tp.paint_back(c,t,back,&opener,false)
+    tp.paint_focus(c,t,back,&opener)
+
+    var ink = t.ink
+    if s.old || (s.chosen && !s.has) { ink = t.sub }
+    if f.s.side || b.w < 2*PAD+SIGN+GAP+16 {
+        // The sign over the number, as there is no room beside it.
+        if !s.chosen || b.h < 34 { signs.paint(c,t,s.kind.sign,s.day,Box { x:b.x+(b.w-SIGN)/2,y:b.y+(b.h-SIGN)/2,w:SIGN,h:SIGN },ink); return true }
+        let small = TextStyle { family:t.font,size:max_i64(9,t.text_size-2),weight:600,tabular:true }
+        let line = parts.high(c,small)
+        let top = b.y+(b.h-SIGN-line)/2
+        signs.paint(c,t,s.kind.sign,s.day,Box { x:b.x+(b.w-SIGN)/2,y:top,w:SIGN,h:SIGN },ink)
+        paint_text_centered(c,Box { x:b.x,y:top+SIGN,w:b.w,h:line },b.x,&s.text,small,TextOptions { width:b.w,align:TextAlign.Center },ink)
+        return true
+    }
+    signs.paint(c,t,s.kind.sign,s.day,Box { x:b.x+PAD,y:b.y+(b.h-SIGN)/2,w:SIGN,h:SIGN },ink)
+    var words = Box { x:b.x+PAD+SIGN+GAP,y:b.y,w:b.w-2*PAD-SIGN-GAP,h:b.h }
+    if !s.chosen { paint_text_centered(c,words,words.x,CHOOSE,style(t),TextOptions { width:words.w },t.ink); return true }
+    if s.old {
+        let small = parts.style(t,-1,400)
+        let wide = parts.wide(c,small,&s.age)+1
+        paint_text_centered(c,words,words.x+words.w-wide,&s.age,small,TextOptions { width:wide },t.sub)
+        words.w -= wide+GAP
+    }
+    paint_text_centered(c,words,words.x,&s.text,style(t),TextOptions { width:words.w },ink)
+    return true
+}

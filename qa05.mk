@@ -4,7 +4,7 @@ QA05_INPUTS = tests/qa05/run.fsc qa05.mk \
 	src/shell/quick_network.fsc src/shared/network.fsc \
 	src/shell/quick_audio.fsc src/shared/audio.fsc src/shared/mpris.fsc \
 	src/shell/removable_media_ctl.fsc src/shared/removable_media.fsc \
-	src/session/lifecycle_ctl.fsc src/session/session_lifecycle.fsc \
+	src/session/lifecycle_ctl.fsc src/session/lifecycle_check.fsc src/session/session_lifecycle.fsc \
 	src/session/lock_ctl.fsc src/session/lock_coordinator.fsc \
 	src/shared/power_inhibitors.fsc \
 	$(wildcard src/notifications/*.fsc) \

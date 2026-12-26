@@ -1,0 +1,124 @@
+// One confirmed choice in Shell. Discover only its destination, then get a
+// new list from that same login service. Never wait here for either reply.
+import session.lifecycle_ctl as ctl
+import session.session_lifecycle as sl
+import lopix.service.client as svc
+import shared.power_actions as pa
+import shared.power_inhibitors as pi
+import std.mem
+
+enum Result { Waiting, Ready, Failed }
+struct Check {
+    token: u64, generation: u64, issued: u64, authority: u64,
+    deadline: u64, list_us: u64, retry: bool, retry_list: bool,
+    watch: svc.Interest,
+}
+
+fn start(c: *ctl.Controller, token: u64, timeout_ms: i64) {
+    pi.cancel(&c.inhibitors)
+    c.check = Check { token:token,deadline:pi.now_us()+2000000,list_us:timeout_ms as u64*1000,
+        watch:svc.Interest { fd:-1 } }
+}
+
+fn wait_ms(q: *const Check) -> i64 {
+    var due = q.deadline
+    if q.watch.deadline_us < due { due = q.watch.deadline_us }
+    let now = pi.now_us()
+    if now >= due { return 1 }
+    return ((due-now+999)/1000) as i64
+}
+
+fn destination(c: *ctl.Controller) -> *svc.Client {
+    if c.life.action == sl.Action.Logout { return &c.logout_client }
+    return &c.power.client
+}
+
+// A connection first used much later (e.g. after Lock) can have an expired
+// lookup. Retry discovery once, never a request that has already gone out.
+fn reopen(c: *ctl.Controller) -> bool {
+    if c.check.retry || c.check.generation != 0 { return false }
+    c.check.retry = true
+    if c.life.action == sl.Action.Logout {
+        svc.close(&c.logout_client)
+        return svc.open(&c.logout_client,"org.lopix.Session1",false) == svc.Error.None
+    }
+    pa.close(&c.power)
+    return pa.open(&c.power,c.system_bus)
+}
+
+fn turn(c: *ctl.Controller, now_ms: u64) -> Result {
+    let q = &c.check
+    if q.token == 0 || q.token != c.life.token || !c.life.has_active || now_ms > c.life.deadline_ms { return Result.Failed }
+    let client = destination(c)
+    let a = &c.inhibitors
+    q.watch = svc.Interest { fd:-1 }
+    // Limit the work of one turn. A full batch continues on the next turn.
+    for _ in 0..32 {
+        if pi.now_us() >= q.deadline { return Result.Failed }
+        if q.generation == 0 {
+            let more = svc.dispatch(client)
+            if more < 0 {
+                if !reopen(c) { return Result.Failed }
+                continue
+            }
+            if more > 0 { continue }
+            if client.state == svc.State.Discovering {
+                if !svc.interest(client,&q.watch) { return Result.Failed }
+                return Result.Waiting
+            }
+            if !svc.available(client) { return Result.Failed }
+            q.generation = client.generation
+            if c.life.action == sl.Action.Logout { return Result.Ready }
+            q.deadline = pi.now_us()+q.list_us
+        }
+        let more = pi.dispatch(a)
+        if more < 0 {
+            if q.retry_list || q.issued != 0 { return Result.Failed }
+            q.retry_list = true
+            pi.close(a)
+            if !pi.open(a,c.system_bus) { return Result.Failed }
+            continue
+        }
+        if q.issued != 0 && q.issued != a.client.generation { return Result.Failed }
+        // dispatch can itself start a new refresh when the old list expires.
+        if pi.pending(a) {
+            q.issued = a.client.generation
+            if a.client.state == svc.State.Complete { pi.complete(a) }
+        }
+        if more > 0 { continue }
+        if a.client.state == svc.State.Absent { return Result.Failed }
+        if a.client.state == svc.State.Discovering || pi.pending(a) {
+            if !pi.interest(a,&q.watch) { return Result.Failed }
+            return Result.Waiting
+        }
+        if !pi.available(a) || !str_equal(&a.client.owner,&client.owner) { return Result.Failed }
+        if q.issued == 0 {
+            if !pi.refresh(a) { return Result.Failed }
+            q.issued = a.client.generation
+            continue
+        }
+        if !pi.current(a,&a.snapshot) { return Result.Failed }
+        q.authority = a.snapshot.authority
+        return Result.Ready
+    }
+    return Result.Waiting
+}
+
+// The locker may have taken time. Drain queued changes before execution and
+// refuse a different owner or a newer list in place of the one we checked.
+fn valid(c: *ctl.Controller) -> bool {
+    let q = &c.check
+    let client = destination(c)
+    if q.token == 0 || q.token != c.life.token || q.generation == 0 { return false }
+    for _ in 0..32 {
+        let more = svc.dispatch(client)
+        if more < 0 || client.generation != q.generation || !svc.available(client) { return false }
+        if more > 0 { continue }
+        if c.life.action == sl.Action.Logout { return true }
+        let a = &c.inhibitors
+        let events = pi.dispatch(a)
+        if events < 0 || a.client.generation != q.issued || !pi.current(a,&a.snapshot) { return false }
+        if events == 0 { return q.authority == a.snapshot.authority && str_equal(&client.owner,&a.snapshot.owner) }
+    }
+    return false
+}

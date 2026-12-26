@@ -133,7 +133,7 @@ mv "$state/files.new" "$old"
 # New files take the place of old ones, so a Lopix that runs now goes on until you log out.
 tar -cf - -C "$tree" --owner=0 --group=0 --no-recursion \
     --files-from <(cd "$tree" && find . \( -type f -o -type l \)) |
-    tar -xf - -C / --unlink-first --no-overwrite-dir --same-permissions
+    tar -xf - -C / --unlink-first --same-permissions
 comm -23 "$work/before" "$work/files" | while IFS= read -r path; do rm -f -- "$path"; done
 cp "$work/files" "$old"
 cp "$here/VERSION" "$state/version"

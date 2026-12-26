@@ -8,7 +8,7 @@ status-icons-test: $(STATUS_ICONS_CASES)
 $(UX_BIN)/status-icons-test: tests/status_icons/run.fsc tests/settings_frame_access/reader.fsc tests/ux/stage.fsc tests/ux/named.fsc tests/ux/hardware.fsc tests/ux/sounds.fsc tests/ux/blue.fsc tests/clipboard_panel/desk.fsc tests/live/harness.fsc $(wildcard tests/integration/*.fsc) $(SHARED_INPUTS) status-icons.mk $(LIVE_STAMP) | $(UX_BIN)
 	$(COMPILE) -I tests $< -o $@
 
-$(STATUS_ICONS_CASES): private PRIVATE_EXTRA = --bind "$(CURDIR)/$(LIVE_STAGE)" /opt/lopix/bin --ro-bind "$(CURDIR)/$(UX_BIN)" /opt/ux --bind "$(CURDIR)/build/$@" /out --ro-bind "$(CURDIR)/$(UX_BIN)/fake-audio" /usr/bin/pw-dump --ro-bind "$(CURDIR)/$(UX_BIN)/fake-audio" /usr/bin/wpctl --setenv UX_THEME $(THEME) --setenv UX_SCALE $(SCALE)
+$(STATUS_ICONS_CASES): private PRIVATE_EXTRA = --bind "$(CURDIR)/$(LIVE_STAGE)" /opt/lopix/bin --ro-bind "$(CURDIR)/$(UX_BIN)" /opt/ux --bind "$(CURDIR)/build/$@" /out --ro-bind "$(CURDIR)/$(UX_BIN)/fake-audio" $(SOUND_LIBRARY) --setenv UX_THEME $(THEME) --setenv UX_SCALE $(SCALE)
 $(STATUS_ICONS_CASES): $(UX_DESKTOP) $(UX_BIN)/status-icons-test $(UX_BIN)/sound-player
 	mkdir -p build/$@
 	rm -f build/$@/failed.png

@@ -28,6 +28,9 @@ $(QUICK_TESTS:%=build/quick/%): build/quick/%: tests/%.fsc $(wildcard tests/*/*.
 	@mkdir -p $(@D)
 	@$(COMPILE) -I tests -I tools $< -o $@
 
+# A helper NAME.so is a library.
+$(filter %.so,$(QUICK_HELPER_NAMES:%=build/%)): private COMPILE += --shared
+
 # It gets stand-in monitors in the place of the kernel's devices.
 build/quick/ddc/run: private COMPILE += --overlay src/shared/ddc_line.fsc tests/ddc/line.fsc
 

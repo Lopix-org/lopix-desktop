@@ -11,7 +11,7 @@ $(UX_BIN)/bar-edges-test: tests/bar_edges/run.fsc tests/tray_icons/apps.fsc test
 
 $(BAR_EDGES): private PRIVATE_EXTRA = --bind "$(CURDIR)/$(LIVE_STAGE)" /opt/lopix/bin \
 	--ro-bind "$(CURDIR)/$(UX_BIN)" /opt/ux --bind "$(CURDIR)/build/$@" /out \
-	--ro-bind "$(CURDIR)/$(UX_BIN)/fake-audio" /usr/bin/pw-dump --ro-bind "$(CURDIR)/$(UX_BIN)/fake-audio" /usr/bin/wpctl \
+	--ro-bind "$(CURDIR)/$(UX_BIN)/fake-audio" $(SOUND_LIBRARY) \
 	--setenv UX_THEME $(THEME) --setenv UX_SCALE $(SCALE) $(if $(PICTURES),--setenv PICTURES 1)
 $(BAR_EDGES): $(UX_DESKTOP) $(UX_BIN)/bar-edges-test $(UX_BIN)/tray-app
 	mkdir -p build/$@

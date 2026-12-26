@@ -55,7 +55,7 @@ $(MEDIA_STAGE)-cable/lopix-shell: src/shell/main.fsc $(wildcard tests/ddc/*.fsc)
 media-keys-monitors: $(MEDIA_STAGE)-cable/lopix-keys $(MEDIA_STAGE)-cable/lopix-shell
 media-keys-monitors: MEDIA_MORE = --ro-bind "$(CURDIR)/$(MEDIA_STAGE)-cable/lopix-keys" /opt/lopix/bin/lopix-keys --ro-bind "$(CURDIR)/$(MEDIA_STAGE)-cable/lopix-shell" /opt/lopix/bin/lopix-shell
 
-$(MEDIA_CASES): private PRIVATE_EXTRA = --bind "$(CURDIR)/$(MEDIA_STAGE)" /opt/lopix/bin --ro-bind "$(CURDIR)/$(UX_BIN)" /opt/ux --bind "$(CURDIR)/build/$@" /out --ro-bind "$(CURDIR)/$(UX_BIN)/fake-audio" /usr/bin/pw-dump --ro-bind "$(CURDIR)/$(UX_BIN)/fake-audio" /usr/bin/wpctl $(MEDIA_LOCK) $(MEDIA_MORE)
+$(MEDIA_CASES): private PRIVATE_EXTRA = --bind "$(CURDIR)/$(MEDIA_STAGE)" /opt/lopix/bin --ro-bind "$(CURDIR)/$(UX_BIN)" /opt/ux --bind "$(CURDIR)/build/$@" /out --ro-bind "$(CURDIR)/$(UX_BIN)/fake-audio" $(SOUND_LIBRARY) $(MEDIA_LOCK) $(MEDIA_MORE)
 $(MEDIA_CASES): $(MEDIA_STAGE)/.ready $(UX_BIN)/media-keys $(UX_BIN)/fake-player
 	mkdir -p build/$@
 	rm -f build/$@/failed.png

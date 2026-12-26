@@ -1,10 +1,10 @@
 include Makefile
 include shell.mk
 
-# One program plays the lock screen, the audio program and the started apps.
+# One program plays the lock screen, a program that answers and the started apps.
 # The Shell looks for its siblings beside itself, so both sit in one folder.
 SCH_STAGE = mkdir /tmp/stage && cp /build/lopix-shell /tmp/stage/ && \
-	for n in lopix-locker lopix-settings app pw-dump; do cp /build/shell-children-test /tmp/stage/$$n; done && \
+	for n in lopix-locker lopix-settings app answer; do cp /build/shell-children-test /tmp/stage/$$n; done && \
 	export DBUS_SYSTEM_BUS_ADDRESS="$$DBUS_SESSION_BUS_ADDRESS" &&
 
 .PHONY: shell-children-check shell-children-test

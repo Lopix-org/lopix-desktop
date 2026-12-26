@@ -77,6 +77,8 @@ else
 LIB_INPUTS := $(wildcard $(LOPIX_LIBS)/src/lopix/*/*.fsc)
 endif
 
+# The library that sound is asked through. Tests mount a stand-in over it.
+SOUND_LIBRARY := $(realpath $(firstword $(wildcard /usr/lib/libpulse.so.0 /usr/lib64/libpulse.so.0 /usr/lib/x86_64-linux-gnu/libpulse.so.0)))
 SHARED_INPUTS = $(wildcard src/shared/*.fsc) $(LIB_INPUTS) Makefile dependencies.lock
 check: $(LIB_INPUTS)
 build/lopix-wm build/policy: $(SHARED_INPUTS)

@@ -46,7 +46,8 @@ $(LIVE_STAGE)/lopix-screenshot $(LIVE_STAGE)/lopix-screenshot-overlay: $(wildcar
 $(UX_BIN)/fake-network: tests/network/fixture.fsc
 $(UX_BIN)/full-network: tests/network_ops/fixture.fsc
 $(UX_BIN)/fake-bluetooth: tests/bluetooth/fixture.fsc
-$(UX_BIN)/fake-audio: tests/audio/fixture.fsc
+$(UX_BIN)/fake-audio: tests/audio/stand_in.fsc
+$(UX_BIN)/fake-audio: private COMPILE += --shared
 $(UX_BIN)/fake-battery: tests/battery/mock.fsc
 $(UX_BIN)/fake-printers: tests/customization/cups_fixture.fsc
 $(UX_BIN)/fake-power-profiles: tests/power_profiles/fixture.fsc
@@ -62,10 +63,10 @@ ux-words:
 	@build/quick/words/run src list
 
 # The recipe sets the shell variable out to the directory the pictures go to.
-ux-shot ux-review-test: private PRIVATE_EXTRA = --bind "$(CURDIR)/$(LIVE_STAGE)" /opt/lopix/bin --ro-bind "$(CURDIR)/$(UX_BIN)" /opt/ux --bind "$$out" /out --ro-bind "$(CURDIR)/$(UX_BIN)/fake-audio" /usr/bin/pw-dump --ro-bind "$(CURDIR)/$(UX_BIN)/fake-audio" /usr/bin/wpctl --setenv UX_THEME $(THEME) --setenv UX_SCALE $(SCALE) --setenv UX_EFFECTS "$(EFFECTS)" $(UX_WEATHER)
+ux-shot ux-review-test: private PRIVATE_EXTRA = --bind "$(CURDIR)/$(LIVE_STAGE)" /opt/lopix/bin --ro-bind "$(CURDIR)/$(UX_BIN)" /opt/ux --bind "$$out" /out --ro-bind "$(CURDIR)/$(UX_BIN)/fake-audio" $(SOUND_LIBRARY) --setenv UX_THEME $(THEME) --setenv UX_SCALE $(SCALE) --setenv UX_EFFECTS "$(EFFECTS)" $(UX_WEATHER)
 # Two printers that are not real, for the page and the messages about them.
 ifneq ($(filter $(SCENE),settings-printers printing-message),)
-ux-shot: private PRIVATE_EXTRA += --overlay-src /usr/bin --tmp-overlay /usr/bin --ro-bind "$(CURDIR)/$(UX_BIN)/fake-printers" /usr/bin/lpstat --ro-bind "$(CURDIR)/$(UX_BIN)/fake-printers" /usr/bin/cancel --ro-bind "$(CURDIR)/$(UX_BIN)/fake-audio" /usr/bin/pw-dump --ro-bind "$(CURDIR)/$(UX_BIN)/fake-audio" /usr/bin/wpctl
+ux-shot: private PRIVATE_EXTRA += --overlay-src /usr/bin --tmp-overlay /usr/bin --ro-bind "$(CURDIR)/$(UX_BIN)/fake-printers" /usr/bin/lpstat --ro-bind "$(CURDIR)/$(UX_BIN)/fake-printers" /usr/bin/cancel --ro-bind "$(CURDIR)/$(UX_BIN)/fake-audio" $(SOUND_LIBRARY)
 endif
 
 # Two real pictures for the frames.
@@ -149,7 +150,7 @@ $(UX_BIN)/%: tests/ux/%.fsc tests/window_menu/popups.fsc tests/ux/stage.fsc test
 
 # One picture: build/ux/SCENE-real.png beside the concept in SCENE-compare.png.
 ux-shot: $(if $(filter $(SCENE),$(UX_SCENES)),$(UX_DESKTOP) $(UX_BIN)/$(SCENE)) | $(UX_OUT)
-	@test -e /usr/bin/pw-dump && test -e /usr/bin/wpctl || { echo "ux-review: the stand-in sound programs are mounted over /usr/bin/pw-dump and /usr/bin/wpctl, which are missing here"; exit 1; }
+	@test -n "$(SOUND_LIBRARY)" || { echo "ux-review: the stand-in for sound is mounted over libpulse.so.0, which is missing here"; exit 1; }
 	@test -f "tests/ux/$(SCENE).fsc" && test -n "$(filter $(SCENE),$(UX_SCENES))" || { echo "ux-shot: scene '$(SCENE)' cannot be reached yet: there is no tests/ux/$(SCENE).fsc (scenes: $(UX_SCENES))"; exit 1; }
 	@test "$(THEME)" = graphite || test "$(THEME)" = silver || { echo "ux-shot: THEME is graphite or silver"; exit 1; }
 	@test "$(SCALE)" = 100 || test "$(SCALE)" = 200 || { echo "ux-shot: SCALE is 100 or 200"; exit 1; }
@@ -171,7 +172,7 @@ ux-shot: $(if $(filter $(SCENE),$(UX_SCENES)),$(UX_DESKTOP) $(UX_BIN)/$(SCENE)) 
 # The stand-in hardware must read as pictured, and the same scene twice must
 # give the same bytes. Needs no concept pictures.
 ux-review-test: $(UX_DESKTOP) $(UX_BIN)/start $(UX_BIN)/hardware_check | $(UX_OUT)
-	@test -e /usr/bin/pw-dump && test -e /usr/bin/wpctl || { echo "ux-review: the stand-in sound programs are mounted over /usr/bin/pw-dump and /usr/bin/wpctl, which are missing here"; exit 1; }
+	@test -n "$(SOUND_LIBRARY)" || { echo "ux-review: the stand-in for sound is mounted over libpulse.so.0, which is missing here"; exit 1; }
 	@set -e; d=$$(mktemp -d "$(CURDIR)/$(UX_OUT)/.test.XXXXXX"); \
 	out="$$d"; $(PRIVATE) timeout 30 dbus-run-session -- $(call UX_RUN,hardware_check); \
 	for run in 1 2; do mkdir "$$d/$$run"; \

@@ -1,34 +1,34 @@
-// Clean-room PipeWire/WirePlumber controller boundary. Synchronous, argv-only
-// (std.process, never a shell string). Backend paths are caller-injected in
-// Config (defaults /usr/bin/pw-dump and /usr/bin/wpctl). Discovery is a
-// bounded real pw-dump JSON parse (PipeWire 1.6+ / WirePlumber 0.5+ schema);
-// writes are explicit wpctl argv calls followed by a refresh readback. No
-// write on open/refresh/close; no replay after denial, failure, timeout or
-// disappearance. Observations are lifetime-bound to authority+generation+id+
-// name+kind+volume+mute+default.
-import shared.process_gate as gate
+// Sound devices and the apps that play or record, through libpulse, the client
+// library that PulseAudio and PipeWire both answer. Apps play through the same one,
+// so where they are heard, this works too. The library is loaded when it is first
+// needed. A Controller belongs to one thread, keeps its connection between two
+// readings and waits for each answer, at most timeout_ms.
+import std.env as env
+import std.fs
+import std.math
 import std.mem
 import std.os
-import std.process
+
+extern "libc.so.6" fn dlopen(name: *const u8, flags: i32) -> *void
+extern "libc.so.6" fn dlsym(handle: *void, symbol: *const u8) -> *void
+extern "libc.so.6" fn getuid() -> u32
 
 enum DeviceKind { Sink, Source, StreamOutput, StreamInput }
-enum Status { Closed, Absent, Ready, Failed, Denied, Malformed }
+enum Status { Closed, Absent, Ready, Failed, Denied }
 
-const MAX_NODES = 32
-const MAX_OUT = 524288
+// Devices are read before the apps, so only apps can be left out.
+const MAX_NODES = 64
 const MAX_VOLUME = 1500
-const MAX_DEPTH = 24
+const LIBRARY = "libpulse.so.0"
 
-struct Config {
-    pw_dump: [256]u8, wpctl: [256]u8, pw_metadata: [256]u8, state_path: [256]u8, timeout_ms: i64, fixture_env: bool,
-}
+struct Config { library: *const u8, timeout_ms: i64 }
 struct Node {
     id: u32, name: [128]u8, description: [128]u8, kind: DeviceKind,
-    volume_permille: u32, muted: bool, is_default: bool, available: bool, route_target: u32,
+    volume_permille: u32, muted: bool, is_default: bool,
 }
 struct Snapshot {
     generation: u64, authority: u64, default_sink_id: u32, default_source_id: u32,
-    count: i64, nodes: [32]Node, service_available: bool,
+    count: i64, nodes: [MAX_NODES]Node,
 }
 struct Observation {
     authority: u64, generation: u64, id: u32, name: [128]u8, kind: DeviceKind,
@@ -37,734 +37,306 @@ struct Observation {
 struct Controller {
     cfg: Config, status: Status, snapshot: Snapshot, has_snapshot: bool,
     generation: u64, authority: u64, error: Status,
+    lib: Library, loop_: *void, context: *void,
 }
 
-fn copy_cstr(dst: *u8, src: *const u8, max: i64) -> bool {
-    if src == null || src[0] == 0 { return false }
-    let n = str_len(src)
-    if n == 0 || n > max - 1 { return false }
-    mem_set_bytes(dst, 0, max)
-    mem_copy_bytes(dst, src, n + 1)
-    return true
-}
-fn valid_utf8(s: *const u8, len: i64) -> bool {
-    var i: i64 = 0
-    while i < len {
-        let b0 = s[i] as i64
-        if b0 < 0x80 {
-            i += 1
-        } else if b0 >= 0xC2 && b0 <= 0xDF {
-            if i + 1 >= len { return false }
-            let b1 = s[i + 1] as i64
-            if b1 < 0x80 || b1 > 0xBF { return false }
-            i += 2
-        } else if b0 >= 0xE0 && b0 <= 0xEF {
-            if i + 2 >= len { return false }
-            let b1 = s[i + 1] as i64
-            let b2 = s[i + 2] as i64
-            if b1 < 0x80 || b1 > 0xBF || b2 < 0x80 || b2 > 0xBF { return false }
-            if b0 == 0xE0 && b1 < 0xA0 { return false }
-            if b0 == 0xED && b1 > 0x9F { return false }
-            i += 3
-        } else if b0 >= 0xF0 && b0 <= 0xF4 {
-            if i + 3 >= len { return false }
-            let b1 = s[i + 1] as i64
-            let b2 = s[i + 2] as i64
-            let b3 = s[i + 3] as i64
-            if b1 < 0x80 || b1 > 0xBF || b2 < 0x80 || b2 > 0xBF || b3 < 0x80 || b3 > 0xBF { return false }
-            if b0 == 0xF0 && b1 < 0x90 { return false }
-            if b0 == 0xF4 && b1 > 0x8F { return false }
-            i += 4
-        } else {
-            return false
-        }
-    }
-    return true
-}
-fn copy_slice(dst: *u8, src: *const u8, len: i64, max: i64) -> bool {
-    if len <= 0 || len > max - 1 { return false }
-    if !valid_utf8(src, len) { return false }
-    mem_set_bytes(dst, 0, max)
-    mem_copy_bytes(dst, src, len)
-    dst[len] = 0
-    return true
-}
-fn str_eq_slice(a: *const u8, b: *const u8, len: i64) -> bool {
-    if a == null || b == null { return false }
-    if str_len(b) != len { return false }
-    for i in 0..len { if a[i] != b[i] { return false } }
-    return true
-}
-fn num_str(dst: *u8, v: u32) -> bool {
-    var tmp: [16]u8
-    var n: i64 = 0
-    var x = v
-    if x == 0 { tmp[0] = '0'; n = 1 } else {
-        var rev: [16]u8
-        var r: i64 = 0
-        while x > 0 { rev[r] = ('0' + (x % 10) as u8); x /= 10; r += 1 }
-        for i in 0..r { tmp[i] = rev[r - 1 - i] }
-        n = r
-    }
-    mem_set_bytes(dst, 0, 16)
-    mem_copy_bytes(dst, &tmp[0], n)
-    dst[n] = 0
-    return true
-}
-fn vol_str(dst: *u8, permille: u32) -> bool {
-    if permille > MAX_VOLUME { return false }
-    let whole = permille / 1000
-    let frac = permille % 1000
-    dst[0] = ('0' + whole as u8)
-    dst[1] = '.'
-    dst[2] = ('0' + (frac / 100) as u8)
-    dst[3] = ('0' + ((frac / 10) % 10) as u8)
-    dst[4] = ('0' + (frac % 10) as u8)
-    dst[5] = 0
-    return true
-}
-fn cbrt_pos(x: f64) -> f64 {
-    if x <= 0.0 { return 0.0 }
-    var y = 1.0
-    if x > 1.0 { y = x }
-    for _ in 0..40 {
-        let y2 = y * y
-        if y2 <= 0.0 { break }
-        y = (2.0 * y + x / y2) / 3.0
-    }
-    return y
+// ---- The library -----------------------------------------------------------
+
+// From pulse/introspect.h and pulse/volume.h, whose layout is fixed. The volume is
+// at the same place in three of the four records.
+struct Volume { channels: u8, values: [32]u32 }
+const FULL = 65536 // PA_VOLUME_NORM
+const VOLUME = 172
+const MUTE = 304
+const PLAYING_MUTE = 336
+const RECORDING_VOLUME = 220
+const RECORDING_MUTE = 352
+const MONITOR_OF = 308
+const PLAYING_WORDS = 344
+const RECORDING_WORDS = 208
+const RECORDING_FROM = 24
+const HAS_VOLUME = 356
+const NONE: u32 = 4294967295
+const READY = 4 // PA_CONTEXT_READY. What is above is an end.
+
+type Plain = extern fn(*void)
+type Give = extern fn(*void) -> *void
+type Tell = extern fn(*void) -> i32
+type Word = extern fn(*const void,*const u8) -> *const u8
+// Before the last comes the function to call with the answer.
+type List = extern fn(*void,*void,*Reading) -> *void
+type Loud = extern fn(*void,u32,*const Volume,*void,*Reading) -> *void
+type Mute = extern fn(*void,u32,i32,*void,*Reading) -> *void
+type Choose = extern fn(*void,*const u8,*void,*Reading) -> *void
+struct Library {
+    tried: bool, there: bool,
+    loop_new: extern fn() -> *void, loop_api: Give, loop_free: Plain,
+    prepare: extern fn(*void,i32) -> i32, wait: Tell, dispatch: Tell,
+    context_new: extern fn(*void,*const u8) -> *void,
+    connect: extern fn(*void,*const u8,i32,*const void) -> i32,
+    disconnect: Plain, context_free: Plain, state: Tell,
+    operation: Tell, cancel: Plain, operation_free: Plain,
+    word: Word,
+    server: extern fn(*void,*void,*Reading) -> *void,
+    lists: [4]List, loud: [4]Loud, mute: [4]Mute, choose: [2]Choose,
 }
 
-fn default_config() -> Config {
-    var c = Config {}
-    copy_cstr(&c.pw_dump[0], "/usr/bin/pw-dump", 256)
-    copy_cstr(&c.wpctl[0], "/usr/bin/wpctl", 256)
-    copy_cstr(&c.pw_metadata[0], "/usr/bin/pw-metadata", 256)
-    c.timeout_ms = 2000
-    c.fixture_env = false
-    return c
+// Each Controller looks it up for itself, so threads share nothing.
+fn load(lib: *Library, name: *const u8) -> bool {
+    if lib.tried { return lib.there }
+    lib.tried = true
+    let h = dlopen(name,2)
+    if h == null { return false }
+    let names = ["pa_mainloop_new","pa_mainloop_get_api","pa_mainloop_free","pa_mainloop_prepare","pa_mainloop_poll",
+        "pa_mainloop_dispatch","pa_context_new","pa_context_connect","pa_context_disconnect","pa_context_unref",
+        "pa_context_get_state","pa_operation_get_state","pa_operation_cancel","pa_operation_unref","pa_proplist_gets",
+        "pa_context_get_server_info",
+        "pa_context_get_sink_info_list","pa_context_get_source_info_list",
+        "pa_context_get_sink_input_info_list","pa_context_get_source_output_info_list",
+        "pa_context_set_sink_volume_by_index","pa_context_set_source_volume_by_index",
+        "pa_context_set_sink_input_volume","pa_context_set_source_output_volume",
+        "pa_context_set_sink_mute_by_index","pa_context_set_source_mute_by_index",
+        "pa_context_set_sink_input_mute","pa_context_set_source_output_mute",
+        "pa_context_set_default_sink","pa_context_set_default_source"]
+    var at: [30]*void
+    for i, one in names {
+        at[i] = dlsym(h,one)
+        if at[i] == null { return false }
+    }
+    lib.loop_new = at[0] as extern fn() -> *void
+    lib.loop_api = at[1] as Give
+    lib.loop_free = at[2] as Plain
+    lib.prepare = at[3] as extern fn(*void,i32) -> i32
+    lib.wait = at[4] as Tell
+    lib.dispatch = at[5] as Tell
+    lib.context_new = at[6] as extern fn(*void,*const u8) -> *void
+    lib.connect = at[7] as extern fn(*void,*const u8,i32,*const void) -> i32
+    lib.disconnect = at[8] as Plain
+    lib.context_free = at[9] as Plain
+    lib.state = at[10] as Tell
+    lib.operation = at[11] as Tell
+    lib.cancel = at[12] as Plain
+    lib.operation_free = at[13] as Plain
+    lib.word = at[14] as Word
+    lib.server = at[15] as extern fn(*void,*void,*Reading) -> *void
+    for i in 0..4 {
+        lib.lists[i] = at[16+i] as List
+        lib.loud[i] = at[20+i] as Loud
+        lib.mute[i] = at[24+i] as Mute
+    }
+    for i in 0..2 { lib.choose[i] = at[28+i] as Choose }
+    lib.there = true
+    return true
 }
+
+// ---- The connection --------------------------------------------------------
+
+// Where the service listens. False when it is not running. An empty address leaves
+// the choice to the library, which reads PULSE_SERVER itself.
+fn address(out: []u8) -> bool {
+    out[0] = 0
+    var text: [512]u8
+    var n = env.env_get("PULSE_SERVER",text[..])
+    if n > 0 && n < 512 {
+        text[n] = 0
+        if text[0] == '/' { return fs_exists(&text) }
+        return true
+    }
+    n = env.env_get("XDG_RUNTIME_DIR",text[..])
+    if n <= 0 || n > 480 {
+        // Started without the variable, as from a bare console.
+        mem_copy_bytes(&text,"/run/user/",10)
+        n = 10
+        var digits: [20]u8
+        var k: i64
+        var user = getuid()
+        loop { digits[k] = '0'+(user%10) as u8; k += 1; user /= 10; if user == 0 { break } }
+        while k > 0 { k -= 1; text[n] = digits[k]; n += 1 }
+    }
+    mem_copy_bytes(&text[n],"/pulse/native",14)
+    if !fs_exists(&text) || n+14+5 > out.len { return false }
+    mem_copy_bytes(out.ptr,"unix:",5)
+    mem_copy_bytes(&out[5],&text,n+14)
+    return true
+}
+fn present() -> bool { var where_: [512]u8; return address(where_[..]) }
+
+fn default_config() -> Config { return Config { library:LIBRARY,timeout_ms:2000 } }
 fn open(c: *Controller, cfg: *const Config) -> bool {
-    if cfg == null || cfg.pw_dump[0] == 0 || cfg.wpctl[0] == 0 || cfg.timeout_ms <= 0 { return false }
-    if cfg.fixture_env && cfg.state_path[0] == 0 { return false }
-    *c = Controller {}
-    c.cfg = *cfg
-    c.status = Status.Closed
-    c.error = Status.Closed
+    if cfg == null || cfg.library == null || cfg.timeout_ms <= 0 { return false }
+    *c = Controller { cfg:*cfg,status:Status.Closed,error:Status.Closed }
     return true
 }
-fn open_default(c: *Controller) -> bool { var cfg = default_config(); return open(c, &cfg) }
-fn close(c: *Controller) { *c = Controller {}; c.status = Status.Closed; c.error = Status.Closed }
+fn open_default(c: *Controller) -> bool { let cfg = default_config(); return open(c,&cfg) }
+fn hang_up(c: *Controller) {
+    if c.context != null { c.lib.disconnect(c.context); c.lib.context_free(c.context); c.context = null }
+    if c.loop_ != null { c.lib.loop_free(c.loop_); c.loop_ = null }
+}
+fn close(c: *Controller) {
+    hang_up(c)
+    *c = Controller { status:Status.Closed,error:Status.Closed }
+}
+// One turn of the loop of the library. False when the time is over.
+fn turn(c: *Controller, end: i64) -> bool {
+    let left = (end-os_clock_ns())/1000
+    if left <= 0 { return false }
+    if c.lib.prepare(c.loop_,left as i32) < 0 || c.lib.wait(c.loop_) < 0 { return false }
+    return c.lib.dispatch(c.loop_) >= 0
+}
+fn dial(c: *Controller) -> Status {
+    var where_: [512]u8
+    if !address(where_[..]) || !load(&c.lib,c.cfg.library) { return Status.Absent }
+    c.loop_ = c.lib.loop_new()
+    if c.loop_ == null { return Status.Failed }
+    c.context = c.lib.context_new(c.lib.loop_api(c.loop_),"Lopix")
+    var server: *const u8 = null
+    if where_[0] != 0 { server = &where_ }
+    // 1: it does not start a service of its own.
+    if c.context != null && c.lib.connect(c.context,server,1,null) >= 0 {
+        let end = os_clock_ns()+c.cfg.timeout_ms*1000000
+        while c.lib.state(c.context) < READY && turn(c,end) {}
+        if c.lib.state(c.context) == READY { return Status.Ready }
+    }
+    hang_up(c)
+    return Status.Failed
+}
+// Waits until the service has done it. False when it did not answer.
+fn wait_for(c: *Controller, op: *void) -> bool {
+    if op == null { return false }
+    let end = os_clock_ns()+c.cfg.timeout_ms*1000000
+    while c.lib.operation(op) == 0 && c.lib.state(c.context) == READY && turn(c,end) {}
+    let done = c.lib.operation(op) == 1
+    if !done { c.lib.cancel(op) }
+    c.lib.operation_free(op)
+    return done
+}
 
-struct RunMeta { ok: bool, exit_code: i64, len: i64, spawn_failed: bool }
+// ---- Reading ---------------------------------------------------------------
 
-fn run_capture(c: *Controller, argv: []const *const u8, mode: *const u8, buf: *u8, cap: i64, out: *RunMeta) -> bool {
-    *out = RunMeta {}
-    if argv.len == 0 || buf == null || cap <= 0 { return false }
-    var envs: [4]ProcEnvPair
-    var args_buf: [512]u8
-    var opts = ProcOpts { stdout_mode: PROC_STDIO_PIPE, stderr_mode: PROC_STDIO_NULL, stdin_mode: PROC_STDIO_NULL }
-    if c.cfg.fixture_env {
-        // Test-only shim for FicshScript fixture binaries (main has no argv).
-        mem_set_bytes(&args_buf[0], 0, 512)
-        var alen: i64 = 0
-        for i in 1..argv.len {
-            if alen > 0 { args_buf[alen] = ' '; alen += 1 }
-            let n = str_len(argv[i])
-            if alen + n >= 512 { return false }
-            mem_copy_bytes(&args_buf[alen], argv[i], n)
-            alen += n
+struct Reading {
+    word: Word,
+    all: Snapshot, kind: DeviceKind, failed: bool, accepted: bool,
+    sink: [128]u8, source: [128]u8,
+    // The volume of each channel, of the one that is about to be changed.
+    look_for: u32, volume: Volume,
+    // Not microphones: they carry what the speakers play.
+    monitors: [MAX_NODES]u32, monitor_count: i64,
+}
+fn u32_at(p: *const u8, at: i64) -> u32 { return *(&p[at] as *const u32) }
+fn text_at(p: *const u8, at: i64) -> *const u8 { return *(&p[at] as *const *const u8) }
+// A long text ends with a whole letter.
+fn copy_text(out: *u8, text: *const u8) {
+    mem_set_bytes(out,0,128)
+    if text == null { return }
+    var n = str_len(text)
+    if n > 127 { n = 127; while n > 0 && (text[n]&0xc0) == 0x80 { n -= 1 } }
+    mem_copy_bytes(out,text,n)
+}
+// Each kind counts for itself, so the kind is a part of the id. 0 is none.
+const KIND_SHIFT = 29
+fn id_of(kind: DeviceKind, index: u32) -> u32 { return ((kind as u32) << KIND_SHIFT)+index+1 }
+fn index_of(id: u32, kind: DeviceKind) -> u32 { return id-1-((kind as u32) << KIND_SHIFT) }
+
+fn on_server(context: *void, info: *const u8, r: *Reading) {
+    if info == null { r.failed = true; return }
+    copy_text(&r.sink,text_at(info,48))
+    copy_text(&r.source,text_at(info,56))
+}
+fn loudest(v: *const Volume) -> u32 {
+    var most: u32 = 0
+    for i in 0..min_i64(v.channels as i64,32) { if v.values[i] > most { most = v.values[i] } }
+    return most
+}
+fn on_node(context: *void, info: *const u8, end: i32, r: *Reading) {
+    if end < 0 { r.failed = true }
+    if end != 0 || info == null { return }
+    let kind = r.kind
+    var it = Node { kind:kind }
+    var volume_at = VOLUME
+    var mute_at = MUTE
+    var number = u32_at(info,0)
+    var level = true
+    if kind == DeviceKind.Sink || kind == DeviceKind.Source {
+        number = u32_at(info,8)
+        copy_text(&it.name,text_at(info,0))
+        copy_text(&it.description,text_at(info,16))
+        if kind == DeviceKind.Source && u32_at(info,MONITOR_OF) != NONE {
+            if r.monitor_count < MAX_NODES { r.monitors[r.monitor_count] = number; r.monitor_count += 1 }
+            return
         }
-        envs[0] = ProcEnvPair { key: "AUDIO_BACKEND_MODE", val: mode }
-        envs[1] = ProcEnvPair { key: "AUDIO_STATE", val: &c.cfg.state_path[0] }
-        envs[2] = ProcEnvPair { key: "PIPEWIRE_REMOTE", val: null }
-        envs[3] = ProcEnvPair { key: "AUDIO_ARGS", val: &args_buf[0] }
-        opts.env_overrides = envs[..]
-    }
-    let p = gate.spawn(argv, &opts)
-    if p == null { out.spawn_failed = true; return false }
-    let deadline = os_clock_ns() + c.cfg.timeout_ms * 1000000
-    var done = false
-    var st = ProcStatus {}
-    while !done {
-        var chunk: [4096]u8
-        let r = proc_read_stdout(p, &chunk[0], 4096)
-        if r > 0 {
-            if out.len + r > cap { gate.stop(p); out.ok = false; return false }
-            mem_copy_bytes(&buf[out.len], &chunk[0], r)
-            out.len += r
-        } else if proc_try_wait(p, &st) != 0 {
-            // A lost result leaves st empty, which reads as a failure.
-            done = true
-        }
-        if !done && os_clock_ns() > deadline { gate.stop(p); out.ok = false; return false }
-        if r == 0 && !done { os_sleep_ms(2) }
-    }
-    gate.close(p)
-    out.exit_code = st.exit_code
-    out.ok = st.exited && st.exit_code == 0
-    return true
-}
-
-enum Ctx { Top, MetaProps, Info, Props, Params, ParamProps }
-struct Parser {
-    buf: *const u8, len: i64, pos: i64,
-    id: i64, has_id: bool,
-    type_str: [128]u8, has_type: bool,
-    meta_name: [64]u8, has_meta_name: bool,
-    cand_def_sink: [128]u8, has_cand_def_sink: bool,
-    cand_def_src: [128]u8, has_cand_def_src: bool,
-    media: [64]u8, has_media: bool, media_overflow: bool,
-    name: [128]u8, has_name: bool, name_overflow: bool,
-    desc: [128]u8, has_desc: bool, desc_overflow: bool,
-    scalar_vol: f64, has_scalar_vol: bool,
-    chan_vol: f64, has_chan_vol: bool,
-    mute: bool, has_mute: bool,
-    route: i64, has_route: bool,
-}
-fn skip_ws(p: *Parser) {
-    while p.pos < p.len && (p.buf[p.pos] == ' ' || p.buf[p.pos] == '\n' || p.buf[p.pos] == '\r' || p.buf[p.pos] == '\t') {
-        p.pos += 1
-    }
-}
-fn hex_val(b: u8) -> i64 {
-    if b >= '0' && b <= '9' { return (b - '0') as i64 }
-    if b >= 'a' && b <= 'f' { return (b - 'a') as i64 + 10 }
-    if b >= 'A' && b <= 'F' { return (b - 'A') as i64 + 10 }
-    return -1
-}
-fn parse_hex4(p: *Parser, out: *i64) -> bool {
-    if p.len - p.pos < 4 { return false }
-    var v: i64 = 0
-    for _ in 0..4 {
-        let d = hex_val(p.buf[p.pos])
-        if d < 0 { return false }
-        v = v * 16 + d
-        p.pos += 1
-    }
-    *out = v
-    return true
-}
-fn emit_utf8(out: *u8, n: *i64, max: i64, cp: i64) -> bool {
-    if cp < 0x20 || (cp >= 0xD800 && cp <= 0xDFFF) { return false }
-    if cp < 0x80 {
-        if *n >= max - 1 { return false }
-        out[*n] = cp as u8; *n += 1; return true
-    } else if cp < 0x800 {
-        if *n + 1 >= max - 1 { return false }
-        out[*n] = (0xC0 | (cp >> 6)) as u8
-        out[*n + 1] = (0x80 | (cp & 0x3F)) as u8
-        *n += 2; return true
     } else {
-        if *n + 2 >= max - 1 { return false }
-        out[*n] = (0xE0 | (cp >> 12)) as u8
-        out[*n + 1] = (0x80 | ((cp >> 6) & 0x3F)) as u8
-        out[*n + 2] = (0x80 | (cp & 0x3F)) as u8
-        *n += 3; return true
-    }
-}
-fn parse_string_ext(p: *Parser, out: *u8, max: i64, overflow: *bool) -> bool {
-    if overflow != null { *overflow = false }
-    if p.pos >= p.len || p.buf[p.pos] != '"' { return false }
-    p.pos += 1
-    var n: i64 = 0
-    var over = false
-    loop {
-        if p.pos >= p.len { return false }
-        let ch = p.buf[p.pos]
-        if ch == '"' { p.pos += 1; break }
-        if ch == '\\' {
-            p.pos += 1
-            if p.pos >= p.len { return false }
-            let e = p.buf[p.pos]
-            p.pos += 1
-            if e == 'u' {
-                var cp: i64 = 0
-                if !parse_hex4(p, &cp) { return false }
-                if out != null && !over {
-                    if !emit_utf8(out, &n, max, cp) {
-                        if overflow != null { over = true } else { return false }
-                    }
-                }
-            } else {
-                var dec: u8 = 0
-                if e == 'n' { dec = '\n' }
-                else if e == 't' { dec = '\t' }
-                else if e == 'r' { dec = '\r' }
-                else if e == 'b' { dec = 8 }
-                else if e == 'f' { dec = 12 }
-                else if e == '"' || e == '\\' || e == '/' { dec = e }
-                else { return false }
-                if out != null && !over {
-                    if n >= max - 1 {
-                        if overflow != null { over = true } else { return false }
-                    } else { out[n] = dec; n += 1 }
-                }
-            }
-        } else {
-            if ch < 0x20 { return false }
-            if out != null && !over {
-                if n >= max - 1 {
-                    if overflow != null { over = true } else { return false }
-                } else { out[n] = ch; n += 1 }
-            }
-            p.pos += 1
+        var words = text_at(info,PLAYING_WORDS)
+        mute_at = PLAYING_MUTE
+        if kind == DeviceKind.StreamInput {
+            for i in 0..r.monitor_count { if r.monitors[i] == u32_at(info,RECORDING_FROM) { return } }
+            words = text_at(info,RECORDING_WORDS)
+            volume_at = RECORDING_VOLUME; mute_at = RECORDING_MUTE
         }
+        level = u32_at(info,HAS_VOLUME) != 0
+        // One that plays past the volume of the service has nothing to set.
+        if !level && kind == DeviceKind.StreamOutput { return }
+        copy_text(&it.description,text_at(info,8))
+        if words != null { copy_text(&it.name,r.word(words as *const void,"application.name")) }
+        if it.name[0] == 0 { it.name = it.description }
     }
-    if out != null && !over {
-        if !valid_utf8(out, n) { return false }
-        out[n] = 0
-    }
-    if overflow != null { *overflow = over }
-    return true
+    it.id = id_of(kind,number)
+    let v = &info[volume_at] as *const Volume
+    if it.id == r.look_for { r.volume = *v }
+    it.volume_permille = 1000
+    if level { it.volume_permille = min_i64(MAX_VOLUME,(loudest(v) as i64*1000+FULL/2)/FULL) as u32 }
+    it.muted = u32_at(info,mute_at) != 0
+    let all = &r.all
+    if all.count >= MAX_NODES { return }
+    if kind == DeviceKind.Sink && str_equal(&it.name,&r.sink) { it.is_default = true; all.default_sink_id = it.id }
+    if kind == DeviceKind.Source && str_equal(&it.name,&r.source) { it.is_default = true; all.default_source_id = it.id }
+    all.nodes[all.count] = it
+    all.count += 1
 }
-fn parse_string(p: *Parser, out: *u8, max: i64) -> bool {
-    return parse_string_ext(p, out, max, null)
-}
-fn skip_string(p: *Parser) -> bool {
-    var dummy = false
-    return parse_string_ext(p, null, 0, &dummy)
-}
-fn pow10_i(e: i64) -> f64 {
-    var r = 1.0
-    var i: i64 = 0
-    while i < e { r *= 10.0; i += 1 }
-    return r
-}
-fn parse_number_raw(p: *Parser, is_int: *bool, iv: *i64, fv: *f64) -> bool {
-    var neg = false
-    if p.pos < p.len && p.buf[p.pos] == '-' { neg = true; p.pos += 1 }
-    if p.pos >= p.len || p.buf[p.pos] < '0' || p.buf[p.pos] > '9' { return false }
-    var int_ok = true
-    var v: i64 = 0
-    var f: f64 = 0.0
-    while p.pos < p.len && p.buf[p.pos] >= '0' && p.buf[p.pos] <= '9' {
-        let d = (p.buf[p.pos] - '0') as i64
-        if int_ok && v <= (9223372036854775807 - d) / 10 { v = v * 10 + d } else { int_ok = false }
-        f = f * 10.0 + (d as f64)
-        p.pos += 1
-    }
-    var has_frac = false
-    if p.pos < p.len && p.buf[p.pos] == '.' {
-        has_frac = true
-        int_ok = false
-        p.pos += 1
-        if p.pos >= p.len || p.buf[p.pos] < '0' || p.buf[p.pos] > '9' { return false }
-        var scale = 0.1
-        while p.pos < p.len && p.buf[p.pos] >= '0' && p.buf[p.pos] <= '9' {
-            let d = (p.buf[p.pos] - '0') as i64
-            f = f + (d as f64) * scale
-            scale *= 0.1
-            p.pos += 1
-        }
-    }
-    var has_exp = false
-    var exp_neg = false
-    var exp_val: i64 = 0
-    if p.pos < p.len && (p.buf[p.pos] == 'e' || p.buf[p.pos] == 'E') {
-        has_exp = true
-        int_ok = false
-        p.pos += 1
-        if p.pos < p.len && (p.buf[p.pos] == '+' || p.buf[p.pos] == '-') {
-            exp_neg = p.buf[p.pos] == '-'
-            p.pos += 1
-        }
-        if p.pos >= p.len || p.buf[p.pos] < '0' || p.buf[p.pos] > '9' { return false }
-        while p.pos < p.len && p.buf[p.pos] >= '0' && p.buf[p.pos] <= '9' {
-            let d = (p.buf[p.pos] - '0') as i64
-            if exp_val < 10000 { exp_val = exp_val * 10 + d }
-            p.pos += 1
-        }
-    }
-    if has_exp {
-        if exp_val > 308 {
-            if exp_neg { f = 0.0 } else { f = 1e308 }
-        } else {
-            let mult = pow10_i(exp_val)
-            if exp_neg { f = f / mult } else { f = f * mult }
-        }
-    }
-    if neg { v = -v; f = -f }
-    if is_int != null { *is_int = int_ok && !has_frac && !has_exp }
-    if iv != null { *iv = v }
-    if fv != null { *fv = f }
-    return true
-}
-fn skip_value(p: *Parser, depth: i64) -> bool {
-    if depth > MAX_DEPTH { return false }
-    skip_ws(p)
-    if p.pos >= p.len { return false }
-    let ch = p.buf[p.pos]
-    if ch == '"' { return skip_string(p) }
-    if ch == '{' { return parse_object(p, Ctx.Top, true, depth + 1) }
-    if ch == '[' {
-        p.pos += 1
-        skip_ws(p)
-        if p.pos < p.len && p.buf[p.pos] == ']' { p.pos += 1; return true }
-        loop {
-            if !skip_value(p, depth + 1) { return false }
-            skip_ws(p)
-            if p.pos >= p.len { return false }
-            if p.buf[p.pos] == ',' { p.pos += 1; continue }
-            if p.buf[p.pos] == ']' { p.pos += 1; return true }
-            return false
-        }
-    }
-    if ch == 't' { if p.len - p.pos >= 4 && str_eq_slice(&p.buf[p.pos], "true", 4) { p.pos += 4; return true }; return false }
-    if ch == 'f' { if p.len - p.pos >= 5 && str_eq_slice(&p.buf[p.pos], "false", 5) { p.pos += 5; return true }; return false }
-    if ch == 'n' { if p.len - p.pos >= 4 && str_eq_slice(&p.buf[p.pos], "null", 4) { p.pos += 4; return true }; return false }
-    return parse_number_raw(p, null, null, null)
-}
-fn parse_chan_volumes(p: *Parser) -> bool {
-    if p.pos >= p.len || p.buf[p.pos] != '[' { return false }
-    p.pos += 1
-    skip_ws(p)
-    if p.pos < p.len && p.buf[p.pos] == ']' { p.pos += 1; return true }
-    var got = false
-    var max_v: f64 = 0.0
-    var bad = false
-    loop {
-        skip_ws(p)
-        var fv: f64 = 0.0
-        if !parse_number_raw(p, null, null, &fv) { return false }
-        if fv < 0.0 || fv > 1000.0 { bad = true }
-        else if !got || fv > max_v { max_v = fv; got = true }
-        skip_ws(p)
-        if p.pos >= p.len { return false }
-        if p.buf[p.pos] == ',' { p.pos += 1; continue }
-        if p.buf[p.pos] == ']' { p.pos += 1; break }
-        return false
-    }
-    if bad { p.chan_vol = -1.0; p.has_chan_vol = true }
-    else if got { p.chan_vol = max_v; p.has_chan_vol = true }
-    return true
-}
-fn parse_props_array(p: *Parser, depth: i64) -> bool {
-    if depth > MAX_DEPTH || p.pos >= p.len || p.buf[p.pos] != '[' { return false }
-    p.pos += 1
-    skip_ws(p)
-    if p.pos < p.len && p.buf[p.pos] == ']' { p.pos += 1; return true }
-    loop {
-        skip_ws(p)
-        if p.pos >= p.len { return false }
-        if p.buf[p.pos] == '{' {
-            if !parse_object(p, Ctx.ParamProps, false, depth + 1) { return false }
-        } else {
-            if !skip_value(p, depth + 1) { return false }
-        }
-        skip_ws(p)
-        if p.pos >= p.len { return false }
-        if p.buf[p.pos] == ',' { p.pos += 1; continue }
-        if p.buf[p.pos] == ']' { p.pos += 1; return true }
-        return false
-    }
-}
-fn parse_meta_value_name(p: *Parser, out: *u8, has_out: *bool, depth: i64) -> bool {
-    if depth > MAX_DEPTH { return false }
-    skip_ws(p)
-    if p.pos >= p.len { return false }
-    if p.buf[p.pos] != '{' { return skip_value(p, depth + 1) }
-    p.pos += 1
-    skip_ws(p)
-    if p.pos < p.len && p.buf[p.pos] == '}' { p.pos += 1; return true }
-    loop {
-        skip_ws(p)
-        var key: [64]u8
-        var kover = false
-        if !parse_string_ext(p, &key[0], 64, &kover) { return false }
-        skip_ws(p)
-        if p.pos >= p.len || p.buf[p.pos] != ':' { return false }
-        p.pos += 1
-        skip_ws(p)
-        if !kover && str_equal(&key[0], "name") && p.pos < p.len && p.buf[p.pos] == '"' {
-            var val: [128]u8
-            var vover = false
-            if !parse_string_ext(p, &val[0], 128, &vover) { return false }
-            if !vover && copy_cstr(out, &val[0], 128) { *has_out = true }
-        } else {
-            if !skip_value(p, depth + 1) { return false }
-        }
-        skip_ws(p)
-        if p.pos >= p.len { return false }
-        if p.buf[p.pos] == ',' { p.pos += 1; continue }
-        if p.buf[p.pos] == '}' { p.pos += 1; return true }
-        return false
-    }
-}
-fn parse_metadata_entry(p: *Parser, depth: i64) -> bool {
-    if depth > MAX_DEPTH || p.pos >= p.len || p.buf[p.pos] != '{' { return false }
-    p.pos += 1
-    skip_ws(p)
-    if p.pos < p.len && p.buf[p.pos] == '}' { p.pos += 1; return true }
-    var mkey: [64]u8
-    var has_mkey = false
-    var sink_val: [128]u8
-    var has_sink_val = false
-    var src_val: [128]u8
-    var has_src_val = false
-    var any_val: [128]u8
-    var has_any_val = false
-    loop {
-        skip_ws(p)
-        var key: [64]u8
-        var kover = false
-        if !parse_string_ext(p, &key[0], 64, &kover) { return false }
-        skip_ws(p)
-        if p.pos >= p.len || p.buf[p.pos] != ':' { return false }
-        p.pos += 1
-        skip_ws(p)
-        if !kover && str_equal(&key[0], "key") && p.pos < p.len && p.buf[p.pos] == '"' {
-            var vover = false
-            if !parse_string_ext(p, &mkey[0], 64, &vover) { return false }
-            has_mkey = !vover
-        } else if !kover && str_equal(&key[0], "value") {
-            if has_mkey && str_equal(&mkey[0], "default.audio.sink") {
-                if !parse_meta_value_name(p, &sink_val[0], &has_sink_val, depth + 1) { return false }
-            } else if has_mkey && str_equal(&mkey[0], "default.audio.source") {
-                if !parse_meta_value_name(p, &src_val[0], &has_src_val, depth + 1) { return false }
-            } else if !has_mkey {
-                if !parse_meta_value_name(p, &any_val[0], &has_any_val, depth + 1) { return false }
-            } else {
-                if !skip_value(p, depth + 1) { return false }
-            }
-        } else {
-            if !skip_value(p, depth + 1) { return false }
-        }
-        skip_ws(p)
-        if p.pos >= p.len { return false }
-        if p.buf[p.pos] == ',' { p.pos += 1; continue }
-        if p.buf[p.pos] == '}' { p.pos += 1; break }
-        return false
-    }
-    if has_mkey && str_equal(&mkey[0], "default.audio.sink") {
-        if has_sink_val { copy_cstr(&p.cand_def_sink[0], &sink_val[0], 128); p.has_cand_def_sink = true }
-        else if has_any_val { copy_cstr(&p.cand_def_sink[0], &any_val[0], 128); p.has_cand_def_sink = true }
-    } else if has_mkey && str_equal(&mkey[0], "default.audio.source") {
-        if has_src_val { copy_cstr(&p.cand_def_src[0], &src_val[0], 128); p.has_cand_def_src = true }
-        else if has_any_val { copy_cstr(&p.cand_def_src[0], &any_val[0], 128); p.has_cand_def_src = true }
+fn ask(c: *Controller, r: *Reading) -> bool {
+    r.word = c.lib.word
+    if !wait_for(c,c.lib.server(c.context,on_server as *void,r)) || r.failed { return false }
+    for i in 0..4 {
+        r.kind = i as DeviceKind
+        if !wait_for(c,c.lib.lists[i](c.context,on_node as *void,r)) || r.failed { return false }
     }
     return true
 }
-fn parse_metadata_array(p: *Parser, depth: i64) -> bool {
-    if depth > MAX_DEPTH || p.pos >= p.len || p.buf[p.pos] != '[' { return false }
-    p.pos += 1
-    skip_ws(p)
-    if p.pos < p.len && p.buf[p.pos] == ']' { p.pos += 1; return true }
-    loop {
-        skip_ws(p)
-        if p.pos >= p.len { return false }
-        if p.buf[p.pos] == '{' {
-            if !parse_metadata_entry(p, depth + 1) { return false }
-        } else {
-            if !skip_value(p, depth + 1) { return false }
-        }
-        skip_ws(p)
-        if p.pos >= p.len { return false }
-        if p.buf[p.pos] == ',' { p.pos += 1; continue }
-        if p.buf[p.pos] == ']' { p.pos += 1; return true }
-        return false
+// Reads everything. A connection that was lost since the last time is made again.
+fn read(c: *Controller, r: *Reading) -> Status {
+    let look_for = r.look_for
+    if c.context != null {
+        if ask(c,r) { return Status.Ready }
+        hang_up(c)
+        *r = Reading { look_for:look_for }
     }
+    let status = dial(c)
+    if status != Status.Ready { return status }
+    if ask(c,r) { return Status.Ready }
+    hang_up(c)
+    return Status.Failed
 }
-fn parse_object(p: *Parser, ctx: Ctx, skip_mode: bool, depth: i64) -> bool {
-    if depth > MAX_DEPTH { return false }
-    if p.pos >= p.len || p.buf[p.pos] != '{' { return false }
-    p.pos += 1
-    skip_ws(p)
-    if p.pos < p.len && p.buf[p.pos] == '}' { p.pos += 1; return true }
-    loop {
-        skip_ws(p)
-        var key: [128]u8
-        var kover = false
-        if !parse_string_ext(p, &key[0], 128, &kover) { return false }
-        skip_ws(p)
-        if p.pos >= p.len || p.buf[p.pos] != ':' { return false }
-        p.pos += 1
-        skip_ws(p)
-        if p.pos >= p.len { return false }
-        let ch = p.buf[p.pos]
-        if skip_mode || kover {
-            if !skip_value(p, depth + 1) { return false }
-        } else if ch == '{' {
-            var sub: Ctx = Ctx.Top
-            var sub_skip = true
-            if ctx == Ctx.Top && str_equal(&key[0], "info") { sub = Ctx.Info; sub_skip = false }
-            else if ctx == Ctx.Top && str_equal(&key[0], "props") { sub = Ctx.MetaProps; sub_skip = false }
-            else if ctx == Ctx.Info && str_equal(&key[0], "props") { sub = Ctx.Props; sub_skip = false }
-            else if ctx == Ctx.Info && str_equal(&key[0], "params") { sub = Ctx.Params; sub_skip = false }
-            if !parse_object(p, sub, sub_skip, depth + 1) { return false }
-        } else if ch == '[' {
-            if ctx == Ctx.Top && str_equal(&key[0], "metadata") {
-                if !parse_metadata_array(p, depth + 1) { return false }
-            } else if ctx == Ctx.Params && str_equal(&key[0], "Props") {
-                if !parse_props_array(p, depth + 1) { return false }
-            } else if ctx == Ctx.ParamProps && str_equal(&key[0], "channelVolumes") {
-                if !parse_chan_volumes(p) { return false }
-            } else {
-                if !skip_value(p, depth + 1) { return false }
-            }
-        } else if ch == '"' {
-            var val: [128]u8
-            var vover = false
-            if !parse_string_ext(p, &val[0], 128, &vover) { return false }
-            if ctx == Ctx.Top && str_equal(&key[0], "type") {
-                if !vover && copy_cstr(&p.type_str[0], &val[0], 128) { p.has_type = true }
-            } else if ctx == Ctx.MetaProps && str_equal(&key[0], "metadata.name") {
-                if !vover && copy_cstr(&p.meta_name[0], &val[0], 64) { p.has_meta_name = true }
-            } else if ctx == Ctx.Props && str_equal(&key[0], "media.class") {
-                if vover { p.media_overflow = true }
-                else if copy_cstr(&p.media[0], &val[0], 64) { p.has_media = true }
-                else { p.media_overflow = true }
-            } else if ctx == Ctx.Props && str_equal(&key[0], "node.name") {
-                if vover { p.name_overflow = true }
-                else if copy_cstr(&p.name[0], &val[0], 128) { p.has_name = true }
-            } else if ctx == Ctx.Props && str_equal(&key[0], "node.description") {
-                if vover { p.desc_overflow = true }
-                else if copy_cstr(&p.desc[0], &val[0], 128) { p.has_desc = true }
-            }
-        } else if ch == 't' || ch == 'f' {
-            var bv = false
-            if ch == 't' { if p.len - p.pos < 4 || !str_eq_slice(&p.buf[p.pos], "true", 4) { return false }; p.pos += 4; bv = true }
-            else { if p.len - p.pos < 5 || !str_eq_slice(&p.buf[p.pos], "false", 5) { return false }; p.pos += 5 }
-            if ctx == Ctx.ParamProps && str_equal(&key[0], "mute") { p.mute = bv; p.has_mute = true }
-        } else if ch == 'n' {
-            if p.len - p.pos < 4 || !str_eq_slice(&p.buf[p.pos], "null", 4) { return false }
-            p.pos += 4
-        } else {
-            var is_int = false
-            var iv: i64 = 0
-            var fv: f64 = 0.0
-            if !parse_number_raw(p, &is_int, &iv, &fv) { return false }
-            if ctx == Ctx.Top && str_equal(&key[0], "id") && is_int { p.id = iv; p.has_id = true }
-            else if ctx == Ctx.ParamProps && str_equal(&key[0], "volume") { p.scalar_vol = fv; p.has_scalar_vol = true }
-            else if ctx == Ctx.Props && str_equal(&key[0], "target.object") && is_int { p.route = iv; p.has_route = true }
-        }
-        skip_ws(p)
-        if p.pos >= p.len { return false }
-        if p.buf[p.pos] == ',' { p.pos += 1; continue }
-        if p.buf[p.pos] == '}' { p.pos += 1; return true }
-        return false
-    }
-}
-fn classify_media(m: *const u8, out_kind: *DeviceKind) -> bool {
-    if str_equal(m, "Audio/Sink") { *out_kind = DeviceKind.Sink; return true }
-    if str_equal(m, "Audio/Source") || str_equal(m, "Audio/Source/Virtual") { *out_kind = DeviceKind.Source; return true }
-    if str_equal(m, "Stream/Output/Audio") { *out_kind = DeviceKind.StreamOutput; return true }
-    if str_equal(m, "Stream/Input/Audio") { *out_kind = DeviceKind.StreamInput; return true }
-    return false
-}
-fn parse_dump(buf: *const u8, len: i64, out: *Snapshot) -> bool {
-    *out = Snapshot {}
-    if len <= 0 || len > MAX_OUT { return false }
-    var p = Parser { buf: buf, len: len }
-    var def_sink_name: [128]u8
-    var has_def_sink_name = false
-    var def_src_name: [128]u8
-    var has_def_src_name = false
-    skip_ws(&p)
-    if p.pos >= p.len || p.buf[p.pos] != '[' { return false }
-    p.pos += 1
-    skip_ws(&p)
-    if p.pos < p.len && p.buf[p.pos] == ']' { p.pos += 1; skip_ws(&p); if p.pos != p.len { return false }; out.service_available = true; return true }
-    loop {
-        var elem = Parser { buf: buf, len: len, pos: p.pos }
-        if !parse_object(&elem, Ctx.Top, false, 0) { return false }
-        p.pos = elem.pos
-        if elem.has_type && str_equal(&elem.type_str[0], "PipeWire:Interface:Metadata") &&
-            elem.has_meta_name && str_equal(&elem.meta_name[0], "default") {
-            if elem.has_cand_def_sink {
-                copy_cstr(&def_sink_name[0], &elem.cand_def_sink[0], 128)
-                has_def_sink_name = true
-            }
-            if elem.has_cand_def_src {
-                copy_cstr(&def_src_name[0], &elem.cand_def_src[0], 128)
-                has_def_src_name = true
-            }
-        } else if elem.has_media && !elem.media_overflow {
-            var kind: DeviceKind
-            if classify_media(&elem.media[0], &kind) {
-                if !elem.has_id || elem.id <= 0 || elem.id > 4294967295 { return false }
-                if !elem.has_name || elem.name_overflow || elem.desc_overflow { return false }
-                if !elem.has_mute || (!elem.has_chan_vol && !elem.has_scalar_vol) { return false }
-                var lin: f64 = 0.0
-                if elem.has_chan_vol {
-                    if elem.chan_vol < 0.0 || elem.chan_vol > 1000.0 { return false }
-                    lin = cbrt_pos(elem.chan_vol)
-                } else {
-                    if elem.scalar_vol < 0.0 || elem.scalar_vol > 1000.0 { return false }
-                    lin = elem.scalar_vol
-                }
-                let vol_i = (lin * 1000.0 + 0.5) as i64
-                if vol_i < 0 || vol_i > MAX_VOLUME { return false }
-                if elem.has_route && (elem.route < 0 || elem.route > 4294967295) { return false }
-                if out.count >= MAX_NODES { return false }
-                for i in 0..out.count { if out.nodes[i].id == elem.id as u32 { return false } }
-                var rt: u32 = 0
-                if elem.has_route { rt = elem.route as u32 }
-                var nd = Node {
-                    id: elem.id as u32, kind: kind, volume_permille: vol_i as u32,
-                    muted: elem.mute, available: true, route_target: rt,
-                }
-                if !copy_slice(&nd.name[0], &elem.name[0], str_len(&elem.name[0]), 128) { return false }
-                if elem.has_desc {
-                    if !copy_slice(&nd.description[0], &elem.desc[0], str_len(&elem.desc[0]), 128) { return false }
-                }
-                out.nodes[out.count] = nd
-                out.count += 1
-            }
-        }
-        skip_ws(&p)
-        if p.pos >= p.len { return false }
-        if p.buf[p.pos] == ',' { p.pos += 1; skip_ws(&p); continue }
-        if p.buf[p.pos] == ']' { p.pos += 1; break }
-        return false
-    }
-    skip_ws(&p)
-    if p.pos != p.len { return false }
-    if has_def_sink_name {
-        for i in 0..out.count {
-            if out.nodes[i].kind == DeviceKind.Sink && str_equal(&out.nodes[i].name[0], &def_sink_name[0]) {
-                out.default_sink_id = out.nodes[i].id
-                out.nodes[i].is_default = true
-                break
-            }
-        }
-    }
-    if has_def_src_name {
-        for i in 0..out.count {
-            if out.nodes[i].kind == DeviceKind.Source && str_equal(&out.nodes[i].name[0], &def_src_name[0]) {
-                out.default_source_id = out.nodes[i].id
-                out.nodes[i].is_default = true
-                break
-            }
-        }
-    }
-    out.service_available = true
-    return true
-}
-
-fn refresh(c: *Controller) -> bool {
-    var argv: [1]*const u8
-    argv[0] = &c.cfg.pw_dump[0]
-    let buf = heap_alloc_zeroed(MAX_OUT)
-    if buf == null { c.status = Status.Failed; c.error = Status.Failed; c.has_snapshot = false; return false }
-    defer heap_free(buf)
-    var meta = RunMeta {}
-    if !run_capture(c, argv[..], "pw-dump", buf, MAX_OUT, &meta) {
-        if meta.spawn_failed { c.status = Status.Absent; c.error = Status.Absent; c.has_snapshot = false; return false }
-        c.status = Status.Failed; c.error = Status.Failed; c.has_snapshot = false; return false
-    }
-    if !meta.ok { c.status = Status.Failed; c.error = Status.Failed; c.has_snapshot = false; return false }
-    var snap = Snapshot {}
-    if !parse_dump(buf, meta.len, &snap) { c.status = Status.Malformed; c.error = Status.Malformed; c.has_snapshot = false; return false }
+fn take(c: *Controller, r: *const Reading) {
     c.generation += 1
     c.authority += 1
     if c.authority == 0 { c.authority = 1 }
-    snap.generation = c.generation
-    snap.authority = c.authority
-    c.snapshot = snap
+    c.snapshot = r.all
+    c.snapshot.generation = c.generation
+    c.snapshot.authority = c.authority
     c.has_snapshot = true
     c.status = Status.Ready
     c.error = Status.Ready
+}
+fn failed(c: *Controller, why: Status) -> bool {
+    c.status = why
+    c.error = why
+    c.has_snapshot = false
+    return false
+}
+fn refresh(c: *Controller) -> bool {
+    var r: Reading
+    let status = read(c,&r)
+    if status != Status.Ready { return failed(c,status) }
+    take(c,&r)
     return true
 }
 fn status(c: *const Controller) -> Status { return c.status }
@@ -773,129 +345,76 @@ fn snapshot(c: *const Controller, out: *Snapshot) -> bool {
     *out = c.snapshot
     return true
 }
+fn node_of(c: *const Controller, id: u32) -> *const Node {
+    for i in 0..c.snapshot.count { if c.snapshot.nodes[i].id == id { return &c.snapshot.nodes[i] } }
+    return null
+}
 fn observe(c: *Controller, id: u32, out: *Observation) -> bool {
-    if !c.has_snapshot || c.status != Status.Ready || out == null { return false }
-    for i in 0..c.snapshot.count {
-        if c.snapshot.nodes[i].id == id {
-            *out = Observation { authority: c.snapshot.authority, generation: c.snapshot.generation, id: id, name: c.snapshot.nodes[i].name, kind: c.snapshot.nodes[i].kind, volume_permille: c.snapshot.nodes[i].volume_permille, muted: c.snapshot.nodes[i].muted, is_default: c.snapshot.nodes[i].is_default }
-            return true
-        }
-    }
-    return false
+    if !c.has_snapshot || c.status != Status.Ready { return false }
+    let n = node_of(c,id)
+    if n == null { return false }
+    *out = Observation { authority:c.authority,generation:c.generation,id:id,name:n.name,kind:n.kind,
+        volume_permille:n.volume_permille,muted:n.muted,is_default:n.is_default }
+    return true
 }
+// Only what was seen in the last reading can be changed.
 fn obs_valid(c: *const Controller, obs: *const Observation) -> bool {
-    if obs == null || !c.has_snapshot || c.status != Status.Ready { return false }
-    if obs.authority != c.snapshot.authority || obs.generation != c.snapshot.generation || obs.id == 0 { return false }
-    for i in 0..c.snapshot.count {
-        let nd = &c.snapshot.nodes[i]
-        if nd.id == obs.id && mem_cmp_bytes(&nd.name, &obs.name, 128) == 0 && nd.kind == obs.kind &&
-            nd.volume_permille == obs.volume_permille && nd.muted == obs.muted && nd.is_default == obs.is_default { return true }
-    }
-    return false
+    if !c.has_snapshot || c.status != Status.Ready || obs.authority != c.authority || obs.generation != c.generation { return false }
+    let n = node_of(c,obs.id)
+    return n != null && n.kind == obs.kind && str_equal(&n.name,&obs.name)
 }
-fn run_wpctl(c: *Controller, args: []const *const u8) -> bool {
-    var argv: [8]*const u8
-    argv[0] = &c.cfg.wpctl[0]
-    if args.len > 7 { return false }
-    for i in 0..args.len { argv[i + 1] = args[i] }
-    var scratch: [4096]u8
-    var meta = RunMeta {}
-    if !run_capture(c, argv[..args.len + 1], "wpctl", &scratch[0], 4096, &meta) {
-        if meta.spawn_failed { c.status = Status.Absent; c.error = Status.Absent; return false }
-        c.status = Status.Failed; c.error = Status.Failed; return false
-    }
-    if !meta.ok {
-        if meta.exit_code == 1 { c.status = Status.Denied; c.error = Status.Denied } else { c.status = Status.Failed; c.error = Status.Failed }
-        return false
+
+// ---- Changing --------------------------------------------------------------
+
+fn on_done(context: *void, success: i32, r: *Reading) { r.accepted = success != 0 }
+// The service said yes. PipeWire may still show the old state for a moment, and a
+// sound card may round, so this waits a little and then takes what there is.
+const SETTLE = 12
+fn settle(c: *Controller, id: u32, volume: i64, mute: i64, chosen: bool) -> bool {
+    for i in 0..SETTLE {
+        if !refresh(c) { return false }
+        let n = node_of(c,id)
+        if n == null { break }
+        if (volume < 0 || abs_i64(n.volume_permille as i64-volume) <= 2) && (mute < 0 || n.muted == (mute != 0)) && (!chosen || n.is_default) { break }
+        if i+1 < SETTLE { os_sleep_ms(15) }
     }
     return true
 }
-fn vol_close(actual: u32, expected: u32) -> bool {
-    let diff = actual as i64 - expected as i64
-    return diff >= -1 && diff <= 1
-}
-fn confirm_node(c: *Controller, id: u32, vol: u32, muted: bool, is_def: bool, has_check: bool) -> bool {
-    if !refresh(c) { return false }
-    for i in 0..c.snapshot.count {
-        if c.snapshot.nodes[i].id == id {
-            if has_check && (!vol_close(c.snapshot.nodes[i].volume_permille, vol) || c.snapshot.nodes[i].muted != muted || c.snapshot.nodes[i].is_default != is_def) {
-                c.error = Status.Failed
-                return false
-            }
-            return true
-        }
-    }
-    c.error = Status.Failed
-    return false
+// A change is sent once and never again by itself.
+fn finish(c: *Controller, r: *Reading, op: *void, id: u32, volume: i64, mute: i64, chosen: bool) -> bool {
+    if !wait_for(c,op) { hang_up(c); return failed(c,Status.Failed) }
+    if !r.accepted { c.error = Status.Denied; return false }
+    return settle(c,id,volume,mute,chosen)
 }
 fn set_volume(c: *Controller, obs: *const Observation, permille: u32) -> bool {
-    if permille > MAX_VOLUME { c.error = Status.Malformed; return false }
-    if !obs_valid(c, obs) { c.error = Status.Failed; return false }
-    var vbuf: [16]u8
-    if !vol_str(&vbuf[0], permille) { return false }
-    var idbuf: [16]u8
-    if !num_str(&idbuf[0], obs.id) { return false }
-    var args: [3]*const u8
-    args[0] = "set-volume"; args[1] = &idbuf[0]; args[2] = &vbuf[0]
-    if !run_wpctl(c, args[..]) { return false }
-    return confirm_node(c, obs.id, permille, obs.muted, obs.is_default, true)
+    if permille > MAX_VOLUME || !obs_valid(c,obs) { c.error = Status.Failed; return false }
+    // The channels as they are now, so that left and right keep their difference.
+    var r = Reading { look_for:obs.id }
+    let status = read(c,&r)
+    if status != Status.Ready { return failed(c,status) }
+    if r.volume.channels == 0 || r.volume.channels > 32 { c.error = Status.Failed; return false }
+    let now = loudest(&r.volume) as i64
+    let next = (permille as i64*FULL+500)/1000
+    for i in 0..r.volume.channels as i64 {
+        if now == 0 { r.volume.values[i] = next as u32 }
+        else { r.volume.values[i] = ((r.volume.values[i] as i64*next+now/2)/now) as u32 }
+    }
+    let k = obs.kind as i64
+    let op = c.lib.loud[k](c.context,index_of(obs.id,obs.kind),&r.volume,on_done as *void,&r)
+    return finish(c,&r,op,obs.id,permille as i64,-1,false)
 }
 fn set_mute(c: *Controller, obs: *const Observation, muted: bool) -> bool {
-    if !obs_valid(c, obs) { c.error = Status.Failed; return false }
-    var idbuf: [16]u8
-    if !num_str(&idbuf[0], obs.id) { return false }
-    var args: [3]*const u8
-    args[0] = "set-mute"; args[1] = &idbuf[0]; if muted { args[2] = "1" } else { args[2] = "0" }
-    if !run_wpctl(c, args[..]) { return false }
-    return confirm_node(c, obs.id, obs.volume_permille, muted, obs.is_default, true)
+    if !obs_valid(c,obs) || c.context == null { c.error = Status.Failed; return false }
+    var r: Reading
+    let k = obs.kind as i64
+    let op = c.lib.mute[k](c.context,index_of(obs.id,obs.kind),muted as i32,on_done as *void,&r)
+    return finish(c,&r,op,obs.id,-1,muted as i64,false)
 }
 fn set_default(c: *Controller, obs: *const Observation) -> bool {
-    if !obs_valid(c, obs) { c.error = Status.Failed; return false }
-    if obs.kind != DeviceKind.Sink && obs.kind != DeviceKind.Source { c.error = Status.Failed; return false }
-    var idbuf: [16]u8
-    if !num_str(&idbuf[0], obs.id) { return false }
-    var args: [2]*const u8
-    args[0] = "set-default"; args[1] = &idbuf[0]
-    if !run_wpctl(c, args[..]) { return false }
-    return confirm_node(c, obs.id, obs.volume_permille, obs.muted, true, true)
-}
-fn route_stream(c: *Controller, stream_obs: *const Observation, target_obs: *const Observation) -> bool {
-    if !obs_valid(c, stream_obs) || !obs_valid(c, target_obs) { c.error = Status.Failed; return false }
-    if stream_obs.kind != DeviceKind.StreamOutput && stream_obs.kind != DeviceKind.StreamInput { c.error = Status.Failed; return false }
-    if target_obs.kind != DeviceKind.Sink && target_obs.kind != DeviceKind.Source { c.error = Status.Failed; return false }
-    if stream_obs.kind == DeviceKind.StreamOutput && target_obs.kind != DeviceKind.Sink { c.error = Status.Failed; return false }
-    if stream_obs.kind == DeviceKind.StreamInput && target_obs.kind != DeviceKind.Source { c.error = Status.Failed; return false }
-    var sbuf: [16]u8
-    var tbuf: [16]u8
-    if !num_str(&sbuf[0], stream_obs.id) || !num_str(&tbuf[0], target_obs.id) { return false }
-    if !c.cfg.fixture_env {
-        // Real WirePlumber/PipeWire path: argv-only pw-metadata -n default <stream> target.node <target>.
-        if c.cfg.pw_metadata[0] == 0 { c.error = Status.Absent; return false }
-        var margs: [6]*const u8
-        margs[0] = &c.cfg.pw_metadata[0]
-        margs[1] = "-n"
-        margs[2] = "default"
-        margs[3] = &sbuf[0]
-        margs[4] = "target.node"
-        margs[5] = &tbuf[0]
-        var mscratch: [4096]u8
-        var mmeta = RunMeta {}
-        if !run_capture(c, margs[..], "pw-metadata", &mscratch[0], 4096, &mmeta) || !mmeta.ok {
-            if mmeta.spawn_failed { c.status = Status.Absent; c.error = Status.Absent }
-            else { c.status = Status.Failed; c.error = Status.Failed }
-            return false
-        }
-    } else {
-        var args: [3]*const u8
-        args[0] = "route"; args[1] = &sbuf[0]; args[2] = &tbuf[0]
-        if !run_wpctl(c, args[..]) { return false }
-    }
-    if !refresh(c) { return false }
-    for i in 0..c.snapshot.count {
-        if c.snapshot.nodes[i].id == stream_obs.id && c.snapshot.nodes[i].route_target == target_obs.id {
-            return true
-        }
-    }
-    c.error = Status.Failed
-    return false
+    if !obs_valid(c,obs) || c.context == null || (obs.kind != DeviceKind.Sink && obs.kind != DeviceKind.Source) { c.error = Status.Failed; return false }
+    var r: Reading
+    let name = obs.name
+    let choose = c.lib.choose[obs.kind as i64]
+    let op = choose(c.context,&name,on_done as *void,&r)
+    return finish(c,&r,op,obs.id,-1,-1,true)
 }

@@ -19,7 +19,7 @@ $(UX_BIN)/print_notice.fsc: src/shell/print_notice.fsc device-notices.mk | $(UX_
 $(UX_BIN)/quick-printers-shell: $(UX_BIN)/print_notice.fsc src/shell/main.fsc $(SHELL_INPUTS) $(LIVE_STAMP) $(LIB_INPUTS)
 	$(SHELL_COMPILE) --overlay src/shell/print_notice.fsc $< src/shell/main.fsc -o $@
 
-$(DEVICE_CASES): private PRIVATE_EXTRA = --bind "$(CURDIR)/$(LIVE_STAGE)" /opt/lopix/bin --ro-bind "$(CURDIR)/$(UX_BIN)" /opt/ux --bind "$(CURDIR)/build/$@" /out --ro-bind "$(CURDIR)/$(UX_BIN)/quick-printers-shell" /opt/lopix/bin/lopix-shell --overlay-src /usr/bin --tmp-overlay /usr/bin --ro-bind "$(CURDIR)/$(UX_BIN)/fake-printers" /usr/bin/lpstat --ro-bind "$(CURDIR)/$(UX_BIN)/fake-printers" /usr/bin/cancel --ro-bind "$(CURDIR)/$(UX_BIN)/fake-audio" /usr/bin/pw-dump --ro-bind "$(CURDIR)/$(UX_BIN)/fake-audio" /usr/bin/wpctl
+$(DEVICE_CASES): private PRIVATE_EXTRA = --bind "$(CURDIR)/$(LIVE_STAGE)" /opt/lopix/bin --ro-bind "$(CURDIR)/$(UX_BIN)" /opt/ux --bind "$(CURDIR)/build/$@" /out --ro-bind "$(CURDIR)/$(UX_BIN)/quick-printers-shell" /opt/lopix/bin/lopix-shell --overlay-src /usr/bin --tmp-overlay /usr/bin --ro-bind "$(CURDIR)/$(UX_BIN)/fake-printers" /usr/bin/lpstat --ro-bind "$(CURDIR)/$(UX_BIN)/fake-printers" /usr/bin/cancel --ro-bind "$(CURDIR)/$(UX_BIN)/fake-audio" $(SOUND_LIBRARY)
 $(DEVICE_CASES): $(UX_BIN)/quick-printers-shell $(UX_DESKTOP) $(UX_BIN)/device-notices
 	mkdir -p build/$@
 	rm -f build/$@/failed.png

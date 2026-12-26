@@ -1,0 +1,605 @@
+// Where somebody types on a card of the desktop or in the box of a widget: a text
+// with several lines or one line, with selection, clipboard, Undo, the menu, dead
+// keys and input methods. The kit has the same for its windows in
+// lopix.app.text_area; the Shell has no such window here. The text is in
+// lopix.ui.text_edit and its rows in text_view. One text at a time has the keyboard.
+// Who opens the writer says where it is, draws what is around it and gets the keys
+// that are not for a text.
+import lopix.access.bridge as at
+import lopix.access.text_area as reader
+import lopix.access.wire
+import lopix.draw.canvas
+import lopix.platform.popup_menu as pm
+import lopix.theme.index
+import lopix.theme.metrics
+import lopix.theme.roles
+import lopix.ui.control
+import lopix.ui.edit
+import lopix.ui.edit_menu
+import lopix.ui.fields as fields
+import lopix.ui.layout
+import lopix.ui.menu
+import lopix.ui.paint
+import lopix.ui.popup
+import lopix.ui.scroll as scrolls
+import lopix.ui.state
+import lopix.ui.text_edit
+import lopix.ui.text_store
+import lopix.ui.text_view
+import lopix.ui.text_view as rows_of
+import lopix.x11.events as ev
+import lopix.x11.keyboard as kb
+import lopix.x11.selection as clip
+import shell.desktop_menu as desktop_menu
+import shell.menus as menus
+import shell.platform as platform
+import shell.run_dialog as run_box
+import shell.shell_state as st
+import shell.status_text as shared_clip
+import shell.writer_method as method
+import std.math
+import std.mem
+import std.os
+
+const SHIFT = 1u8
+const CONTROL = 4u8
+const OTHERS = 72u8 // Alt and Super.
+const DOUBLE_MS = 400
+const APART = 4
+const WHEEL_ROWS = 3
+const SCROLL_MS = 40
+// What a new selection copies for the middle button at most.
+const PRIMARY_MOST = 1048576
+
+struct Writer {
+    s: *TextState, spec: TextSpec, single: bool, key: ControlKey, serial: i64,
+    theme: Theme, view: Viewport, box: Box, ox: i64, oy: i64, // Root pixels of its zero.
+    edited: fn(), other: fn(*const ev.Event,*const kb.Key,bool),
+    held: [256]bool, time: u32,
+    clicks: i64, click_time: u32, click_x: i64, click_y: i64,
+    pasting: [2]i64, // From the clipboard and from the selection.
+    fresh: bool, timer: u32, ticked: bool,
+}
+var W: Writer
+// Letters are measured on this one, also between two pictures.
+var probe: Canvas
+var probe_scale: f64
+
+fn on() -> bool { return W.s != null }
+fn writes(s: *const TextState) -> bool { return W.s != null && W.s as *const TextState == s }
+fn now() -> i64 { return os_clock_ns()/1000000 }
+
+// ---- In and out -------------------------------------------------------------
+
+struct Opening {
+    s: *TextState, name: *const u8, key: ControlKey, single: bool, read_only: bool, time: u32,
+    edited: fn(), other: fn(*const ev.Event,*const kb.Key,bool),
+}
+fn open(o: Opening) {
+    close()
+    W.s = o.s
+    W.spec = spec_of(o.name,o.single,o.read_only)
+    W.single = o.single
+    W.key = o.key
+    W.edited = o.edited
+    W.other = o.other
+    if o.time != 0 { W.time = o.time }
+    W.serial += 1
+    W.clicks = 0
+    W.box = Box {}
+    W.fresh = true
+    for &one in W.held { *one = false }
+    o.s.news_count = 0
+}
+// What an input method has not finished is kept or dropped first, as it says.
+fn close() {
+    if W.s == null { return }
+    method.leaving()
+    if W.s == null { return }
+    let s = W.s
+    s.view.pending_size = 0
+    s.view.drag = TextDrag.None
+    s.sealed = true
+    text_set(s,s.caret,false)
+    s.view.follow = false
+    W.s = null
+    W.fresh = true
+    stop_paste()
+    untick()
+    kb.reset(&st.keys)
+}
+fn shutdown() { close(); method.stop(); if probe.cr != null { canvas.finish(&probe) }; probe = Canvas {}; probe_scale = 0.0 }
+fn spec_of(name: *const u8, single: bool, read_only: bool) -> TextSpec {
+    return TextSpec { name:name,wrap:!single,read_only:read_only,bare:true }
+}
+
+// ---- Rows and pixels --------------------------------------------------------
+
+fn ready(t: *const Theme) -> bool {
+    if probe.cr != null && probe_scale == t.scale { return true }
+    if probe.cr != null { canvas.finish(&probe) }
+    probe_scale = t.scale
+    return image(1,1,t.scale,&probe)
+}
+// Where the active text is now. Its box is in the units of its surface.
+fn place(t: *const Theme, box: Box, ox: i64, oy: i64) {
+    W.theme = *t
+    W.view = Viewport { clip:box,percent:theme_percent(t) }
+    W.box = box
+    W.ox = ox; W.oy = oy
+    settle()
+}
+fn settle() {
+    if W.s == null || W.box.w <= 0 || !ready(&W.theme) { return }
+    view_arrange(W.s,&probe,&W.theme,W.view,W.box,false,&W.spec)
+}
+// The letters begin this much after the start of the box, and end twice this before its end.
+fn gap(t: *const Theme) -> i64 { return native_metrics(t,0,false).inline_gap }
+
+// Draws any text, also one that nobody writes in. The ground is there already.
+fn picture(s: *TextState, c: *const Canvas, t: *const Theme, box: Box, bg: u32, single: bool) {
+    if !ready(t) || box.w <= 0 || box.h <= 0 { return }
+    let mine = writes(s)
+    let p = theme_percent(t)
+    let spec = spec_of("",single,false)
+    view_arrange(s,&probe,t,Viewport { clip:box,percent:p },box,false,&spec)
+    let v = &s.view
+    v.canvas = c
+    defer { v.canvas = &probe }
+    let fg = readable_ink(bg,t.ink)
+    var selection = indicator_ink(bg,t.action)
+    if v.metrics.focus >= 3 { selection = strongest_ink(bg) }
+    device_clip(c,intersect_device(body_device(v),snapped(box,p)),p)
+    for i in 0..v.count {
+        let r = v.rows[i]
+        let y = row_top(v,i)
+        paint_row(s,t,&r,y,row_top(v,i+1)-y,bg,fg,selection)
+    }
+    if mine {
+        let at = caret_box(s)
+        if at.w > 0 {
+            device_fill(c,at,p,t.ink)
+            if v.pending_size > 0 { paint_pending(v,c,t,at,bg) }
+        }
+    }
+    restore(c)
+    if !single && v.down.enabled { popup_thumb(c,t,v.down.thumb,6,v.drag == TextDrag.Down,bg) }
+}
+
+// ---- After an input ---------------------------------------------------------
+
+fn touched() { W.fresh = true }
+fn changed() {
+    touched()
+    if W.edited != null { W.edited() }
+}
+fn can_write() -> bool { return W.s != null && !W.spec.read_only }
+
+// Letters that are finished, from a key or an input method.
+fn insert(text: []const u8) {
+    if W.s == null { return }
+    W.s.view.pending_size = 0
+    touched()
+    if can_write() && text.len > 0 && text_type(W.s,text) { changed() }
+}
+fn compose(text: []const u8, caret: i64) {
+    if W.s == null { return }
+    let v = &W.s.view
+    v.pending_size = 0
+    if can_write() && text.len < PENDING_LIMIT {
+        mem_copy_bytes(&v.pending,text.ptr,text.len)
+        v.pending[text.len] = 0
+        v.pending_size = text.len
+        v.pending_at = caret
+    }
+    touched()
+}
+fn composing() -> bool { return W.s != null && W.s.view.pending_size > 0 }
+// Where the next letter comes, on the screen.
+fn caret_on_screen() -> Box {
+    if W.s == null || W.box.w <= 0 { return Box {} }
+    settle()
+    let b = writing_box(W.s)
+    return Box { x:b.x+W.ox,y:b.y+W.oy,w:b.w,h:b.h }
+}
+
+// ---- Keys -------------------------------------------------------------------
+
+// A key press or release while a text has the keyboard. An input method may take it,
+// and may give it back later, so whoever has the next word on it gets it through other.
+fn key(e: *const ev.Event) {
+    if e.kind != 2 && e.kind != 3 { return }
+    W.time = e.time
+    let again = e.kind == 2 && W.held[e.detail]
+    W.held[e.detail] = e.kind == 2
+    if !method.holds(e,again) { plain(e,again) }
+}
+fn plain(e: *const ev.Event, again: bool) {
+    if W.s == null || e.kind != 2 { return }
+    var k: kb.Key
+    if !kb.press(&st.keys,e,&k) || k.status == kb.COMPOSING || k.status == kb.CANCELLED { return }
+    settle()
+    if composing() { W.s.view.pending_size = 0; touched() }
+    if (k.mods & OTHERS) == 0 && use_key(&k,again) { touched(); return }
+    if W.other != null { W.other(e,&k,again) }
+}
+// The number block without Num Lock.
+fn plain_sym(sym: u32) -> u32 {
+    if sym == 0xff9f { return 0xffff }
+    if sym == 0xfe20 { return 0xff09 }
+    if sym < 0xff95 || sym > 0xff9c { return sym }
+    let pad = [0xff50u32,0xff51,0xff52,0xff53,0xff54,0xff55,0xff56,0xff57]
+    return pad[sym as i64-0xff95]
+}
+// With Ctrl a key means its first letter, also while another alphabet is on.
+fn letter(k: *const kb.Key) -> u32 {
+    var c = k.sym
+    if c >= 'A' && c <= 'Z' { c += 32 }
+    return c
+}
+fn use_key(k: *const kb.Key, again: bool) -> bool {
+    let s = W.s
+    let v = &s.view
+    let shift = (k.mods & SHIFT) != 0
+    let ctrl = (k.mods & CONTROL) != 0
+    let sym = plain_sym(k.sym)
+    match sym {
+        0xff51,0xff53 => { text_side(s,sym == 0xff53,shift,ctrl) }
+        0xff52,0xff54 => {
+            if ctrl || W.single { return false }
+            var n = 1
+            if sym == 0xff52 { n = -1 }
+            text_vertical(s,n,shift)
+        }
+        0xff55,0xff56 => { if ctrl || W.single { return false } text_page(s,sym == 0xff56,shift) }
+        0xff50 => { if ctrl { text_move(s,EditMotion.Home,shift) } else { text_row_end(s,false,shift) } }
+        0xff57 => { if ctrl { text_move(s,EditMotion.End,shift) } else { text_row_end(s,true,shift) } }
+        0xff67,0xffc7 => {
+            if sym == 0xffc7 && !shift { return false }
+            if again { return true }
+            v.follow = true
+            settle()
+            let b = caret_on_screen()
+            show_menu(Box { x:b.x,y:b.y,w:max_i64(1,b.w),h:max_i64(1,b.h) },true,0)
+            return true
+        }
+        0xff63 => {
+            if shift && !again { command(EditCommand.Paste); return true }
+            if ctrl { command(EditCommand.Copy); return true }
+            return false
+        }
+        0xff08,0xffff => {
+            if shift && sym == 0xffff { command(EditCommand.Cut); return true }
+            if can_write() && text_delete(s,sym == 0xff08,ctrl) { changed() }
+            // In an empty line Delete can mean something else.
+            return !W.single || text_size(s) > 0 || sym == 0xff08
+        }
+        0xff0d,0xff8d => {
+            if W.single || ctrl { return false }
+            if can_write() && text_new_line(s) { changed() }
+            return true
+        }
+        0xff09 => {
+            if ctrl || shift || W.single || !can_write() { return false }
+            if text_type(s,"\t"[..]) { changed() }
+            return true
+        }
+        0xff1b => { return false }
+        _ => {
+            if ctrl { return shortcut(letter(k),shift,again) }
+            if k.len <= 0 || k.text[0] < 0x20 || k.text[0] == 0x7f { return false }
+            insert(k.text[..k.len])
+            return true
+        }
+    }
+    if shift { offer() }
+    return true
+}
+fn shortcut(c: u32, shift: bool, again: bool) -> bool {
+    match c {
+        'z' => {
+            if shift { return command(EditCommand.Redo) }
+            // An empty line has nothing to undo, but what is around it may.
+            if W.single && !text_can_undo(W.s) { return false }
+            return command(EditCommand.Undo)
+        }
+        'y' => { return command(EditCommand.Redo) }
+        'a' => { return command(EditCommand.SelectAll) }
+        'x' => { return again || command(EditCommand.Cut) }
+        'c' => { return again || command(EditCommand.Copy) }
+        'v' => { return again || command(EditCommand.Paste) }
+    }
+    return false
+}
+fn command(c: i64) -> bool {
+    let s = W.s
+    if s == null { return false }
+    match c {
+        EditCommand.Undo => { if can_write() && text_undo(s) { changed() } }
+        EditCommand.Redo => { if can_write() && text_redo(s) { changed() } }
+        EditCommand.Cut => { if can_write() && copy(false) && text_delete(s,true,false) { changed() } }
+        EditCommand.Copy => { let _ = copy(false) }
+        EditCommand.Paste => { if can_write() { paste(false) } }
+        EditCommand.SelectAll => { text_select_all(s); s.view.follow = false; offer() }
+        _ => {}
+    }
+    touched()
+    return true
+}
+
+// ---- Clipboard --------------------------------------------------------------
+
+fn board() -> *clip.Exchange {
+    if !shared_clip.ready { shared_clip.ready = clip.open_exchange(&shared_clip.exchange,&st.d) }
+    if !shared_clip.ready { return null }
+    return &shared_clip.exchange
+}
+fn channel(x: *clip.Exchange, primary: bool) -> u32 { if primary { return x.primary.atom } return x.clipboard.atom }
+// False when nothing was copied, so that Cut keeps the text.
+fn copy(primary: bool) -> bool { return copy_range(selection_start(W.s),selection_end(W.s),primary) }
+fn copy_range(lo: i64, hi: i64, primary: bool) -> bool {
+    var n: i64
+    let text = text_copy_range(W.s,lo,hi,&n)
+    if text == null { return false }
+    defer heap_free(text)
+    let x = board()
+    return x != null && clip.copy_text(x,channel(x,primary),W.time,text[..n])
+}
+fn offer() {
+    let s = W.s
+    if s.anchor != s.caret && selection_end(s)-selection_start(s) <= PRIMARY_MOST { let _ = copy(true) }
+}
+fn paste(primary: bool) {
+    let x = board()
+    if x == null { return }
+    let i = primary as i64
+    if W.pasting[i] != 0 { clip.discard(x,channel(x,primary),W.pasting[i]) }
+    W.pasting[i] = clip.paste(x,channel(x,primary),W.time,now())
+}
+fn stop_paste() {
+    for i in 0..2 {
+        if W.pasting[i] == 0 { continue }
+        let x = &shared_clip.exchange
+        if shared_clip.ready { clip.discard(x,channel(x,i == 1),W.pasting[i]) }
+        W.pasting[i] = 0
+    }
+}
+fn arrived() {
+    for i in 0..2 {
+        if W.pasting[i] == 0 { continue }
+        let x = &shared_clip.exchange
+        clip.expire(x,now())
+        var text: []const u8
+        let state = clip.result(x,channel(x,i == 1),W.pasting[i],&text)
+        if state == clip.Paste.Pending { continue }
+        if state == clip.Paste.Ready && can_write() && put_in(text) { changed() }
+        clip.discard(x,channel(x,i == 1),W.pasting[i])
+        W.pasting[i] = 0
+    }
+}
+// One line takes the lines of a longer text one after the other.
+fn put_in(text: []const u8) -> bool {
+    settle()
+    if !W.single { return text_paste(W.s,text) }
+    var end = text.len
+    while end > 0 && (text[end-1] == '\n' || text[end-1] == '\r') { end -= 1 }
+    let flat = store_memory(end+1)
+    if flat == null { return false }
+    defer heap_free(flat)
+    for i in 0..end { flat[i] = text[i]; if text[i] == '\n' || text[i] == '\r' { flat[i] = ' ' } }
+    return text_paste(W.s,flat[..end])
+}
+
+// ---- Menu -------------------------------------------------------------------
+
+// Its names must stay while it is open.
+var labels: EditLabels
+var menu_for: i64
+fn rows(data: *void, level: i64, parent: ControlKey, out: []MenuItem) -> i64 {
+    if level != 0 || W.s == null || out.len < 8 { return 0 }
+    var f: fields.FieldFrame
+    var m: EditModel
+    let s = W.s
+    f.spec.key = W.key
+    if can_write() {
+        m.past = text_can_undo(s) as i64
+        m.future = text_can_redo(s) as i64
+    }
+    m.line.caret = (s.anchor != s.caret) as i64
+    m.line.text.len = min_i64(1,text_size(s))
+    var items = edit_items(&f,&m,&labels,true)
+    if !can_write() { for i in [3,5] { items[i].reason = "Read only" } }
+    // Without Clear: nobody clears a whole note by mistake.
+    for i in 0..8 { out[i] = items[i] }
+    return 8
+}
+fn chosen(data: *void, target: ControlKey, time: u32) {
+    if W.s == null || W.serial != menu_for || target.part < 2 { return }
+    if time != 0 { W.time = time }
+    settle()
+    let _ = command(target.part-2)
+}
+// In a box there is none, because the box holds the pointer and the keys itself.
+fn show_menu(anchor: Box, keyboard: bool, button: u8) {
+    if W.key.surface != CARD_SURFACE { return }
+    labels = run_box.labels()
+    menu_for = W.serial
+    let monitor = desktop_menu.place_at(&st.watch.current,Box { w:st.width,h:st.height },anchor.x,anchor.y)
+    let _ = menus.open(pm.PopupModel { rows:rows,chosen:chosen },pm.PopupMenuRequest { owner:st.desktop,anchor:anchor,
+        work:monitor.work,monitor:monitor.monitor,edge:PopupEdge.Below,theme:&st.surfaces.desktop,keyboard:keyboard,
+        button:button,time:W.time },"Edit")
+}
+// The surface of a text on the desktop, for a screen reader.
+const CARD_SURFACE = 20
+
+// ---- Pointer ----------------------------------------------------------------
+
+fn holding() -> bool { return W.s != null && W.s.view.drag != TextDrag.None }
+// A press on the text. X and y are root pixels here.
+fn press(e: *const ev.Event) {
+    if W.s == null { return }
+    W.time = e.time
+    method.pressed()
+    settle()
+    let s = W.s
+    let v = &s.view
+    let px = e.root_x as i64-W.ox
+    let py = e.root_y as i64-W.oy
+    if e.detail == 4 || e.detail == 5 { wheel(e.detail == 4); return }
+    v.drag = TextDrag.None
+    v.px = px; v.py = py
+    touched()
+    if e.detail == 1 && press_bar(px,py) { return }
+    let p = view_hit(s,px,py)
+    match e.detail {
+        1 => {
+            let near = abs_i64(px-W.click_x) <= st.px(APART) && abs_i64(py-W.click_y) <= st.px(APART)
+            if W.clicks > 0 && near && e.time-W.click_time < DOUBLE_MS as u32 { W.clicks += 1 } else { W.clicks = 1 }
+            W.click_time = e.time; W.click_x = px; W.click_y = py
+            v.grain = (W.clicks-1)%3
+            v.drag = TextDrag.Text
+            if v.grain == 0 { text_place(s,p,(e.state & 1) != 0) }
+            else { v.from = grain_at(p.at); select_to(p) }
+            v.follow = false
+        }
+        2 => { if can_write() { text_place(s,p,false); v.follow = false; paste(true) } }
+        3 => {
+            if p.at < selection_start(s) || p.at > selection_end(s) || s.anchor == s.caret { text_place(s,p,false); v.follow = false }
+            show_menu(Box { x:e.root_x as i64,y:e.root_y as i64,w:1,h:1 },false,3)
+        }
+    }
+}
+fn wheel(up: bool) {
+    if W.s == null || W.single { return }
+    settle()
+    if up { view_scroll(W.s,-WHEEL_ROWS) } else { view_scroll(W.s,WHEEL_ROWS) }
+    touched()
+}
+fn press_bar(px: i64, py: i64) -> bool {
+    let v = &W.s.view
+    if W.single || !v.down.enabled || !contains(v.down.track.device,px,py) { return false }
+    if contains(v.down.thumb,px,py) { v.bar = v.down; v.drag = TextDrag.Down; return true }
+    var n = max_i64(1,v.fit-1)
+    if py < v.down.thumb.y { n = -n }
+    view_scroll(W.s,n)
+    return true
+}
+fn grain_at(at: i64) -> TextRange {
+    if W.s.view.grain == 1 { return text_word_around(W.s,at) }
+    let l = line_at(&W.s.store,at)
+    return TextRange { lo:l.start,hi:l.next }
+}
+fn select_to(p: rows_of.Place) {
+    let s = W.s
+    let v = &s.view
+    if v.grain == 0 { text_place(s,p,true); return }
+    let r = grain_at(p.at)
+    if p.at < v.from.lo { s.anchor = v.from.hi; text_set(s,r.lo,true) }
+    else { s.anchor = v.from.lo; text_set(s,max_i64(r.hi,v.from.hi),true) }
+}
+fn move(e: *const ev.Event) {
+    if !holding() { return }
+    // The release went elsewhere.
+    if (e.state as i64 & 0x100) == 0 { drop(e); return }
+    settle()
+    let v = &W.s.view
+    let py = e.root_y as i64-W.oy
+    if v.drag == TextDrag.Down { view_scroll_to(W.s,&v.bar,scrolls.scroll_drag(v.bar,v.px,v.py,py,false)); touched(); return }
+    v.px = e.root_x as i64-W.ox
+    v.py = py
+    reach()
+}
+fn outside() -> i64 {
+    let v = &W.s.view
+    let b = snapped(v.body,v.view.percent)
+    if v.py < b.y { return -1 }
+    if v.py >= b.y+b.h { return 1 }
+    return 0
+}
+fn reach() {
+    let v = &W.s.view
+    let b = snapped(v.body,v.view.percent)
+    select_to(view_hit(W.s,v.px,v.py))
+    // Sideways the cursor leads. Up and down the timer does.
+    v.follow = v.px < b.x || v.px >= b.x+b.w
+    if !W.single && outside() != 0 && W.timer == 0 { W.timer = platform.g_timeout_add(SCROLL_MS,tick,null) }
+    touched()
+}
+fn tick(data: *void) -> i32 { W.timer = 0; W.ticked = true; return 0 }
+fn untick() {
+    if W.timer != 0 { let _ = platform.g_source_remove(W.timer); W.timer = 0 }
+    W.ticked = false
+}
+fn drop(e: *const ev.Event) {
+    if !holding() { return }
+    W.time = e.time
+    if W.s.view.drag == TextDrag.Text { offer() }
+    W.s.view.drag = TextDrag.None
+    untick()
+    touched()
+}
+
+// ---- The loop ---------------------------------------------------------------
+
+// Once per turn. True when there is something new to draw.
+fn service() -> bool {
+    method.turn()
+    if W.s != null {
+        arrived()
+        if W.ticked {
+            W.ticked = false
+            if W.s.view.drag == TextDrag.Text && outside() != 0 { settle(); view_scroll(W.s,outside()*2); settle(); reach() }
+        }
+        method.follow()
+    }
+    method.listen()
+    let fresh = W.fresh
+    W.fresh = false
+    return fresh
+}
+
+// ---- Screen reader ----------------------------------------------------------
+
+fn area() -> reader.AreaText { return reader.area_text(W.s,answer,can_write()) }
+// What changed since the last picture, before the bridge hears of the cursor.
+fn tell(b: *at.Bridge) -> bool {
+    let s = W.s
+    if s == null { return true }
+    let old = at.access_find_key(b,W.key)
+    let n = s.news_count
+    s.news_count = 0
+    if old == null || old.native.area.reply == null { return true }
+    if n < 0 { return at.area_changed(b,W.key,0,old.native.area.count,"",s.store.chars,"") }
+    for &c in s.news[..n] { if !at.area_changed(b,W.key,c.at,c.removed,&c.old,c.added,&c.new) { return false } }
+    return true
+}
+fn letter_box(context: *void, key: ControlKey, i: i64, out: *Box) -> bool {
+    if W.s == null || !same_key(key,W.key) || i < 0 || i >= W.s.store.chars { return false }
+    settle()
+    *out = text_letter_box(W.s,store_from_char(&W.s.store,i))
+    out.x += W.ox; out.y += W.oy
+    return out.w > 0 && out.h > 0
+}
+fn answer(context: *void, key: ControlKey, q: *void, m: *void, enabled: bool) -> bool {
+    if W.s == null || !same_key(key,W.key) { return false }
+    settle()
+    var ask: reader.AreaAsk
+    if !reader.area_reply(W.s,q,m,&ask) { return false }
+    if ask.wish == reader.AreaWish.None { return true }
+    let may = enabled && can_write()
+    var ok = false
+    match ask.wish {
+        reader.AreaWish.Select => { if enabled { text_select(W.s,ask.lo,ask.hi); touched(); ok = true } }
+        reader.AreaWish.Replace => { if may && text_replace(W.s,ask.lo,ask.hi,ask.text,StepKind.Other) { changed(); ok = true } }
+        reader.AreaWish.Copy,reader.AreaWish.Cut => {
+            let cut = ask.wish == reader.AreaWish.Cut
+            if enabled && (may || !cut) && copy_range(ask.lo,ask.hi,false) {
+                ok = !cut || text_replace(W.s,ask.lo,ask.hi,""[..],StepKind.Other)
+                if ok && cut { changed() }
+            }
+        }
+        reader.AreaWish.Paste => { if may { text_select(W.s,ask.lo,ask.hi); touched(); paste(false); ok = true } }
+        _ => {}
+    }
+    return boolean(m,ok)
+}

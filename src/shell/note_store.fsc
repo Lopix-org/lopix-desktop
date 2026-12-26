@@ -1,0 +1,281 @@
+// The texts of Notes and To-do lists while a widget shows them: reading, saving and
+// changes from outside. A text is on the disk about a second after the last letter
+// and three seconds after the first one that is not saved yet. A thread waits for the
+// disk. Nothing runs while everything is saved.
+import lopix.config.file as config
+import lopix.ui.text_edit
+import lopix.ui.text_store
+import shared.note_files as files
+import shared.widgets as w
+import shell.platform as platform
+import std.fs
+import std.math
+import std.mem
+import std.os
+import std.sync
+
+extern "libc.so.6" fn inotify_init1(flags: i32) -> i32
+extern "libc.so.6" fn inotify_add_watch(fd: i32, path: *const u8, mask: u32) -> i32
+
+const LIMIT = w.TOTAL
+const QUIET_MS = 1000
+const LATEST_MS = 3000
+const AGAIN_MS = 10000 // After a save that failed.
+const NEWS = 0x188 // Written and closed, moved here, made.
+
+// What the file was when it was read or written last. Time 0: there was none.
+struct Stamp { size: i64, time: i64, ino: u64 }
+struct Note {
+    kind: i64, number: i64, path: [files.PATH]u8,
+    state: TextState, stamp: Stamp,
+    first: i64, last: i64,  // When it changed without being saved, 0 for never.
+    reason: *const u8,      // Why nobody can write in it.
+    failed: bool,
+    top: i64,               // The first item of a to-do list in sight.
+    undo: i64,              // The revision after something was removed, for its Undo button.
+}
+var notes: [LIMIT]*Note
+var count: i64
+var watch: i32 = -1
+var timer: u32
+// Adds what is typed and not entered yet, for the copy that is saved.
+var unfinished: fn(*Note,*TextState) -> bool
+// Says that a text could not be saved. Once until it works again.
+var complain: fn()
+
+fn now() -> i64 { return os_clock_ns()/1000000 }
+fn stamp_of(path: *const u8) -> Stamp {
+    var s: FsStat
+    if fs_stat(path,&s) != 0 { return Stamp {} }
+    return Stamp { size:s.size,time:max_i64(1,s.mtime_ns),ino:s.ino }
+}
+fn same(a: Stamp, b: Stamp) -> bool { return a.size == b.size && a.time == b.time && a.ino == b.ino }
+
+// ---- Reading ----------------------------------------------------------------
+
+fn load(n: *Note) {
+    let is = stamp_of(&n.path)
+    let first = n.state.revision == 0
+    if is.time == 0 {
+        // Somebody took the file away. The text here is all there is, so it stays.
+        n.stamp = is
+        n.reason = null
+        if first { let _ = text_load(&n.state,""[..]) }
+        return
+    }
+    n.stamp = is
+    n.reason = "This file is too long to be shown here."
+    if is.size < 0 || is.size > files.MOST { return }
+    let data = store_memory(is.size+1)
+    if data == null { return }
+    defer heap_free(data)
+    var size: i64
+    let e = config.read_file_checked(&n.path,data[..is.size+1],&size)
+    if e != config.FileError.None { if e != config.FileError.TooLarge { n.reason = "This file cannot be read." } return }
+    n.reason = null
+    if first { let _ = text_load(&n.state,data[..size]); return }
+    let caret = n.state.caret
+    if !text_put_back(&n.state,data[..size]) { return }
+    text_select(&n.state,min_i64(caret,n.state.store.len),min_i64(caret,n.state.store.len))
+}
+// The text of this item, read when it is asked for the first time. Null without a
+// place for files, or for another kind.
+fn of(item: *const w.Instance) -> *Note {
+    if item == null || !files.has_text(item.kind) { return null }
+    let number = files.number(item)
+    for n in notes[..count] { if n.kind == item.kind && n.number == number { return n } }
+    if count == LIMIT { return null }
+    let n = heap_alloc_zeroed(sizeof(Note)) as *Note
+    if n == null { return null }
+    n.kind = item.kind
+    n.number = number
+    if !files.path(item.kind,number,n.path[..]) { heap_free(n as *u8); return null }
+    listen()
+    load(n)
+    notes[count] = n
+    count += 1
+    return n
+}
+fn drop(i: i64) {
+    let n = notes[i]
+    text_close(&n.state)
+    heap_free(n as *u8)
+    count -= 1
+    notes[i] = notes[count]
+    notes[count] = null
+}
+
+// ---- Changes from outside ---------------------------------------------------
+
+fn listen() {
+    if watch >= 0 { return }
+    var path: [files.PATH]u8
+    if files.folder(path[..]) < 0 || fs_mkdir_p(&path,0x1c0) != 0 { return }
+    watch = inotify_init1(0x80800)
+    if watch >= 0 && inotify_add_watch(watch,&path,NEWS) < 0 { let _ = os_close(watch as i64); watch = -1 }
+    if watch >= 0 { source = platform.g_unix_fd_add(watch,1,platform.x_ready,null) }
+}
+var source: u32
+fn heard() -> bool {
+    if watch < 0 { return false }
+    var data: [4096]u8
+    var any = false
+    while os_read(watch as i64,&data,4096) > 0 { any = true }
+    return any
+}
+
+// ---- Saving -----------------------------------------------------------------
+
+struct Job { note: *Note, data: *u8, size: i64, revision: i64, before: Stamp, after: Stamp, ok: bool, done: i32 }
+var job: Job
+var thread: Thread
+
+// Another program changed the file while there was something new here. Both stay.
+fn put_aside(path: *const u8) -> bool {
+    var other: [files.PATH+64]u8
+    let n = str_len(path)-4 // .txt
+    for i in 1..1000 {
+        mem_copy_bytes(&other,path,n)
+        var at = files.append(other[..],n," changed elsewhere ")
+        var text: [24]u8
+        let _ = files.digits(text[..],i)
+        at = files.append(other[..],files.append(other[..],at,&text),".txt")
+        if at < 0 { return false }
+        if !fs_exists(&other) { return fs_rename(path,&other) == 0 }
+    }
+    return false
+}
+fn write(j: *Job) {
+    let path = &j.note.path
+    let is = stamp_of(path)
+    var ready = true
+    if is.time != 0 && !same(is,j.before) { ready = put_aside(path) }
+    j.ok = ready && config.atomic_write(path,j.data[..j.size])
+    j.after = stamp_of(path)
+    @atomic_store(&j.done,1,release)
+}
+// The text as it goes into the file.
+fn text_of(n: *Note, size: *i64) -> *u8 {
+    var s = &n.state
+    var whole: TextState
+    defer text_close(&whole)
+    let plain = store_memory(s.store.len+1)
+    if plain == null { return null }
+    text_read(s,0,s.store.len,plain)
+    *size = s.store.len
+    if unfinished == null || !text_load(&whole,plain[..s.store.len]) || !unfinished(n,&whole) { return plain }
+    heap_free(plain)
+    *size = whole.store.len
+    let out = store_memory(whole.store.len+1)
+    if out != null { text_read(&whole,0,whole.store.len,out) }
+    return out
+}
+fn begin(n: *Note) -> bool {
+    var size: i64
+    let data = text_of(n,&size)
+    if data == null { return false }
+    var path: [files.PATH]u8
+    if files.folder(path[..]) > 0 { let _ = fs_mkdir_p(&path,0x1c0) }
+    job = Job { note:n,data:data,size:size,revision:n.state.revision,before:n.stamp }
+    // What comes from now on is not in this copy.
+    n.first = 0
+    return true
+}
+fn written() {
+    let n = job.note
+    if n == null { return }
+    heap_free(job.data)
+    n.stamp = job.after
+    if job.ok { n.failed = false }
+    else {
+        if n.first == 0 { n.first = now(); n.last = n.first }
+        if !n.failed && complain != null { complain() }
+        n.failed = true
+    }
+    job = Job {}
+}
+fn busy() -> bool { return job.note != null }
+// Waits for the thread.
+fn join() {
+    if !busy() { return }
+    if thread_valid(thread) { let _ = thread_join(&thread) }
+    written()
+}
+fn start(n: *Note) {
+    if !begin(n) { return }
+    thread = thread_spawn(write,&job)
+    if !thread_valid(thread) { write(&job); written() }
+}
+
+// Something was typed here.
+fn changed(n: *Note) {
+    n.last = now()
+    if n.first == 0 { n.first = n.last }
+}
+// The keyboard left it, so there is no reason to wait.
+fn hurry(n: *Note) { if n.first != 0 { n.last = now()-QUIET_MS; n.first = min_i64(n.first,n.last) } }
+fn due(n: *const Note) -> i64 {
+    if n.failed { return n.last+AGAIN_MS }
+    return min_i64(n.last+QUIET_MS,n.first+LATEST_MS)
+}
+fn wake(data: *void) -> i32 { timer = 0; return 0 }
+
+fn shown(n: *const Note, v: *const w.Snapshot) -> bool {
+    for &item in v.items[..v.count] { if item.kind == n.kind && files.number(item) == n.number { return true } }
+    return false
+}
+// A widget with a text has just gone from these items.
+fn lost(kind: i64, v: *const w.Snapshot) -> bool {
+    for n in notes[..count] { if n.kind == kind && text_size(&n.state) > 0 && !shown(n,v) { return true } }
+    return false
+}
+// Another number when a text is another one.
+fn look() -> i64 {
+    var sum: i64
+    for n in notes[..count] { sum += n.state.revision }
+    return sum
+}
+// Once per turn of the loop. V has the items of now. True when a text is another one.
+fn turn(v: *const w.Snapshot) -> bool {
+    if count == 0 && watch < 0 { return false }
+    var fresh = false
+    if busy() && @atomic_load(&job.done,acquire) != 0 { join() }
+    if heard() { news = true }
+    // While the thread writes, the file is on its way to be ours.
+    if news && !busy() {
+        news = false
+        for n in notes[..count] {
+            let is = stamp_of(&n.path)
+            if n.first != 0 || same(is,n.stamp) { continue }
+            load(n)
+            fresh = true
+        }
+    }
+    let at = now()
+    var next = -1
+    var i: i64
+    while i < count {
+        let n = notes[i]
+        if n.first == 0 {
+            if job.note != n && !shown(n,v) { drop(i); continue }
+        } else if !busy() && at >= due(n) { start(n) }
+        if n.first != 0 && (next < 0 || due(n) < next) { next = due(n) }
+        i += 1
+    }
+    if timer != 0 { let _ = platform.g_source_remove(timer); timer = 0 }
+    // The thread cannot wake the loop, so look after it soon.
+    if busy() { next = at+20 }
+    if next >= 0 { timer = platform.g_timeout_add(max_i64(1,next-at) as u32,wake,null) }
+    return fresh
+}
+var news: bool
+
+// Everything is in its file afterwards.
+fn stop() {
+    join()
+    for n in notes[..count] { if n.first != 0 && begin(n) { write(&job); written() } }
+    while count > 0 { drop(count-1) }
+    if timer != 0 { let _ = platform.g_source_remove(timer); timer = 0 }
+    if source != 0 { let _ = platform.g_source_remove(source); source = 0 }
+    if watch >= 0 { let _ = os_close(watch as i64); watch = -1 }
+}

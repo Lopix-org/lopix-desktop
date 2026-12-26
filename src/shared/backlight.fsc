@@ -1,11 +1,16 @@
 import lopix.service.client as svc
 import lopix.service.bus as sd
+import shared.ddc
 import std.mem
 import std.os
 import std.fs
 import std.sync
 
-// Backlight adapter. Read-only sysfs discovery plus one checked
+// Brightness of laptop panels, and with `cables` set also of monitors on a
+// cable, which shared.ddc reads and changes. Both are in one list, and both need
+// the user's own active session. A Device with a mark is on a cable.
+//
+// For laptop panels: read-only sysfs discovery plus one checked
 // org.freedesktop.login1.Session.SetBrightness per explicit request.
 // One event-thread Adapter owns one svc.Client on the system bus.
 // All bus calls are nonblocking; dispatch() advances one sd-bus step.
@@ -58,6 +63,7 @@ const MAX_DEVICES = 16
 const MAX_COLLECT = 64
 const AUTO_REFRESH_US = 2000000u64
 const OBSERVATION_TTL_US = 2000000u64
+const CABLE_POLL_US = 20000u64
 const NO_DEADLINE = 0xffffffffffffffffu64
 
 enum Status { Closed, Discovering, Absent, Ready, Refreshing, Applying, Failed }
@@ -67,6 +73,8 @@ enum Phase { Idle, Refreshing, Preflight, Applying }
 
 struct Device {
     name: [128]u8, ino: u64, current: u32, maximum: u32,
+    // What the monitor on a cable says of itself, see shared.ddc. 0 for a laptop panel.
+    mark: u64,
 }
 struct Snapshot {
     generation: u64, authority: u64, owner: [256]u8, expires_us: u64,
@@ -90,6 +98,9 @@ struct Adapter {
     current_authority: u64,
     pending_obs: Observation, pending_level: u32, pending_gen: u64, pending_name: [128]u8,
     get_args: GetArgs, pid_args: PidArgs, set_args: SetArgs,
+    // Monitors on a cable too, the state of theirs that the snapshot has, and
+    // whether the change under way is for one.
+    cables: bool, cables_seen: u64, to_cable: bool,
 }
 
 var bl_authority_counter: AtomicU64 = AtomicU64 { val: 0 }
@@ -262,6 +273,27 @@ fn discover(root: *const u8, out: *Device, out_count: *i64) -> bool {
     return true
 }
 
+// Everything with a brightness. Laptop panels come first.
+fn collect(a: *Adapter, out: *Device, out_count: *i64) -> bool {
+    var n: i64 = 0
+    let ok = discover(&a.root,out,&n)
+    if !ok { n = 0 }
+    if a.cables {
+        var all: [ddc.PLACES]ddc.Offer
+        let first = n
+        for &one in all[..ddc.offered(&all,&a.cables_seen)] {
+            if n >= MAX_DEVICES { break }
+            var at = n
+            while at > first && str_cmp(&out[at-1].name,&one.name) > 0 { out[at] = out[at-1]; at -= 1 }
+            out[at] = Device { ino:one.turn,current:one.current,maximum:one.maximum,mark:one.mark }
+            mem_copy_bytes(&out[at].name,&one.name,sizeof([32]u8))
+            n += 1
+        }
+    }
+    *out_count = n
+    return ok || a.cables
+}
+
 fn str_cmp(a: *const u8, b: *const u8) -> i64 {
     var i: i64 = 0
     loop {
@@ -326,6 +358,7 @@ fn open_root(a: *Adapter, root: *const u8) -> bool {
 fn open(a: *Adapter) -> bool { return open_root(a, DEFAULT_ROOT) }
 
 fn close(a: *Adapter) {
+    if a.to_cable { ddc.forget() }
     svc.close(&a.client)
     *a = Adapter {}
 }
@@ -425,7 +458,7 @@ fn publish(a: *Adapter, devices: *Device, count: i64) {
 fn finish_refresh(a: *Adapter) {
     var devices: [16]Device
     var count: i64 = 0
-    var ok = discover(&a.root, &devices, &count)
+    let ok = collect(a, &devices, &count)
     if !ok { count = 0 }
     publish(a, &devices, count)
 }
@@ -469,12 +502,18 @@ fn preflight_rescan(a: *Adapter) {
     if !preflight_matches(a) { fail(a, Err.Stale); return }
     var devices: [16]Device
     var count: i64 = 0
-    if !discover(&a.root, &devices, &count) { fail(a, Err.Stale); return }
+    if !collect(a, &devices, &count) { fail(a, Err.Stale); return }
     let idx = find_device(&devices, count, &a.pending_obs.name)
     if idx < 0 { fail(a, Err.Stale); return }
     if devices[idx].ino != a.pending_obs.ino || devices[idx].current != a.pending_obs.current ||
         devices[idx].maximum != a.pending_obs.maximum { fail(a, Err.Stale); return }
-    if !issue_set(a) { return }
+    if devices[idx].mark == 0 { let _ = issue_set(a); return }
+    if !ddc.change(devices[idx].ino,a.pending_level) { fail(a,Err.Stale); return }
+    a.to_cable = true
+    a.phase = Phase.Applying
+    a.step = Step.Done
+    a.status = Status.Applying
+    a.complete_handled = true
 }
 
 fn complete(a: *Adapter) {
@@ -539,6 +578,7 @@ fn start_refresh(a: *Adapter) -> bool {
     a.has = false
     a.current_authority = 0
     a.phase = Phase.Refreshing
+    if a.cables { ddc.look() }
     a.waiting_retry = false
     a.complete_handled = false
     a.error = Err.None
@@ -585,16 +625,30 @@ fn dispatch(a: *Adapter) -> i32 {
         a.waiting_retry = false
         issue(a)
     }
+    if a.to_cable && a.phase != Phase.Applying { a.to_cable = false; ddc.forget() }
+    if a.to_cable {
+        let now = ddc.changed()
+        if now != ddc.Change.Waiting { a.to_cable = false }
+        if now == ddc.Change.Done { finish_change(a) } else if now != ddc.Change.Waiting { fail(a,Err.Remote) }
+    }
     if a.phase == Phase.Applying && !a.complete_handled && a.client.state == svc.State.Complete { complete_action(a) }
     if (a.phase == Phase.Refreshing || a.phase == Phase.Preflight) && !a.waiting_retry && !a.complete_handled && a.client.state == svc.State.Complete { complete(a) }
-    if a.phase == Phase.Idle && a.has && a.status == Status.Ready && now_us() - a.last_refresh_us >= AUTO_REFRESH_US { start_refresh(a) }
+    if a.phase == Phase.Idle && a.has && a.status == Status.Ready && 
+        (now_us() - a.last_refresh_us >= AUTO_REFRESH_US || a.cables && ddc.revision() != a.cables_seen) { start_refresh(a) }
     return rc
 }
 
 fn adapter_deadline(a: *const Adapter) -> u64 {
     if a.waiting_retry { return a.retry_us }
-    if a.phase == Phase.Idle && a.has && a.status == Status.Ready { return a.last_refresh_us + AUTO_REFRESH_US }
-    return NO_DEADLINE
+    var at = NO_DEADLINE
+    let ready = a.phase == Phase.Idle && a.has && a.status == Status.Ready
+    if ready { at = a.last_refresh_us + AUTO_REFRESH_US }
+    // Its threads have no descriptor to wait for. They are done soon.
+    if a.to_cable || a.cables && ready && (ddc.asking(0) || ddc.revision() != a.cables_seen) {
+        let soon = now_us() + CABLE_POLL_US
+        if soon < at { at = soon }
+    }
+    return at
 }
 
 fn interest(a: *Adapter, out: *svc.Interest) -> bool {
@@ -643,6 +697,7 @@ fn observe(a: *Adapter, name: *const u8, out: *Observation) -> bool {
 
 fn cancel(a: *Adapter) -> bool {
     if a.phase == Phase.Idle { return false }
+    if a.to_cable { a.to_cable = false; ddc.forget() }
     svc.cancel(&a.client)
     a.has = false
     a.current_authority = 0
@@ -699,9 +754,13 @@ fn complete_action(a: *Adapter) {
         return
     }
     if a.client.error != svc.Error.None { fail(a, map_err(a.client.error)); return }
+    finish_change(a)
+}
+// The change is said to be done. What there is now decides.
+fn finish_change(a: *Adapter) {
     var devices: [16]Device
     var count: i64 = 0
-    if !discover(&a.root, &devices, &count) { fail(a, Err.Remote); return }
+    if !collect(a, &devices, &count) { fail(a, Err.Remote); return }
     let idx = find_device(&devices, count, &a.pending_obs.name)
     if idx < 0 || devices[idx].ino != a.pending_obs.ino || devices[idx].maximum != a.pending_obs.maximum ||
         devices[idx].current != a.pending_level { fail(a, Err.Remote); return }

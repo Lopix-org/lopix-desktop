@@ -1,6 +1,6 @@
 include Makefile
 
-LFC_INPUTS = src/session/lifecycle_ctl.fsc src/session/session_lifecycle.fsc src/session/lock_ctl.fsc src/session/lock_coordinator.fsc src/shared/power_inhibitors.fsc src/shared/power_actions.fsc tests/lifecycle_ctl/run.fsc tests/power_inhibitors/fixture.fsc tests/lock_ctl/mock_locker.fsc lifecycle-ctl.mk $(SHARED_INPUTS)
+LFC_INPUTS = src/session/lifecycle_ctl.fsc src/session/lifecycle_check.fsc src/session/session_lifecycle.fsc src/session/lock_ctl.fsc src/session/lock_coordinator.fsc src/shared/power_inhibitors.fsc src/shared/power_actions.fsc tests/lifecycle_ctl/run.fsc tests/power_inhibitors/fixture.fsc tests/lock_ctl/mock_locker.fsc lifecycle-ctl.mk $(SHARED_INPUTS)
 
 .PHONY: lifecycle-ctl-check lifecycle-ctl-test
 lifecycle-ctl-check: $(LIB_INPUTS)

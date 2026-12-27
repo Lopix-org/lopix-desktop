@@ -51,11 +51,27 @@ const POINTS = 96
 
 enum Trouble { None, Away, NotAllowed, NotStarted, Ended, Killed, Late, Huge, Binary, Stopped }
 
+// A producer can briefly empty its pipe between two paints. Count even
+// those short reads across turns, independently for each descriptor.
+struct Budget { reads: i64, bytes: i64, start: i64, until: i64 }
+fn available(b: *Budget, now: i64) -> bool {
+    if b.until > now { return false }
+    if b.until != 0 || now-b.start >= PAUSE_MS { *b = Budget {} }
+    return true
+}
+fn spent(b: *Budget, parts: i64, got: i64, now: i64) -> bool {
+    if b.reads == 0 { b.start = now }
+    b.reads += 1; b.bytes += got
+    if b.reads < parts { return false }
+    b.until = now+PAUSE_MS
+    return true
+}
+
 struct Run {
     pid: i32, out: i32, err: i32, exec: i32, ended: i32,
     from: i64,
     raw: sink.Sink,           // Of a program that ends: all of it. Else the line that is not complete.
-    skip: bool, more: bool,
+    skip: bool, more: bool, output: Budget, errors: Budget,
     said: [SAID]u8, said_n: i64,
     feed: format.Feed,
     held: bool,            // The group stands still.
@@ -96,6 +112,7 @@ fn halt(r: *Run) -> i32 {
     r.held = false
     if r.raw.cap > 4*PART { sink.close_sink(&r.raw) }
     r.raw.len = 0; r.skip = false; r.more = false
+    r.output = Budget {}; r.errors = Budget {}
     format.shut(&r.feed)
     return status
 }
@@ -188,8 +205,8 @@ fn fresh(r: *Run, now: i64) {
     point(r)
 }
 
-// The rest of what one descriptor has, or a part of it. False at its end.
-fn said(r: *Run) {
+// Each stream has its own watch, so a blocked one cannot delay the other.
+fn said(r: *Run, now: i64) {
     if r.err < 0 { return }
     var part: [1024]u8
     for i in 0..PARTS*4 {
@@ -203,6 +220,7 @@ fn said(r: *Run) {
         }
         mem_copy_bytes(&r.said[r.said_n],&part,got)
         r.said_n += got
+        if spent(&r.errors,PARTS*4,got,now) { break }
     }
 }
 // Lines of a program that keeps running. Only the last text counts.
@@ -228,7 +246,6 @@ fn lines(r: *Run, now: i64) -> bool {
 // Read what is there. False when the program printed too much.
 fn take(r: *Run, always: bool, now: i64) -> bool {
     r.more = false
-    said(r)
     if r.out < 0 { return true }
     for i in 0..PARTS {
         if !sink.room(&r.raw,PART) { return false }
@@ -238,6 +255,7 @@ fn take(r: *Run, always: bool, now: i64) -> bool {
         r.raw.len += got
         if always { let _ = lines(r,now) }
         else if r.raw.len > format.MOST { return false }
+        if spent(&r.output,PARTS,got,now) { break }
     }
     r.more = true
     return true
@@ -249,14 +267,36 @@ fn exec_error(r: *const Run) -> i64 {
     return 0
 }
 
+// A descendant outside the group might keep writing. Take everything in
+// the pipe at exit, without letting such a writer hold the Shell here.
+fn queued(fd: i32) -> i64 {
+    if fd < 0 { return 0 }
+    var n: i32
+    if @syscall(16,fd,0x541b,&n) == 0 { return n as i64 } // ioctl FIONREAD
+    return max_i64(1048576,gate.fcntl(fd,1032,0) as i64) // F_GETPIPE_SZ
+}
 fn done(r: *Run, f: *const files.File, now: i64) {
     let always = f.marks.every == format.ALWAYS
     let ran = now-r.from
     let exec = exec_error(r)
     // What it leaves behind goes first, so that the pipe has an end.
     let _ = kill(-r.pid,KILL)
-    var fits = take(r,always,now)
-    while fits && r.more { fits = take(r,always,now) }
+    // No read deadline applies to a dead child. Drain both pipes.
+    var errors = queued(r.err)
+    var output = queued(r.out)
+    while errors > 0 {
+        r.errors = Budget {}
+        said(r,now)
+        if r.errors.until == 0 { break }
+        errors -= r.errors.bytes
+    }
+    var fits = true
+    while output > 0 {
+        r.output = Budget {}
+        fits = take(r,always,now)
+        if !fits || !r.more { break }
+        output -= r.output.bytes
+    }
     let status = halt_keep(r)
     let signal = (status & 0x7f) as i64
     let code = (status>>8 & 0xff) as i64
@@ -325,8 +365,12 @@ fn turn(r: *Run, f: *files.File, now: i64, seen: bool) {
     let always = f.marks.every == format.ALWAYS
     if r.pid != 0 {
         hold(r,always && !seen,now)
-        let fits = take(r,always,now)
-        if !fits { settle(r,f,0,0,true,now); let _ = halt(r); return }
+        if !r.held {
+            if available(&r.errors,now) { said(r,now) }
+            if available(&r.output,now) && !take(r,always,now) {
+                settle(r,f,0,0,true,now); let _ = halt(r); return
+            }
+        }
         if ended(r) { done(r,f,now); return }
         if !always && now-r.from >= f.marks.wait*1000 { fail(r,f,Trouble.Late,f.marks.wait,now); let _ = halt(r) }
         return
@@ -344,6 +388,7 @@ fn turn(r: *Run, f: *files.File, now: i64, seen: bool) {
 fn hold(r: *Run, on: bool, now: i64) {
     if on == r.held { return }
     r.held = on
+    r.output = Budget {}; r.errors = Budget {}; r.more = false
     var number = CONT
     if on { number = STOP }
     let _ = kill(-r.pid,number)
@@ -354,9 +399,13 @@ fn hold(r: *Run, on: bool, now: i64) {
 fn wait(r: *const Run, f: *const files.File, now: i64, seen: bool) -> i64 {
     if r.version != f.version { return 0 }
     if r.pid != 0 {
-        if r.more { return PAUSE_MS }
-        if f.marks.every == format.ALWAYS { return -1 }
-        return max_i64(1,r.from+f.marks.wait*1000-now)
+        if r.held { return -1 }
+        var delay = -1
+        if f.marks.every != format.ALWAYS { delay = max_i64(1,r.from+f.marks.wait*1000-now) }
+        for until in [r.output.until,r.errors.until] {
+            if until != 0 && (delay < 0 || until-now < delay) { delay = max_i64(0,until-now) }
+        }
+        return delay
     }
     if !seen || r.trouble == Trouble.Away || r.trouble == Trouble.NotAllowed { return -1 }
     if r.asked { return 0 }

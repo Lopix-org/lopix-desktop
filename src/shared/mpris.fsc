@@ -23,6 +23,7 @@ const SEEKED_RULE = "type='signal',path='/org/mpris/MediaPlayer2',interface='org
 // A player that owes an answer this long is asked again when it next speaks.
 const ANSWER_NS = 2000000000
 
+extern "libsystemd.so.0" fn sd_bus_message_has_signature(m: *void, types: *const u8) -> i32
 extern "libsystemd.so.0" fn sd_bus_message_skip(msg: *void, types: *const u8) -> i32
 extern "libsystemd.so.0" fn sd_bus_message_peek_type(m: *void, kind: *u8, contents: **u8) -> i32
 
@@ -39,14 +40,14 @@ struct Track {
     // Empty when the player does not say. Long texts end at a whole character.
     title: [256]u8, artist: [256]u8,
     // An address such as file:///…; empty when there is none or it is too long.
-    cover: [1024]u8,
+    cover: [1024]u8, track_id: [256]u8,
     has_length: bool, length_us: i64,
     has_volume: bool, volume: f64,
     has_position: bool, position_us: i64, rate: f64,
 }
 
 struct Player {
-    home: *Players, used: bool, ready: bool,
+    home: *Players, used: bool, ready: bool, synced: bool,
     name: [256]u8, owner: [256]u8,
     // What the player calls itself, or the end of its bus name.
     identity: [256]u8, desktop_entry: [256]u8,
@@ -343,6 +344,9 @@ fn player_owned(x: *Player, owner: *const u8) {
 
 // One question at a time for each player; what changes meanwhile asks again.
 fn player_read(x: *Player) {
+    // A failed refresh leaves the last display intact, but it is no longer
+    // a safe base for a partial signal.
+    x.synced = false
     let now = os.os_clock_ns()
     if x.asking != null {
         if now-x.asked_at < ANSWER_NS { x.again = true; return }
@@ -364,16 +368,84 @@ fn player_did(m: *void, data: *void, err: *void) -> i32 {
     return 1
 }
 
-// Several names can belong to one program, so every match counts.
+// Several names can belong to one program. Read the signal once, after
+// matching its unique sender, and merge into each name's own state.
 fn players_changed(m: *void, data: *void, err: *void) -> i32 {
     let p = data as *Players
     let from = sd.sd_bus_message_get_sender(m)
     var iface: *const u8
     if from == null || sd.sd_bus_message_read_basic(m,'s',&iface) <= 0 || !str_equal(iface,INTERFACE) { return 0 }
+    var changes: Changes
+    var read = false
+    var good = false
     for i in 0..PLAYERS_MOST {
-        if p.list[i].used && str_equal(&p.list[i].owner,from) { player_read(&p.list[i]) }
+        let x = &p.list[i]
+        if !x.used || x.owner[0] == 0 || !str_equal(&x.owner,from) { continue }
+        if !read {
+            var invalid: *const u8
+            good = sd_bus_message_has_signature(m,"sa{sv}as") > 0 && read_track(m,&changes) && !changes.bad &&
+                sd.sd_bus_message_enter_container(m,'a',"s") > 0 && sd.sd_bus_message_read_basic(m,'s',&invalid) == 0 &&
+                sd.sd_bus_message_exit_container(m) >= 0
+            read = true
+        }
+        if !good || !apply_changes(x,&changes) { player_read(x) }
     }
     return 0
+}
+
+const STATUS = 1
+const CONTROL = 2
+const PLAY = 4
+const PAUSE = 8
+const NEXT = 16
+const PREVIOUS = 32
+const SEEK = 64
+const POSITION = 128
+const VOLUME = 256
+const RATE = 512
+const METADATA = 1024
+struct Changes { values: Track, fields: i64, bad: bool }
+
+fn apply_changes(x: *Player, changes: *const Changes) -> bool {
+    if !x.ready || !x.synced || x.owed != 0 { return false }
+    let fields = changes.fields
+    let v = &changes.values
+    // Some players repeat the old status as their only hint of a different
+    // change (for instance, the next song). Ask what actually changed.
+    if fields == 0 || (fields == STATUS && v.status == x.track.status) { return false }
+    var next = x.track
+    if (fields & CONTROL) != 0 { next.can.can_control = v.can.can_control }
+    if (fields & PLAY) != 0 { next.can.can_play = v.can.can_play }
+    if (fields & PAUSE) != 0 { next.can.can_pause = v.can.can_pause }
+    if (fields & NEXT) != 0 { next.can.can_go_next = v.can.can_go_next }
+    if (fields & PREVIOUS) != 0 { next.can.can_go_previous = v.can.can_go_previous }
+    if (fields & SEEK) != 0 { next.can_seek = v.can_seek }
+    if (fields & VOLUME) != 0 { next.has_volume = true; next.volume = v.volume }
+    if (fields & STATUS) != 0 { next.status = v.status }
+    if (fields & RATE) != 0 { next.rate = v.rate }
+    let now = os.os_clock_ns()
+    var stamp = x.position_at
+    if (fields & POSITION) != 0 {
+        next.has_position = true; next.position_us = v.position_us; stamp = now
+    } else if next.status != x.track.status || next.rate != x.track.rate {
+        // Time up to this signal ran at the old rate.
+        if next.has_position { next.position_us = player_position(x,now) }
+        stamp = now
+    }
+    if (fields & METADATA) != 0 {
+        // Position need not be signalled on track changes. A seekable player
+        // can already be part way through the new track.
+        if next.has_position && (fields & POSITION) == 0 && (v.track_id[0] == 0 || !str_equal(&v.track_id,&next.track_id)) {
+            if next.can_seek || next.has_length || v.has_length { return false }
+            next.position_us = 0; stamp = now
+        }
+        // Metadata replaces the whole dictionary, including absent artwork.
+        next.track_id = v.track_id
+        next.title = v.title; next.artist = v.artist; next.cover = v.cover
+        next.has_length = v.has_length; next.length_us = v.length_us
+    }
+    publish(x,&next,stamp,(fields & POSITION) != 0)
+    return true
 }
 fn players_seeked(m: *void, data: *void, err: *void) -> i32 {
     let p = data as *Players
@@ -382,7 +454,8 @@ fn players_seeked(m: *void, data: *void, err: *void) -> i32 {
     if from == null || sd.sd_bus_message_read_basic(m,'x',&at) <= 0 { return 0 }
     for i in 0..PLAYERS_MOST {
         let x = &p.list[i]
-        if !x.used || !x.ready || !str_equal(&x.owner,from) { continue }
+        if !x.used || !str_equal(&x.owner,from) { continue }
+        if !x.ready || !x.synced || at < 0 { player_read(x); continue }
         x.track.has_position = true
         x.track.position_us = at
         x.position_at = os.os_clock_ns()
@@ -409,28 +482,33 @@ fn player_about(m: *void, data: *void, err: *void) -> i32 {
 fn player_told(m: *void, data: *void, err: *void) -> i32 {
     let x = data as *Player
     x.asking = sd.sd_bus_slot_unref(x.asking)
-    let p = x.home
-    var next: Track
-    if sd.sd_bus_message_get_error(m) == null && read_track(m,&next) {
-        let old = x.track.status
-        let same = x.ready && same_track(&x.track,&next)
-        if next.status == PlaybackStatus.Playing && (!x.ready || old != PlaybackStatus.Playing) {
-            // One that played before we listened is older than all news, unless
-            // we know that it did not play when we listened last.
-            if x.ready || x.arrived || (p.kept.known && !played(p,&x.name)) {
-                p.order += 1
-                x.order = p.order+1
-                if !str_equal(&p.kept.chosen,&x.name) { p.kept.chosen[0] = 0 }
-            }
-        }
-        if !x.ready && !x.arrived && x.order == 0 && str_equal(&x.name,&p.kept.last) { x.order = 1 }
-        x.track = next
-        x.position_at = os.os_clock_ns()
-        x.ready = true
-        if !same { p.revision += 1 }
+    let from = sd.sd_bus_message_get_sender(m)
+    var state: Changes
+    if from != null && str_equal(from,&x.owner) && sd.sd_bus_message_get_error(m) == null && read_track(m,&state) {
+        publish(x,&state.values,os.os_clock_ns(),false)
+        x.synced = !state.bad && (state.fields & STATUS) != 0
     }
     if x.again { player_read(x) }
     return 1
+}
+fn publish(x: *Player, next: *const Track, stamp: i64, jumped: bool) {
+    let p = x.home
+    let old = x.track.status
+    let same = x.ready && same_track(&x.track,next)
+    if next.status == PlaybackStatus.Playing && (!x.ready || old != PlaybackStatus.Playing) {
+        // One that played before we listened is older than all news, unless
+        // we know that it did not play when we listened last.
+        if x.ready || x.arrived || (p.kept.known && !played(p,&x.name)) {
+            p.order += 1
+            x.order = p.order+1
+            if !str_equal(&p.kept.chosen,&x.name) { p.kept.chosen[0] = 0 }
+        }
+    }
+    if !x.ready && !x.arrived && x.order == 0 && str_equal(&x.name,&p.kept.last) { x.order = 1 }
+    x.track = *next
+    x.position_at = stamp
+    x.ready = true
+    if !same || jumped { p.revision += 1 }
 }
 fn played(p: *const Players, name: *const u8) -> bool {
     for i in 0..p.kept.playing_count { if str_equal(&p.kept.playing[i],name) { return true } }
@@ -446,53 +524,105 @@ fn same_track(a: *const Track, b: *const Track) -> bool {
         a.volume == b.volume && a.has_position == b.has_position && a.rate == b.rate
 }
 
-// Real players leave things out and send odd types. Whatever is missing or
-// odd counts as not offered; only a reply that is no list at all is refused.
-fn read_track(m: *void, out: *Track) -> bool {
-    *out = Track { rate: 1.0 }
+// Keep accepting odd or missing fields in full replies. For a signal,
+// one bad or repeated field rules out applying any of the changes.
+fn read_track(m: *void, changes: *Changes) -> bool {
+    let out = &changes.values
+    out.rate = 1.0
     if sd.sd_bus_message_enter_container(m,'a',"{sv}") <= 0 { return false }
     var key: *const u8
     while entry(m,&key) {
+        var field = 0
+        var flag: *bool
         if str_equal(key,"PlaybackStatus") {
+            field = STATUS
             var word: [16]u8
+            if !holds(m,"s") { changes.bad = true }
             take_text(m,&word,16)
             if str_equal(&word,"Playing") { out.status = PlaybackStatus.Playing }
             else if str_equal(&word,"Paused") { out.status = PlaybackStatus.Paused }
-            else { out.status = PlaybackStatus.Stopped }
+            else {
+                out.status = PlaybackStatus.Stopped
+                if !str_equal(&word,"Stopped") { changes.bad = true }
+            }
         }
-        else if str_equal(key,"CanControl") { out.can.can_control = take_bool(m) }
-        else if str_equal(key,"CanPlay") { out.can.can_play = take_bool(m) }
-        else if str_equal(key,"CanPause") { out.can.can_pause = take_bool(m) }
-        else if str_equal(key,"CanGoNext") { out.can.can_go_next = take_bool(m) }
-        else if str_equal(key,"CanGoPrevious") { out.can.can_go_previous = take_bool(m) }
-        else if str_equal(key,"CanSeek") { out.can_seek = take_bool(m) }
-        else if str_equal(key,"Position") { out.has_position = take_whole(m,&out.position_us) }
-        else if str_equal(key,"Volume") { out.has_volume = take_real(m,&out.volume) }
-        else if str_equal(key,"Rate") { if !take_real(m,&out.rate) { out.rate = 1.0 } }
-        else if str_equal(key,"Metadata") { read_metadata(m,out) }
+        else if str_equal(key,"CanControl") { field = CONTROL; flag = &out.can.can_control }
+        else if str_equal(key,"CanPlay") { field = PLAY; flag = &out.can.can_play }
+        else if str_equal(key,"CanPause") { field = PAUSE; flag = &out.can.can_pause }
+        else if str_equal(key,"CanGoNext") { field = NEXT; flag = &out.can.can_go_next }
+        else if str_equal(key,"CanGoPrevious") { field = PREVIOUS; flag = &out.can.can_go_previous }
+        else if str_equal(key,"CanSeek") { field = SEEK; flag = &out.can_seek }
+        else if str_equal(key,"Position") {
+            field = POSITION
+            if !holds(m,"x") { changes.bad = true }
+            out.has_position = take_whole(m,&out.position_us)
+            if !out.has_position { changes.bad = true }
+        }
+        else if str_equal(key,"Volume") {
+            field = VOLUME
+            out.has_volume = take_real(m,&out.volume)
+            if !out.has_volume || !(out.volume >= 0.0 && out.volume < 100.0) {
+                changes.bad = true; out.has_volume = false; out.volume = 0.0
+            }
+        }
+        else if str_equal(key,"Rate") {
+            field = RATE
+            if !take_real(m,&out.rate) || !(out.rate > 0.0 && out.rate < 100.0) { changes.bad = true; out.rate = 1.0 }
+        }
+        else if str_equal(key,"Metadata") { field = METADATA; read_metadata(m,changes) }
         else { take_nothing(m) }
+        if flag != null {
+            if !holds(m,"b") { changes.bad = true; take_nothing(m) }
+            else if !read_variant_bool(m,flag) { return false }
+        }
+        if (changes.fields & field) != 0 { changes.bad = true }
+        changes.fields |= field
         if sd.sd_bus_message_exit_container(m) < 0 { return false }
     }
-    // Also false for a number that is none.
-    if !(out.rate > 0.0 && out.rate < 100.0) { out.rate = 1.0 }
-    if !(out.volume >= 0.0 && out.volume < 100.0) { out.has_volume = false; out.volume = 0.0 }
-    return true
+    return sd.sd_bus_message_exit_container(m) >= 0
 }
-fn read_metadata(m: *void, out: *Track) {
-    if !holds(m,"a{sv}") { take_nothing(m); return }
-    if sd.sd_bus_message_enter_container(m,'v',"a{sv}") <= 0 { return }
+fn read_metadata(m: *void, changes: *Changes) {
+    let out = &changes.values
+    if !holds(m,"a{sv}") { changes.bad = true; take_nothing(m); return }
+    if sd.sd_bus_message_enter_container(m,'v',"a{sv}") <= 0 { changes.bad = true; return }
+    var seen = 0
     if sd.sd_bus_message_enter_container(m,'a',"{sv}") > 0 {
         var key: *const u8
         while entry(m,&key) {
-            if str_equal(key,"xesam:title") { take_text(m,&out.title,256) }
-            else if str_equal(key,"xesam:artist") { take_text(m,&out.artist,256) }
-            else if str_equal(key,"mpris:artUrl") { take_address(m,&out.cover,1024) }
+            var field = 0
+            if str_equal(key,"xesam:title") {
+                field = 1
+                if !holds(m,"s") { changes.bad = true }
+                take_text(m,&out.title,256)
+            }
+            else if str_equal(key,"xesam:artist") {
+                field = 2
+                if !holds(m,"as") { changes.bad = true }
+                take_text(m,&out.artist,256)
+            }
+            else if str_equal(key,"mpris:artUrl") {
+                field = 4
+                if !holds(m,"s") { changes.bad = true }
+                take_address(m,&out.cover,1024)
+            }
             else if str_equal(key,"mpris:length") {
+                field = 8
+                if !holds(m,"x") { changes.bad = true }
                 out.has_length = take_whole(m,&out.length_us) && out.length_us > 0
-                if !out.has_length { out.length_us = 0 }
+                if !out.has_length { changes.bad = true; out.length_us = 0 }
+            }
+            else if str_equal(key,"mpris:trackid") {
+                field = 16
+                var path: *const u8
+                if !holds(m,"o") { changes.bad = true; take_nothing(m) }
+                else if sd.sd_bus_message_enter_container(m,'v',"o") <= 0 ||
+                    sd.sd_bus_message_read_basic(m,'o',&path) <= 0 || sd.sd_bus_message_exit_container(m) < 0 ||
+                    !copy_name(&out.track_id[0],path) { changes.bad = true }
             }
             else { take_nothing(m) }
-            if sd.sd_bus_message_exit_container(m) < 0 { break }
+            if (seen & field) != 0 { changes.bad = true }
+            seen |= field
+            if sd.sd_bus_message_exit_container(m) < 0 { changes.bad = true; break }
         }
         sd.sd_bus_message_exit_container(m)
     }
@@ -509,11 +639,6 @@ fn holds(m: *void, what: *const u8) -> bool {
     return sd_bus_message_peek_type(m,&kind,&contents) > 0 && kind == 'v' && contents != null && str_equal(contents,what)
 }
 fn take_nothing(m: *void) { sd_bus_message_skip(m,"v") }
-fn take_bool(m: *void) -> bool {
-    var value: bool
-    if !holds(m,"b") { take_nothing(m); return false }
-    return read_variant_bool(m,&value) && value
-}
 // Some players send a length as another kind of number.
 fn take_whole(m: *void, out: *i64) -> bool {
     var ok = false

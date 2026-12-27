@@ -24,6 +24,11 @@ extern "libglib-2.0.so.0" fn g_strcompress(text: *const u8) -> *u8
 extern "libglib-2.0.so.0" fn g_file_get_contents(path: *const u8, out: **u8, size: *u64, error: **void) -> i32
 extern "libglib-2.0.so.0" fn g_uri_unescape_string(text: *const u8, bad: *const u8) -> *u8
 extern "libglib-2.0.so.0" fn g_error_free(error: *void)
+extern "libglib-2.0.so.0" fn g_str_hash(p: *const void) -> u32
+extern "libglib-2.0.so.0" fn g_str_equal(a: *const void, b: *const void) -> i32
+extern "libglib-2.0.so.0" fn g_hash_table_new_full(hash: fn(*const void) -> u32, equal: fn(*const void,*const void) -> i32, free_key: fn(*void), free_value: fn(*void)) -> *void
+extern "libglib-2.0.so.0" fn g_hash_table_insert(table: *void, key: *void, value: *void) -> i32
+extern "libglib-2.0.so.0" fn g_hash_table_lookup(table: *void, key: *const void) -> *void
 extern "libglib-2.0.so.0" fn g_hash_table_new(hash: *void, equal: *void) -> *void
 extern "libglib-2.0.so.0" fn g_hash_table_add(table: *void, key: *void) -> i32
 extern "libglib-2.0.so.0" fn g_hash_table_contains(table: *void, key: *void) -> i32
@@ -515,6 +520,7 @@ fn run(j: *Job) {
                 _ => {}
             }
         }
+        if j.act == Act.Trash && !quitting() { find_trashed(j) }
     }
     @atomic_store(&j.ended,1,release)
     if !quitting() { g_idle_add(ended,j as *void) }
@@ -637,7 +643,6 @@ fn trash(e: *Entry) -> i64 {
     }
     e.dev = info.dev
     e.ino = info.ino
-    find_trashed(e)
     return 0
 }
 
@@ -654,14 +659,22 @@ fn user_name(out: *u8, head: *const u8) {
 
 fn home_trash() -> *u8 { return join([g_get_user_data_dir(),"/Trash"][..]) }
 
-// GIO does not say where the file went. It is the same file, so its number
-// tells: in the trash of the home folder, or at the top of its own drive.
-fn find_trashed(e: *Entry) {
-    let home = home_trash()
-    defer g_free(home as *void)
-    if find_in(home,e) { return }
-    var top = g_path_get_dirname(e.from)
-    defer g_free(top as *void)
+// Exact keys, even for hard links and for names that are not UTF-8.
+// Fixed-width hex keeps the two numbers separate from each other and the name.
+fn identity(dev: u64, ino: u64, name: *const u8, key: *u8) {
+    let hex = "0123456789abcdef"
+    for i,v in [dev,ino] {
+        for k in 0..16 { key[16*i+k] = hex[((v>>(4*k) as u64)&15) as i64] }
+    }
+    mem_copy_bytes(key+32,name,str_len(name)+1)
+}
+fn hash_key(p: *const void) -> u32 { return g_str_hash(p) }
+fn equal_key(a: *const void, b: *const void) -> i32 { return g_str_equal(a,b) }
+fn free_key(p: *void) { g_free(p) }
+fn index_table() -> *void { return g_hash_table_new_full(hash_key,equal_key,free_key,null) }
+
+fn volume(from: *const u8) -> *u8 {
+    var top = g_path_get_dirname(from)
     loop {
         var here: files.RawStat; var above: files.RawStat
         let up = g_path_get_dirname(top)
@@ -672,14 +685,7 @@ fn find_trashed(e: *Entry) {
         g_free(top as *void)
         top = up
     }
-    for head in ["/.Trash/","/.Trash-"] {
-        var tail: [32]u8
-        user_name(&tail,head)
-        let dir = join([top as *const u8,&tail[0]][..])
-        let found = find_in(dir,e)
-        g_free(dir as *void)
-        if found { return }
-    }
+    return top
 }
 
 fn info_of(path: *const u8) -> *u8 {
@@ -692,12 +698,12 @@ fn info_of(path: *const u8) -> *u8 {
 
 // The trash writes down the old path. A second name of the same file can be
 // there from another time.
-fn was_called(path: *const u8, name: *const u8) -> bool {
+fn original(path: *const u8) -> *u8 {
     let info = info_of(path)
     defer g_free(info as *void)
     var text: *u8
     var size: u64
-    if g_file_get_contents(info,&text,&size,null) == 0 { return false }
+    if g_file_get_contents(info,&text,&size,null) == 0 { return null }
     defer g_free(text as *void)
     var at: i64
     while text[at] != 0 {
@@ -706,35 +712,104 @@ fn was_called(path: *const u8, name: *const u8) -> bool {
         let more = text[end] != 0
         text[end] = 0
         if end-at > 5 && mem_cmp_bytes(text+at,"Path=",5) == 0 {
-            let old = g_uri_unescape_string(text+at+5,null)
-            if old == null { return false }
-            let yes = str_equal(base(old),name)
-            g_free(old as *void)
-            return yes
+            return g_uri_unescape_string(text+at+5,null)
         }
         if !more { break }
         at = end+1
     }
-    return false
+    return null
 }
 
-fn find_in(trash_dir: *const u8, e: *Entry) -> bool {
-    let kept = join([trash_dir,"/files"][..])
-    defer g_free(kept as *void)
-    let fd = openat(HERE,kept,LIST,0)
+// GIO gives no destination. Group successful moves by their candidate
+// directory, in the same order as before. The index borrows entries only
+// after the job has stopped growing. Each hard link has its own old path.
+struct Wanted { e: *Entry, next: *Wanted, ambiguous: bool }
+struct Search { dir: *u8, top: *u8, index: *void, next: *Search }
+
+fn find_trashed(j: *Job) -> i64 {
+    let wants = g_malloc0(j.count*sizeof(Wanted)) as *Wanted
+    defer g_free(wants as *void)
+    var scans: i64
+    for head in ["" as *const u8,"/.Trash/","/.Trash-"] {
+        var first: *Search
+        for i in 0..j.count {
+            let e = &j.entries[i]
+            if e.fault != 0 || e.to != null || wants[i].ambiguous { continue }
+            var dir: *u8
+            var top: *u8
+            if head[0] == 0 { dir = home_trash() }
+            else {
+                top = volume(e.from)
+                var tail: [32]u8
+                user_name(&tail,head)
+                dir = join([top as *const u8,&tail[0]][..])
+            }
+            var group = first
+            while group != null && !str_equal(dir,group.dir) { group = group.next }
+            if group == null {
+                group = g_malloc0(sizeof(Search)) as *Search
+                *group = Search { dir:dir,top:top,index:index_table(),next:first }
+                first = group
+            } else { g_free(dir as *void); g_free(top as *void) }
+            var key: [33]u8
+            identity(e.dev,e.ino,"",&key)
+            wants[i] = Wanted { e:e,next:g_hash_table_lookup(group.index,&key as *const void) as *Wanted }
+            g_hash_table_insert(group.index,g_strdup(&key) as *void,&wants[i] as *void)
+        }
+        while first != null {
+            let group = first
+            first = first.next
+            if !quitting() && find_in(group) { scans += 1 }
+            g_hash_table_destroy(group.index)
+            g_free(group.dir as *void); g_free(group.top as *void); g_free(group as *void)
+        }
+    }
+    return scans
+}
+
+fn find_in(group: *const Search) -> bool {
+    let top = openat(HERE,group.dir,LIST,0)
+    if top < 0 { return false }
+    defer close(top)
+    var info: files.RawStat
+    if fstat(top,&info) != 0 || info.uid != getuid() { return false }
+    let fd = openat(top,"files",LIST,0)
     if fd < 0 { return false }
     let list = fdopendir(fd)
     if list == null { close(fd); return false }
     defer closedir(list)
-    loop {
+    while !quitting() {
         let d = readdir(list)
-        if d == null { return false }
-        var info: files.RawStat
-        if dots(&d.name) || fstatat(fd,&d.name,&info,NOFOLLOW) != 0 || info.dev != e.dev || info.ino != e.ino { continue }
-        let path = join([kept as *const u8,"/",&d.name[0]][..])
-        if was_called(path,base(e.from)) { e.to = path; return true }
-        g_free(path as *void)
+        if d == null { break }
+        if dots(&d.name) || fstatat(fd,&d.name,&info,NOFOLLOW) != 0 { continue }
+        var key: [33]u8
+        identity(info.dev,info.ino,"",&key)
+        var w = g_hash_table_lookup(group.index,&key as *const void) as *Wanted
+        if w == null { continue }
+        let path = join([group.dir as *const u8,"/files/",&d.name[0]][..])
+        defer g_free(path as *void)
+        let old = original(path)
+        if old == null { continue }
+        defer g_free(old as *void)
+        var full = old
+        if old[0] != '/' && group.top != null {
+            var slash = "/"
+            if str_equal(group.top,"/") { slash = "" }
+            full = join([group.top as *const u8,slash,old][..])
+        }
+        defer { if full != old { g_free(full as *void) } }
+        while w != null {
+            let e = w.e
+            if !w.ambiguous && str_equal(full,e.from) {
+                // A previous move may have left another link with identical
+                // metadata. Never offer to restore an arbitrary one.
+                if e.to == null { e.to = g_strdup(path) }
+                else { g_free(e.to as *void); e.to = null; w.ambiguous = true }
+            }
+            w = w.next
+        }
     }
+    return true
 }
 
 fn restore(e: *Entry) -> i64 {
@@ -771,7 +846,9 @@ fn delete_trashed(j: *Job, e: *Entry) -> i64 {
     return fault
 }
 
-fn list_trash(j: *Job, trash_dir: *const u8) {
+// A widget counts only. Empty Trash needs the actual paths until confirmation.
+struct Count { index: *void, job: *Job, total: i64 }
+fn list_trash(c: *Count, trash_dir: *const u8) {
     // Only a trash of our own, and no link to somewhere else.
     let top = openat(HERE,trash_dir,LIST,0)
     if top < 0 { return }
@@ -788,19 +865,25 @@ fn list_trash(j: *Job, trash_dir: *const u8) {
         if d == null || quitting() { return }
         if dots(&d.name) || fstatat(fd,&d.name,&info,NOFOLLOW) != 0 { continue }
         // One drive can be there in two places.
-        var known = false
-        for i in 0..j.count { if j.entries[i].ino == info.ino && j.entries[i].dev == info.dev && str_equal(base(j.entries[i].from),&d.name) { known = true; break } }
-        if known { continue }
-        let path = join([trash_dir,"/files/",&d.name[0]][..])
-        let e = add(j,path,null)
-        g_free(path as *void)
+        var key: [288]u8
+        identity(info.dev,info.ino,&d.name,&key)
+        if g_hash_table_add(c.index,g_strdup(&key) as *void) == 0 { continue }
+        c.total += 1
+        if c.job == null { continue }
+        let e = add(c.job,null,null)
+        e.from = join([trash_dir,"/files/",&d.name[0]][..])
         e.dev = info.dev
         e.ino = info.ino
     }
 }
 
-fn count_trash(j: *Job) { each_trash(listed,j as *void) }
-fn listed(data: *void, trash_dir: *const u8) { list_trash(data as *Job,trash_dir) }
+fn count_trash(j: *Job) -> i64 {
+    var c = Count { index:index_table(),job:j }
+    defer g_hash_table_destroy(c.index)
+    each_trash(listed,&c as *void)
+    return c.total
+}
+fn listed(data: *void, trash_dir: *const u8) { list_trash(data as *Count,trash_dir) }
 
 // The trash of the home folder and of every drive, also one that is not there yet.
 fn each_trash(visit: fn(*void, *const u8), data: *void) {

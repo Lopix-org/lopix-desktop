@@ -1,9 +1,7 @@
 // Public Start host controller. Composes the existing Start model and view
 // with the options overlay, pin edits, recent-file consent/preferences and
-// generation-checked side effects. The host owns the large model off the
-// stack and never performs Session or file discovery on an activation path:
-// a background worker talks to Session and the recent source refreshes only
-// while the shell is idle.
+// generation-checked side effects. Workers read preferences, pins and recent
+// files. Only the host adopts their results and changes the visible model.
 import shell.start_model as sm
 import shell.start_view as sv
 import shell.start_layout as sl
@@ -12,6 +10,8 @@ import shell.start_user as user
 import shell.start_picture as face
 import shell.start_options as opts
 import shell.start_watch as watch
+import shell.start_recent_load as load_recent
+import shell.start_recent as recent
 import shell.start_files as files
 import shell.catalog as catalog
 import shell.pins as pins
@@ -60,6 +60,7 @@ struct Access {
 struct Asked {
     kind: i64, id: [4096]u8, name: [256]u8, target: PendingTarget,
     from_pin: bool, pin_generation: i64,
+    recent_row: i64, recent_generation: u64,
     at: Box, x: i64, y: i64, keyboard: bool, stamp: u32,
     glyph: i64,
     found: bool, // A result of the search, not in the column of the places.
@@ -108,10 +109,6 @@ struct Host {
     recent_opt_out: bool,
     recent_enable_pending: bool,
     recent_dirty: bool,
-    recent_sig_ok: bool,
-    recent_sig_size: i64,
-    recent_sig_mtime: i64,
-    recent_sig_ino: u64,
     recent_source_ok: bool,
     recent_source: [4097]u8,
     // status line
@@ -767,12 +764,14 @@ fn enable_recent_source() -> bool {
     if !sm.valid_recent_source(&h.recent_source[0]) { return false }
     var cutoff: u32 = h.want.clear_cutoff
     if h.known.clear_cutoff > cutoff { cutoff = h.known.clear_cutoff }
+    load_recent.cancel()
     if !sm.enable_recent(&h.model, &h.recent_source[0], cutoff as i64) { return false }
     h.recent_dirty = true
     return true
 }
 
 fn disable_recent_model() {
+    load_recent.cancel()
     if sm.recent_enabled(&h.model) {
         sm.disable_recent(&h.model)
         h.recent_dirty = false
@@ -817,6 +816,7 @@ fn schedule_authority_refresh() {
 }
 
 fn retire_recent_model() -> bool {
+    load_recent.cancel()
     let was = sm.recent_enabled(&h.model)
     if was { sm.disable_recent(&h.model) }
     h.recent_dirty = false
@@ -829,8 +829,11 @@ fn apply_cutoff_if_enabled() {
     if h.known.clear_cutoff > c { c = h.known.clear_cutoff }
     if (c as i64) <= sm.recent_cutoff(&h.model) { return }
     if !h.recent_source_ok || !sm.valid_recent_source(&h.recent_source[0]) { return }
+    load_recent.cancel()
     if sm.enable_recent(&h.model, &h.recent_source[0], c as i64) {
         h.recent_dirty = true
+        // Retire the old projection before the replacement read starts.
+        if h.open_flag { project_now(true) }
     }
 }
 
@@ -1103,35 +1106,6 @@ fn init() {
 // The next poll asks Session whether it still holds what the host knows.
 fn ask_now() { ask = true }
 
-fn stat_recent(out: *FsStat) -> bool {
-    if !h.recent_source_ok || h.recent_source[0] == 0 { return false }
-    if fs_lstat(&h.recent_source[0], out) != 0 { return false }
-    return out.kind == FS_KIND_FILE
-}
-
-fn recent_source_changed() -> bool {
-    var st: FsStat
-    let ok = stat_recent(&st)
-    if ok != h.recent_sig_ok { return true }
-    if !ok { return false }
-    return st.size != h.recent_sig_size || st.mtime_ns != h.recent_sig_mtime || st.ino != h.recent_sig_ino
-}
-
-fn mark_recent_sig() {
-    var st: FsStat
-    let ok = stat_recent(&st)
-    h.recent_sig_ok = ok
-    if ok {
-        h.recent_sig_size = st.size
-        h.recent_sig_mtime = st.mtime_ns
-        h.recent_sig_ino = st.ino
-    } else {
-        h.recent_sig_size = 0
-        h.recent_sig_mtime = 0
-        h.recent_sig_ino = 0
-    }
-}
-
 fn shutdown() {
     if !h.ready { return }
     mutex_lock(&pref_mutex)
@@ -1140,6 +1114,7 @@ fn shutdown() {
     cond_notify_all(&pref_cond)
     if thread_valid(pref_worker) { let _ = thread_join(&pref_worker) }
     if watching { watch.stop(); watching = false }
+    load_recent.stop()
     pin_read.stop()
     files.stop()
     sm.unload(&h.model)
@@ -1250,31 +1225,37 @@ fn poll(busy: bool) -> bool {
             pref_submit(PrefOp.Fetch, &fallback)
         }
     }
-    // Periodic refresh lets newly recorded source activity appear after an
-    // explicit enable or after a clear, without any activation-path read.
-    if sm.recent_enabled(&h.model) && now_us >= recent_next {
-        recent_next = now_us + 500000
-        if recent_source_changed() { h.recent_dirty = true }
+    // Keep the existing change detector. Reading, parsing, sorting and
+    // probing the targets all belong to the worker, including while typing.
+    let model = &h.model.recent_model
+    if load_recent.ready() {
+        if h.open_flag { keep_focus() }
+        if load_recent.take(model) {
+            sm.recent_changed(&h.model)
+            if load_recent.status != recent.Status.Ok && load_recent.status != recent.Status.Missing {
+                set_status("The list of recent files cannot be read.")
+            } else if str_equal(&h.status,"The list of recent files cannot be read.") { clear_status() }
+            if h.open_flag {
+                let typing = h.kept.spot == Spot.Search
+                refresh_rows()
+                if typing { h.state.focus = -1 }
+                if h.mode == Mode.Options { sync_options() }
+                changed = true
+            }
+        }
     }
-    // Refresh the recent source after explicit consent, including while the
-    // options overlay is open, from the event-loop poll rather than an
-    // activation/key handler.
-    if h.recent_dirty && sm.recent_enabled(&h.model) && (!busy || h.mode == Mode.Options || h.open_flag) {
-        keep_focus()
-        let rs = sm.refresh_recent(&h.model)
-        h.recent_dirty = false
-        mark_recent_sig()
-        if rs != 0 && rs != 1 && rs != 3 {
-            // Only surface genuine read failures; Missing means no history.
-            set_status("The list of recent files cannot be read.")
-        } else if h.status_len > 0 && str_equal(&h.status[0], "The list of recent files cannot be read.") {
-            clear_status()
+    if model.enabled && !load_recent.running() {
+        if now_us >= recent_next {
+            recent_next = now_us + 500000
+            if !load_recent.matches(&model.source,&load_recent.accepted) { h.recent_dirty = true }
         }
-        if h.open_flag {
-            refresh_rows()
-            if h.mode == Mode.Options { sync_options() }
+        if h.recent_dirty && (!busy || h.open_flag) {
+            h.recent_dirty = false
+            if !load_recent.begin(model) {
+                set_status("The list of recent files cannot be read.")
+                if h.open_flag { changed = true }
+            }
         }
-        changed = true
     }
     if h.mode == Mode.Options { sync_opts_structure() }
     if h.open_flag && h.mode == Mode.Main && !pressed() && files.arrived() {
@@ -1729,6 +1710,7 @@ fn clear_recent_action() {
         return
     }
     capture_selection()
+    load_recent.cancel()
     let cutoff = sm.clear_recent(&h.model)
     if cutoff > 0 { h.want.clear_cutoff = max_u32(h.want.clear_cutoff, cutoff as u32) }
     h.recent_dirty = true
@@ -2164,6 +2146,15 @@ fn file_at(x: i64, y: i64) -> *const sv.Entry {
 // The button that is held becomes a drag and must not start anything.
 fn cancel_press() { clear_missing(); sv.cancel_presses(&h.state); h.gen += 1 }
 
+// A file's context menu outlives the press that opened it. Check the same
+// consent, source generation and inode as a direct activation.
+fn recent_action(a: *const Asked) -> bool {
+    let m = &h.model.recent_model
+    if !m.enabled || a.recent_generation != m.generation || !recent.select(m,a.recent_row) { return false }
+    var path: [4097]u8
+    return recent.activate_selected(m,path[..]) == recent.Status.Ok && str_equal(&path,&a.id)
+}
+
 // Notes the row or place with this focus number for take_asked(). Nothing
 // changes: only its menu may do that.
 fn ask_menu(at: i64) -> bool {
@@ -2195,6 +2186,7 @@ fn ask_menu(at: i64) -> bool {
             if res == null { return false }
             let e = &sm.entries(&h.model)[r.entry]
             a.kind = res.kind
+            if res.kind == sm.Kind.Recent { a.recent_row = res.ref; a.recent_generation = res.recent_generation }
             a.glyph = res.glyph
             a.found = true
             copy_to(a.id[..], e.id)

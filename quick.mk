@@ -83,10 +83,12 @@ $(DNS_CERTS)/.ready: quick.mk | build
 	@$(call DNS_SIGN,wrong,-days 3650)
 	@$(call DNS_SIGN,old,-not_before 20200101000000Z -not_after 20210101000000Z)
 	@touch $@
-DNS_TESTS = quick-run/dns/https quick-run/dns/tls quick-run/dns/program
+DNS_TESTS = quick-run/dns/https quick-run/dns/tls quick-run/dns/program quick-run/dns_service/run
 $(DNS_TESTS): $(DNS_CERTS)/.ready
 $(DNS_TESTS): private PRIVATE_EXTRA = --uid 0 --gid 0 --cap-add CAP_NET_BIND_SERVICE --cap-add CAP_NET_ADMIN --cap-add CAP_NET_RAW \
 	--ro-bind "$(CURDIR)/$(DNS_CERTS)" /certs --ro-bind "$(CURDIR)/$(DNS_CERTS)/ca.pem" "$(realpath /etc/ssl/certs/ca-certificates.crt)"
+# With the policy for the bus that is installed.
+quick-run/dns_service/run: private PRIVATE_EXTRA += --ro-bind "$(CURDIR)/session" /tree --ro-bind "$(CURDIR)/tests" /tests
 $(QUICK_TESTS:%=quick-run/%): quick-run/%:
 	@log=build/quick/$*.log; from=$$(date +%s%3N); \
 	$(PRIVATE) timeout 30 dbus-run-session -- /build/quick/$* >$$log 2>&1; code=$$?; \

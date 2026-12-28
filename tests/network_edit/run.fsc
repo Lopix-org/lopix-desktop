@@ -1,0 +1,491 @@
+// shared.network_edit against the stand-in, on the session bus of its sandbox.
+import lopix.service.bus as sd
+import lopix.service.client as svc
+import network_edit.fixture as stand
+import shared.network_edit as edit
+import shared.network_edit_draft as dr
+import shared.network_ops as net
+import std.fs
+import std.io
+import std.mem
+import std.os
+import std.process
+import std.testing
+
+extern "libc.so.6" fn poll(fds: *Poll, n: u64, ms: i32) -> i32
+extern "libc.so.6" fn pread(fd: i32, p: *void, n: u64, at: i64) -> i64
+@link_name("open")
+extern "libc.so.6" fn c_open(path: *const u8, flags: i32) -> i32
+@link_name("read")
+extern "libc.so.6" fn c_read(fd: i32, p: *void, n: u64) -> i64
+@link_name("close")
+extern "libc.so.6" fn c_close(fd: i32) -> i32
+extern "libsystemd.so.0" fn sd_bus_call(bus: *void, m: *void, us: u64, err: *void, reply: **void) -> i32
+
+extern "libsystemd.so.0" fn sd_bus_message_peek_type(m: *void, kind: *u8, inner: **const u8) -> i32
+
+struct Poll { fd: i32, events: i16, returned: i16 }
+const NM = "org.freedesktop.NetworkManager"
+const HOME_PATH = "/org/freedesktop/NetworkManager/Settings/1"
+const TUNNEL_PATH = "/org/freedesktop/NetworkManager/Settings/2"
+const LONG = 10000000000
+
+var p: edit.Panel
+var driver: *void
+
+fn ask(what: *const u8, v: u32) -> i64 {
+    var m: *void
+    if sd.sd_bus_message_new_method_call(driver, &m, NM, "/org/freedesktop/NetworkManager", "org.lopix.NetworkStandIn", "Do") < 0 { return -1 }
+    defer sd.sd_bus_message_unref(m)
+    var x = v
+    var out: u32
+    var reply: *void
+    if sd.sd_bus_message_append_basic(m, 's', what) < 0 || sd.sd_bus_message_append_basic(m, 'u', &x) < 0 ||
+        sd_bus_call(driver, m, 5000000, null, &reply) < 0 { return -1 }
+    let ok = sd.sd_bus_message_read_basic(reply, 'u', &out) > 0
+    sd.sd_bus_message_unref(reply)
+    if !ok { return -1 }
+    return out as i64
+}
+fn tell(what: *const u8, v: u32) { test_expect(ask(what, v) == 0, what) }
+
+fn count(what: *const u8, want: i64, name: *const u8) {
+    let got = ask(what, 0)
+    test_expect(got == want, name)
+    if got != want { io_print("    "); io_print(what); io_print(" is "); io_print_i64(got); io_println("") }
+}
+fn wait(done: fn() -> bool, name: *const u8) -> bool {
+    let end = os_clock_ns() + LONG
+    loop {
+        while edit.dispatch(&p) > 0 {}
+        if done() { return true }
+        let now = os_clock_ns()
+        var w: svc.Interest
+        if now > end || !edit.interest(&p, &w) { test_expect(false, name); return false }
+        var ms = 100
+        if w.deadline_us != net.NEVER {
+            ms = (w.deadline_us as i64 - now / 1000 + 999) / 1000
+            if ms < 0 { ms = 0 }
+            if ms > 100 { ms = 100 }
+        }
+        var fds = [Poll { fd: w.fd, events: w.events }]
+        poll(&fds[0], 1, ms as i32)
+    }
+}
+fn ready() -> bool { return p.status == edit.Status.Ready }
+fn absent() -> bool { return p.status == edit.Status.Absent }
+fn quiet() -> bool { return !edit.busy(&p) && !p.urgent && p.call == edit.Call.None && p.status == edit.Status.Ready }
+fn waiting() -> bool { return p.step == edit.Step.Waiting && p.read_id >= p.after && p.call == edit.Call.None }
+fn sending() -> bool { return p.step == edit.Step.Update && ask("updates", 0) > sent }
+var sent: i64
+
+fn result(want: edit.Result, name: *const u8) {
+    if !wait(quiet, name) { return }
+    test_expect(p.operation.result == want, name)
+    if p.operation.result != want { io_print("    got "); io_print_i64(p.operation.result as i64); io_print(" "); io_println(&p.operation.reason[0]) }
+}
+fn began(r: edit.Result, name: *const u8) {
+    if r != edit.Result.Working { test_expect(false, name); io_print("    not begun: "); io_print_i64(r as i64); io_print(" "); io_println(&p.operation.reason[0]) }
+}
+fn load() { began(edit.load(&p), "load"); result(edit.Result.Loaded, "read again") }
+fn same(got: *const u8, want: *const u8, name: *const u8) {
+    test_expect(str_equal(got, want), name)
+    if !str_equal(got, want) { io_print("    got "); io_println(got) }
+}
+fn put(dst: *u8, cap: i64, s: *const u8) { let _ = dr.set(dst, cap, s) }
+
+// Passwords stay scrambled here, so that a clear one can only be a copy.
+const MASK = 0x15u8
+var right: [64]u8
+var other: [64]u8
+var clear: [64]u8
+fn scramble(dst: *u8, text: *const u8) { for i in 0..str_len(text) { dst[i] = text[i] ^ MASK } }
+fn typed(hidden: *const u8) -> i64 {
+    var n = 0
+    while hidden[n] != 0 { clear[n] = hidden[n] ^ MASK; n += 1 }
+    clear[n] = 0
+    return n
+}
+fn clear_typed() { for i in 0..64 { @atomic_store(&clear[i], 0u8, relaxed) } }
+fn type_password(hidden: *const u8) {
+    let n = typed(hidden)
+    test_expect(edit.set_password(&p, &clear[0], n), "type a password")
+    clear_typed()
+}
+var page: [65536]u8
+var maps: [65536]u8
+fn hex(s: *const u8, at: *i64) -> i64 {
+    var v = 0
+    loop {
+        let c = s[*at]
+        if c >= '0' && c <= '9' { v = v * 16 + (c - '0') as i64 }
+        else if c >= 'a' && c <= 'f' { v = v * 16 + (c - 'a') as i64 + 10 }
+        else { return v }
+        *at += 1
+    }
+}
+// Copies of a password in all memory this process can write to.
+fn copies(hidden: *const u8) -> i64 {
+    let list = c_open("/proc/self/maps", 0)
+    if list < 0 { return -1 }
+    defer c_close(list)
+    let memory = c_open("/proc/self/mem", 0)
+    if memory < 0 { return -1 }
+    defer c_close(memory)
+    var got = 0
+    loop {
+        let n = c_read(list, &maps[got], (65535 - got) as u64)
+        if n <= 0 { break }
+        got += n
+    }
+    maps[got] = 0
+    let len = str_len(hidden)
+    var found = 0
+    var at = 0
+    var looked = 0
+    while at < got {
+        var from = hex(&maps[0], &at)
+        at += 1
+        let to = hex(&maps[0], &at)
+        let use = maps[at + 1] == 'r' && maps[at + 2] == 'w'
+        while at < got && maps[at] != 10 { at += 1 }
+        at += 1
+        let own = &page[0] as i64
+        while use && from < to {
+            var size = to - from
+            if size > 65536 { size = 65536 }
+            // Not the copy that this search itself makes.
+            if from < own + 65536 && from + size > own { mem_set_bytes(&page[0], 0, 65536) }
+            let n = pread(memory, &page[0], size as u64, from)
+            if n <= 0 { break }
+            looked += n
+            for i in 0..(n - len + 1) {
+                var k = 0
+                while k < len && (page[i + k] ^ MASK) == hidden[k] { k += 1 }
+                if k == len { found += 1 }
+            }
+            if size < 65536 { break }
+            from += size - 64
+        }
+    }
+    mem_set_bytes(&page[0], 0, 65536)
+    if looked < 100000 { return -1 }
+    return found
+}
+
+// ---- The checks
+
+fn test_load() {
+    result(edit.Result.Loaded, "it reads at once")
+    let d = &p.draft
+    test_expect(p.loaded && d.kind == dr.Kind.Wifi && d.lock == dr.Lock.Password && d.password == dr.Kept.Service, "Wi-Fi with a password")
+    same(&d.name[0], "Home", "name")
+    test_expect(d.ip4.method == dr.Method.Manual && d.ip4.address_count == 1 && d.ip4.route_count == 2, "addresses and routes")
+    same(&d.ip4.addresses[0].text[0], "192.168.1.42/24", "address")
+    same(&d.ip4.dns[0], "127.55.0.7", "DNS to show")
+    test_expect(d.mac == dr.Mac.Own, "its own MAC"); same(&d.own_mac[0], "02:1A:2B:3C:4D:5E", "MAC")
+    test_expect(d.note_count == 2, "the notes of lopix-dns to show, and no other")
+    test_expect(dr.changes(&p.draft, &p.was) == 0, "nothing changed yet")
+    let f = &p.facts
+    test_expect(f.known && f.link == net.Link.Up && f.internet, "it is up")
+    same(&f.device[0], "wlan0", "device"); same(&f.address[0], "192.168.1.42", "IPv4 in use"); same(&f.address6[0], "2001:db8::42", "IPv6 in use, not the link one")
+    same(&f.router[0], "192.168.1.1", "router")
+    test_expect(f.signal == 82 && f.band == dr.Band.Ghz5 && f.kbit == 866000, "signal, band and speed")
+    test_expect(f.dns_count == 2, "two DNS servers"); same(&f.dns[0][0], "127.55.0.7", "DNS"); same(&f.dns[1][0], "2001:db8::35", "DNS over IPv6")
+    count("secret-reads", 0, "no password is read before somebody asks")
+    test_expect(edit.save(&p) == edit.Result.NothingToDo, "nothing to save")
+}
+fn test_show() {
+    began(edit.show_password(&p), "show"); result(edit.Result.Shown, "the password on request")
+    let n = typed(&right[0])
+    test_expect(n > 0 && str_equal(&p.shown[0], &clear[0]), "it is the saved one")
+    clear_typed()
+    edit.hide_password(&p)
+    test_expect(p.shown[0] == 0 && copies(&right[0]) == 0, "and hidden again it is nowhere")
+}
+// Every group and key of the stand-in that no field has, as the service has it now.
+fn test_unknown(name: *const u8) {
+    var m: *void
+    var reply: *void
+    if sd.sd_bus_message_new_method_call(driver, &m, NM, HOME_PATH, "org.freedesktop.NetworkManager.Settings.Connection", "GetSettings") < 0 { return }
+    defer sd.sd_bus_message_unref(m)
+    if sd_bus_call(driver, m, 5000000, null, &reply) < 0 { test_expect(false, name); return }
+    defer sd.sd_bus_message_unref(reply)
+    var found = 0
+    while net.sd_bus_message_rewind(reply, 1) >= 0 && look(reply, &found) {}
+    test_expect(found == 13, name)
+    if found != 13 { io_print("    found "); io_print_i64(found); io_println(" of 13") }
+}
+// Walks everything and counts the values that only the stand-in knows.
+fn look(m: *void, found: *i64) -> bool { *found = walk(m); return false }
+fn walk(m: *void) -> i64 {
+    var n = 0
+    loop {
+        var kind: u8
+        var inner: *const u8
+        if sd_bus_message_peek_type(m, &kind, &inner) <= 0 { return n }
+        if kind == 'a' || kind == 'v' || kind == 'e' {
+            if sd.sd_bus_message_enter_container(m, kind, inner) <= 0 { return n }
+            n += walk(m)
+            sd.sd_bus_message_exit_container(m)
+            continue
+        }
+        if kind != 's' {
+            var wide: [2]u64
+            sd.sd_bus_message_read_basic(m, kind, &wide[0])
+            continue
+        }
+        var s: *const u8
+        sd.sd_bus_message_read_basic(m, 's', &s)
+        var word: [256]u8
+        var at = 0
+        while dr.part(MARKS, &at, &word[0], 256) { if str_equal(s, &word[0]) { n += 1 } }
+    }
+}
+const MARKS = " stable-id mptcp-flags wake-on-wlan fils label table blackhole dns-priority ra-timeout proxy lopix.dns.mode lopix.dns.server org.other.note "
+
+fn test_save() {
+    put(&p.draft.name[0], dr.NAME, "Home 2")
+    p.draft.ip4.metric = 50
+    began(edit.save(&p), "save"); result(edit.Result.Saved, "save")
+    count("on-disk", 1, "it is on the disk")
+    count("password", 1, "with its password")
+    count("old-names", 0, "without the old names for addresses, routes, DNS and MAC")
+    test_unknown("what nobody here knows is still there")
+    same(&p.was.name[0], "Home 2", "and it is what we compare with now")
+    test_expect(p.was.ip4.metric == 50 && dr.changes(&p.draft, &p.was) == 0, "nothing left to save")
+    count("activations", 0, "a save connects nothing")
+}
+fn test_wrong_value() {
+    let before = ask("updates", 0)
+    put(&p.draft.ip4.router[0], 64, "192.168.7.1")
+    test_expect(edit.try_out(&p) == edit.Result.Refused && p.operation.field == dr.Field.Router4, "a wrong router is not sent")
+    same(&p.operation.reason[0], "Not in the network 192.168.1.0/24.", "with a reason")
+    count("updates", before, "nothing sent")
+    edit.discard(&p)
+}
+fn change_address(text: *const u8) { put(&p.draft.ip4.addresses[0].text[0], 64, text) }
+fn test_try() {
+    let applied = ask("reapplies", 0)
+    change_address("192.168.1.50/24")
+    test_expect(edit.needs_try(&p), "an address wants a try")
+    began(edit.try_out(&p), "try"); result(edit.Result.Trying, "try an address")
+    test_expect(p.trying, "it is a try")
+    count("flags", 2, "in memory"); count("on-disk", 0, "not on the disk"); count("password", 1, "the password is still there")
+    count("reapplies", applied + 1, "without a new connection"); count("activations", 0, "really")
+    test_expect(edit.save(&p) == edit.Result.Busy && edit.load(&p) == edit.Result.Busy, "first keep it or go back")
+    began(edit.go_back(&p), "go back"); result(edit.Result.WentBack, "go back")
+    count("on-disk", 1, "the old settings"); count("password", 1, "with the password"); count("disk-password", 1, "on the disk too")
+    same(&p.draft.ip4.addresses[0].text[0], "192.168.1.42/24", "the old address")
+    test_unknown("what nobody here knows is still there after going back")
+    change_address("192.168.1.50/24")
+    began(edit.try_out(&p), "try"); result(edit.Result.Trying, "try it again")
+    began(edit.keep(&p), "keep"); result(edit.Result.Saved, "keep it")
+    test_expect(!p.trying, "the try is over")
+    count("on-disk", 1, "now on the disk"); count("disk-password", 1, "with the password")
+    same(&p.was.ip4.addresses[0].text[0], "192.168.1.50/24", "the new address")
+    count("old-names", 0, "never an old name")
+    tell("reapply-fails", 1)
+    p.draft.ip4.metric = 60
+    began(edit.try_out(&p), "try"); result(edit.Result.Trying, "where it cannot reapply")
+    count("activations", 1, "it connects again")
+    tell("reapply-fails", 0)
+    began(edit.go_back(&p), "go back"); result(edit.Result.WentBack, "go back")
+}
+fn test_password() {
+    type_password(&other[0])
+    began(edit.try_out(&p), "try"); result(edit.Result.NotConnected, "a wrong password does not connect")
+    same(&p.operation.reason[0], "The password was not accepted.", "and says so")
+    count("password", 2, "the service has the wrong one"); count("disk-password", 1, "the disk the old one")
+    test_expect(p.trying, "one can still go back")
+    test_expect(copies(&other[0]) == 0, "the typed one is gone once it was sent")
+    began(edit.go_back(&p), "go back"); result(edit.Result.WentBack, "go back")
+    count("password", 1, "the old password is back"); count("disk-password", 1, "also on the disk")
+    test_expect(p.facts.link == net.Link.Up, "and connected again")
+    test_expect(copies(&right[0]) == 0 && copies(&other[0]) == 0, "neither is left in memory")
+    p.draft.lock = dr.Lock.Open
+    began(edit.try_out(&p), "try"); wait(quiet, "without a lock")
+    count("password", 0, "an open network has no password")
+    began(edit.go_back(&p), "go back"); result(edit.Result.WentBack, "back to the lock")
+    count("password", 1, "and to its password")
+    test_expect(p.was.lock == dr.Lock.Password && copies(&right[0]) == 0, "and nothing is left in memory")
+    test_unknown("what the lock had in it that nobody here knows too")
+}
+// A message that grows moves in memory, and where it does so depends on what is
+// before and after the password.
+fn test_sizes() {
+    let old = p.was.name
+    var left = 0
+    for k in 0..12 {
+        mem_set_bytes(&p.draft.name[0], 0, dr.NAME)
+        mem_set_bytes(&p.draft.name[0], 'n', 10 + k * 20)
+        type_password(&right[0])
+        began(edit.save(&p), "save"); result(edit.Result.Saved, "save a password")
+        left += copies(&right[0])
+    }
+    test_expect(left == 0, "no password is left in memory, whatever the size of the settings")
+    if left != 0 { io_print("    left "); io_print_i64(left); io_println("") }
+    p.draft.name = old
+    began(edit.save(&p), "save"); result(edit.Result.Saved, "save")
+    count("password", 1, "the right password")
+}
+fn test_denied() {
+    let before = ask("updates", 0)
+    for how in 1..3 {
+        tell("deny", how as u32)
+        put(&p.draft.name[0], dr.NAME, "Mine")
+        began(edit.save(&p), "save"); result(edit.Result.Denied, "denied")
+        same(&p.draft.name[0], "Mine", "the draft stays")
+        type_password(&other[0])
+        began(edit.try_out(&p), "try"); result(edit.Result.Denied, "a try denied")
+        test_expect(!p.trying, "is no try")
+        edit.discard(&p)
+        test_expect(copies(&other[0]) == 0, "a discarded password is gone")
+        began(edit.show_password(&p), "show"); result(edit.Result.Denied, "no password shown")
+    }
+    tell("deny", 0)
+    count("updates", before, "nothing was changed")
+}
+fn test_refused() {
+    tell("refuse", 1)
+    p.draft.ip4.metric = 12
+    began(edit.save(&p), "save"); result(edit.Result.Refused, "refused")
+    test_expect(p.operation.field == dr.Field.Metric4, "with the field")
+    same(&p.operation.reason[0], "The network service does not accept this value.", "in our words")
+    tell("refuse", 2)
+    began(edit.save(&p), "save"); result(edit.Result.Refused, "refused without a field")
+    test_expect(p.operation.field == dr.Field.None && p.operation.reason[0] != 0, "with a reason")
+    tell("refuse", 0)
+    edit.discard(&p)
+}
+fn test_changed() {
+    let before = ask("updates", 0)
+    put(&p.draft.name[0], dr.NAME, "Mine")
+    tell("somebody", 0)
+    began(edit.save(&p), "save"); result(edit.Result.Changed, "somebody else changed it")
+    began(edit.try_out(&p), "try"); result(edit.Result.Changed, "also for a try")
+    count("updates", before, "nothing is overwritten")
+    load()
+    // The DNS of lopix-dns is not ours, so a change there is no conflict.
+    put(&p.draft.name[0], dr.NAME, "Home 3")
+    tell("dns", 8)
+    began(edit.save(&p), "save"); result(edit.Result.Saved, "a new DNS server is no conflict")
+    same(&p.was.ip4.dns[0], "127.55.0.8", "and it stays")
+    test_expect(p.was.note_count == 1, "with its notes")
+    p.draft.ip4.metric = 70
+    began(edit.try_out(&p), "try"); result(edit.Result.Trying, "try")
+    tell("dns", 9)
+    began(edit.go_back(&p), "go back"); result(edit.Result.WentBack, "go back")
+    same(&p.was.ip4.dns[0], "127.55.0.9", "going back leaves DNS alone too")
+    p.draft.ip4.metric = 70
+    began(edit.try_out(&p), "try"); result(edit.Result.Trying, "try")
+    tell("somebody", 0)
+    let sent_before = ask("updates", 0)
+    began(edit.keep(&p), "keep"); result(edit.Result.Changed, "somebody changed it during the try")
+    test_expect(!p.trying && !p.loaded, "the try is over and the page reads again")
+    count("updates", sent_before, "and nothing is overwritten")
+    load()
+}
+fn test_restart(old: *Process) -> *Process {
+    // Each stand-in starts with the same settings, as if from the disk.
+    stop(old)
+    wait(absent, "stopped")
+    let child = start_stand_in()
+    wait(ready, "started")
+    load()
+    p.draft.ip4.metric = 80
+    began(edit.try_out(&p), "try"); result(edit.Result.Trying, "try")
+    stop(child)
+    wait(absent, "the service is gone")
+    test_expect(edit.go_back(&p) == edit.Result.Gone && p.trying, "nobody to ask, and still a try")
+    var next = start_stand_in()
+    wait(ready, "and is back")
+    // The try was only in the memory of the old one.
+    began(edit.go_back(&p), "go back"); result(edit.Result.WentBack, "a restart undid it")
+    test_expect(!p.trying && p.loaded, "the try is over")
+    tell("hold", 1)
+    load()
+    p.draft.lock = dr.Lock.Open
+    began(edit.try_out(&p), "try")
+    wait(waiting, "while it connects")
+    stop(next)
+    wait(absent, "gone again")
+    test_expect(p.operation.result == edit.Result.Gone && p.trying && !edit.busy(&p), "the try ends as gone")
+    next = start_stand_in()
+    wait(ready, "back again")
+    began(edit.go_back(&p), "go back"); result(edit.Result.WentBack, "and can go back")
+    count("password", 1, "to the lock and its password")
+    test_expect(copies(&right[0]) == 0 && copies(&other[0]) == 0, "no password in memory after a restart")
+    tell("silent", 1)
+    sent = ask("updates", 0)
+    p.draft.ip4.metric = 90
+    began(edit.try_out(&p), "try")
+    wait(sending, "the service has it and does not answer")
+    stop(next)
+    wait(absent, "and dies")
+    test_expect(p.trying, "nobody knows whether it was written, so one can go back")
+    next = start_stand_in()
+    wait(ready, "back")
+    began(edit.go_back(&p), "go back"); result(edit.Result.WentBack, "go back")
+    return next
+}
+fn test_tunnel() {
+    edit.close(&p)
+    test_expect(edit.open(&p, TUNNEL_PATH, "me", false), "open the VPN")
+    wait(ready, "ready"); result(edit.Result.Loaded, "read it")
+    let d = &p.draft
+    test_expect(d.kind == dr.Kind.WireGuard && d.peer_count == 2 && d.peers[0].shared == dr.Kept.Service && d.private_key == dr.Kept.Service, "a WireGuard VPN")
+    test_expect(p.facts.known && p.facts.link == net.Link.Down && !edit.needs_try(&p), "that is not connected")
+    p.draft.peers[1].awake = 30
+    began(edit.save(&p), "save"); result(edit.Result.Saved, "change one peer")
+    count("keys", 3, "both keys are still there")
+    began(edit.show_shared_key(&p, &p.was.peers[0].key[0]), "show"); result(edit.Result.Shown, "the shared key on request")
+    same(&p.shown[0], stand.SHARED1, "it is the right one")
+    edit.hide_password(&p)
+    // One key that is sent makes the service forget all others.
+    test_expect(edit.set_private_key(&p, stand.PEER2, 44), "a new private key")
+    began(edit.save(&p), "save"); result(edit.Result.Saved, "save it")
+    count("keys", 2, "a new private key, and the shared one is still there")
+}
+fn test_removed() {
+    edit.close(&p)
+    test_expect(edit.open(&p, "/org/freedesktop/NetworkManager/Settings/9", "me", false), "open what is not there")
+    wait(ready, "ready"); result(edit.Result.Removed, "it is removed")
+    test_expect(!p.loaded && edit.save(&p) == edit.Result.Failed, "nothing to change")
+}
+
+fn start_stand_in() -> *Process { let args = ["/build/network-edit-fixture"]; return proc_spawn(args[..], null) }
+fn stop(child: *Process) { proc_kill(child); let _ = proc_wait(child, null) }
+
+fn main() -> i64 {
+    if fs_exists("/run/dbus/system_bus_socket") { io_println("network-edit: not in a sandbox"); return 1 }
+    if sd.sd_bus_open_user(&driver) < 0 { return 2 }
+    scramble(&right[0], "stand-in passphrase")
+    scramble(&other[0], "mistaken passphrase")
+    test_expect(edit.open(&p, HOME_PATH, "me", false), "open")
+    wait(absent, "no service yet")
+    test_expect(edit.load(&p) == edit.Result.Gone, "nothing without the service")
+    var child = start_stand_in()
+    if child == null { return 3 }
+    if !wait(ready, "ready") { stop(child); return test_finish() }
+    test_load()
+    test_show()
+    test_save()
+    test_wrong_value()
+    test_try()
+    test_password()
+    test_sizes()
+    test_denied()
+    test_refused()
+    test_changed()
+    child = test_restart(child)
+    test_tunnel()
+    test_removed()
+    test_expect(copies(&right[0]) == 0 && copies(&other[0]) == 0, "no password in memory at the end")
+    let n = typed(&right[0])
+    test_expect(n > 0 && copies(&right[0]) > 0, "the search would find one")
+    clear_typed()
+    edit.close(&p)
+    stop(child)
+    return test_finish()
+}

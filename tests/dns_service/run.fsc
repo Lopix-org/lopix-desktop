@@ -1,0 +1,676 @@
+// lopix-dns with its bus, polkit and NetworkManager, all of them of the test, in a
+// network of its own. The test is also a program that asks for names all the time: it
+// asks every server that the stand-in's network has at that moment, and the trap of
+// dns.steps tells what left without encryption.
+import dns.bus as b
+import dns.steps
+import dns.sys as sys
+import integration.private_bus as pb
+import lopix.service.bus as sd
+import shared.dns_choice
+import std.env
+import std.fs
+import std.io
+import std.mem
+import std.os
+import std.process
+import std.testing
+
+extern "libsystemd.so.0" fn sd_bus_call(bus: *void, m: *void, us: u64, err: *void, reply: **void) -> i32
+extern "libsystemd.so.0" fn sd_bus_message_set_allow_interactive_authorization(m: *void, on: i32) -> i32
+extern "libsystemd.so.0" fn sd_bus_get_unique_name(bus: *void, out: **const u8) -> i32
+
+const DNS = "org.lopix.Dns1"
+const ALL = "127.55.0.1"
+const LONG = 8000
+const TRY_MS = 1200
+
+var driver: *void   // Settings, and what steers the stand-in.
+var other: *void    // Another program.
+var service: *Process
+var stand_in: *Process
+var said: [32768]u8
+var error: [128]u8
+
+// After a state that never came, every later wait would only take its whole time too.
+fn hopeless(what: *const u8) { test_expect(false,what); let _ = test_finish(); os_exit(1) }
+
+// ---- The stand-in --------------------------------------------------------------------------------
+
+fn text_of(reply: *void) { var t: *const u8; said[0] = 0; if b.read_text(reply,'s',&t) { let _ = b.copy_text(said[..],t) } }
+fn tell(what: *const u8, x: *const u8, y: *const u8) -> *const u8 {
+    var m: *void
+    var reply: *void
+    let ok = sd.sd_bus_message_new_method_call(driver,&m,"org.lopix.StandIn","/","org.lopix.StandIn","Do") >= 0 && b.put(m,'s',what) && b.put(m,'s',x) && b.put(m,'s',y) &&
+        sd_bus_call(driver,m,5000000,null,&reply) >= 0
+    let _ = sd.sd_bus_message_unref(m)
+    test_expect(ok,what)
+    said[0] = 0
+    if ok { text_of(reply); let _ = sd.sd_bus_message_unref(reply) }
+    return &said
+}
+fn count(what: *const u8) -> i64 {
+    let t = tell("count",what,"")
+    var n = 0
+    for c in t[..str_len(t)] { n = n*10+digit(c) }
+    return n
+}
+struct Text { t: [8192]u8 }
+fn dump(what: *const u8, path: *const u8) -> Text { var out: Text; let _ = b.copy_text(out.t[..],tell(what,path,"")); return out }
+fn add(kind: *const u8, name: *const u8) -> [b.PATH]u8 { var p: [b.PATH]u8; let _ = b.copy_text(p[..],tell("add",kind,name)); return p }
+fn has_line(d: *const Text, line: *const u8) -> bool {
+    var with: [300]u8
+    var w = Writer { text:with[..] }
+    write_byte(&w,'\n'); write_text(&w,line); write_byte(&w,'\n')
+    return has(d.t[..str_len(&d.t)],&with)
+}
+
+// ---- A program that asks ----------------------------------------------------------------------------
+
+var questions: i64
+fn ask_place(place: *const u8, name: *const u8) -> i64 {
+    var a: Address
+    var port = 53
+    if b.begins(place,"dns+udp://[::1]:") {
+        let _ = read_address("::1"[..],&a)
+        port = 0
+        for c in place[16..str_len(place)] { port = port*10+digit(c) }
+    } else if !read_address(place[..str_len(place)],&a) { return -1 }
+    let fd = sys.new_socket(&a,sys.DATAGRAM)
+    let s = sys.sockaddr(&a,port)
+    var m: [512]u8
+    let n = wire.write_question(name,1,m[..])
+    if sys.connect(fd as i32,&s,s.size) == 0 { let _ = sys.sendto(fd as i32,&m,n as u64,0,null,0) }
+    return fd
+}
+import dns.wire as wire
+// Asks every server that the network in use has now, and does not wait.
+fn a_program_asks() {
+    var list: [512]u8
+    let _ = b.copy_text(list[..],tell("dns","1",""))
+    var name: [64]u8
+    questions += 1
+    var w = Writer { text:name[..] }
+    write_text(&w,"hidden"); write_number(&w,1000+questions,10); write_text(&w,".test")
+    var from = 0
+    let n = str_len(&list)
+    while from < n {
+        var end = from
+        while end < n && list[end] != ',' { end += 1 }
+        list[end] = 0
+        sys.close_fd(ask_place(&list[from],&name))
+        from = end+1
+    }
+    read_trap()
+}
+// The answer code of a name asked at this place, or -1 for none.
+fn answer(place: *const u8, name: *const u8) -> i64 {
+    let fd = ask_place(place,name)
+    let end = sys.now_ms()+4000
+    var got: [1024]u8
+    var code = -1
+    while sys.now_ms() < end {
+        let n = sys.recvfrom(fd as i32,&got,1024,0,null,null)
+        if n > 0 { code = (got[3]&15) as i64; break }
+        // Nobody listens there.
+        if n < 0 && sys.errno() == 111 { break }
+        os_sleep_ms(2)
+        read_trap()
+    }
+    sys.close_fd(fd)
+    return code
+}
+
+// ---- Calls to the service ------------------------------------------------------------------------------
+
+struct Call { m: *void, to: *void, reply: *void, done: bool }
+var on_way: [8]Call
+fn arrived(m: *void, data: *void, err: *void) -> i32 {
+    let c = data as *Call
+    c.done = true
+    c.reply = sd.sd_bus_message_ref(m)
+    return 1
+}
+fn new_call(member: *const u8) -> *void { var m: *void; test_expect(sd.sd_bus_message_new_method_call(driver,&m,DNS,"/org/lopix/Dns1",DNS,member) >= 0,member); return m }
+fn put_choice(m: *void, c: *const Choice) {
+    var pairs: [MOST_PAIRS]Pair
+    let _ = b.open(m,'a',"{ss}")
+    if c != null { for p in pairs[..write_choice(c,pairs[..])] { let _ = b.put_pair(m,p.key,p.value) } }
+    let _ = b.close(m)
+}
+fn put_flag(m: *void, on: bool) { var v = 0i32; if on { v = 1 } let _ = b.put(m,'b',&v) }
+fn send(bus: *void, m: *void) -> *Call {
+    var c = &on_way[0]
+    for i in 0..8 { if on_way[i].m == null { c = &on_way[i]; break } }
+    *c = Call { m:m,to:bus }
+    test_expect(sd.sd_bus_call_async(bus,null,m,arrived,c,20000000) >= 0,"send a call")
+    return c
+}
+fn take_in(bus: *void) { if bus != null { while sd.sd_bus_process(bus,null) > 0 {} } }
+// While it waits, a program asks for names.
+fn finished(c: *Call) -> bool {
+    let end = sys.now_ms()+LONG
+    while !c.done && sys.now_ms() < end { take_in(driver); take_in(other); a_program_asks() }
+    return c.done
+}
+// Empty when it worked, or the last word of the error.
+fn result(c: *Call) -> *const u8 {
+    error[0] = 0
+    if !finished(c) { let _ = b.copy_text(error[..],"nothing") }
+    else {
+        let bad = b.error_name(c.reply)
+        if bad != null {
+            var at = str_len(bad)
+            while at > 0 && bad[at-1] != '.' { at -= 1 }
+            let _ = b.copy_text(error[..],bad+at)
+        }
+        let _ = sd.sd_bus_message_unref(c.reply)
+    }
+    let _ = sd.sd_bus_message_unref(c.m)
+    c.m = null
+    return &error
+}
+fn expect(c: *Call, want: *const u8, what: *const u8) {
+    let got = result(c)
+    if !str_equal(got,want) { io_print("    the answer is: "); io_println(got) }
+    if str_equal(got,"nothing") { hopeless(what) }
+    test_expect(str_equal(got,want),what)
+}
+fn set_all(bus: *void, c: *const Choice, trying: bool) -> *Call { let m = new_call_on(bus,"SetAll"); put_choice(m,c); put_flag(m,trying); return send(bus,m) }
+fn new_call_on(bus: *void, member: *const u8) -> *void { var m: *void; let _ = sd.sd_bus_message_new_method_call(bus,&m,DNS,"/org/lopix/Dns1",DNS,member); return m }
+fn set_network(bus: *void, path: *const u8, c: *const Choice, trying: bool) -> *Call {
+    let m = new_call_on(bus,"SetNetwork")
+    let _ = b.put(m,'o',path)
+    put_choice(m,c); put_flag(m,trying)
+    return send(bus,m)
+}
+fn plain_call(bus: *void, member: *const u8, path: *const u8) -> *Call {
+    let m = new_call_on(bus,member)
+    if path != null { let _ = b.put(m,'o',path) }
+    return send(bus,m)
+}
+// GetAll as KEY=VALUE with blanks between, or the error.
+fn get_all() -> *const u8 {
+    let c = plain_call(driver,"GetAll",null)
+    if !finished(c) { return "nothing" }
+    var w = Writer { text:said[..] }
+    said[0] = 0
+    let bad = b.error_name(c.reply)
+    var key: *const u8
+    var value: *const u8
+    if bad != null { write_text(&w,bad) }
+    else if b.enter(c.reply,'a',"{ss}") {
+        while b.next(c.reply,"ss",'s',&key) > 0 { let _ = b.read_text(c.reply,'s',&value); write_text(&w,key); write_byte(&w,'='); write_text(&w,value); write_byte(&w,' '); let _ = b.leave(c.reply) }
+    }
+    let _ = sd.sd_bus_message_unref(c.reply); let _ = sd.sd_bus_message_unref(c.m)
+    c.m = null
+    return &said
+}
+// "STATUS REASON" of this network, or "-" when it is not there.
+fn state(path: *const u8) -> *const u8 {
+    let c = plain_call(driver,"State",null)
+    if !finished(c) { return "nothing" }
+    var w = Writer { text:said[..] }
+    said[0] = 0
+    if b.enter(c.reply,'a',"(oss)") {
+        while b.enter(c.reply,'r',"oss") {
+            var p: *const u8
+            var s: *const u8
+            var r: *const u8
+            let _ = b.read_text(c.reply,'o',&p) && b.read_text(c.reply,'s',&s) && b.read_text(c.reply,'s',&r) && b.leave(c.reply)
+            if str_equal(p,path) { write_text(&w,s); write_byte(&w,' '); write_text(&w,r) }
+        }
+    }
+    if b.error_name(c.reply) != null { write_text(&w,b.error_name(c.reply)) }
+    if w.n == 0 { write_byte(&w,'-') }
+    let _ = sd.sd_bus_message_unref(c.reply); let _ = sd.sd_bus_message_unref(c.m)
+    c.m = null
+    return &said
+}
+fn wait_state(path: *const u8, want: *const u8) {
+    let end = sys.now_ms()+LONG
+    var is = false
+    while !is && sys.now_ms() < end { is = str_equal(state(path),want); a_program_asks() }
+    if !is { io_print("    the state is: "); io_println(state(path)); io_println(path); io_println(tell("applied","1","")); io_println(tell("dns","1","")); hopeless(want) }
+    test_expect(true,want)
+}
+fn test_choice(c: *const Choice, path: *const u8) -> *const u8 {
+    let m = new_call("Test")
+    put_choice(m,c)
+    let _ = b.put(m,'o',path)
+    let k = send(driver,m)
+    if !finished(k) { return "nothing" }
+    if b.error_name(k.reply) != null { let _ = b.copy_text(said[..],b.error_name(k.reply)) } else { text_of(k.reply) }
+    let _ = sd.sd_bus_message_unref(k.reply); let _ = sd.sd_bus_message_unref(k.m)
+    k.m = null
+    return &said
+}
+
+// ---- Waiting for a profile -----------------------------------------------------------------------------
+
+fn wait_line(what: *const u8, path: *const u8, line: *const u8) {
+    let end = sys.now_ms()+LONG
+    loop {
+        let d = dump(what,path)
+        if has_line(&d,line) { test_expect(true,line); return }
+        if sys.now_ms() > end { io_println(&d.t); hopeless(line) }
+        a_program_asks()
+    }
+}
+fn wait_same(what: *const u8, path: *const u8, want: *const Text) {
+    let end = sys.now_ms()+LONG
+    loop {
+        let d = dump(what,path)
+        if str_equal(&d.t,&want.t) { test_expect(true,"exactly what it was"); return }
+        if sys.now_ms() > end { io_print("is:\n"); io_print(&d.t); io_print("was:\n"); io_print(&want.t); hopeless("exactly what it was") }
+        a_program_asks()
+    }
+}
+fn wait_part(path: *const u8, part: *const u8) {
+    let end = sys.now_ms()+LONG
+    loop {
+        let d = dump("dump",path)
+        if has(d.t[..str_len(&d.t)],part) { test_expect(true,part); return }
+        if sys.now_ms() > end { io_println(&d.t); hopeless(part) }
+        a_program_asks()
+    }
+}
+fn lacks(path: *const u8, part: *const u8, what: *const u8) { let d = dump("dump",path); test_expect(!has(d.t[..str_len(&d.t)],part),what) }
+fn listens(path: *const u8) -> [64]u8 {
+    var out: [64]u8
+    let d = dump("dump",path)
+    let key = "lopix.dns.listen "
+    for i in 0..str_len(&d.t)-str_len(key) {
+        if !b.begins(&d.t[i],key) { continue }
+        var at = i+str_len(key)
+        var n = 0
+        while d.t[at] != ' ' && n < 63 { out[n] = d.t[at]; n += 1; at += 1 }
+    }
+    return out
+}
+
+// ---- Programs --------------------------------------------------------------------------------------------
+
+fn begin_service() {
+    let env = [ProcEnvPair { key:"LOPIX_TEST_TRY",val:"1200" },ProcEnvPair { key:"LOPIX_TEST_SIGN_IN",val:"1500" },ProcEnvPair { key:"CONFIGURATION_DIRECTORY",val:"/tmp/etc" },
+        ProcEnvPair { key:"https_proxy",val:"http://10.9.9.9:3128" },ProcEnvPair { key:"ALL_PROXY",val:"http://10.9.9.9:3128" }]
+    let how = ProcOpts { env_overrides:env[..],stdin_mode:PROC_STDIO_NULL,stdout_mode:PROC_STDIO_INHERIT,stderr_mode:PROC_STDIO_INHERIT }
+    let args = ["/build/dns-short" as *const u8]
+    service = proc_spawn(args[..],&how)
+    let end = sys.now_ms()+LONG
+    while sys.now_ms() < end {
+        let t = get_all()
+        if b.begins(t,"lopix.") || b.begins(t,"org.lopix") { return }
+        os_sleep_ms(5)
+    }
+    test_expect(false,"the service runs")
+}
+fn end_service() { kill_it(service); service = null }
+fn restore_all() -> i64 {
+    let how = ProcOpts { stdin_mode:PROC_STDIO_NULL,stdout_mode:PROC_STDIO_INHERIT,stderr_mode:PROC_STDIO_INHERIT }
+    let args = ["/build/lopix-dns" as *const u8,"restore"]
+    var status: ProcStatus
+    let p = proc_spawn(args[..],&how)
+    let _ = proc_wait(p,&status)
+    return status.exit_code as i64
+}
+
+fn main() -> i64 {
+    let bus = pb.start_system_bus("/tests/dns_service/bus.conf")
+    if bus == null || !pb.system_bus_is_private() { io_println("dns_service: the system bus is not a private one"); return 1 }
+    if sd.sd_bus_open_system(&driver) < 0 || sd.sd_bus_open_system(&other) < 0 { return 2 }
+    let how = ProcOpts { stdin_mode:PROC_STDIO_NULL,stdout_mode:PROC_STDIO_INHERIT,stderr_mode:PROC_STDIO_INHERIT }
+    let args = ["/build/dns-stand-in" as *const u8]
+    stand_in = proc_spawn(args[..],&how)
+    let end = sys.now_ms()+LONG
+    while sys.now_ms() < end {
+        var m: *void
+        var reply: *void
+        let _ = sd.sd_bus_message_new_method_call(driver,&m,"org.lopix.StandIn","/","org.freedesktop.DBus.Peer","Ping")
+        let rc = sd_bus_call(driver,m,1000000,null,&reply)
+        let _ = sd.sd_bus_message_unref(m)
+        if rc >= 0 { let _ = sd.sd_bus_message_unref(reply); break }
+        os_sleep_ms(5)
+    }
+    begin()
+    let quad9 = serve("q","tls","9.9.9.9","good","-",NO_NAMES())
+    let doh = serve("d","https","10.0.0.1","good","-",NO_NAMES())
+    let zones = ["dns.quad9.net=9.9.9.9" as *const u8]
+    let second = serve("r2","plain","192.168.7.1","none","-",zones[..])
+    all_steps()
+    end_service()
+    kill_it(second)
+    kill_it(quad9); kill_it(doh); kill_it(stand_in)
+    let code = finish_all()
+    kill_it(bus)
+    return code
+}
+
+// ---- Steps -------------------------------------------------------------------------------------------------
+
+fn quad9_tls() -> Choice { return Choice { server:Server.Quad9,encryption:Encryption.Tls } }
+fn all_steps() {
+    let secret = quad9_tls()
+    let automatic = Choice { encryption:Encryption.Off }
+    let no_server = custom("https://doh.test/dns-query",Encryption.Https,Bootstrap.None,"10.0.0.9")
+    let own = custom("https://doh.test/dns-query",Encryption.Https,Bootstrap.None,"10.0.0.1")
+
+    step("nothing chosen, nothing changed")
+    let _ = tell("router","1","192.168.1.1;lan;2001:db8::1")
+    let home = add("noted","Home")
+    let mine = add("foreign","Mine")
+    let vpn = add("vpn","Work")
+    let guard = add("wireguard","Guard")
+    let six = add("six","Six")
+    let shared = add("shared","Hotspot")
+    let _ = tell("up",&home,"1")
+    let was_home = dump("dump",&home)
+    let was_mine = dump("dump",&mine)
+    let was_vpn = dump("dump",&vpn)
+    let was_guard = dump("dump",&guard)
+    let was_six = dump("dump",&six)
+    let was_shared = dump("dump",&shared)
+    begin_service()
+    wait_state(&home,"off ok")
+    test_expect(has(get_all()[..60],"lopix.dns.server=automatic "),"automatic")
+    test_expect(count("update") == 0 && count("reapply") == 0,"no profile was written")
+
+    step("without permission")
+    let _ = tell("polkit","no","")
+    expect(set_all(driver,&secret,false),"AccessDenied","SetAll")
+    expect(set_network(driver,&home,&secret,false),"AccessDenied","SetNetwork")
+    let _ = tell("polkit","password","")
+    expect(set_all(driver,&secret,false),"InteractiveAuthorizationRequired","a password that nobody may ask for")
+    var name: *const u8
+    let _ = sd_bus_get_unique_name(driver,&name)
+    var want: [160]u8
+    var w = Writer { text:want[..] }
+    write_text(&w,"system-bus-name name "); write_text(&w,name); write_text(&w," org.lopix.dns.change 0")
+    test_expect(str_equal(tell("polkit-asked","",""),&want),"polkit was asked about the caller")
+    let _ = tell("polkit","wait","")
+    let m = new_call("SetAll")
+    put_choice(m,&secret); put_flag(m,false)
+    let _ = sd_bus_message_set_allow_interactive_authorization(m,1)
+    let c = send(driver,m)
+    let checks = count("checks")
+    while count("checks") == checks && !c.done { take_in(driver) }
+    test_expect(has(tell("polkit-asked","","")[..str_len(&said)],"change 1"),"polkit may ask for a password")
+    expect(set_all(driver,&secret,false),"Busy","one question at a time for each program")
+    let _ = tell("polkit","no","")
+    expect(c,"AccessDenied","no password")
+    test_expect(count("update") == 0 && !fs_exists("/tmp/etc/dns.conf"),"nothing was written")
+    let _ = tell("polkit","yes","")
+
+    step("what makes no sense")
+    expect(set_all(driver,null,false),"Invalid","an empty choice for all")
+    var wrong = no_server
+    wrong.address[0] = 0
+    expect(set_all(driver,&wrong,false),"Invalid","no address")
+    expect(set_network(driver,"/org/freedesktop/NetworkManager/Settings/77",&secret,false),"UnknownNetwork","no such network")
+    expect(set_network(driver,&mine,&wrong,false),"Invalid","no address for one network")
+    expect(plain_call(driver,"Keep",null),"NoTry","nothing to keep")
+    expect(plain_call(driver,"SignIn",&home),"NotNow","full internet")
+    test_expect(str_equal(test_choice(&wrong,"/"),"invalid"),"a test of it")
+    test_expect(str_equal(test_choice(&secret,&home),"ok"),"a test that works")
+    test_expect(str_equal(test_choice(&no_server,"/"),"unreachable"),"a test that does not")
+    test_expect(count("update") == 0,"nothing was written")
+
+    // From here on no name may leave without encryption, apart from that of the server.
+    expect(set_all(driver,&secret,false),"","a choice for all networks")
+    step("all networks")
+    test_expect(str_equal(tell("dns","1",""),ALL),"the computer asks here")
+    wait_line("dump",&home,"ipv4.ignore-auto-dns=v(1 )")
+    wait_line("dump",&home,"ipv6.ignore-auto-dns=v(1 )")
+    wait_line("dump",&home,"user.data=v(a(e(org.example.note keep ) e(lopix.dns.listen 127.55.0.1 ) e(lopix.dns.before - ) ) )")
+    test_expect(answer(ALL,"hidden1.test") == 0 && got("q") > 0,"a name is found")
+    wait_state(&home,"ok ok")
+    let same_mine = dump("dump",&mine)
+    let same_vpn = dump("dump",&vpn)
+    let same_guard = dump("dump",&guard)
+    let same_shared = dump("dump",&shared)
+    test_expect(str_equal(&same_mine.t,&was_mine.t),"the DNS of another program stays")
+    test_expect(str_equal(&same_vpn.t,&was_vpn.t) && str_equal(&same_guard.t,&was_guard.t),"a VPN keeps its own")
+    test_expect(str_equal(&same_shared.t,&was_shared.t),"no DNS for a network that this computer gives out")
+    let at_six = listens(&six)
+    test_expect(b.begins(&at_six,"dns+udp://[::1]:9") && answer(&at_six,"hidden2.test") != -1,"IPv6 alone has its own port")
+    test_expect(count("unserved") == 0,"never an address where nobody listens")
+
+    secret_step("a new network, and its first connection")
+    let cafe = add("cable","Cafe")
+    wait_line("dump",&cafe,"ipv4.dns-data=v(a(127.55.0.1 ) )")
+    let _ = tell("router","1","192.168.7.1;home;fe80::1")
+    let _ = tell("up",&cafe,"1")
+    wait_state(&cafe,"ok ok")
+    test_expect(answer(ALL,"hidden3.test") == 0,"a name is found")
+
+    secret_step("a choice of its own wins")
+    expect(set_network(driver,&cafe,&own,false),"","SetNetwork")
+    let at_cafe = listens(&cafe)
+    test_expect(b.begins(&at_cafe,"127.55.") && !str_equal(&at_cafe,ALL) && str_equal(tell("dns","1",""),&at_cafe),"an address of its own")
+    test_expect(answer(&at_cafe,"hidden4.test") == 0 && got("d") > 0,"its own server")
+    let copy = add("cable","Copy")
+    expect(set_network(driver,&copy,&own,false),"","another one")
+    let at_copy = listens(&copy)
+    test_expect(at_copy[0] != 0 && !str_equal(&at_copy,&at_cafe),"no two have the same address")
+    expect(set_all(driver,&no_server,false),"","another choice for all")
+    test_expect(answer(&at_cafe,"hidden5.test") == 0,"and it does not count here")
+    test_expect(answer(ALL,"hidden6.test") == 2,"names fail where the server is dead")
+    expect(set_all(driver,&secret,false),"","back")
+    expect(set_network(driver,&cafe,null,false),"","follow all networks")
+    wait_line("dump",&cafe,"ipv4.dns-data=v(a(127.55.0.1 ) )")
+    lacks(&cafe,"lopix.dns.server","no keys are left")
+
+    secret_step("the method of IPv4 changes")
+    let study = add("noted","Study")
+    let was_study = dump("dump",&study)
+    wait_line("dump",&study,"ipv4.dns-data=v(a(127.55.0.1 ) )")
+    for method in ["disabled","shared","link-local"] {
+        let _ = tell("method",&study,method); let _ = tell("up",&study,"1")
+        wait_part(&study,"ipv6.dns-data=v(a(dns+udp://[::1]:")
+        lacks(&study,"ipv4.dns-data","no server beside this method")
+        wait_line("dump",&study,"ipv4.ignore-auto-dns=v(1 )")
+        let there = listens(&study)
+        test_expect(answer(&there,"hidden20.test") != -1,"its listener is there")
+        let _ = tell("method",&study,"auto"); let _ = tell("up",&study,"1")
+        wait_line("dump",&study,"ipv4.dns-data=v(a(127.55.0.1 ) )")
+        lacks(&study,"ipv6.dns-data","one listener is enough")
+    }
+    expect(set_network(driver,&study,&own,false),"","also with a choice of its own")
+    let _ = tell("method",&study,"disabled")
+    wait_part(&study,"ipv6.dns-data=v(a(dns+udp://[::1]:")
+    wait_part(&study,"lopix.dns.server custom")
+    let _ = tell("up",&cafe,"1")
+    expect(set_network(driver,&study,&automatic,false),"","automatic")
+    lacks(&study,"dns-data","nothing is left"); lacks(&study,"ignore-auto-dns","nor this")
+    expect(set_network(driver,&study,null,false),"","follow all networks")
+    let _ = tell("method",&study,"auto")
+    wait_line("dump",&study,"ipv4.dns-data=v(a(127.55.0.1 ) )")
+
+    secret_step("trying")
+    expect(set_all(driver,&no_server,true),"","a try")
+    test_expect(answer(ALL,"hidden7.test") == 2,"it is in use")
+    expect(set_all(other,&secret,false),"Busy","somebody else has to wait")
+    expect(plain_call(other,"Keep",null),"AccessDenied","and may not keep it")
+    expect(plain_call(driver,"GoBack",null),"","back")
+    test_expect(answer(ALL,"hidden8.test") == 0 && has(get_all()[..70],"quad9"),"the old one")
+    expect(set_all(driver,&own,true),"","a try that is kept")
+    expect(plain_call(driver,"Keep",null),"","keep")
+    test_expect(answer(ALL,"hidden9.test") == 0 && has(get_all()[..70],"custom"),"the new one")
+    os_sleep_ms(TRY_MS+200)
+    test_expect(has(get_all()[..70],"custom"),"for longer than a try")
+
+    secret_step("a try that nobody keeps")
+    expect(set_all(driver,&no_server,true),"","a try")
+    let begun = sys.now_ms()
+    wait_choice("lopix.dns.server-ips=10.0.0.1")
+    test_expect(sys.now_ms()-begun >= TRY_MS-100,"not before its time")
+
+    secret_step("a program that leaves")
+    expect(set_network(other,&cafe,&no_server,true),"","a try of one network")
+    lacks(&cafe,"lopix.dns.server","the profile has the old choice")
+    other = sd.sd_bus_close_unref(other)
+    let left = sys.now_ms()
+    wait_line("dump",&cafe,"ipv4.dns-data=v(a(127.55.0.1 ) )")
+    test_expect(sys.now_ms()-left < TRY_MS-200,"at once")
+    let _ = sd.sd_bus_open_system(&other)
+
+    secret_step("a service that dies during a try")
+    let mine_was = dump("dump",&mine)
+    expect(set_network(driver,&mine,&no_server,true),"","a try of a network with DNS of its own")
+    let trying = dump("dump",&mine)
+    test_expect(!str_equal(&trying.t,&mine_was.t),"it is there")
+    end_service()
+    for i in 0..5 { a_program_asks() }
+    test_expect(answer(ALL,"hidden10.test") == -1,"without the service no name is found")
+    begin_service()
+    wait_same("dump",&mine,&mine_was)
+    expect(set_all(driver,&no_server,true),"","a try for all")
+    end_service(); begin_service()
+    wait_state(&cafe,"ok ok")
+    test_expect(answer(ALL,"hidden11.test") == 0,"the choice before the try")
+
+    secret_step("networks come and go")
+    let changes = questions
+    for round in 0..3 {
+        for path in [&home as *const u8,&six,&cafe] {
+            if str_equal(path,&home) { let _ = tell("router","1","192.168.1.1;lan;2001:db8::1") }
+            else { let _ = tell("router","1","192.168.7.1;home;fe80::1") }
+            let _ = tell("up",path,"1")
+            wait_state(path,"ok ok")
+        }
+        let _ = tell("down","1","")
+        a_program_asks()
+        let _ = tell("up",&cafe,"1")
+    }
+    test_expect(questions-changes > 10,"a program asked all the time")
+
+    secret_step("NetworkManager begins again")
+    let old_cafe = dump("dump",&cafe)
+    let updates = count("update")
+    let _ = tell("away","","")
+    test_expect(answer(ALL,"hidden12.test") == 0,"names are found without it")
+    expect(set_network(driver,&cafe,&own,false),"NotNow","one network cannot be changed")
+    let _ = tell("back","","")
+    let new_cafe = moved(&cafe)
+    let new_home = moved(&home)
+    let new_mine = moved(&mine)
+    let new_six = moved(&six)
+    let new_study = moved(&study)
+    wait_state(&new_cafe,"ok ok")
+    wait_same("dump",&new_cafe,&old_cafe)
+    test_expect(count("update") == updates,"nothing had to be written")
+
+    secret_step("NetworkManager says no")
+    let _ = tell("fault","update","9")
+    expect(set_network(driver,&new_cafe,&own,false),"Failed","SetNetwork")
+    let _ = tell("fault","update","0")
+    wait_same("dump",&new_cafe,&old_cafe)
+    let starts = count("activate")
+    let _ = tell("fault","reapply","2")
+    expect(set_network(driver,&new_cafe,&own,false),"","a device that cannot change")
+    test_expect(count("activate") == starts+1 && b.begins(tell("dns","1",""),"127.55."),"begins again")
+    expect(set_network(driver,&new_cafe,null,false),"","follow all again")
+
+    secret_step("a choice in a profile that is damaged")
+    let broken = add("broken","Broken")
+    let _ = tell("router","1","192.168.1.1;lan;2001:db8::1")
+    wait_line("dump",&broken,"ipv4.ignore-auto-dns=v(1 )")
+    let _ = tell("up",&broken,"1")
+    wait_state(&broken,"failing invalid")
+    let at_broken = listens(&broken)
+    test_expect(answer(&at_broken,"hidden13.test") == 2,"names fail")
+    let _ = tell("up",&new_cafe,"1")
+    wait_state(&new_cafe,"ok ok")
+
+    secret_step("a damaged file")
+    end_service()
+    write_file("/tmp/etc/dns.conf","lopix.dns.server=quad9\nlopix.dns.encryption=of")
+    begin_service()
+    test_expect(b.begins(get_all(),"org.lopix.Dns1.Error.Damaged"),"GetAll says so")
+    wait_state(&new_cafe,"failing invalid")
+    test_expect(answer(ALL,"hidden14.test") == 2,"names fail")
+    expect(set_all(driver,&secret,false),"","a new choice")
+    test_expect(answer(ALL,"hidden15.test") == 0,"repairs it")
+
+    secret_step("signing in")
+    let _ = tell("connectivity","2","")
+    let _ = tell("polkit","no","")
+    expect(plain_call(driver,"SignIn",&new_cafe),"AccessDenied","not without permission")
+    let _ = tell("polkit","yes","")
+    expect(plain_call(driver,"SignIn",&new_cafe),"","the user allows it")
+    wait_state(&new_cafe,"signin ok")
+    test_expect(answer(ALL,"portal.test") == 3,"the router answers, and does not know it")
+    read_trap()
+    test_expect(has(plain_names[..plain_len]," portal.test "),"without encryption")
+    let _ = tell("connectivity","4","")
+    wait_state(&new_cafe,"ok ok")
+    step("signed in")
+    test_expect(answer(ALL,"hidden16.test") == 0,"encrypted again")
+    asked_plainly("")
+    let _ = tell("connectivity","3","")
+    expect(plain_call(driver,"SignIn",&new_cafe),"","also with limited internet")
+    wait_state(&new_cafe,"signin ok")
+    let _ = tell("router","1","192.168.1.1;lan;2001:db8::1")
+    let _ = tell("up",&new_home,"1")
+    wait_state(&new_home,"ok ok")
+    step("another network ended it")
+    test_expect(answer(ALL,"hidden17.test") == 0,"encrypted again")
+    expect(plain_call(driver,"SignIn",&new_home),"","for a short time")
+    wait_state(&new_home,"signin ok")
+    wait_state(&new_home,"ok ok")
+    let _ = tell("connectivity","4","")
+
+    step("it sleeps")
+    os_sleep_ms(400)
+    let naps = sleeps(proc_pid(service))
+    os_sleep_ms(600)
+    test_expect(naps > 0 && sleeps(proc_pid(service)) == naps,"nothing wakes it")
+    asked_plainly("")
+
+    step("automatic again")
+    expect(set_network(driver,&new_mine,&own,false),"","a choice for the network with its own DNS")
+    expect(set_all(driver,&automatic,false),"","automatic")
+    wait_same("dump",&new_home,&was_home)
+    wait_same("dump",&new_six,&was_six)
+    wait_same("dump",&new_study,&was_study)
+    expect(set_network(driver,&new_mine,null,false),"","and that one")
+    wait_same("dump",&new_mine,&was_mine)
+    test_expect(str_equal(tell("dns","1",""),"192.168.1.1,2001:db8::1"),"the computer asks the router")
+
+    step("the package goes away")
+    expect(set_all(driver,&secret,false),"","encrypted")
+    expect(set_network(driver,&new_mine,&own,false),"","one with its own")
+    test_expect(restore_all() == 1,"not while the service runs")
+    end_service()
+    test_expect(restore_all() == 0,"everything is put back")
+    wait_same("dump",&new_home,&was_home)
+    wait_same("dump",&new_mine,&was_mine)
+    wait_same("dump",&new_six,&was_six)
+    lacks(&new_cafe,"lopix.dns","no key is left")
+    lacks(&broken,"lopix.dns","nor in the damaged one")
+    test_expect(str_equal(tell("dns","1",""),"192.168.1.1,2001:db8::1"),"the network in use too")
+    test_expect(count("unserved") == 0,"never an address where nobody listens")
+}
+// Since the last step nothing but the name of the server was asked without encryption.
+fn secret_step(name: *const u8) {
+    read_trap()
+    if plain_len > 0 { asked_plainly(" dns.quad9.net ") } else { asked_plainly("") }
+    step(name)
+}
+// The stand-in counts its profiles from another number after it began again.
+fn moved(path: *const u8) -> [b.PATH]u8 {
+    var out: [b.PATH]u8
+    var n = 0
+    let head = "/org/freedesktop/NetworkManager/Settings/"
+    for c in path[str_len(head)..str_len(path)] { n = n*10+digit(c) }
+    var w = Writer { text:out[..] }
+    write_text(&w,head); write_number(&w,n+100,10)
+    return out
+}
+fn wait_choice(part: *const u8) {
+    let end = sys.now_ms()+LONG
+    var is = false
+    while !is && sys.now_ms() < end { let t = get_all(); is = has(t[..str_len(t)],part); a_program_asks() }
+    if !is { io_println(get_all()); hopeless(part) }
+    test_expect(true,part)
+}

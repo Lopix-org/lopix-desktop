@@ -1,0 +1,537 @@
+// org.lopix.Dns1 on the system bus: the choice for all networks, that of one network,
+// trying a choice, one question to test it, and letting the router answer for a
+// sign-in page.  Who may change something says polkit.
+//
+// A try needs no journal. That for all networks is only in memory until it is kept.
+// That for one network is in its profile, but the keys of the choice are still the old
+// ones. So after a crash the next start puts everything back by itself.
+import dns.bus as b
+import dns.core as core
+import dns.file as file
+import dns.networks as nets
+import dns.profile as pr
+import dns.remote as remote
+import dns.sys as sys
+import lopix.service.bus as sd
+import shared.dns_choice
+import std.mem
+
+const NAME = "org.lopix.Dns1"
+const OBJECT = "/org/lopix/Dns1"
+const POLKIT = "org.freedesktop.PolicyKit1"
+const AUTHORITY = "/org/freedesktop/PolicyKit1/Authority"
+const POLKIT_FACE = "org.freedesktop.PolicyKit1.Authority"
+const ACTION = "org.lopix.dns.change"
+
+const E_INVALID = "org.lopix.Dns1.Error.Invalid"
+const E_DAMAGED = "org.lopix.Dns1.Error.Damaged"
+const E_UNKNOWN = "org.lopix.Dns1.Error.UnknownNetwork"
+const E_BUSY = "org.lopix.Dns1.Error.Busy"
+const E_NO_TRY = "org.lopix.Dns1.Error.NoTry"
+const E_NOT_NOW = "org.lopix.Dns1.Error.NotNow"
+const E_FAILED = "org.lopix.Dns1.Error.Failed"
+const E_DENIED = "org.freedesktop.DBus.Error.AccessDenied"
+const E_ASK = "org.freedesktop.DBus.Error.InteractiveAuthorizationRequired"
+
+// Milliseconds. The test makes the first two shorter.
+struct Limits { try_for: i64, sign_in: i64, password: i64, apply: i64 }
+var limits: Limits = Limits { try_for:30000,sign_in:600000,password:110000,apply:60000 }
+const MOST_ENTRIES = 16
+const MOST_WAITING = 8
+const MOST_TESTS = 4
+
+// ---- The choice for all networks ------------------------------------------------------------
+
+var saved: Choice
+var found: file.Found
+var trial: Choice
+var trial_on: bool
+
+fn load() { found = file.load_choice(&saved) }
+fn for_all() -> Choice { if trial_on { return trial } return saved }
+fn damaged() -> bool { return !trial_on && found == file.Found.Damaged }
+
+// The choice of one network while it is applied or tried. With commit also its keys.
+struct Override { on: bool, commit: bool, follow: bool, profile: [b.PATH]u8, choice: Choice }
+var override: Override
+
+// ---- What is under way ----------------------------------------------------------------------
+
+enum Phase { Idle, Applying, Counting, Ending }
+struct Work { phase: Phase, one: bool, trying: bool, call: *void, sender: [64]u8, caller: Watch, until: i64 }
+var work: Work
+
+// Whether a caller is still on the bus.
+struct Watch { track: *void, gone: bool }
+fn end_watch(w: *Watch) { if w.track != null { let _ = b.sd_bus_track_unref(w.track) } *w = Watch {} }
+// sd-bus calls this again and again while the watch is there.
+fn caller_left(track: *void, data: *void) -> i32 { let w = data as *Watch; end_watch(w); w.gone = true; return 0 }
+fn watch_caller(m: *void, w: *Watch) -> bool {
+    *w = Watch {}
+    return b.sd_bus_track_new(b.bus,&w.track,caller_left,w) >= 0 && b.sd_bus_track_add_sender(w.track,m) >= 0
+}
+fn answer(name: *const u8, why: *const u8) {
+    if work.call == null { return }
+    if name == null { b.send_reply(b.new_reply(work.call),true) } else { b.refuse(work.call,name,why) }
+    let _ = sd.sd_bus_message_unref(work.call)
+    work.call = null
+}
+fn idle() { end_watch(&work.caller); work.phase = Phase.Idle }
+// Everything as before the try.
+fn go_back() {
+    trial_on = false; override.on = false
+    work.phase = Phase.Ending
+    work.until = sys.now_ms()+limits.apply
+    nets.look_again()
+}
+fn is_caller(m: *void) -> bool {
+    let who = sd.sd_bus_message_get_sender(m)
+    return who != null && str_equal(who,&work.sender)
+}
+fn begin(m: *void, one: bool, trying: bool) {
+    idle()
+    work.one = one; work.trying = trying
+    work.call = sd.sd_bus_message_ref(m)
+    let _ = b.copy_text(work.sender[..],sd.sd_bus_message_get_sender(m))
+    // Without a watch there are still the 30 seconds.
+    if trying { let _ = watch_caller(m,&work.caller) }
+    work.phase = Phase.Applying
+    work.until = sys.now_ms()+limits.apply
+    nets.look_again()
+}
+fn network_failed() -> bool {
+    let p = nets.find_profile(&override.profile)
+    return p == null || !p.readable || p.failed != 0
+}
+fn applied(late: bool) {
+    if work.one && (late || network_failed()) {
+        answer(E_FAILED,"NetworkManager did not take the change")
+        go_back()
+        return
+    }
+    answer(null,null)
+    if !work.trying { override.on = false; idle(); return }
+    work.phase = Phase.Counting
+    work.until = sys.now_ms()+limits.try_for
+}
+fn keep(m: *void) {
+    if !work.one {
+        if !file.save_choice(&trial) {
+            b.refuse(m,E_FAILED,"/etc/lopix/dns.conf cannot be written")
+            go_back()
+            return
+        }
+        saved = trial; found = file.Found.Good; trial_on = false
+        b.send_reply(b.new_reply(m),true)
+        idle()
+        return
+    }
+    override.commit = true
+    begin(m,true,false)
+}
+// NetworkManager is gone. The next one gets the profiles as they were before a try.
+fn network_manager_left() {
+    if work.phase == Phase.Idle || !work.one { return }
+    if work.phase == Phase.Applying { answer(E_NOT_NOW,"NetworkManager ended") } else { answer(null,null) }
+    override.on = false
+    idle()
+}
+
+// ---- Reading what a caller sent ------------------------------------------------------------------
+
+struct Input { empty: bool, choice: Choice }
+fn known_key(key: *const u8) -> bool {
+    for k in [KEY_MODE,KEY_SERVER,KEY_ADDRESS,KEY_ENCRYPTION,KEY_BOOTSTRAP,KEY_BOOTSTRAP_SERVERS,KEY_SERVER_IPS,KEY_LOCAL_NAMES,KEY_LISTEN] {
+        if str_equal(k,key) { return true }
+    }
+    return false
+}
+// Null, or what is wrong with it.
+fn read_input(m: *void, out: *Input) -> *const u8 {
+    *out = Input { empty:true }
+    var pairs: [MOST_ENTRIES]Pair
+    var count = 0
+    var entries = 0
+    var server = false
+    var encryption = false
+    if !b.enter(m,'a',"{ss}") { return "not a map" }
+    loop {
+        var key: *const u8
+        var value: *const u8
+        let more = b.next(m,"ss",'s',&key)
+        if more < 0 || (more > 0 && !b.read_text(m,'s',&value)) { return "not a map" }
+        if more == 0 { break }
+        entries += 1
+        if entries > MOST_ENTRIES { return "too many values" }
+        if !known_key(key) { return "a key that is not known" }
+        if str_len(value) >= TEXT { return "a value that is too long" }
+        for p in pairs[..count] { if str_equal(p.key,key) { return "a key that is there twice" } }
+        out.empty = false
+        server = server || str_equal(key,KEY_SERVER); encryption = encryption || str_equal(key,KEY_ENCRYPTION)
+        // Which network it is says the call, and where it listens says this program.
+        if !str_equal(key,KEY_LISTEN) && !str_equal(key,KEY_MODE) {
+            pairs[count] = Pair { key:key,value:value }
+            count += 1
+        }
+        if !b.leave(m) { return "not a map" }
+    }
+    if !b.leave(m) { return "not a map" }
+    if out.empty { return null }
+    if !server || !encryption { return "server and encryption are needed" }
+    if !read_choice(pairs[..count],&out.choice) { return "a value that makes no sense" }
+    let p = problem(&out.choice)
+    if p != Problem.None { return reason(p) }
+    return null
+}
+
+// ---- Permission ---------------------------------------------------------------------------------------
+
+enum What { All, One, SignIn }
+struct Waiting { used: bool, turn: i64, call: *void, caller: Watch, what: What, trying: bool, input: Input, profile: [b.PATH]u8 }
+var waiting: [MOST_WAITING]Waiting
+
+fn cancel_name(i: i64, out: []u8) {
+    var w = Writer { text:out }
+    write_text(&w,"lopix-dns-"); write_number(&w,waiting[i].turn*MOST_WAITING+i,10)
+}
+fn ignore(m: *void, data: *void, err: *void) -> i32 { return 1 }
+fn end_waiting(i: i64, cancel: bool) {
+    let w = &waiting[i]
+    if cancel {
+        // The question for the password goes away too.
+        var name: [48]u8
+        cancel_name(i,name[..])
+        let m = b.new_call(POLKIT,AUTHORITY,POLKIT_FACE,"CancelCheckAuthorization")
+        let _ = b.send_call(m,m != null && b.put(m,'s',&name),ignore,null,10)
+    }
+    end_watch(&w.caller)
+    if w.call != null { let _ = sd.sd_bus_message_unref(w.call); w.call = null }
+    w.used = false
+}
+fn polkit_said(m: *void, data: *void, err: *void) -> i32 {
+    let k = data as i64
+    let i = k%MOST_WAITING
+    let w = &waiting[i]
+    if !w.used || w.turn != k/MOST_WAITING { return 1 }
+    var yes = 0i32
+    var could = 0i32
+    let bad = b.error_name(m)
+    if bad == null && b.enter(m,'r',"bba{ss}") {
+        if sd.sd_bus_message_read_basic(m,'b',&yes) <= 0 || sd.sd_bus_message_read_basic(m,'b',&could) <= 0 { yes = 0; could = 0 }
+    }
+    if bad != null { b.say("lopix-dns: polkit does not answer",bad) }
+    if yes != 0 && !w.caller.gone { allowed(w) }
+    else if could != 0 { b.refuse(w.call,E_ASK,"A password is needed") }
+    else { b.refuse(w.call,E_DENIED,"Not allowed") }
+    end_waiting(i,bad != null)
+    return 1
+}
+fn ask_polkit(m: *void, what: What, trying: bool, input: *const Input, profile: *const u8) {
+    let sender = sd.sd_bus_message_get_sender(m)
+    if sender == null { b.refuse(m,E_DENIED,"Who asks is not known"); return }
+    var i = -1
+    for k in 0..MOST_WAITING {
+        if !waiting[k].used { if i < 0 { i = k } continue }
+        let other = sd.sd_bus_message_get_sender(waiting[k].call)
+        if other != null && str_equal(other,sender) { b.refuse(m,E_BUSY,"Another call of yours waits for permission"); return }
+    }
+    if i < 0 { b.refuse(m,E_BUSY,"Too many calls wait for permission"); return }
+    let w = &waiting[i]
+    let turn = w.turn+1
+    *w = Waiting { used:true,turn:turn,call:sd.sd_bus_message_ref(m),what:what,trying:trying,input:*input }
+    let _ = b.copy_text(w.profile[..],profile)
+    var flags = 0u32
+    if b.sd_bus_message_get_allow_interactive_authorization(m) > 0 { flags = 1 }
+    var name: [48]u8
+    cancel_name(i,name[..])
+    let q = b.new_call(POLKIT,AUTHORITY,POLKIT_FACE,"CheckAuthorization")
+    let ok = q != null && watch_caller(m,&w.caller) &&
+        b.open(q,'r',"sa{sv}") && b.put(q,'s',"system-bus-name") && b.open(q,'a',"{sv}") && b.put_entry(q,"name",'s',"s",sender) && b.close(q) && b.close(q) &&
+        b.put(q,'s',ACTION) && b.open(q,'a',"{ss}") && b.close(q) && b.put(q,'u',&flags) && b.put(q,'s',&name)
+    if !b.send_call(q,ok,polkit_said,(turn*MOST_WAITING+i) as *void,limits.password/1000) {
+        b.refuse(m,E_DENIED,"polkit cannot be asked")
+        end_waiting(i,false)
+    }
+}
+
+// ---- Changing -------------------------------------------------------------------------------------------
+
+// Null, or the error that a change would get now.
+fn hindrance(m: *void, what: What, profile: *const u8, why: **const u8) -> *const u8 {
+    if what != What.SignIn && work.phase != Phase.Idle && !(work.phase == Phase.Counting && is_caller(m)) {
+        *why = "Another change is under way"
+        return E_BUSY
+    }
+    if what == What.All { return null }
+    if !nets.present { *why = "NetworkManager does not run"; return E_NOT_NOW }
+    let p = nets.find_profile(profile)
+    if p == null || !p.readable || (p.flags&10u32) != 0 { *why = "No saved network"; return E_UNKNOWN }
+    if what == What.One {
+        if p.s.ip4.odd || p.s.ip6.odd { *why = "This network has more DNS servers than can be kept"; return E_FAILED }
+        return null
+    }
+    let a = nets.active_of(profile)
+    let v = nets.judge(p)
+    *why = "This network needs no sign-in"
+    if a == null || !nets.wants_sign_in() || !nets.uses_listener(p,&v) || p.listen[0] == 0 { return E_NOT_NOW }
+    return null
+}
+fn allowed(w: *const Waiting) {
+    // While the password was typed something else may have happened.
+    var why: *const u8 = ""
+    let bad = hindrance(w.call,w.what,&w.profile,&why)
+    if bad != null { b.refuse(w.call,bad,why); return }
+    if w.what == What.SignIn { begin_sign_in(w); return }
+    // A try of the same caller ends with its next one.
+    trial_on = false; override.on = false
+    if w.what == What.All {
+        if w.trying { trial = w.input.choice; trial_on = true }
+        else {
+            if !file.save_choice(&w.input.choice) {
+                b.refuse(w.call,E_FAILED,"/etc/lopix/dns.conf cannot be written")
+                go_back()
+                return
+            }
+            saved = w.input.choice; found = file.Found.Good
+        }
+    } else {
+        override = Override { on:true,commit:!w.trying,follow:w.input.empty,profile:w.profile,choice:w.input.choice }
+        override.choice.own = true
+        // It may be asked again for what did not work.
+        let p = nets.find_profile(&w.profile)
+        if p != null { p.failed = 0; p.faults = 0 }
+    }
+    begin(w.call,w.what == What.One,w.trying)
+}
+
+// ---- Signing in ------------------------------------------------------------------------------------------
+
+struct Sign { on: bool, listen: [64]u8, profile: [b.PATH]u8, active: [b.PATH]u8, network: remote.Network, until: i64 }
+var sign: Sign
+fn signs_in(listen: *const u8) -> bool { return sign.on && str_equal(&sign.listen,listen) }
+fn begin_sign_in(w: *const Waiting) {
+    if sign.on { end_sign_in() }
+    let p = nets.find_profile(&w.profile)
+    let a = nets.active_of(&w.profile)
+    sign = Sign { on:true,listen:p.listen,profile:p.path,active:a.path,network:a.network,until:sys.now_ms()+limits.sign_in }
+    nets.look_again()
+    b.send_reply(b.new_reply(w.call),true)
+}
+fn end_sign_in() {
+    sign.on = false
+    nets.end_sign_in(&sign.listen)
+    nets.look_again()
+}
+fn sign_in_over(now: i64) -> bool {
+    if now >= sign.until || !nets.wants_sign_in() { return true }
+    let a = nets.find_active(&sign.active)
+    let p = nets.find_profile(&sign.profile)
+    return a == null || p == null || (a.state != 1 && a.state != 2) || !str_equal(&p.listen,&sign.listen) || !nets.same_network(&a.network,&sign.network)
+}
+
+// ---- One question -----------------------------------------------------------------------------------------
+
+struct Trying { call: *void, id: i64 }
+var tests: [MOST_TESTS]Trying
+fn reply_test(m: *void, word: *const u8, ms: i64) {
+    let r = b.new_reply(m)
+    let n = ms as u32
+    b.send_reply(r,r != null && b.put(r,'s',word) && b.put(r,'u',&n))
+}
+fn begin_test(m: *void) {
+    var input: Input
+    var path: *const u8
+    let wrong = read_input(m,&input)
+    if wrong != null { reply_test(m,"invalid",0); return }
+    if !b.read_text(m,'o',&path) { b.refuse(m,E_INVALID,"No network"); return }
+    var network: remote.Network
+    var choice = input.choice
+    if str_equal(path,"/") {
+        let a = nets.leading()
+        if a != null { network = a.network }
+        if input.empty { choice = for_all(); if damaged() { reply_test(m,"invalid",0); return } }
+    } else {
+        let p = nets.find_profile(path)
+        if p == null { b.refuse(m,E_UNKNOWN,"No saved network"); return }
+        let a = nets.active_of(path)
+        if a != null { network = a.network }
+        if input.empty {
+            let v = nets.judge(p)
+            choice = v.choice
+            if v.broken { reply_test(m,"invalid",0); return }
+        }
+    }
+    for i in 0..MOST_TESTS {
+        if tests[i].call != null { continue }
+        let id = core.test(&choice,&network)
+        if id < 0 { break }
+        tests[i] = Trying { call:sd.sd_bus_message_ref(m),id:id }
+        return
+    }
+    b.refuse(m,E_BUSY,"Too many tests")
+}
+fn end_tests() {
+    for i in 0..MOST_TESTS {
+        var r: core.Result
+        if tests[i].call == null || !core.tested(tests[i].id,&r) { continue }
+        core.end_test(tests[i].id)
+        reply_test(tests[i].call,remote.reason_word(r.reason),r.ms)
+        let _ = sd.sd_bus_message_unref(tests[i].call)
+        tests[i].call = null
+    }
+}
+
+// ---- What there is -------------------------------------------------------------------------------------------
+
+fn reply_all(m: *void) {
+    if damaged() { b.refuse(m,E_DAMAGED,"/etc/lopix/dns.conf is damaged. A new choice repairs it."); return }
+    let r = b.new_reply(m)
+    let c = for_all()
+    var pairs: [MOST_PAIRS]Pair
+    var ok = r != null && b.open(r,'a',"{ss}")
+    for p in pairs[..write_choice(&c,pairs[..])] { ok = ok && b.put_pair(r,p.key,p.value) }
+    b.send_reply(r,ok && b.close(r))
+}
+fn reply_state(m: *void) {
+    let r = b.new_reply(m)
+    var ok = r != null && b.open(r,'a',"(oss)")
+    for i in 0..nets.active_count {
+        var status: *const u8
+        var why: *const u8
+        if !ok || !nets.state_of(&nets.actives[i],&status,&why) { continue }
+        ok = b.open(r,'r',"oss") && b.put(r,'o',&nets.actives[i].profile) && b.put(r,'s',status) && b.put(r,'s',why) && b.close(r)
+    }
+    b.send_reply(r,ok && b.close(r))
+}
+fn add_hash(h: u64, text: *const u8) -> u64 {
+    var x = h
+    for c in text[..str_len(text)+1] { x = (x^(c as u64))*0x100000001b3u64 }
+    return x
+}
+fn picture() -> u64 {
+    var h = 0xcbf29ce484222325u64
+    let c = for_all()
+    var pairs: [MOST_PAIRS]Pair
+    if damaged() { h += 1 }
+    for p in pairs[..write_choice(&c,pairs[..])] { h = add_hash(add_hash(h,p.key),p.value) }
+    for i in 0..nets.active_count {
+        var status: *const u8
+        var why: *const u8
+        if nets.state_of(&nets.actives[i],&status,&why) { h = add_hash(add_hash(add_hash(h,&nets.actives[i].profile),status),why) }
+    }
+    return h
+}
+var last_picture: u64
+var last_moves: i64 = -1
+fn tell_changes() {
+    let now = core.changes()+nets.moves
+    if now == last_moves || !nets.settled { return }
+    last_moves = now
+    let h = picture()
+    if h == last_picture { return }
+    last_picture = h
+    var m: *void
+    if b.sd_bus_message_new_signal(b.bus,&m,OBJECT,NAME,"Changed") >= 0 { b.send_reply(m,true) }
+}
+
+// ---- Calls ------------------------------------------------------------------------------------------------------
+
+const DESCRIPTION = "<!DOCTYPE node PUBLIC \"-//freedesktop//DTD D-BUS Object Introspection 1.0//EN\" \"http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd\">\n<node><interface name=\"org.lopix.Dns1\"><method name=\"GetAll\"><arg name=\"choice\" type=\"a{ss}\" direction=\"out\"/></method><method name=\"SetAll\"><arg name=\"choice\" type=\"a{ss}\" direction=\"in\"/><arg name=\"try\" type=\"b\" direction=\"in\"/></method><method name=\"SetNetwork\"><arg name=\"profile\" type=\"o\" direction=\"in\"/><arg name=\"choice\" type=\"a{ss}\" direction=\"in\"/><arg name=\"try\" type=\"b\" direction=\"in\"/></method><method name=\"Keep\"/><method name=\"GoBack\"/><method name=\"Test\"><arg name=\"choice\" type=\"a{ss}\" direction=\"in\"/><arg name=\"profile\" type=\"o\" direction=\"in\"/><arg name=\"result\" type=\"s\" direction=\"out\"/><arg name=\"ms\" type=\"u\" direction=\"out\"/></method><method name=\"State\"><arg name=\"networks\" type=\"a(oss)\" direction=\"out\"/></method><method name=\"SignIn\"><arg name=\"profile\" type=\"o\" direction=\"in\"/></method><signal name=\"Changed\"/></interface></node>\n"
+
+fn is_call(m: *void, member: *const u8, kind: *const u8) -> bool {
+    return b.sd_bus_message_is_method_call(m,NAME,member) > 0 && sd.sd_bus_message_has_signature(m,kind) > 0
+}
+// A call about a network that comes while the networks are read waits until all is
+// known. So whoever has just made a network can choose its DNS at once. A change also
+// waits for the end of a try that goes back.
+var early: [MOST_WAITING]*void
+fn called(m: *void, data: *void, err: *void) -> i32 {
+    let one = is_call(m,"SetNetwork","oa{ss}b")
+    let network = one || is_call(m,"SignIn","o") || is_call(m,"Test","a{ss}o")
+    let change = one || is_call(m,"SetAll","a{ss}b")
+    if (network && nets.present && !nets.settled && work.phase != Phase.Applying) || (change && work.phase == Phase.Ending) {
+        for i in 0..MOST_WAITING { if early[i] == null { early[i] = sd.sd_bus_message_ref(m); return 1 } }
+    }
+    return handle(m)
+}
+fn begin_early() {
+    for i in 0..MOST_WAITING {
+        let m = early[i]
+        if m == null { continue }
+        early[i] = null
+        if b.sd_bus_message_rewind(m,1) < 0 || handle(m) == 0 { b.refuse(m,E_INVALID,"This makes no sense") }
+        let _ = sd.sd_bus_message_unref(m)
+    }
+}
+fn handle(m: *void) -> i32 {
+    if b.sd_bus_message_is_method_call(m,"org.freedesktop.DBus.Introspectable","Introspect") > 0 {
+        let r = b.new_reply(m)
+        b.send_reply(r,r != null && b.put(r,'s',DESCRIPTION))
+        return 1
+    }
+    if is_call(m,"GetAll","") { reply_all(m); return 1 }
+    if is_call(m,"State","") { reply_state(m); return 1 }
+    if is_call(m,"Test","a{ss}o") { begin_test(m); return 1 }
+    let keeps = is_call(m,"Keep","")
+    if keeps || is_call(m,"GoBack","") {
+        if work.phase != Phase.Counting { b.refuse(m,E_NO_TRY,"Nothing is tried") }
+        else if !is_caller(m) { b.refuse(m,E_DENIED,"Another program began this try") }
+        else if keeps { keep(m) }
+        else { work.call = sd.sd_bus_message_ref(m); go_back() }
+        return 1
+    }
+    var what = What.All
+    var input: Input
+    var path: *const u8 = "/"
+    var trying = 0i32
+    var wrong: *const u8 = null
+    if is_call(m,"SignIn","o") {
+        what = What.SignIn
+        if !b.read_text(m,'o',&path) { return 0 }
+    } else {
+        if is_call(m,"SetNetwork","oa{ss}b") { what = What.One; if !b.read_text(m,'o',&path) { return 0 } }
+        else if !is_call(m,"SetAll","a{ss}b") { return 0 }
+        wrong = read_input(m,&input)
+        if wrong == null && sd.sd_bus_message_read_basic(m,'b',&trying) <= 0 { return 0 }
+        if wrong == null && input.empty && what == What.All { wrong = "server and encryption are needed" }
+    }
+    if wrong != null { b.refuse(m,E_INVALID,wrong); return 1 }
+    var why: *const u8 = ""
+    let bad = hindrance(m,what,path,&why)
+    if bad != null { b.refuse(m,bad,why); return 1 }
+    ask_polkit(m,what,trying != 0,&input,path)
+    return 1
+}
+
+// ---- Time ---------------------------------------------------------------------------------------------------------
+
+// After everything that happened. True when it changed something, and then once more.
+fn tick() -> bool {
+    let now = sys.now_ms()
+    for i in 0..MOST_WAITING { if waiting[i].used && waiting[i].caller.gone { end_waiting(i,true) } }
+    end_tests()
+    if sign.on && sign_in_over(now) { end_sign_in(); return true }
+    let late = now >= work.until
+    if work.phase == Phase.Counting && (late || work.caller.gone) { go_back(); return true }
+    if work.phase == Phase.Applying && work.trying && work.caller.gone { answer(null,null); go_back(); return true }
+    if (work.phase == Phase.Applying || work.phase == Phase.Ending) && (nets.settled || late) {
+        if work.phase == Phase.Applying { applied(!nets.settled) } else { answer(null,null); idle() }
+        return true
+    }
+    if nets.settled || !nets.present { begin_early() }
+    tell_changes()
+    return false
+}
+// Milliseconds, or -1 for never.
+fn wait_ms() -> i64 {
+    var until = 0
+    if work.phase != Phase.Idle { until = work.until }
+    if sign.on && (until == 0 || sign.until < until) { until = sign.until }
+    if until == 0 { return -1 }
+    let left = until-sys.now_ms()
+    if left < 0 { return 0 }
+    return left
+}
+fn offer() -> bool {
+    return b.sd_bus_add_object(b.bus,null,OBJECT,called,null) >= 0 && b.sd_bus_request_name(b.bus,NAME,0) >= 0
+}

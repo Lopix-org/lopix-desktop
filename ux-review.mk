@@ -90,7 +90,8 @@ endif
 $(UX_BIN)/inner-settings: $(SETTINGS_ENTRY) tests/settings_inner/network_page.fsc $(SETTINGS_INPUTS) ux-review.mk $(LIVE_STAMP) $(LIB_INPUTS) | $(UX_BIN)
 	$(COMPILE) --overlay src/settings/modules/network_page.fsc tests/settings_inner/network_page.fsc $< -o $@
 # These are of the Network page itself.
-UX_NETWORK := network-edit-list network-edit-list-narrow network-edit-basic network-edit-basic-narrow
+UX_NETWORK := network-edit-list network-edit-list-narrow network-edit-basic network-edit-basic-narrow \
+	network-edit-keep network-edit-keep-failed network-edit-keep-narrow
 $(patsubst %,$(UX_BIN)/%,$(UX_INNER) $(UX_NETWORK)): tests/ux/within.fsc tests/ux/named.fsc tests/displays/page.fsc tests/settings_collection_parity/ui.fsc tests/settings_frame_access/reader.fsc
 $(patsubst %,$(UX_BIN)/%,$(UX_INNER) $(UX_NETWORK)): private COMPILE += -I tests/shortcuts
 # Something that can lock the screen, or powerd offers neither that nor sleep.

@@ -10,7 +10,7 @@ UX_OUT := build/ux
 UX_BIN := build/ux-bin
 UX_SCENES := $(patsubst tests/ux/%.fsc,%,$(filter-out tests/ux/app.fsc tests/ux/blue.fsc tests/ux/cards.fsc tests/ux/clock.fsc tests/ux/folders.fsc tests/ux/hardware.fsc tests/ux/hardware_check.fsc tests/ux/level.fsc tests/ux/moment.fsc tests/ux/named.fsc tests/ux/no_clock.fsc tests/ux/note_files.fsc tests/ux/notes.fsc tests/ux/own_files.fsc tests/ux/setup_files.fsc tests/ux/sounds.fsc tests/ux/stage.fsc tests/ux/stopped.fsc tests/ux/stress.fsc tests/ux/timers.fsc tests/ux/weather_items.fsc tests/ux/within.fsc tests/ux/zones_file.fsc,$(wildcard tests/ux/*.fsc)))
 # Stand-in hardware, see tests/ux/hardware.fsc.
-UX_SERVICES := $(addprefix $(UX_BIN)/,fake-network full-network fake-bluetooth fake-audio fake-battery fake-power-profiles fake-printers fake-drives fake-weather)
+UX_SERVICES := $(addprefix $(UX_BIN)/,fake-network full-network fake-bluetooth fake-audio fake-battery fake-power-profiles fake-printers fake-drives fake-weather fake-dns)
 UX_SUFFIX := $(if $(filter silver,$(THEME)),-silver)$(if $(filter 200,$(SCALE)),-200)$(addprefix -,$(EFFECTS))
 UX_DESKTOP = $(addprefix $(LIVE_STAGE)/,lopix-wm lopix-session lopix-shell lopix-settings lopix-notifications lopix-powerd lopix-composite lopix-open-with lopix-screenshot lopix-screenshot-overlay lopix-recorder lopix-screen-share lopix-finder lopix-weather) build/live-logind $(UX_BIN)/ux-app $(UX_BIN)/clock.so $(UX_BIN)/moment.so $(UX_BIN)/no_clock.so $(UX_SERVICES)
 UX_RUN = bash -c 'DBUS_SYSTEM_BUS_ADDRESS="$$DBUS_SESSION_BUS_ADDRESS" exec /opt/ux/$(1)'
@@ -52,6 +52,7 @@ $(UX_BIN)/fake-battery: tests/battery/mock.fsc
 $(UX_BIN)/fake-printers: tests/customization/cups_fixture.fsc
 $(UX_BIN)/fake-power-profiles: tests/power_profiles/fixture.fsc
 $(UX_BIN)/fake-drives: tests/removable_media/fixture.fsc
+$(UX_BIN)/fake-dns: tests/dns_settings/stand_in.fsc tests/network_ops/fixture.fsc $(SHARED_INPUTS)
 $(UX_BIN)/fake-weather: tests/weather/stand_in.fsc $(SHARED_INPUTS)
 $(UX_SERVICES): ux-review.mk $(LIB_INPUTS) $(LIVE_STAMP) | $(UX_BIN)
 	$(COMPILE) -I tests $(firstword $(filter tests/%,$^)) -o $@
@@ -82,7 +83,7 @@ endif
 $(UX_BIN)/settings-touchscreen: private COMPILE += -I tests/shortcuts
 $(UX_BIN)/settings-touchscreen: tests/ux/named.fsc tests/displays/page.fsc tests/settings_collection_parity/ui.fsc tests/settings_frame_access/reader.fsc
 # The example of a page within a page. Only here is it a part of Settings.
-UX_INNER := network-edit-dns-custom network-edit-dns-all network-edit-narrow
+UX_INNER := network-edit-narrow
 ifneq ($(filter $(UX_INNER),$(SCENE)),)
 ux-shot: $(UX_BIN)/inner-settings
 ux-shot: private PRIVATE_EXTRA += --ro-bind "$(CURDIR)/$(UX_BIN)/inner-settings" /opt/lopix/bin/lopix-settings
@@ -93,6 +94,8 @@ $(UX_BIN)/inner-settings: $(SETTINGS_ENTRY) tests/settings_inner/network_page.fs
 UX_NETWORK := network-edit-list network-edit-list-narrow network-edit-basic network-edit-basic-narrow \
 	network-edit-keep network-edit-keep-failed network-edit-keep-narrow \
 	network-edit-general network-edit-wifi network-edit-ipv4 network-edit-ipv6 network-edit-route network-edit-wifi-narrow network-edit-ipv4-narrow \
+	network-edit-list-dns network-edit-dns-all network-edit-dns network-edit-dns-servers network-edit-dns-bootstrap network-edit-dns-custom \
+	network-edit-dns-narrow network-edit-dns-fault network-edit-dns-absent network-edit-dns-sign-in tray-network-dns dns-message \
 	network-edit-security network-edit-security-narrow network-edit-vpn network-edit-vpn-narrow network-edit-peer
 $(patsubst %,$(UX_BIN)/%,$(UX_INNER) $(UX_NETWORK)): tests/ux/within.fsc tests/ux/named.fsc tests/displays/page.fsc tests/settings_collection_parity/ui.fsc tests/settings_frame_access/reader.fsc
 $(patsubst %,$(UX_BIN)/%,$(UX_INNER) $(UX_NETWORK)): private COMPILE += -I tests/shortcuts

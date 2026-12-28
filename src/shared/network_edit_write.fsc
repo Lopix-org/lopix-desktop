@@ -1,0 +1,566 @@
+import lopix.service.bus as sd
+import shared.network_edit_draft as dr
+import shared.network_edit_wire as wire
+import shared.network_ops as net
+import std.mem
+
+// The settings to send: a copy of those that the service has, with only the
+// fields that changed in it. An old name of a value goes when its new name is
+// there too, or the service would take the old one.
+
+extern "libc.so.6" fn memfd_create(name: *const u8, flags: u32) -> i32
+@link_name("write")
+extern "libc.so.6" fn write_file(fd: i32, p: *const void, n: u64) -> i64
+@link_name("close")
+extern "libc.so.6" fn close_file(fd: i32) -> i32
+extern "libsystemd.so.0" fn sd_bus_message_append_string_memfd(m: *void, fd: i32, offset: u64, size: u64) -> i32
+extern "libsystemd.so.0" fn sd_bus_message_append_array_memfd(m: *void, kind: u8, fd: i32, offset: u64, size: u64) -> i32
+extern "libsystemd.so.0" fn sd_bus_message_peek_type(m: *void, kind: *u8, inner: **const u8) -> i32
+
+// Passwords that a person typed. shared belongs to the peer with this key.
+struct Shared { key: [dr.KEY]u8, secret: [dr.KEY]u8 }
+struct Secrets { password: [dr.NAME]u8, private_key: [dr.KEY]u8, shared: [dr.MAX_PEERS]Shared }
+
+struct Write {
+    // The settings to start from, and the same once more to look things up in.
+    source: *void, side: *void,
+    // Draft and what it was. To send the source as it is, both are the same.
+    d: *const dr.Draft, was: *const dr.Draft,
+    typed: *const Secrets,
+    // What GetSecrets gave, or null. The service forgets all passwords of a
+    // profile when it gets one of them, so then every one goes along.
+    old: *void,
+    // Settings to take DNS from, or null for those of the source.
+    fresh: *void,
+}
+
+fn put_number(m: *void, key: *const u8, code: u8, kind: *const u8, v: i64) -> bool {
+    // On this processor the low bytes come first, whatever the size.
+    var x = v
+    return open_value(m, key, kind) && sd.sd_bus_message_append_basic(m, code, &x) >= 0 && close_value(m)
+}
+fn put_i(m: *void, key: *const u8, v: i64) -> bool { return put_number(m, key, 'i', "i", v) }
+fn put_u(m: *void, key: *const u8, v: i64) -> bool { return put_number(m, key, 'u', "u", v) }
+fn put_choice(m: *void, key: *const u8, v: dr.Choice) -> bool { return put_i(m, key, v as i64 - 1) }
+fn open_value(m: *void, key: *const u8, kind: *const u8) -> bool {
+    return sd.sd_bus_message_open_container(m, 'e', "sv") >= 0 && sd.sd_bus_message_append_basic(m, 's', key) >= 0 &&
+        sd.sd_bus_message_open_container(m, 'v', kind) >= 0
+}
+fn close_value(m: *void) -> bool { return net.leave_out(m) && net.leave_out(m) }
+fn put_bytes(m: *void, key: *const u8, p: *const u8, n: i64) -> bool {
+    return open_value(m, key, "ay") && net.sd_bus_message_append_array(m, 'y', p, n as u64) >= 0 && close_value(m)
+}
+fn put_file(m: *void, key: *const u8, path: *const u8) -> bool {
+    var bytes: [dr.FILE + 8]u8
+    let n = str_len(path)
+    mem_copy_bytes(&bytes[0], wire.FILE_SCHEME, 7)
+    mem_copy_bytes(&bytes[7], path, n)
+    return put_bytes(m, key, &bytes[0], n + 8)
+}
+// A typed list, one text for each part.
+fn put_list(m: *void, key: *const u8, list: *const u8) -> bool {
+    var one: [dr.NAME]u8
+    var at = 0
+    if !open_value(m, key, "as") || sd.sd_bus_message_open_container(m, 'a', "s") < 0 { return false }
+    while dr.part(list, &at, &one[0], dr.NAME) { if sd.sd_bus_message_append_basic(m, 's', &one[0]) < 0 { return false } }
+    return net.leave_out(m) && close_value(m)
+}
+fn put_same(m: *void, key: *const u8, source: *void) -> bool {
+    return sd.sd_bus_message_open_container(m, 'e', "sv") >= 0 && sd.sd_bus_message_append_basic(m, 's', key) >= 0 &&
+        net.sd_bus_message_copy(m, source, 0) >= 0 && net.leave_out(m)
+}
+
+// ---- Passwords
+
+// A message that grows moves to new memory and leaves the old one as it was,
+// with what was in it. So a password goes in as a piece of memory of its own,
+// which never moves and which the kernel clears. n is without the 0 of a text.
+fn put_secret_bytes(m: *void, key: *const u8, p: *const u8, n: i64, is_text: bool) -> bool {
+    let fd = memfd_create("lopix-network", 3) // closed for programs we start, and can be sealed
+    if fd < 0 { return false }
+    defer close_file(fd)
+    if is_text {
+        return write_file(fd, p, n as u64 + 1) == n + 1 && open_value(m, key, "s") &&
+            sd_bus_message_append_string_memfd(m, fd, 0, n as u64 + 1) >= 0 && close_value(m)
+    }
+    return write_file(fd, p, n as u64) == n && open_value(m, key, "ay") &&
+        sd_bus_message_append_array_memfd(m, 'y', fd, 0, n as u64) >= 0 && close_value(m)
+}
+fn put_secret(m: *void, key: *const u8, text: *const u8) -> bool { return put_secret_bytes(m, key, text, str_len(text), true) }
+// The same from what GetSecrets gave.
+fn put_same_secret(m: *void, key: *const u8, source: *void) -> bool {
+    var kind: u8
+    var inner: *const u8
+    if sd_bus_message_peek_type(source, &kind, &inner) <= 0 || kind != 'v' { return false }
+    if str_equal(inner, "s") {
+        var text: *const u8
+        return net.value(source, 's', "s", &text) && put_secret(m, key, text)
+    }
+    if str_equal(inner, "ay") {
+        var bytes: *const void
+        var n: u64
+        if sd.sd_bus_message_enter_container(source, 'v', "ay") <= 0 || net.sd_bus_message_read_array(source, 'y', &bytes, &n) < 0 || !net.leave(source) { return false }
+        return n == 0 || put_secret_bytes(m, key, bytes as *const u8, n as i64, false)
+    }
+    return put_same(m, key, source)
+}
+
+// ---- Which field a key belongs to
+
+fn tunnel(e: dr.Eap) -> bool { return e == dr.Eap.Peap || e == dr.Eap.Ttls }
+fn ip_field(key: *const u8, first: i64) -> dr.Field {
+    var i = -1
+    if str_equal(key, "method") { i = 0 }
+    else if str_equal(key, "address-data") || str_equal(key, "addresses") { i = 1 }
+    else if str_equal(key, "gateway") { i = 2 }
+    else if str_equal(key, "route-data") || str_equal(key, "routes") { i = 3 }
+    else if str_equal(key, "never-default") { i = 4 }
+    else if str_equal(key, "ignore-auto-routes") { i = 5 }
+    else if str_equal(key, "route-metric") { i = 6 }
+    else if str_equal(key, "dhcp-send-hostname") || str_equal(key, "dhcp-send-hostname-v2") { i = 7 }
+    else if str_equal(key, "dns-search") { return dr.Field.Domains }
+    if i < 0 { return dr.Field.None }
+    return (first + i) as dr.Field
+}
+fn field_of(g: wire.Group, key: *const u8) -> dr.Field {
+    match g {
+        wire.Group.Connection => {
+            if str_equal(key, "id") { return dr.Field.Name }
+            if str_equal(key, "autoconnect") { return dr.Field.Auto }
+            if str_equal(key, "autoconnect-priority") { return dr.Field.Priority }
+            if str_equal(key, "metered") { return dr.Field.Metered }
+            if str_equal(key, "permissions") { return dr.Field.Who }
+            if str_equal(key, "secondaries") { return dr.Field.Vpns }
+            if str_equal(key, "dnssec") { return dr.Field.Dnssec }
+            if str_equal(key, "mdns") { return dr.Field.Mdns }
+            if str_equal(key, "llmnr") { return dr.Field.Llmnr }
+        }
+        wire.Group.Wifi, wire.Group.Cable => {
+            if str_equal(key, "ssid") { return dr.Field.Ssid }
+            if str_equal(key, "hidden") { return dr.Field.Hidden }
+            // A channel means nothing without its band.
+            if str_equal(key, "band") || str_equal(key, "channel") { return dr.Field.Band }
+            if str_equal(key, "bssid") { return dr.Field.Point }
+            if str_equal(key, "powersave") { return dr.Field.Power }
+            if str_equal(key, "assigned-mac-address") || str_equal(key, "cloned-mac-address") || str_equal(key, "mac-address-randomization") { return dr.Field.Mac }
+            if str_equal(key, "mtu") { return dr.Field.Mtu }
+            if str_equal(key, "security") { return dr.Field.Lock }
+        }
+        wire.Group.Lock => {
+            if str_equal(key, "psk") || str_equal(key, "psk-flags") { return dr.Field.Password }
+            if str_equal(key, "pmf") { return dr.Field.Pmf }
+            // These describe the lock of before.
+            if str_equal(key, "key-mgmt") || str_equal(key, "auth-alg") || str_equal(key, "proto") || str_equal(key, "pairwise") || str_equal(key, "group") ||
+                net.starts(key, "wep-") || net.starts(key, "leap-") { return dr.Field.Lock }
+        }
+        wire.Group.Company => {
+            if str_equal(key, "eap") { return dr.Field.Eap }
+            if str_equal(key, "identity") { return dr.Field.Identity }
+            if str_equal(key, "anonymous-identity") { return dr.Field.Outer }
+            if str_equal(key, "phase2-auth") || str_equal(key, "phase2-autheap") { return dr.Field.Inner }
+            if str_equal(key, "ca-cert") || str_equal(key, "ca-path") || str_equal(key, "system-ca-certs") { return dr.Field.Certificate }
+            if str_equal(key, "domain-suffix-match") || str_equal(key, "domain-match") { return dr.Field.ServerName }
+            if str_equal(key, "client-cert") { return dr.Field.ClientFile }
+            if str_equal(key, "private-key") { return dr.Field.KeyFile }
+            if net.starts(key, "password") || net.starts(key, "private-key-password") { return dr.Field.Password }
+        }
+        wire.Group.Ip4 => { return ip_field(key, dr.Field.Method4 as i64) }
+        wire.Group.Ip6 => {
+            if str_equal(key, "ip6-privacy") { return dr.Field.Privacy6 }
+            if str_equal(key, "addr-gen-mode") { return dr.Field.Mode6 }
+            return ip_field(key, dr.Field.Method6 as i64)
+        }
+        wire.Group.WireGuard => {
+            if str_equal(key, "private-key") || str_equal(key, "private-key-flags") { return dr.Field.PrivateKey }
+            if str_equal(key, "listen-port") { return dr.Field.Port }
+            if str_equal(key, "mtu") { return dr.Field.Mtu }
+            if str_equal(key, "peers") { return dr.Field.Peers }
+        }
+        _ => {}
+    }
+    return dr.Field.None
+}
+fn is(w: *const Write, f: dr.Field) -> bool { return dr.changed(w.d, w.was, f) }
+// Search domains may stand in either family, and the service refuses them
+// beside a method that has no DNS, so they move when a method changes.
+fn moves_domains(w: *const Write) -> bool {
+    return is(w, dr.Field.Domains) || (is(w, dr.Field.Method4) || is(w, dr.Field.Method6)) && (w.was.cut & dr.bit(dr.Field.Domains)) == 0
+}
+fn password_key(d: *const dr.Draft) -> *const u8 { if d.eap == dr.Eap.Tls { return "private-key-password" }; return "password" }
+
+// Whether a key of the source is left out, as a new value or a newer name stands for it.
+fn left_out(w: *const Write, g: wire.Group, key: *const u8) -> bool {
+    if g == wire.Group.Ip4 || g == wire.Group.Ip6 {
+        let name = wire.group_name(g)
+        if wire.is_dns(key) && w.fresh != null { return true }
+        if str_equal(key, "dns") { return wire.go(w.side, name, "dns-data") }
+        if str_equal(key, "addresses") && wire.go(w.side, name, "address-data") { return true }
+        if str_equal(key, "routes") && wire.go(w.side, name, "route-data") { return true }
+        if str_equal(key, "dhcp-send-hostname") && wire.go(w.side, name, "dhcp-send-hostname-v2") { return true }
+        if str_equal(key, "dns-search") { return moves_domains(w) }
+    }
+    if (g == wire.Group.Wifi || g == wire.Group.Cable) && (str_equal(key, "cloned-mac-address") || str_equal(key, "mac-address-randomization")) &&
+        wire.go(w.side, wire.group_name(g), "assigned-mac-address") { return true }
+    let f = field_of(g, key)
+    // Only the flags of the password that is new. Each method has its own.
+    if g == wire.Group.Company && f == dr.Field.Password {
+        let n = str_len(password_key(w.d))
+        if !new_flags(w) { return false }
+        return net.starts(key, password_key(w.d)) && str_equal(key + n, "-flags")
+    }
+    if g == wire.Group.WireGuard && f == dr.Field.Peers { return true }
+    return is(w, f)
+}
+fn new_flags(w: *const Write) -> bool { return w.d.new_password || w.d.eap == dr.Eap.Tls && (is(w, dr.Field.Eap) || is(w, dr.Field.Lock)) }
+
+// ---- New values
+
+fn put_connection(m: *void, w: *const Write, me: *const u8) -> bool {
+    let d = w.d
+    if is(w, dr.Field.Name) && !net.put_text(m, "id", &d.name[0]) { return false }
+    if is(w, dr.Field.Auto) && !net.put_flag(m, "autoconnect", d.auto) { return false }
+    if is(w, dr.Field.Priority) && !put_i(m, "autoconnect-priority", d.priority) { return false }
+    if is(w, dr.Field.Metered) && !put_i(m, "metered", d.metered as i64) { return false }
+    if is(w, dr.Field.Who) {
+        var one: [dr.NAME + 8]u8
+        if d.who == dr.Who.OnlyMe {
+            let n = str_len(me)
+            if n < 1 || n >= dr.NAME { return false }
+            mem_copy_bytes(&one[0], "user:", 5)
+            mem_copy_bytes(&one[5], me, n)
+            one[5 + n] = ':'
+        }
+        if !put_list(m, "permissions", &one[0]) { return false }
+    }
+    if is(w, dr.Field.Vpns) && !put_list(m, "secondaries", &d.vpns[0]) { return false }
+    if is(w, dr.Field.Dnssec) && !put_choice(m, "dnssec", d.dnssec) { return false }
+    if is(w, dr.Field.Mdns) && !put_choice(m, "mdns", d.mdns) { return false }
+    return !is(w, dr.Field.Llmnr) || put_choice(m, "llmnr", d.llmnr)
+}
+fn put_radio(m: *void, w: *const Write, wifi: bool) -> bool {
+    let d = w.d
+    if wifi {
+        var bytes: [6]u8
+        if is(w, dr.Field.Ssid) && !put_bytes(m, "ssid", &d.ssid[0], d.ssid_len) { return false }
+        if is(w, dr.Field.Hidden) && !net.put_flag(m, "hidden", d.hidden) { return false }
+        if is(w, dr.Field.Band) {
+            var band: *const u8 = null
+            if d.band == dr.Band.Ghz5 { band = "a" } else if d.band == dr.Band.Ghz24 { band = "bg" } else if d.band == dr.Band.Ghz6 { band = "6GHz" }
+            if band != null && !net.put_text(m, "band", band) { return false }
+        }
+        if is(w, dr.Field.Point) && d.point[0] != 0 && (!dr.parse_mac(&d.point[0], &bytes[0]) || !put_bytes(m, "bssid", &bytes[0], 6)) { return false }
+        if is(w, dr.Field.Power) && !put_u(m, "powersave", d.power as i64) { return false }
+    }
+    if is(w, dr.Field.Mac) {
+        var word: *const u8 = null
+        match d.mac {
+            dr.Mac.Real => { word = "permanent" }
+            dr.Mac.LeftAlone => { word = "preserve" }
+            dr.Mac.Random => { word = "random" }
+            dr.Mac.Stable => { word = "stable" }
+            dr.Mac.Own => { word = &d.own_mac[0] }
+            _ => {}
+        }
+        if word != null && !net.put_text(m, "assigned-mac-address", word) { return false }
+    }
+    return !is(w, dr.Field.Mtu) || put_u(m, "mtu", d.mtu)
+}
+fn put_lock(m: *void, w: *const Write) -> bool {
+    let d = w.d
+    if is(w, dr.Field.Lock) {
+        var word: *const u8 = "wpa-psk"
+        if d.lock == dr.Lock.Sae { word = "sae" } else if d.lock == dr.Lock.Enhanced { word = "owe" } else if d.lock == dr.Lock.Company { word = "wpa-eap" }
+        if !net.put_text(m, "key-mgmt", word) { return false }
+    }
+    if is(w, dr.Field.Pmf) && !put_i(m, "pmf", d.pmf as i64) { return false }
+    if !d.new_password || !dr.takes_password(d.lock) { return true }
+    // The service keeps it. A keyring or a question would need a helper that Lopix has not.
+    return put_secret(m, "psk", &w.typed.password[0]) && put_u(m, "psk-flags", 0)
+}
+fn put_company(m: *void, w: *const Write) -> bool {
+    let d = w.d
+    if is(w, dr.Field.Eap) && !put_list(m, "eap", wire.eap_name(d.eap)) { return false }
+    if is(w, dr.Field.Identity) && !net.put_text(m, "identity", &d.identity[0]) { return false }
+    if is(w, dr.Field.Outer) && d.outer[0] != 0 && !net.put_text(m, "anonymous-identity", &d.outer[0]) { return false }
+    if is(w, dr.Field.Inner) && d.inner != dr.Inner.None && !net.put_text(m, "phase2-auth", wire.inner_name(d.inner)) { return false }
+    if is(w, dr.Field.Certificate) {
+        if d.certificate == dr.Certificate.System && !net.put_flag(m, "system-ca-certs", true) { return false }
+        if d.certificate == dr.Certificate.File && !put_file(m, "ca-cert", &d.certificate_file[0]) { return false }
+    }
+    if is(w, dr.Field.ServerName) && d.server[0] != 0 {
+        var key: *const u8 = "domain-suffix-match"
+        if d.server_exact { key = "domain-match" }
+        if !net.put_text(m, key, &d.server[0]) { return false }
+    }
+    if is(w, dr.Field.ClientFile) && d.client_file[0] != 0 && !put_file(m, "client-cert", &d.client_file[0]) { return false }
+    if is(w, dr.Field.KeyFile) && d.key_file[0] != 0 && !put_file(m, "private-key", &d.key_file[0]) { return false }
+    if !new_flags(w) { return true }
+    if !d.new_password { return put_u(m, "private-key-password-flags", 4) }
+    if d.eap == dr.Eap.Tls { return put_secret(m, "private-key-password", &w.typed.password[0]) && put_u(m, "private-key-password-flags", 0) }
+    return put_secret(m, "password", &w.typed.password[0]) && put_u(m, "password-flags", 0)
+}
+
+// What an old item has beside the fields of the draft.
+fn put_rest(m: *void, w: *const Write, g: wire.Group, key: *const u8, from: i64, known: fn(*const u8) -> bool) -> bool {
+    if from < 1 { return true }
+    if !wire.go_item(w.side, wire.group_name(g), key, from - 1) { return false }
+    var name: *const u8
+    loop {
+        let rc = net.property(w.side, &name)
+        if rc <= 0 { return rc == 0 }
+        if known(name) { if !net.skip_value(w.side) { return false } } else if !put_same(m, name, w.side) { return false }
+        if !net.leave(w.side) { return false }
+    }
+}
+fn of_address(key: *const u8) -> bool { return str_equal(key, "address") || str_equal(key, "prefix") }
+fn of_route(key: *const u8) -> bool { return str_equal(key, "dest") || str_equal(key, "prefix") || str_equal(key, "next-hop") || str_equal(key, "metric") }
+fn of_peer(key: *const u8) -> bool { return str_equal(key, "public-key") || str_equal(key, "endpoint") || str_equal(key, "allowed-ips") || str_equal(key, "persistent-keepalive") }
+fn of_new_peer(key: *const u8) -> bool { return of_peer(key) || str_equal(key, "preshared-key-flags") }
+fn nothing(key: *const u8) -> bool { return false }
+
+fn put_sized(m: *void, name: *const u8, text: *const u8, six: bool) -> bool {
+    var ip: dr.Ip
+    var plain: [64]u8
+    if !dr.parse_ip(text, six, &ip) || ip.size < 0 { return false }
+    dr.ip_text(&ip, &plain[0])
+    return net.put_text(m, name, &plain[0]) && put_u(m, "prefix", ip.size)
+}
+// Without the spaces that a person typed.
+fn put_plain(m: *void, name: *const u8, text: *const u8, six: bool) -> bool {
+    var ip: dr.Ip
+    var plain: [64]u8
+    if !dr.parse_ip(text, six, &ip) { return false }
+    dr.ip_text(&ip, &plain[0])
+    return net.put_text(m, name, &plain[0])
+}
+fn open_items(m: *void, key: *const u8) -> bool { return open_value(m, key, "aa{sv}") && sd.sd_bus_message_open_container(m, 'a', "a{sv}") >= 0 }
+fn close_items(m: *void) -> bool { return net.leave_out(m) && close_value(m) }
+fn put_ip(m: *void, w: *const Write, g: wire.Group) -> bool {
+    let six = g == wire.Group.Ip6
+    var f = &w.d.ip4
+    var first = dr.Field.Method4 as i64
+    if six { f = &w.d.ip6; first = dr.Field.Method6 as i64 }
+    if is(w, first as dr.Field) && !net.put_text(m, "method", wire.method_name(f.method)) { return false }
+    if is(w, (first + 1) as dr.Field) {
+        if !open_items(m, "address-data") { return false }
+        for i in 0..f.address_count {
+            let a = &f.addresses[i]
+            if sd.sd_bus_message_open_container(m, 'a', "{sv}") < 0 || !put_sized(m, "address", &a.text[0], six) ||
+                !put_rest(m, w, g, "address-data", a.from, of_address) || !net.leave_out(m) { return false }
+        }
+        if !close_items(m) { return false }
+    }
+    if is(w, (first + 2) as dr.Field) && f.router[0] != 0 && !put_plain(m, "gateway", &f.router[0], six) { return false }
+    if is(w, (first + 3) as dr.Field) {
+        if !open_items(m, "route-data") { return false }
+        for i in 0..f.route_count {
+            let a = &f.routes[i]
+            if sd.sd_bus_message_open_container(m, 'a', "{sv}") < 0 || !put_sized(m, "dest", &a.network[0], six) { return false }
+            if a.router[0] != 0 && !put_plain(m, "next-hop", &a.router[0], six) { return false }
+            if a.metric >= 0 && !put_u(m, "metric", a.metric) { return false }
+            if !put_rest(m, w, g, "route-data", a.from, of_route) || !net.leave_out(m) { return false }
+        }
+        if !close_items(m) { return false }
+    }
+    if is(w, (first + 4) as dr.Field) && !net.put_flag(m, "never-default", f.never) { return false }
+    if is(w, (first + 5) as dr.Field) && !net.put_flag(m, "ignore-auto-routes", f.ignore_routes) { return false }
+    if is(w, (first + 6) as dr.Field) && !put_number(m, "route-metric", 'x', "x", f.metric) { return false }
+    if is(w, (first + 7) as dr.Field) {
+        var v = -1
+        if f.send_name == dr.Choice.Off { v = 0 } else if f.send_name != dr.Choice.Default { v = 1 }
+        if !put_i(m, "dhcp-send-hostname-v2", v) { return false }
+    }
+    if moves_domains(w) && w.d.domains[0] != 0 && six != dr.takes_dns(w.d.ip4.method) && dr.takes_dns(f.method) && !put_list(m, "dns-search", &w.d.domains[0]) { return false }
+    if !six { return true }
+    if is(w, dr.Field.Privacy6) && !put_choice(m, "ip6-privacy", w.d.privacy) { return false }
+    return !is(w, dr.Field.Mode6) || put_i(m, "addr-gen-mode", w.d.mode as i64)
+}
+
+// Leaves w.old at the shared key of this peer, and gives it.
+fn old_shared(w: *const Write, key: *const u8) -> *const u8 {
+    var i = 0
+    while wire.go_item(w.old, "wireguard", "peers", i) {
+        var name: *const u8
+        var text: *const u8
+        var secret: *const u8 = null
+        var mine = false
+        while net.property(w.old, &name) > 0 {
+            if str_equal(name, "public-key") || str_equal(name, "preshared-key") {
+                if !net.value(w.old, 's', "s", &text) { return null }
+                if name[1] == 'u' { mine = str_equal(text, key) } else { secret = text }
+            } else if !net.skip_value(w.old) { return null }
+            if !net.leave(w.old) { return null }
+        }
+        if mine { return secret }
+        i += 1
+    }
+    return null
+}
+fn typed_shared(w: *const Write, key: *const u8) -> *const u8 {
+    for i in 0..dr.MAX_PEERS { if str_equal(&w.typed.shared[i].key[0], key) { return &w.typed.shared[i].secret[0] } }
+    return null
+}
+// The key that a peer of the source has. It is in the message, not a copy.
+fn peer_key(w: *const Write, index: i64) -> *const u8 {
+    var name: *const u8
+    var text: *const u8
+    if !wire.go_item(w.side, "wireguard", "peers", index) { return null }
+    while net.property(w.side, &name) > 0 {
+        if str_equal(name, "public-key") { if net.value(w.side, 's', "s", &text) { return text }; return null }
+        if !net.skip_value(w.side) || !net.leave(w.side) { return null }
+    }
+    return null
+}
+fn put_shared(m: *void, secret: *const u8) -> bool { return secret == null || put_secret(m, "preshared-key", secret) }
+fn put_peers(m: *void, w: *const Write) -> bool {
+    let anew = is(w, dr.Field.Peers)
+    if !anew && !wire.go(w.side, "wireguard", "peers") { return true }
+    if !open_items(m, "peers") { return false }
+    if !anew {
+        // All of them, also those that the draft has no room for.
+        var i = 0
+        while wire.go_item(w.side, "wireguard", "peers", i) {
+            i += 1
+            if sd.sd_bus_message_open_container(m, 'a', "{sv}") < 0 || !put_rest(m, w, wire.Group.WireGuard, "peers", i, nothing) { return false }
+            let key = peer_key(w, i - 1)
+            if key == null || !put_shared(m, old_shared(w, key)) || !net.leave_out(m) { return false }
+        }
+        return close_items(m)
+    }
+    for i in 0..w.d.peer_count {
+        let a = &w.d.peers[i]
+        if sd.sd_bus_message_open_container(m, 'a', "{sv}") < 0 || !net.put_text(m, "public-key", &a.key[0]) { return false }
+        if a.endpoint[0] != 0 && !net.put_text(m, "endpoint", &a.endpoint[0]) { return false }
+        if a.allowed[0] != 0 && !put_list(m, "allowed-ips", &a.allowed[0]) { return false }
+        if a.awake > 0 && !put_u(m, "persistent-keepalive", a.awake) { return false }
+        if a.new_shared {
+            if !put_rest(m, w, wire.Group.WireGuard, "peers", a.from, of_new_peer) { return false }
+            let secret = typed_shared(w, &a.key[0])
+            if secret == null { return false }
+            // An empty one takes the key away.
+            if secret[0] != 0 && (!put_shared(m, secret) || !put_u(m, "preshared-key-flags", 0)) { return false }
+        } else {
+            if !put_rest(m, w, wire.Group.WireGuard, "peers", a.from, of_peer) { return false }
+            if a.from > 0 {
+                let key = peer_key(w, a.from - 1)
+                if key == null || !put_shared(m, old_shared(w, key)) { return false }
+            }
+        }
+        if !net.leave_out(m) { return false }
+    }
+    return close_items(m)
+}
+fn put_wireguard(m: *void, w: *const Write) -> bool {
+    if is(w, dr.Field.PrivateKey) && (!put_secret(m, "private-key", &w.typed.private_key[0]) || !put_u(m, "private-key-flags", 0)) { return false }
+    if is(w, dr.Field.Port) && !put_u(m, "listen-port", w.d.port) { return false }
+    if is(w, dr.Field.Mtu) && !put_u(m, "mtu", w.d.mtu) { return false }
+    return put_peers(m, w)
+}
+fn put_changed(m: *void, w: *const Write, g: wire.Group, me: *const u8) -> bool {
+    match g {
+        wire.Group.Connection => { return put_connection(m, w, me) }
+        wire.Group.Wifi => { return put_radio(m, w, true) }
+        wire.Group.Cable => { return put_radio(m, w, false) }
+        wire.Group.Lock => { return put_lock(m, w) }
+        wire.Group.Company => { return put_company(m, w) }
+        wire.Group.Ip4, wire.Group.Ip6 => { return put_ip(m, w, g) }
+        wire.Group.WireGuard => { return put_wireguard(m, w) }
+        _ => { return true }
+    }
+}
+
+// The old passwords that nothing new stands for.
+fn put_old(m: *void, w: *const Write, g: wire.Group) -> bool {
+    if g != wire.Group.Lock && g != wire.Group.Company && g != wire.Group.WireGuard || !wire.go_group(w.old, wire.group_name(g)) { return true }
+    loop {
+        var key: *const u8
+        let rc = net.property(w.old, &key)
+        if rc <= 0 { return rc == 0 }
+        var use = !str_equal(key, "peers")
+        if g == wire.Group.Lock { use = !is(w, dr.Field.Lock) || str_equal(key, "psk") && dr.takes_password(w.d.lock) }
+        if g == wire.Group.Company && is(w, dr.Field.Eap) { use = net.starts(key, password_key(w.d)) }
+        if use && field_of(g, key) == dr.Field.Password { use = !w.d.new_password || g == wire.Group.Company && !net.starts(key, password_key(w.d)) }
+        if use && field_of(g, key) == dr.Field.PrivateKey { use = !w.d.new_private_key }
+        if use { if !put_same_secret(m, key, w.old) { return false } } else if !net.skip_value(w.old) { return false }
+        if !net.leave(w.old) { return false }
+    }
+}
+// DNS as it is now, whatever the source says.
+fn put_dns(m: *void, w: *const Write, name: *const u8) -> bool {
+    if w.fresh == null || !wire.go_group(w.fresh, name) { return true }
+    loop {
+        var key: *const u8
+        let rc = net.property(w.fresh, &key)
+        if rc <= 0 { return rc == 0 }
+        if str_equal(key, "dns-data") || str_equal(key, "ignore-auto-dns") { if !put_same(m, key, w.fresh) { return false } }
+        else if !net.skip_value(w.fresh) { return false }
+        if !net.leave(w.fresh) { return false }
+    }
+}
+fn group_goes(w: *const Write, g: wire.Group) -> bool {
+    if !is(w, dr.Field.Lock) { return false }
+    return g == wire.Group.Lock && w.d.lock == dr.Lock.Open || g == wire.Group.Company && w.d.lock != dr.Lock.Company
+}
+// A group that the source has not and the draft needs.
+fn group_needed(w: *const Write, g: wire.Group) -> bool {
+    match g {
+        wire.Group.Wifi => { return w.d.kind == dr.Kind.Wifi }
+        wire.Group.Cable => { return w.d.kind == dr.Kind.Cable && (is(w, dr.Field.Mac) || is(w, dr.Field.Mtu)) }
+        wire.Group.Lock => { return w.d.kind == dr.Kind.Wifi && w.d.lock != dr.Lock.Open && is(w, dr.Field.Lock) }
+        wire.Group.Company => { return w.d.kind == dr.Kind.Wifi && w.d.lock == dr.Lock.Company && is(w, dr.Field.Lock) }
+        wire.Group.Ip4 => { return family_needed(w, dr.Field.Method4 as i64) }
+        wire.Group.Ip6 => { return family_needed(w, dr.Field.Method6 as i64) || is(w, dr.Field.Privacy6) || is(w, dr.Field.Mode6) }
+        _ => { return false }
+    }
+}
+fn family_needed(w: *const Write, first: i64) -> bool {
+    if is(w, dr.Field.Domains) { return true }
+    for i in 0..8 { if is(w, (first + i) as dr.Field) { return true } }
+    return false
+}
+
+// The whole a{sa{sv}}. False when it cannot be made; the message is then of no use.
+fn put(m: *void, w: *const Write, me: *const u8) -> bool {
+    if sd.sd_bus_message_open_container(m, 'a', "{sa{sv}}") < 0 || !wire.first_group(w.source) { return false }
+    var seen: u64
+    loop {
+        var name: *const u8
+        let rc = wire.next_group(w.source, &name)
+        if rc < 0 { return false }
+        if rc == 0 { break }
+        let g = wire.group_of(name)
+        seen |= 1u64 << (g as i64)
+        let goes = group_goes(w, g) || g == wire.Group.User && w.fresh != null
+        if !goes && (!net.open_group(m, name) || !put_changed(m, w, g, me)) { return false }
+        loop {
+            var key: *const u8
+            let more = net.property(w.source, &key)
+            if more < 0 { return false }
+            if more == 0 { break }
+            if goes || left_out(w, g, key) { if !net.skip_value(w.source) { return false } }
+            else if !put_same(m, key, w.source) { return false }
+            if !net.leave(w.source) { return false }
+        }
+        if !wire.leave_group(w.source) { return false }
+        if goes { continue }
+        if (g == wire.Group.Ip4 || g == wire.Group.Ip6) && !put_dns(m, w, name) { return false }
+        if !put_old(m, w, g) || !net.close_group(m) { return false }
+    }
+    for i in 0..wire.GROUPS {
+        let g = i as wire.Group
+        if (seen & (1u64 << i)) != 0 || !group_needed(w, g) { continue }
+        if !net.open_group(m, wire.group_name(g)) || !put_changed(m, w, g, me) || !put_old(m, w, g) || !net.close_group(m) { return false }
+    }
+    if w.fresh != null && wire.go_group(w.fresh, "user") {
+        if !net.open_group(m, "user") { return false }
+        loop {
+            var key: *const u8
+            let rc = net.property(w.fresh, &key)
+            if rc < 0 { return false }
+            if rc == 0 { break }
+            if !put_same(m, key, w.fresh) || !net.leave(w.fresh) { return false }
+        }
+        if !net.close_group(m) { return false }
+    }
+    return net.leave_out(m)
+}

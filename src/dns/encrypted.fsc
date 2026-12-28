@@ -1,0 +1,374 @@
+// Connections to an encrypted server, with libcurl. One link is one connection: for
+// HTTPS a libcurl multi handle that carries all questions as streams, for TLS the
+// bare encrypted connection of a transfer that only connects, with the questions
+// written one after the other (RFC 7858). The certificate and its name are always
+// checked. The address is always given, so libcurl never looks up a name, and it gets
+// no proxy, no cookies and no other address to follow.
+import dns.remote
+import dns.sys
+import dns.wire
+import shared.dns_choice
+import std.mem
+
+extern "libcurl.so.4" fn curl_global_init(flags: i64) -> i32
+extern "libcurl.so.4" fn curl_easy_init() -> *void
+extern "libcurl.so.4" fn curl_easy_setopt(h: *void, option: i32, ...) -> i32
+extern "libcurl.so.4" fn curl_easy_getinfo(h: *void, info: i32, ...) -> i32
+extern "libcurl.so.4" fn curl_easy_cleanup(h: *void)
+extern "libcurl.so.4" fn curl_easy_send(h: *void, data: *const u8, size: u64, done: *u64) -> i32
+extern "libcurl.so.4" fn curl_easy_recv(h: *void, out: *u8, size: u64, done: *u64) -> i32
+extern "libcurl.so.4" fn curl_slist_append(list: *void, text: *const u8) -> *void
+extern "libcurl.so.4" fn curl_slist_free_all(list: *void)
+extern "libcurl.so.4" fn curl_multi_init() -> *void
+extern "libcurl.so.4" fn curl_multi_cleanup(m: *void) -> i32
+extern "libcurl.so.4" fn curl_multi_setopt(m: *void, option: i32, ...) -> i32
+extern "libcurl.so.4" fn curl_multi_add_handle(m: *void, h: *void) -> i32
+extern "libcurl.so.4" fn curl_multi_remove_handle(m: *void, h: *void) -> i32
+extern "libcurl.so.4" fn curl_multi_socket_action(m: *void, fd: i32, what: i32, running: *i32) -> i32
+extern "libcurl.so.4" fn curl_multi_info_read(m: *void, left: *i32) -> *const Done
+
+struct Done { what: i32, easy: *void, result: i32 }
+
+// The options and results of curl.h and multi.h that are used here.
+enum Set { WriteData = 10001, Url = 10002, Proxy = 10004, SslVersion = 32, Post = 47, FollowLocation = 52, PostSize = 60,
+    VerifyPeer = 64, VerifyHost = 81, HttpVersion = 84, NoSignal = 99, NoDelay = 121, ConnectOnly = 141, ConnectTimeoutMs = 156,
+    Alpn = 226, PipeWait = 237, PostFields = 10015, HttpHeader = 10023, Private = 10103, Resolve = 10203,
+    ProtocolsStr = 10318, WriteFunction = 20011 }
+enum SetAll { Pipelining = 3, HostConnections = 7, Streams = 16, SocketData = 10002, TimerData = 10005, SocketFunction = 20001, TimerFunction = 20004 }
+const TLS_1_2 = 6
+const HTTP_1_1 = 2
+const HTTP_2 = 4 // With HTTP/1.1 for a server that has no HTTP/2.
+const INFO_STATUS = 0x200002
+const INFO_KIND = 0x100012
+const INFO_PRIVATE = 0x100015
+const INFO_SOCKET = 0x50002c
+const INFO_ENCRYPTED = 0x600038 // Microseconds until the encryption stood, 0 for never.
+const AGAIN = 81
+
+const MOST_LINKS = 64
+const WRITE_ROOM = 65536
+struct Link {
+    used: bool, turn: i64, who: i64, multi: *void, resolve: *void, url: [HOST+TEXT+32]u8,
+    // Up: the encryption stood once. Retired: silent, no new question gets it.
+    up: bool, retired: bool, born: i64, heard: i64, busy: i64, used_at: i64, timer: i64,
+    // Only for TLS.
+    easy: *void, fd: i64, came: *u8, came_len: i64, out: *u8, out_len: i64,
+}
+var links: [MOST_LINKS]Link
+var headers: *void
+
+fn start_curl() -> bool {
+    if headers != null { return true }
+    if curl_global_init(3) != 0 { return false }
+    let first = curl_slist_append(null,"Content-Type: application/dns-message")
+    if first == null { return false }
+    headers = curl_slist_append(first,"Accept: application/dns-message")
+    if headers == null { curl_slist_free_all(first); return false }
+    return true
+}
+fn stop_curl() { if headers != null { curl_slist_free_all(headers); headers = null } }
+
+// Libcurl says which sockets it waits for, and until when. Both only take a note.
+fn on_socket(easy: *void, fd: i32, what: i32, user: *void, mine: *void) -> i32 {
+    let i = user as i64
+    if what == 4 { unwatch(fd as i64); return 0 }
+    var for_what = 0u32
+    if (what&1) != 0 { for_what = IN }
+    if (what&2) != 0 { for_what = for_what|OUT }
+    if !watch(fd as i64,for_what,key(Owner.Curl,i,links[i].turn,fd as i64)) { return -1 }
+    return 0
+}
+fn on_timer(multi: *void, ms: i64, user: *void) -> i32 {
+    let l = &links[user as i64]
+    l.timer = 0
+    if ms >= 0 { l.timer = now_ms()+ms }
+    return 0
+}
+fn on_data(part: *const u8, size: u64, count: u64, user: *void) -> u64 {
+    let q = &questions[user as i64]
+    let n = (size*count) as i64
+    if n < 0 || n > ANSWER-q.got { q.too_long = true; return 0 }
+    if n == 0 { return 0 }
+    if q.got+n > q.room {
+        var room = q.room*2
+        if room < q.got+n { room = q.got+n }
+        if room < 1024 { room = 1024 }
+        if room > ANSWER { room = ANSWER }
+        let p = heap_alloc(room)
+        if p == null { return 0 }
+        if q.answer != null { mem_copy_bytes(p,q.answer,q.got); heap_free(q.answer) }
+        q.answer = p; q.room = room
+    }
+    mem_copy_bytes(q.answer+q.got,part,n)
+    q.got += n
+    return n as u64
+}
+fn number(h: *void, option: Set, value: i64) -> bool { return curl_easy_setopt(h,(option as i64) as i32,value) == 0 }
+fn words(h: *void, option: Set, value: *const u8) -> bool { return curl_easy_setopt(h,(option as i64) as i32,value) == 0 }
+fn list(h: *void, option: Set, value: *void) -> bool { return curl_easy_setopt(h,(option as i64) as i32,value) == 0 }
+
+// What every connection has. Without one of these it would be another kind of
+// connection, so then there is none.
+fn set_up(l: *const Link, h: *void) -> bool {
+    var connect = times.connect
+    if remotes[l.who].old_address { connect = times.connect_old }
+    return words(h,Set.Url,&l.url) && words(h,Set.ProtocolsStr,"https") && words(h,Set.Proxy,"") &&
+        number(h,Set.VerifyPeer,1) && number(h,Set.VerifyHost,2) && number(h,Set.SslVersion,TLS_1_2) &&
+        number(h,Set.FollowLocation,0) && number(h,Set.NoSignal,1) && number(h,Set.NoDelay,1) &&
+        number(h,Set.ConnectTimeoutMs,connect) && (l.resolve == null || list(h,Set.Resolve,l.resolve))
+}
+fn stood(h: *void) -> bool {
+    var us: i64
+    return curl_easy_getinfo(h,INFO_ENCRYPTED as i32,&us) == 0 && us > 0
+}
+
+// A new connection to the server of this remote, or -1.
+fn open_link(who: i64, now: i64) -> i64 {
+    var i = 0
+    while i < MOST_LINKS && links[i].used { i += 1 }
+    if i == MOST_LINKS { return -1 }
+    let l = &links[i]
+    let turn = l.turn+1
+    *l = Link { used:true,turn:turn,who:who,born:now,used_at:now,fd:-1 }
+    let r = &remotes[who]
+    let t = &r.plan.target
+    var w = Writer { text:l.url[..] }
+    write_text(&w,"https://")
+    if t.literal && t.address.six { write_byte(&w,'['); write_text(&w,&t.host); write_byte(&w,']') } else { write_text(&w,&t.host) }
+    write_byte(&w,':'); write_number(&w,t.port,10)
+    let tls = r.plan.encryption == Encryption.Tls
+    if tls { write_byte(&w,'/') } else { write_text(&w,&t.path) }
+    if !t.literal {
+        var pin: [HOST+512]u8
+        var p = Writer { text:pin[..] }
+        write_text(&p,&t.host); write_byte(&p,':'); write_number(&p,t.port,10)
+        var glue = ':' as u8
+        for k in 0..r.found.count {
+            let a = &r.found.list[k]
+            if a.scope != 0 { continue }
+            write_byte(&p,glue); glue = ','
+            if a.six { write_byte(&p,'['); write_address(&p,a); write_byte(&p,']') } else { write_address(&p,a) }
+        }
+        if glue == ':' || p.full { w.full = true } else { l.resolve = curl_slist_append(null,&pin) }
+        if l.resolve == null { w.full = true }
+    }
+    l.multi = curl_multi_init()
+    if w.full || l.multi == null || curl_multi_setopt(l.multi,SetAll.SocketData as i32,i) != 0 || curl_multi_setopt(l.multi,SetAll.TimerData as i32,i) != 0 ||
+        curl_multi_setopt(l.multi,SetAll.SocketFunction as i32,on_socket) != 0 || curl_multi_setopt(l.multi,SetAll.TimerFunction as i32,on_timer) != 0 ||
+        curl_multi_setopt(l.multi,SetAll.Pipelining as i32,2) != 0 || curl_multi_setopt(l.multi,SetAll.HostConnections as i32,4) != 0 ||
+        curl_multi_setopt(l.multi,SetAll.Streams as i32,MOST_QUESTIONS) != 0 ||
+        (tls && !open_tls(l)) { close_link(i); return -1 }
+    return i
+}
+fn open_tls(l: *Link) -> bool {
+    l.came = heap_alloc(ANSWER+2)
+    l.out = heap_alloc(WRITE_ROOM)
+    l.easy = curl_easy_init()
+    return l.came != null && l.out != null && l.easy != null && set_up(l,l.easy) && number(l.easy,Set.ConnectOnly,1) &&
+        number(l.easy,Set.Alpn,0) && number(l.easy,Set.HttpVersion,HTTP_1_1) && curl_multi_add_handle(l.multi,l.easy) == 0
+}
+// Its questions are taken away or answered by the caller.
+fn close_link(i: i64) {
+    let l = &links[i]
+    if !l.used { return }
+    for k in 0..questions_top { if questions[k].used && questions[k].link == i { leave_link(k) } }
+    if l.fd >= 0 { unwatch(l.fd); l.fd = -1 }
+    if l.easy != null { let _ = curl_multi_remove_handle(l.multi,l.easy); curl_easy_cleanup(l.easy); l.easy = null }
+    if l.multi != null { let _ = curl_multi_cleanup(l.multi); l.multi = null }
+    if l.resolve != null { curl_slist_free_all(l.resolve); l.resolve = null }
+    if l.came != null { heap_free(l.came); l.came = null }
+    if l.out != null { heap_free(l.out); l.out = null }
+    if l.who >= 0 && remotes[l.who].link == i { remotes[l.who].link = -1 }
+    l.used = false
+}
+fn retire(i: i64) {
+    let l = &links[i]
+    l.retired = true
+    if remotes[l.who].link == i { remotes[l.who].link = -1 }
+}
+// The question no longer waits for an answer on its link.
+fn leave_link(k: i64) {
+    let q = &questions[k]
+    if q.link < 0 { return }
+    let l = &links[q.link]
+    if q.easy != null { let _ = curl_multi_remove_handle(l.multi,q.easy); curl_easy_cleanup(q.easy); q.easy = null }
+    if q.answer != null { heap_free(q.answer); q.answer = null }
+    q.got = 0; q.room = 0; q.too_long = false
+    q.link = -1
+    l.busy -= 1
+}
+
+// ---- Asking ----------------------------------------------------------------------
+
+fn ask_link(i: i64, k: i64, now: i64) -> bool {
+    let l = &links[i]
+    let q = &questions[k]
+    q.link = i; q.written = false; q.sent_at = now
+    l.busy += 1; l.used_at = now
+    if remotes[l.who].plan.encryption == Encryption.Tls { return l.fd < 0 || write_tls(i,k,now) }
+    // Nobody outside can tell questions apart by an id (RFC 8484, 4.1).
+    put_u16(q.data[..],0,0)
+    q.written = true
+    let h = curl_easy_init()
+    q.easy = h
+    return h != null && set_up(l,h) && number(h,Set.HttpVersion,HTTP_2) && number(h,Set.PipeWait,1) && number(h,Set.Post,1) &&
+        number(h,Set.PostSize,q.len) && words(h,Set.PostFields,&q.data) && list(h,Set.HttpHeader,headers) && number(h,Set.Private,k) &&
+        number(h,Set.WriteData,k) && curl_easy_setopt(h,(Set.WriteFunction as i64) as i32,on_data) == 0 && curl_multi_add_handle(l.multi,h) == 0
+}
+fn write_tls(i: i64, k: i64, now: i64) -> bool {
+    let l = &links[i]
+    let q = &questions[k]
+    if l.out_len+q.len+2 > WRITE_ROOM { return false }
+    // An id that no other question on this connection has.
+    var id = random_id()
+    loop {
+        var taken = false
+        for n in 0..questions_top { taken = taken || (n != k && questions[n].used && questions[n].link == i && questions[n].written && questions[n].id == id) }
+        if !taken { break }
+        id = (id+1)&65535
+    }
+    q.id = id; q.written = true; q.sent_at = now
+    put_u16(q.data[..],0,id)
+    put_u16(l.out[..WRITE_ROOM],l.out_len,q.len)
+    mem_copy_bytes(l.out+l.out_len+2,&q.data,q.len)
+    l.out_len += q.len+2
+    return true
+}
+// False when the connection is broken.
+fn flush_tls(i: i64) -> bool {
+    let l = &links[i]
+    var what = IN
+    while l.out_len > 0 {
+        var n: u64
+        let result = curl_easy_send(l.easy,l.out,l.out_len as u64,&n)
+        if result == AGAIN { what = IN|OUT; break }
+        if result != 0 { return false }
+        l.out_len -= n as i64
+        if l.out_len > 0 { mem_move_bytes(l.out,l.out+(n as i64),l.out_len) }
+    }
+    return watch(l.fd,what,key(Owner.Tls,i,l.turn,l.fd))
+}
+
+// ---- Events ----------------------------------------------------------------------
+
+fn curl_ready(i: i64, turn: i64, fd: i64, what: u32, now: i64) {
+    if !links[i].used || (links[i].turn&65535) != turn { return }
+    var bits = 0
+    if (what&IN) != 0 { bits = 1 }
+    if (what&OUT) != 0 { bits = bits|2 }
+    if (what&0x18u32) != 0 { bits = bits|4 }
+    act(i,fd,bits,now)
+}
+struct Ended { easy: *void, result: i64 }
+fn act(i: i64, fd: i64, bits: i64, now: i64) {
+    let l = &links[i]
+    let turn = l.turn
+    var running: i32
+    let _ = curl_multi_socket_action(l.multi,fd as i32,bits as i32,&running)
+    // An answer that is on its way counts as a sign of life, too.
+    loop {
+        // Libcurl must not be called while its list is read, so first a copy.
+        var ended: [32]Ended
+        var n = 0
+        while n < 32 {
+            var left: i32
+            let d = curl_multi_info_read(l.multi,&left)
+            if d == null { break }
+            if d.what == 1 { ended[n] = Ended { easy:d.easy,result:d.result as i64 }; n += 1 }
+        }
+        for e in ended[..n] {
+            if !l.used || l.turn != turn { return }
+            if e.easy == l.easy { tls_connected(i,e.result,now); continue }
+            var k: i64
+            if curl_easy_getinfo(e.easy,INFO_PRIVATE as i32,&k) != 0 { continue }
+            if k >= 0 && k < MOST_QUESTIONS && questions[k].used && questions[k].easy == e.easy { https_ended(i,k,e.result,now) }
+        }
+        if n < 32 || !l.used || l.turn != turn { return }
+    }
+}
+// Another server than the one that was asked for, or one that nobody vouches for.
+fn untrusted(result: i64) -> bool { return result == 60 || result == 77 || result == 83 || result == 91 }
+fn https_ended(i: i64, k: i64, result: i64, now: i64) {
+    let l = &links[i]
+    let q = &questions[k]
+    if result == 0 {
+        l.up = true; l.heard = now
+        var status: i64
+        var kind: *const u8 = null
+        let _ = curl_easy_getinfo(q.easy,INFO_STATUS as i32,&status)
+        let _ = curl_easy_getinfo(q.easy,INFO_KIND as i32,&kind)
+        let want = "application/dns-message"
+        if status != 200 || kind == null || str_len(kind) < 23 || !same_text(kind[..23],want[..23]) || q.answer == null { bad_answer(k,now); return }
+        // The answer leaves the question before the question leaves its connection.
+        let p = q.answer
+        let n = q.got
+        q.answer = null
+        leave_link(k)
+        encrypted_answer(k,p[..n],now)
+        heap_free(p)
+        if l.used && l.retired && l.busy == 0 { close_link(i) }
+        return
+    }
+    if q.too_long || result == 8 || result == 61 { l.up = true; bad_answer(k,now); return }
+    if !l.up && stood(q.easy) { l.up = true }
+    if untrusted(result) { link_failed(i,Reason.Certificate,now); return }
+    // Never a connection, or no new one to that address any more.
+    if !l.up || result == 7 || result == 28 || result == 35 { link_failed(i,Reason.Unreachable,now); return }
+    ask_again(k,now)
+}
+fn tls_connected(i: i64, result: i64, now: i64) {
+    let l = &links[i]
+    var fd = -1i32
+    if result == 0 { let _ = curl_easy_getinfo(l.easy,INFO_SOCKET as i32,&fd) }
+    if untrusted(result) { link_failed(i,Reason.Certificate,now); return }
+    if result != 0 || fd < 0 { link_failed(i,Reason.Unreachable,now); return }
+    l.fd = fd as i64; l.up = true
+    // Its questions wait for an answer from now on.
+    for k in 0..questions_top { if questions[k].used && questions[k].link == i && !questions[k].written && !write_tls(i,k,now) { bad_answer(k,now) } }
+    if l.used && l.up && !flush_tls(i) { link_broken(i,now) }
+}
+fn tls_ready(i: i64, turn: i64, what: u32, now: i64) {
+    let l = &links[i]
+    if !l.used || (l.turn&65535) != turn { return }
+    let mine = l.turn
+    if (what&OUT) != 0 && !flush_tls(i) { link_broken(i,now); return }
+    loop {
+        var n: u64
+        let result = curl_easy_recv(l.easy,l.came+l.came_len,(ANSWER+2-l.came_len) as u64,&n)
+        if result == AGAIN { return }
+        if result != 0 || n == 0 { link_broken(i,now); return }
+        l.came_len += n as i64
+        l.heard = now
+        var at = 0
+        while l.came_len-at >= 2 {
+            let size = u16_at(l.came[..l.came_len],at)
+            if l.came_len-at-2 < size { break }
+            if size < HEAD { link_broken(i,now); return }
+            let m = l.came[at+2..at+2+size]
+            let id = u16_at(m,0)
+            // One that nobody waits for any more is dropped.
+            for k in 0..questions_top {
+                if questions[k].used && questions[k].link == i && questions[k].written && questions[k].id == id {
+                    leave_link(k)
+                    encrypted_answer(k,m,now)
+                    break
+                }
+            }
+            if !l.used || l.turn != mine { return }
+            at += size+2
+        }
+        l.came_len -= at
+        if at > 0 && l.came_len > 0 { mem_move_bytes(l.came,l.came+at,l.came_len) }
+        if l.retired && l.busy == 0 { close_link(i); return }
+    }
+}
+fn links_due(now: i64) {
+    for i in 0..MOST_LINKS {
+        let l = &links[i]
+        if l.used && l.timer != 0 && now >= l.timer { l.timer = 0; act(i,-1,0,now) }
+        if l.used && l.retired && l.busy == 0 { close_link(i) }
+    }
+}
+fn links_next(best: *i64) {
+    for i in 0..MOST_LINKS { if links[i].used && links[i].timer != 0 && links[i].timer < *best { *best = links[i].timer } }
+}

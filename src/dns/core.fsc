@@ -1,0 +1,382 @@
+// The forwarding of lopix-dns: listeners on loopback addresses, each with a choice of
+// a server, and the clients that ask them. One loop does everything and never waits
+// for one server. Where choices come from is not known here: whoever runs it calls
+//
+//   start, stop                 once
+//   add, change, remove, wake   listeners, at any time
+//   state, changes              how a listener is, and whether anything is new
+//   test, tested, end_test      one question with any choice, without a listener
+//   descriptor, wait_ms, turn   the loop, alone or inside the loop of a bus
+//
+// Names that were asked for are never written anywhere.
+import dns.encrypted
+import dns.plain
+import dns.remote
+import dns.sys
+import dns.wire
+import shared.dns_choice
+import std.mem
+import std.os
+
+const MOST_LISTENERS = 32
+const MOST_CLIENTS = 64
+const CLIENT_QUESTIONS = 32 // That one connection may have open.
+const CLIENT_ROOM = 262144  // Bytes of answers that a client did not take yet.
+
+// Who asked: an address for a datagram, a client's connection otherwise.
+struct From { listener: i64, turn: i64, client: i64, client_turn: i64, address: Sockaddr }
+struct Listener { used: bool, turn: i64, datagrams: i64, streams: i64, who: i64 }
+struct Client {
+    used: bool, turn: i64, listener: i64, fd: i64, came: [QUESTION+2]u8, came_len: i64,
+    out: *u8, out_from: i64, out_len: i64, out_room: i64, open: i64, touched: i64, ended: bool,
+}
+var listeners: [MOST_LISTENERS]Listener
+var clients: [MOST_CLIENTS]Client
+var clients_open: i64
+var incoming: [QUESTION+1]u8
+
+enum Status { Ok, Failing, Off }
+struct State { status: Status, reason: Reason }
+
+fn start() -> bool {
+    if set >= 0 { return true }
+    // A connection that the other side closed is an error to handle, not the end.
+    let _ = signal(13,1)
+    set = epoll_create1(0x80000) as i64
+    if set < 0 || !start_curl() { stop(); return false }
+    return true
+}
+fn stop() {
+    for i in 0..MOST_LISTENERS { drop_listener(i) }
+    for i in 0..MOST_REMOTES { end_remote(i) }
+    stop_curl()
+    if set >= 0 { let _ = os_close(set) }
+    set = -1
+}
+
+// ---- Listeners ------------------------------------------------------------------------
+
+// A listener is found by a number that no other one had or will have soon.
+fn listener_of(id: i64) -> *Listener {
+    let i = id&255
+    if id < 0 || i >= MOST_LISTENERS || !listeners[i].used || listeners[i].turn != id>>8 { return null }
+    return &listeners[i]
+}
+enum Trouble { NotLoopback = -1, InUse = -2, NotAllowed = -3, Full = -4, System = -5 }
+fn trouble() -> i64 {
+    let e = errno()
+    if e == 98 { return Trouble.InUse }
+    if e == 13 || e == 1 { return Trouble.NotAllowed }
+    return Trouble.System
+}
+fn bound(at: *const Address, port: i64, kind: i64) -> i64 {
+    let fd = new_socket(at,kind)
+    if fd < 0 { return fd }
+    let yes = 1i32
+    let s = sockaddr(at,port)
+    if kind == STREAM { let _ = setsockopt(fd as i32,1,2,&yes,4) }
+    if bind(fd as i32,&s,s.size) != 0 || (kind == STREAM && listen(fd as i32,64) != 0) {
+        let why = trouble()
+        close_fd(fd)
+        return why
+    }
+    return fd
+}
+// Answers questions at this address from now on. Returns the number of the listener,
+// or a Trouble. A choice that is not right listens too, and answers with errors.
+fn add(at: *const Address, port: i64, choice: *const Choice, network: *const Network) -> i64 {
+    if !loopback(at) { return Trouble.NotLoopback }
+    var i = 0
+    while i < MOST_LISTENERS && listeners[i].used { i += 1 }
+    if i == MOST_LISTENERS { return Trouble.Full }
+    let l = &listeners[i]
+    let d = bound(at,port,DATAGRAM)
+    if d < 0 { return d }
+    let s = bound(at,port,STREAM)
+    if s < 0 { close_fd(d); return s }
+    let who = new_remote(choice,network,false,now_ms())
+    let turn = l.turn+1
+    if who < 0 || !watch(d,IN,key(Owner.Listener,i*2,turn,d)) || !watch(s,IN,key(Owner.Listener,i*2+1,turn,s)) {
+        if who >= 0 { end_remote(who) }
+        close_fd(d); close_fd(s)
+        return Trouble.Full
+    }
+    *l = Listener { used:true,turn:turn,datagrams:d,streams:s,who:who }
+    changed += 1
+    return turn<<8|i
+}
+// Another choice or another network for a listener. What is open gets an error, and
+// nothing of it reaches the new server.
+fn change(id: i64, choice: *const Choice, network: *const Network) -> bool {
+    let l = listener_of(id)
+    if l == null { return false }
+    let who = new_remote(choice,network,false,now_ms())
+    if who < 0 { return false }
+    end_remote(l.who)
+    l.who = who
+    changed += 1
+    return true
+}
+fn drop_listener(i: i64) {
+    let l = &listeners[i]
+    if !l.used { return }
+    end_remote(l.who)
+    for c in 0..MOST_CLIENTS { if clients[c].used && clients[c].listener == i { close_client(c) } }
+    unwatch(l.datagrams); unwatch(l.streams)
+    close_fd(l.datagrams); close_fd(l.streams)
+    l.used = false
+    changed += 1
+}
+fn remove(id: i64) { if listener_of(id) != null { drop_listener(id&255) } }
+// The network is back or another one: forget that the server was dead, and leave
+// connections that may be dead without a word.
+fn wake(id: i64) {
+    let l = listener_of(id)
+    if l == null { return }
+    let r = &remotes[l.who]
+    if r.link >= 0 { retire(r.link) }
+    r.pause = 0; r.failed_at = -times.old_news
+}
+fn state(id: i64) -> State {
+    let l = listener_of(id)
+    if l == null { return State { status:Status.Off } }
+    let r = &remotes[l.who]
+    if r.dead { return State { status:Status.Failing,reason:r.reason } }
+    if !encrypts(r) { return State { status:Status.Off } }
+    return State { status:Status.Ok }
+}
+// Another number than before when state() may say something new.
+fn changes() -> i64 { return changed }
+
+// ---- One question to try a choice ---------------------------------------------------------
+
+struct Result { reason: Reason, ms: i64 }
+// Returns a number for tested(), or -1 when too many run. It takes 4 seconds at most.
+fn test(choice: *const Choice, network: *const Network) -> i64 {
+    let now = now_ms()
+    let who = new_remote(choice,network,true,now)
+    if who < 0 { return -1 }
+    if remotes[who].valid {
+        let k = ask_root(Kind.Test,who,now)
+        if k < 0 { end_remote(who); return -1 }
+        place(k,now)
+    }
+    return remotes[who].turn<<8|who
+}
+fn test_of(id: i64) -> i64 {
+    let i = id&255
+    if id < 0 || i >= MOST_REMOTES || !remotes[i].used || !remotes[i].test || remotes[i].turn != id>>8 { return -1 }
+    return i
+}
+// True when it has ended. Then out is how.
+fn tested(id: i64, out: *Result) -> bool {
+    let i = test_of(id)
+    if i < 0 || !remotes[i].ended { return false }
+    *out = Result { reason:remotes[i].reason,ms:remotes[i].took }
+    return true
+}
+// Always, also for one that has not ended.
+fn end_test(id: i64) { let i = test_of(id); if i >= 0 { end_remote(i) } }
+
+// ---- Clients --------------------------------------------------------------------------------
+
+fn receive(i: i64, now: i64) {
+    let l = &listeners[i]
+    for n in 0..64 {
+        var from = From { listener:i,turn:l.turn,client:-1 }
+        from.address.size = 28
+        let size = recvfrom(l.datagrams as i32,&incoming,(QUESTION+1) as u64,0,&from.address,&from.address.size)
+        if size < 0 { return }
+        if size >= HEAD { take(l.who,incoming[..size],&from,now) }
+    }
+}
+// A message of a client. An answer to nothing gets none, or two servers could keep
+// each other busy.
+fn take(who: i64, m: []u8, from: *const From, now: i64) {
+    if is_answer(m) { return }
+    var asked: Asked
+    var why = FORMAT_ERROR
+    if m.len <= QUESTION { why = read_question(m,&asked) }
+    if from.client >= 0 { clients[from.client].open += 1 }
+    if why == 0 {
+        if submit(who,m,&asked,from,now) { return }
+        why = SERVER_FAILED
+    } else { asked = Asked { end:HEAD,room:512 } }
+    var out: [QUESTION+16]u8
+    let n = write_reply(m,&asked,why,false,out[..])
+    deliver(from,out[..n],512)
+}
+// To the one who asked, if they are still there.
+fn deliver(from: *const From, m: []const u8, room: i64) {
+    let l = &listeners[from.listener]
+    if !l.used || l.turn != from.turn { return }
+    if from.client < 0 {
+        let _ = sendto(l.datagrams as i32,m.ptr,m.len as u64,QUIET as i32,&from.address,from.address.size)
+        return
+    }
+    let c = &clients[from.client]
+    if !c.used || c.turn != from.client_turn { return }
+    c.open -= 1
+    let need = c.out_len+m.len+2
+    if need > CLIENT_ROOM { close_client(from.client); return }
+    if c.out_from+need > c.out_room {
+        var size = CLIENT_ROOM
+        if need < 2048 { size = 4096 } else if need < CLIENT_ROOM/2 { size = need*2 }
+        let p = heap_alloc(size)
+        if p == null { close_client(from.client); return }
+        if c.out != null {
+            if c.out_len > 0 { mem_copy_bytes(p,c.out+c.out_from,c.out_len) }
+            heap_free(c.out)
+        }
+        c.out = p; c.out_room = size; c.out_from = 0
+    }
+    let at = c.out_from+c.out_len
+    put_u16(c.out[..c.out_room],at,m.len)
+    mem_copy_bytes(c.out+at+2,m.ptr,m.len)
+    c.out_len = need
+    c.touched = now_ms()
+    write_client(from.client)
+}
+fn welcome(i: i64, now: i64) {
+    let l = &listeners[i]
+    for n in 0..16 {
+        let fd = accept4(l.streams as i32,null,null,CLOSE_LATER as i32) as i64
+        if fd < 0 { return }
+        var c = 0
+        while c < MOST_CLIENTS && clients[c].used { c += 1 }
+        if c == MOST_CLIENTS { c = quietest() }
+        if c < 0 { close_fd(fd); continue }
+        let turn = clients[c].turn+1
+        let one = &clients[c]
+        one.used = true; one.turn = turn; one.listener = i; one.fd = fd; one.came_len = 0; one.out = null
+        one.out_from = 0; one.out_len = 0; one.out_room = 0; one.open = 0; one.touched = now; one.ended = false
+        clients_open += 1
+        if !watch(fd,IN,key(Owner.Client,c,turn,fd)) { close_client(c) }
+    }
+}
+// Makes room: the one without a question that was quiet longest.
+fn quietest() -> i64 {
+    var best = -1
+    for c in 0..MOST_CLIENTS {
+        if clients[c].open > 0 || clients[c].out_len > 0 { continue }
+        if best < 0 || clients[c].touched < clients[best].touched { best = c }
+    }
+    if best >= 0 { close_client(best) }
+    return best
+}
+fn close_client(i: i64) {
+    let c = &clients[i]
+    if !c.used { return }
+    unwatch(c.fd); close_fd(c.fd)
+    if c.out != null { heap_free(c.out); c.out = null }
+    c.used = false
+    clients_open -= 1
+}
+// Writes what the client takes now, and waits only for what is of use.
+fn write_client(i: i64) {
+    let c = &clients[i]
+    while c.out_len > 0 {
+        let n = sendto(c.fd as i32,c.out+c.out_from,c.out_len as u64,QUIET as i32,null,0)
+        if n < 0 && errno() == TRY_AGAIN { break }
+        if n <= 0 { close_client(i); return }
+        c.out_from += n; c.out_len -= n
+    }
+    if c.out_len == 0 { c.out_from = 0 }
+    if c.ended && c.open == 0 && c.out_len == 0 { close_client(i); return }
+    var what = 0u32
+    if c.out_len > 0 { what = OUT }
+    if !c.ended && has_room(c) { what = what|IN }
+    let _ = watch(c.fd,what,key(Owner.Client,i,c.turn,c.fd))
+}
+fn has_room(c: *const Client) -> bool { return c.open < CLIENT_QUESTIONS && c.out_len < CLIENT_ROOM/4 }
+fn client_ready(i: i64, turn: i64, what: u32, now: i64) {
+    let c = &clients[i]
+    if !c.used || (c.turn&65535) != turn { return }
+    let mine = c.turn
+    c.touched = now
+    // Gone in both directions: nobody reads an answer.
+    if (what&0x18u32) != 0 { close_client(i); return }
+    if (what&IN) != 0 && !c.ended && c.came_len < QUESTION+2 {
+        let n = recvfrom(c.fd as i32,&c.came[c.came_len],(QUESTION+2-c.came_len) as u64,0,null,null)
+        if n < 0 && errno() != TRY_AGAIN { close_client(i); return }
+        if n == 0 { c.ended = true }
+        if n > 0 { c.came_len += n }
+    }
+    // Whole questions, as many as the client may have open. The rest waits here.
+    while c.came_len >= 2 && has_room(c) {
+        let size = u16_at(c.came[..],0)
+        if size < HEAD || size > QUESTION { close_client(i); return }
+        if c.came_len < size+2 { break }
+        var m: [QUESTION]u8
+        mem_copy_bytes(&m,&c.came[2],size)
+        c.came_len -= size+2
+        if c.came_len > 0 { mem_move_bytes(&c.came[0],&c.came[size+2],c.came_len) }
+        let from = From { listener:c.listener,turn:listeners[c.listener].turn,client:i,client_turn:mine }
+        take(listeners[c.listener].who,m[..size],&from,now)
+        if !c.used || c.turn != mine { return }
+    }
+    write_client(i)
+}
+fn clients_due(now: i64) {
+    if clients_open == 0 { return }
+    for i in 0..MOST_CLIENTS {
+        let c = &clients[i]
+        if !c.used { continue }
+        // Room again for questions that were already read.
+        if c.came_len >= 2 && has_room(c) && c.came_len >= 2+u16_at(c.came[..],0) { client_ready(i,c.turn&65535,0,now) }
+        if c.used && c.open == 0 && now-c.touched >= times.client { close_client(i) }
+    }
+}
+fn clients_next(best: *i64) {
+    if clients_open == 0 { return }
+    for i in 0..MOST_CLIENTS {
+        let c = &clients[i]
+        if !c.used || c.open > 0 { continue }
+        if c.touched+times.client < *best { *best = c.touched+times.client }
+    }
+}
+
+// ---- The loop ---------------------------------------------------------------------------------
+
+// Can be read when there is something to do, for a loop of somebody else.
+fn descriptor() -> i64 { return set }
+const NEVER = 0x7fffffffffffffff
+// Milliseconds until turn() has something to do without any event, or -1 for never.
+fn wait_ms() -> i64 {
+    var best = NEVER
+    links_next(&best); asks_next(&best); remotes_next(&best); clients_next(&best)
+    if best == NEVER { return -1 }
+    let left = best-now_ms()
+    if left < 0 { return 0 }
+    return left
+}
+// Waits for something to do, this many milliseconds at most or without an end for -1,
+// and does it. Returns how many things happened.
+fn turn(most: i64) -> i64 {
+    var events: [64]Event
+    var wait = wait_ms()
+    if most >= 0 && (wait < 0 || wait > most) { wait = most }
+    let n = epoll_wait(set as i32,&events,64,wait as i32) as i64
+    let now = now_ms()
+    for i in 0..n {
+        let k = events[i].key as i64
+        let what = events[i].what
+        let at = (k>>48)&4095
+        let time = (k>>32)&65535
+        let fd = k&0xffffffff
+        match (k>>60) as Owner {
+            Owner.Listener => {
+                let l = &listeners[at/2]
+                if l.used && (l.turn&65535) == time { if at%2 == 0 { receive(at/2,now) } else { welcome(at/2,now) } }
+            }
+            Owner.Client => { client_ready(at,time,what,now) }
+            Owner.Ask => { ask_ready(at,time,what,now) }
+            Owner.Curl => { curl_ready(at,time,fd,what,now) }
+            Owner.Tls => { tls_ready(at,time,what,now) }
+            _ => {}
+        }
+    }
+    links_due(now); remotes_due(now); asks_due(now); clients_due(now)
+    if n < 0 { return 0 }
+    return n
+}

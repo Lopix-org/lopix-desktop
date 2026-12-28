@@ -1,0 +1,628 @@
+import lopix.service.bus as sd
+import shared.network_edit_draft as dr
+import shared.network_ops as net
+import std.mem
+
+// Between the settings of NetworkManager, an a{sa{sv}}, and a draft. Whatever is
+// not in the draft, and whatever nobody changed, is copied from one message to
+// the other as it came. Names and types are those of nm-settings-dbus(5).
+extern "libsystemd.so.0" fn sd_bus_message_peek_type(m: *void, code: *u8, contents: **const u8) -> i32
+extern "libsystemd.so.0" fn sd_bus_message_seal(m: *void, cookie: u64, timeout: u64) -> i32
+
+enum Group { Connection, Wifi, Lock, Company, Cable, Ip4, Ip6, WireGuard, User, Other }
+const GROUPS = 9
+const FILE_SCHEME = "file://"
+
+fn group_name(g: Group) -> *const u8 {
+    match g {
+        Group.Connection => { return "connection" }
+        Group.Wifi => { return "802-11-wireless" }
+        Group.Lock => { return "802-11-wireless-security" }
+        Group.Company => { return "802-1x" }
+        Group.Cable => { return "802-3-ethernet" }
+        Group.Ip4 => { return "ipv4" }
+        Group.Ip6 => { return "ipv6" }
+        Group.WireGuard => { return "wireguard" }
+        Group.User => { return "user" }
+        Group.Other => { return "" }
+    }
+}
+fn group_of(name: *const u8) -> Group {
+    for i in 0..GROUPS { if str_equal(name, group_name(i as Group)) { return i as Group } }
+    return Group.Other
+}
+fn is_dns(key: *const u8) -> bool { return str_equal(key, "dns") || str_equal(key, "dns-data") || str_equal(key, "ignore-auto-dns") }
+
+// ---- Walking a message
+
+// A second message with the same settings. Null on a fault.
+fn copy_of(bus: *void, source: *void) -> *void {
+    var m: *void
+    if sd.sd_bus_message_new_method_call(bus, &m, "org.lopix.Copy", "/", "org.lopix.Copy", "Copy") < 0 { return null }
+    if net.sd_bus_message_rewind(source, 1) < 0 || net.sd_bus_message_copy(m, source, 1) < 0 || sd_bus_message_seal(m, 1, 0) < 0 {
+        return sd.sd_bus_message_unref(m)
+    }
+    return m
+}
+// The next group of an a{sa{sv}}: 1 with its name, 0 at the end, less on a fault.
+fn next_group(m: *void, name: **const u8) -> i32 {
+    let rc = sd.sd_bus_message_enter_container(m, 'e', "sa{sv}")
+    if rc <= 0 { return rc }
+    if sd.sd_bus_message_read_basic(m, 's', name) <= 0 || sd.sd_bus_message_enter_container(m, 'a', "{sv}") <= 0 { return -1 }
+    return 1
+}
+fn leave_group(m: *void) -> bool { return net.leave(m) && net.leave(m) }
+fn first_group(m: *void) -> bool { return net.sd_bus_message_rewind(m, 1) >= 0 && sd.sd_bus_message_enter_container(m, 'a', "{sa{sv}}") > 0 }
+// Goes to the entries of a group.
+fn go_group(m: *void, group: *const u8) -> bool {
+    if m == null || !first_group(m) { return false }
+    var name: *const u8
+    while next_group(m, &name) > 0 {
+        if str_equal(name, group) { return true }
+        var key: *const u8
+        while net.property(m, &key) > 0 { if !net.skip_value(m) || !net.leave(m) { return false } }
+        if !leave_group(m) { return false }
+    }
+    return false
+}
+// Goes to the value of a key.
+fn go(m: *void, group: *const u8, key: *const u8) -> bool {
+    if !go_group(m, group) { return false }
+    var name: *const u8
+    while net.property(m, &name) > 0 {
+        if str_equal(name, key) { return true }
+        if !net.skip_value(m) || !net.leave(m) { return false }
+    }
+    return false
+}
+// Goes to the entries of one item in a list of a{sv}.
+fn go_item(m: *void, group: *const u8, key: *const u8, index: i64) -> bool {
+    if !go(m, group, key) || sd.sd_bus_message_enter_container(m, 'v', "aa{sv}") <= 0 ||
+        sd.sd_bus_message_enter_container(m, 'a', "a{sv}") <= 0 { return false }
+    for i in 0..index { if net.sd_bus_message_skip(m, "a{sv}") <= 0 { return false } }
+    return sd.sd_bus_message_enter_container(m, 'a', "{sv}") > 0
+}
+
+// ---- Whether two profiles say the same
+
+const PRIME = 1099511628211u64
+fn mix(h: u64) -> u64 {
+    var x = (h ^ (h >> 33)) * 0xff51afd7ed558ccdu64
+    x = (x ^ (x >> 33)) * 0xc4ceb9fe1a85ec53u64
+    return x ^ (x >> 33)
+}
+fn text_hash(s: *const u8) -> u64 { return hash_fnv1a(s, str_len(s)) }
+// One value of any type. The entries of a map count in any order.
+fn value_hash(m: *void, out: *u64) -> i32 {
+    var code: u8
+    var contents: *const u8
+    let rc = sd_bus_message_peek_type(m, &code, &contents)
+    if rc <= 0 { return rc }
+    var h = mix(code as u64)
+    if code == 'a' || code == 'v' || code == 'r' || code == 'e' {
+        let map = code == 'a' && contents[0] == '{'
+        h = mix(h ^ text_hash(contents))
+        if sd.sd_bus_message_enter_container(m, code, contents) <= 0 { return -1 }
+        loop {
+            var one: u64
+            let more = value_hash(m, &one)
+            if more < 0 { return -1 }
+            if more == 0 { break }
+            if map { h += mix(one) } else { h = mix(h * PRIME ^ one) }
+        }
+        if !net.leave(m) { return -1 }
+    } else if code == 's' || code == 'o' || code == 'g' {
+        var s: *const u8
+        if sd.sd_bus_message_read_basic(m, code, &s) <= 0 { return -1 }
+        h = mix(h ^ text_hash(s))
+    } else {
+        var v: u64
+        if sd.sd_bus_message_read_basic(m, code, &v) <= 0 { return -1 }
+        h = mix(h ^ v)
+    }
+    *out = h
+    return 1
+}
+// user.data without what lopix-dns keeps there.
+fn notes_hash(m: *void, out: *u64) -> bool {
+    if sd.sd_bus_message_enter_container(m, 'v', "a{ss}") <= 0 || sd.sd_bus_message_enter_container(m, 'a', "{ss}") <= 0 { return false }
+    var sum: u64
+    loop {
+        let rc = sd.sd_bus_message_enter_container(m, 'e', "ss")
+        if rc < 0 { return false }
+        if rc == 0 { break }
+        var key: *const u8
+        var text: *const u8
+        if sd.sd_bus_message_read_basic(m, 's', &key) <= 0 || sd.sd_bus_message_read_basic(m, 's', &text) <= 0 || !net.leave(m) { return false }
+        if !net.starts(key, "lopix.dns.") { sum += mix(text_hash(key) * PRIME ^ text_hash(text)) }
+    }
+    *out = sum
+    return net.leave(m) && net.leave(m)
+}
+// A number for all settings that a person or a program can change. Not for the
+// time of the last use, the access points seen, and DNS, which is up to lopix-dns.
+// 0 on a fault.
+fn fingerprint(m: *void) -> u64 {
+    if !first_group(m) { return 0 }
+    var sum = 1u64
+    loop {
+        var name: *const u8
+        let rc = next_group(m, &name)
+        if rc < 0 { return 0 }
+        if rc == 0 { break }
+        let g = group_of(name)
+        loop {
+            var key: *const u8
+            let more = net.property(m, &key)
+            if more < 0 { return 0 }
+            if more == 0 { break }
+            let skip = g == Group.Connection && str_equal(key, "timestamp") || g == Group.Wifi && str_equal(key, "seen-bssids") ||
+                (g == Group.Ip4 || g == Group.Ip6) && is_dns(key)
+            var h: u64
+            if skip { if !net.skip_value(m) { return 0 } }
+            else if g == Group.User && str_equal(key, "data") { if !notes_hash(m, &h) { return 0 }; sum += h }
+            else { if value_hash(m, &h) <= 0 { return 0 }; sum += mix((text_hash(name) * PRIME ^ text_hash(key)) * PRIME ^ h) }
+            if !net.leave(m) { return 0 }
+        }
+        if !leave_group(m) { return 0 }
+    }
+    if sum == 0 { return 1 }
+    return sum
+}
+
+// ---- Reading
+
+// Flags of a password, until all of them are known.
+struct Reading { d: *dr.Draft, me: *const u8, psk: u32, password: u32, key: u32, private: u32, own_mac: bool, has_name: bool }
+
+fn take_text(m: *void, code: u8, dst: *u8, cap: i64, fits: *bool) -> bool {
+    var s: *const u8
+    if sd.sd_bus_message_read_basic(m, code, &s) <= 0 { return false }
+    var n = str_len(s)
+    if n >= cap {
+        *fits = false
+        n = cap - 1
+        // Not in the middle of a character.
+        while n > 0 && (s[n] & 0xc0) == 0x80 { n -= 1 }
+    }
+    mem_set_bytes(dst, 0, cap)
+    mem_copy_bytes(dst, s, n)
+    return true
+}
+fn read_text(r: *Reading, m: *void, dst: *u8, cap: i64, f: dr.Field) -> bool {
+    var fits = true
+    if sd.sd_bus_message_enter_container(m, 'v', "s") <= 0 || !take_text(m, 's', dst, cap, &fits) { return false }
+    if !fits { r.d.cut |= dr.bit(f) }
+    return net.leave(m)
+}
+fn read_list(r: *Reading, m: *void, dst: *u8, f: dr.Field) -> bool {
+    if sd.sd_bus_message_enter_container(m, 'v', "as") <= 0 || sd.sd_bus_message_enter_container(m, 'a', "s") <= 0 { return false }
+    loop {
+        var s: *const u8
+        let rc = sd.sd_bus_message_read_basic(m, 's', &s)
+        if rc < 0 { return false }
+        if rc == 0 { break }
+        if !listed(dst, s) && !dr.append(dst, dr.LIST, s) { r.d.cut |= dr.bit(f) }
+    }
+    return net.leave(m) && net.leave(m)
+}
+fn listed(list: *const u8, item: *const u8) -> bool {
+    var one: [dr.NAME]u8
+    var at = 0
+    while dr.part(list, &at, &one[0], dr.NAME) { if str_equal(&one[0], item) { return true } }
+    return false
+}
+fn read_i32(m: *void, out: *i64) -> bool { var v: i32; if !net.value(m, 'i', "i", &v) { return false }; *out = v as i64; return true }
+fn read_u32(m: *void, out: *i64) -> bool { var v: u32; if !net.value(m, 'u', "u", &v) { return false }; *out = v as i64; return true }
+fn read_choice(m: *void, out: *dr.Choice) -> bool {
+    var v: i64
+    if !read_i32(m, &v) { return false }
+    if v >= -1 && v <= 2 { *out = (v + 1) as dr.Choice }
+    return true
+}
+fn read_bytes(m: *void, dst: *u8, cap: i64, n: *i64) -> bool {
+    var p: *const void
+    var size: u64
+    if sd.sd_bus_message_enter_container(m, 'v', "ay") <= 0 || net.sd_bus_message_read_array(m, 'y', &p, &size) < 0 { return false }
+    *n = size as i64
+    if *n > 0 && *n <= cap { mem_copy_bytes(dst, p as *const u8, *n) }
+    return net.leave(m)
+}
+// A certificate or key as the path of a file. False in ok when it is something else.
+fn read_file(m: *void, dst: *u8, ok: *bool) -> bool {
+    var bytes: [dr.FILE + 8]u8
+    var n: i64
+    if !read_bytes(m, &bytes[0], dr.FILE + 7, &n) { return false }
+    *ok = n > 8 && n <= dr.FILE + 7 && mem_cmp_bytes(&bytes[0], FILE_SCHEME, 7) == 0
+    if *ok { mem_set_bytes(dst, 0, dr.FILE); mem_copy_bytes(dst, &bytes[7], str_len(&bytes[7])) }
+    return true
+}
+fn read_people(r: *Reading, m: *void) -> bool {
+    if sd.sd_bus_message_enter_container(m, 'v', "as") <= 0 || sd.sd_bus_message_enter_container(m, 'a', "s") <= 0 { return false }
+    var n = 0
+    var mine = false
+    loop {
+        var s: *const u8
+        let rc = sd.sd_bus_message_read_basic(m, 's', &s)
+        if rc < 0 { return false }
+        if rc == 0 { break }
+        let name = str_len(r.me)
+        n += 1
+        mine = name > 0 && net.starts(s, "user:") && net.starts(s + 5, r.me) && (s[5 + name] == ':' || s[5 + name] == 0)
+    }
+    if n == 1 && mine { r.d.who = dr.Who.OnlyMe } else if n > 0 { r.d.who = dr.Who.Others }
+    return net.leave(m) && net.leave(m)
+}
+fn read_notes(r: *Reading, m: *void) -> bool {
+    if sd.sd_bus_message_enter_container(m, 'v', "a{ss}") <= 0 || sd.sd_bus_message_enter_container(m, 'a', "{ss}") <= 0 { return false }
+    loop {
+        let rc = sd.sd_bus_message_enter_container(m, 'e', "ss")
+        if rc < 0 { return false }
+        if rc == 0 { break }
+        var key: *const u8
+        if sd.sd_bus_message_read_basic(m, 's', &key) <= 0 { return false }
+        if net.starts(key, "lopix.dns.") && str_len(key) < 48 && r.d.note_count < dr.MAX_NOTES {
+            let e = &r.d.notes[r.d.note_count]
+            var fits = true
+            let _ = dr.set(&e.key[0], 48, key)
+            if !take_text(m, 's', &e.text[0], dr.NAME, &fits) { return false }
+            r.d.note_count += 1
+        } else if net.sd_bus_message_skip(m, "s") < 0 { return false }
+        if !net.leave(m) { return false }
+    }
+    return net.leave(m) && net.leave(m)
+}
+
+// The items of a list of a{sv}, as many as there is room for.
+fn read_items(r: *Reading, m: *void, f: dr.Field, room: i64, count: *i64, item: fn(*Reading, *void, i64, dr.Field) -> bool) -> bool {
+    if sd.sd_bus_message_enter_container(m, 'v', "aa{sv}") <= 0 || sd.sd_bus_message_enter_container(m, 'a', "a{sv}") <= 0 { return false }
+    while !at_end(m) {
+        if *count >= room {
+            r.d.cut |= dr.bit(f)
+            if net.sd_bus_message_skip(m, "a{sv}") < 0 { return false }
+            continue
+        }
+        if sd.sd_bus_message_enter_container(m, 'a', "{sv}") <= 0 || !item(r, m, *count, f) || !net.leave(m) { return false }
+        *count += 1
+    }
+    return net.leave(m) && net.leave(m)
+}
+fn at_end(m: *void) -> bool {
+    var code: u8
+    var contents: *const u8
+    return sd_bus_message_peek_type(m, &code, &contents) <= 0
+}
+fn family_of(r: *Reading, f: dr.Field) -> *dr.Family {
+    if f as i64 >= dr.Field.Method6 as i64 { return &r.d.ip6 }
+    return &r.d.ip4
+}
+fn add_size(text: *u8, size: u32) {
+    let n = str_len(text)
+    if n > 50 { return }
+    text[n] = '/'
+    dr.number_text(text + n + 1, size as i64)
+}
+fn read_address(r: *Reading, m: *void, i: i64, f: dr.Field) -> bool {
+    let a = &family_of(r, f).addresses[i]
+    var size: u32
+    var key: *const u8
+    loop {
+        let rc = net.property(m, &key)
+        if rc < 0 { return false }
+        if rc == 0 { break }
+        var ok = true
+        if str_equal(key, "address") { ok = read_text(r, m, &a.text[0], 64, f) }
+        else if str_equal(key, "prefix") { ok = net.value(m, 'u', "u", &size) }
+        else { ok = net.skip_value(m) }
+        if !ok || !net.leave(m) { return false }
+    }
+    add_size(&a.text[0], size)
+    a.from = i + 1
+    return true
+}
+fn read_route(r: *Reading, m: *void, i: i64, f: dr.Field) -> bool {
+    let a = &family_of(r, f).routes[i]
+    *a = dr.new_route()
+    var size: u32
+    var key: *const u8
+    loop {
+        let rc = net.property(m, &key)
+        if rc < 0 { return false }
+        if rc == 0 { break }
+        var ok = true
+        if str_equal(key, "dest") { ok = read_text(r, m, &a.network[0], 64, f) }
+        else if str_equal(key, "prefix") { ok = net.value(m, 'u', "u", &size) }
+        else if str_equal(key, "next-hop") { ok = read_text(r, m, &a.router[0], 64, f) }
+        else if str_equal(key, "metric") { ok = read_u32(m, &a.metric) }
+        else { ok = net.skip_value(m) }
+        if !ok || !net.leave(m) { return false }
+    }
+    add_size(&a.network[0], size)
+    a.from = i + 1
+    return true
+}
+fn read_peer(r: *Reading, m: *void, i: i64, f: dr.Field) -> bool {
+    let a = &r.d.peers[i]
+    var key: *const u8
+    loop {
+        let rc = net.property(m, &key)
+        if rc < 0 { return false }
+        if rc == 0 { break }
+        var ok = true
+        if str_equal(key, "public-key") { ok = read_text(r, m, &a.key[0], dr.KEY, f) }
+        else if str_equal(key, "endpoint") { ok = read_text(r, m, &a.endpoint[0], dr.NAME, f) }
+        else if str_equal(key, "allowed-ips") { ok = read_list(r, m, &a.allowed[0], f) }
+        else if str_equal(key, "persistent-keepalive") { ok = read_u32(m, &a.awake) }
+        else if str_equal(key, "preshared-key-flags") { var v: u32; ok = net.value(m, 'u', "u", &v); a.shared = kept(v) }
+        else { ok = net.skip_value(m) }
+        if !ok || !net.leave(m) { return false }
+    }
+    a.from = i + 1
+    return true
+}
+fn kept(flags: u32) -> dr.Kept {
+    if (flags & 2) != 0 { return dr.Kept.Asked }
+    if (flags & 1) != 0 { return dr.Kept.Keyring }
+    if (flags & 4) != 0 { return dr.Kept.None }
+    return dr.Kept.Service
+}
+
+fn read_connection(r: *Reading, m: *void, key: *const u8) -> bool {
+    let d = r.d
+    if str_equal(key, "id") { return read_text(r, m, &d.name[0], dr.NAME, dr.Field.Name) }
+    if str_equal(key, "uuid") { return read_text(r, m, &d.uuid[0], 40, dr.Field.None) }
+    if str_equal(key, "type") {
+        var kind: [64]u8
+        if !read_text(r, m, &kind[0], 64, dr.Field.None) { return false }
+        if str_equal(&kind[0], "802-11-wireless") { d.kind = dr.Kind.Wifi }
+        else if str_equal(&kind[0], "802-3-ethernet") { d.kind = dr.Kind.Cable }
+        else if str_equal(&kind[0], "vpn") { d.kind = dr.Kind.Vpn }
+        else if str_equal(&kind[0], "wireguard") { d.kind = dr.Kind.WireGuard }
+        return true
+    }
+    if str_equal(key, "autoconnect") { return net.value_bool(m, &d.auto) }
+    if str_equal(key, "autoconnect-priority") { return read_i32(m, &d.priority) }
+    if str_equal(key, "metered") {
+        var v: i64
+        if !read_i32(m, &v) { return false }
+        d.metered = dr.Metered.Other
+        if v >= 0 && v <= 2 { d.metered = v as dr.Metered }
+        return true
+    }
+    if str_equal(key, "permissions") { return read_people(r, m) }
+    if str_equal(key, "secondaries") { return read_list(r, m, &d.vpns[0], dr.Field.Vpns) }
+    if str_equal(key, "dnssec") { return read_choice(m, &d.dnssec) }
+    if str_equal(key, "mdns") { return read_choice(m, &d.mdns) }
+    if str_equal(key, "llmnr") { return read_choice(m, &d.llmnr) }
+    return net.skip_value(m)
+}
+// Wi-Fi and cable have the same keys for what both have.
+fn read_radio(r: *Reading, m: *void, key: *const u8) -> bool {
+    let d = r.d
+    var word: [32]u8
+    var bytes: [40]u8
+    var n: i64
+    if str_equal(key, "ssid") {
+        if !read_bytes(m, &d.ssid[0], 32, &d.ssid_len) { return false }
+        return d.ssid_len <= 32
+    }
+    if str_equal(key, "hidden") { return net.value_bool(m, &d.hidden) }
+    if str_equal(key, "band") {
+        if !read_text(r, m, &word[0], 32, dr.Field.None) { return false }
+        d.band = dr.Band.Other
+        if str_equal(&word[0], "a") { d.band = dr.Band.Ghz5 }
+        else if str_equal(&word[0], "bg") { d.band = dr.Band.Ghz24 }
+        else if str_equal(&word[0], "6GHz") { d.band = dr.Band.Ghz6 }
+        return true
+    }
+    if str_equal(key, "bssid") {
+        if !read_bytes(m, &bytes[0], 40, &n) { return false }
+        if n == 6 { dr.mac_text(&bytes[0], &d.point[0]) }
+        return true
+    }
+    if str_equal(key, "powersave") {
+        if !read_u32(m, &n) { return false }
+        if n >= 0 && n <= 3 { d.power = n as dr.Power }
+        return true
+    }
+    if str_equal(key, "mtu") { return read_u32(m, &d.mtu) }
+    if str_equal(key, "assigned-mac-address") {
+        if !read_text(r, m, &word[0], 32, dr.Field.None) { return false }
+        r.own_mac = true
+        d.mac = dr.Mac.Other
+        if word[0] == 0 { d.mac = dr.Mac.Automatic }
+        else if str_equal(&word[0], "permanent") { d.mac = dr.Mac.Real }
+        else if str_equal(&word[0], "preserve") { d.mac = dr.Mac.LeftAlone }
+        else if str_equal(&word[0], "random") { d.mac = dr.Mac.Random }
+        else if str_equal(&word[0], "stable") { d.mac = dr.Mac.Stable }
+        else if dr.parse_mac(&word[0], &bytes[0]) { d.mac = dr.Mac.Own; dr.mac_text(&bytes[0], &d.own_mac[0]) }
+        return true
+    }
+    if str_equal(key, "cloned-mac-address") {
+        if !read_bytes(m, &bytes[0], 40, &n) { return false }
+        if n == 6 && !r.own_mac { d.mac = dr.Mac.Own; dr.mac_text(&bytes[0], &d.own_mac[0]) }
+        return true
+    }
+    return net.skip_value(m)
+}
+fn read_lock(r: *Reading, m: *void, key: *const u8) -> bool {
+    var word: [32]u8
+    var n: i64
+    if str_equal(key, "key-mgmt") {
+        if !read_text(r, m, &word[0], 32, dr.Field.None) { return false }
+        if str_equal(&word[0], "wpa-psk") { r.d.lock = dr.Lock.Password }
+        else if str_equal(&word[0], "sae") { r.d.lock = dr.Lock.Sae }
+        else if str_equal(&word[0], "owe") { r.d.lock = dr.Lock.Enhanced }
+        else if str_equal(&word[0], "wpa-eap") { r.d.lock = dr.Lock.Company }
+        return true
+    }
+    if str_equal(key, "psk-flags") { return net.value(m, 'u', "u", &r.psk) }
+    if str_equal(key, "pmf") {
+        if !read_i32(m, &n) { return false }
+        if n >= 0 && n <= 3 { r.d.pmf = n as dr.Pmf }
+        return true
+    }
+    return net.skip_value(m)
+}
+fn inner_of(word: *const u8) -> dr.Inner {
+    for i in 1..7 { if str_equal(word, inner_name(i as dr.Inner)) { return i as dr.Inner } }
+    return dr.Inner.Other
+}
+fn inner_name(v: dr.Inner) -> *const u8 {
+    match v {
+        dr.Inner.Mschapv2 => { return "mschapv2" }
+        dr.Inner.Mschap => { return "mschap" }
+        dr.Inner.Gtc => { return "gtc" }
+        dr.Inner.Md5 => { return "md5" }
+        dr.Inner.Pap => { return "pap" }
+        dr.Inner.Chap => { return "chap" }
+        _ => { return "" }
+    }
+}
+fn eap_name(v: dr.Eap) -> *const u8 {
+    match v {
+        dr.Eap.Peap => { return "peap" }
+        dr.Eap.Ttls => { return "ttls" }
+        dr.Eap.Tls => { return "tls" }
+        dr.Eap.Pwd => { return "pwd" }
+        _ => { return "" }
+    }
+}
+fn read_company(r: *Reading, m: *void, key: *const u8) -> bool {
+    let d = r.d
+    var list: [dr.LIST]u8
+    var ok = true
+    if str_equal(key, "eap") {
+        if !read_list(r, m, &list[0], dr.Field.None) { return false }
+        d.eap = dr.Eap.Other
+        for i in 1..5 { if str_equal(&list[0], eap_name(i as dr.Eap)) { d.eap = i as dr.Eap } }
+        return true
+    }
+    if str_equal(key, "identity") { return read_text(r, m, &d.identity[0], dr.NAME, dr.Field.Identity) }
+    if str_equal(key, "anonymous-identity") { return read_text(r, m, &d.outer[0], dr.NAME, dr.Field.Outer) }
+    if str_equal(key, "phase2-auth") || str_equal(key, "phase2-autheap") {
+        if !read_text(r, m, &list[0], dr.LIST, dr.Field.None) { return false }
+        if list[0] != 0 { d.inner = inner_of(&list[0]) }
+        return true
+    }
+    if str_equal(key, "system-ca-certs") {
+        if !net.value_bool(m, &ok) { return false }
+        if ok && d.certificate == dr.Certificate.Unchecked { d.certificate = dr.Certificate.System }
+        return true
+    }
+    if str_equal(key, "ca-cert") {
+        if !read_file(m, &d.certificate_file[0], &ok) { return false }
+        d.certificate = dr.Certificate.Other
+        if ok { d.certificate = dr.Certificate.File }
+        return true
+    }
+    if str_equal(key, "client-cert") { return read_file(m, &d.client_file[0], &ok) }
+    if str_equal(key, "private-key") { return read_file(m, &d.key_file[0], &ok) }
+    if str_equal(key, "domain-match") { d.server_exact = true; return read_text(r, m, &d.server[0], dr.NAME, dr.Field.ServerName) }
+    if str_equal(key, "domain-suffix-match") && !d.server_exact { return read_text(r, m, &d.server[0], dr.NAME, dr.Field.ServerName) }
+    if str_equal(key, "password-flags") { return net.value(m, 'u', "u", &r.password) }
+    if str_equal(key, "private-key-password-flags") { return net.value(m, 'u', "u", &r.key) }
+    return net.skip_value(m)
+}
+fn method_name(v: dr.Method) -> *const u8 {
+    match v {
+        dr.Method.Automatic => { return "auto" }
+        dr.Method.DhcpOnly => { return "dhcp" }
+        dr.Method.Manual => { return "manual" }
+        dr.Method.Shared => { return "shared" }
+        dr.Method.LinkLocal => { return "link-local" }
+        dr.Method.Off => { return "disabled" }
+        dr.Method.Other => { return "" }
+    }
+}
+fn read_ip(r: *Reading, m: *void, key: *const u8, six: bool) -> bool {
+    var f = &r.d.ip4
+    var base = dr.Field.Method4 as i64
+    if six { f = &r.d.ip6; base = dr.Field.Method6 as i64 }
+    if str_equal(key, "method") {
+        var word: [32]u8
+        if !read_text(r, m, &word[0], 32, dr.Field.None) { return false }
+        f.method = dr.Method.Other
+        for i in 0..6 { if str_equal(&word[0], method_name(i as dr.Method)) { f.method = i as dr.Method } }
+        return true
+    }
+    if str_equal(key, "address-data") { return read_items(r, m, (base + 1) as dr.Field, dr.MAX_ADDRESSES, &f.address_count, read_address) }
+    if str_equal(key, "gateway") { return read_text(r, m, &f.router[0], 64, (base + 2) as dr.Field) }
+    if str_equal(key, "route-data") { return read_items(r, m, (base + 3) as dr.Field, dr.MAX_ROUTES, &f.route_count, read_route) }
+    if str_equal(key, "never-default") { return net.value_bool(m, &f.never) }
+    if str_equal(key, "ignore-auto-routes") { return net.value_bool(m, &f.ignore_routes) }
+    if str_equal(key, "route-metric") { return net.value(m, 'x', "x", &f.metric) }
+    if str_equal(key, "dhcp-send-hostname") {
+        var on: bool
+        if !net.value_bool(m, &on) { return false }
+        // Only counts where the newer one is not set.
+        if !on && f.send_name == dr.Choice.Default { f.send_name = dr.Choice.Off }
+        return true
+    }
+    if str_equal(key, "dhcp-send-hostname-v2") {
+        var v: i64
+        if !read_i32(m, &v) { return false }
+        if v == 0 { f.send_name = dr.Choice.Off }
+        if v == 1 { f.send_name = dr.Choice.On }
+        return true
+    }
+    if str_equal(key, "dns-search") { return read_list(r, m, &r.d.domains[0], dr.Field.Domains) }
+    if str_equal(key, "dns-data") { return read_list(r, m, &f.dns[0], dr.Field.None) }
+    if str_equal(key, "ignore-auto-dns") { return net.value_bool(m, &f.own_dns) }
+    if six && str_equal(key, "ip6-privacy") { return read_choice(m, &r.d.privacy) }
+    if six && str_equal(key, "addr-gen-mode") {
+        var v: i64
+        if !read_i32(m, &v) { return false }
+        if v >= 0 && v <= 3 { r.d.mode = v as dr.AddressMode }
+        return true
+    }
+    return net.skip_value(m)
+}
+fn read_wireguard(r: *Reading, m: *void, key: *const u8) -> bool {
+    if str_equal(key, "private-key-flags") { return net.value(m, 'u', "u", &r.private) }
+    if str_equal(key, "listen-port") { return read_u32(m, &r.d.port) }
+    if str_equal(key, "mtu") { return read_u32(m, &r.d.mtu) }
+    if str_equal(key, "peers") { return read_items(r, m, dr.Field.Peers, dr.MAX_PEERS, &r.d.peer_count, read_peer) }
+    return net.skip_value(m)
+}
+
+// me is the name of the user that asks, for "only me".
+fn read(m: *void, me: *const u8, d: *dr.Draft) -> bool {
+    *d = dr.Draft { auto: true, mode: dr.AddressMode.Default }
+    d.ip4.metric = dr.AUTOMATIC
+    d.ip6.metric = dr.AUTOMATIC
+    var r = Reading { d: d, me: me }
+    if !first_group(m) { return false }
+    loop {
+        var name: *const u8
+        let rc = next_group(m, &name)
+        if rc < 0 { return false }
+        if rc == 0 { break }
+        let g = group_of(name)
+        if g == Group.Lock { d.lock = dr.Lock.Other }
+        loop {
+            var key: *const u8
+            let more = net.property(m, &key)
+            if more < 0 { return false }
+            if more == 0 { break }
+            var ok = true
+            match g {
+                Group.Connection => { ok = read_connection(&r, m, key) }
+                Group.Wifi, Group.Cable => { ok = read_radio(&r, m, key) }
+                Group.Lock => { ok = read_lock(&r, m, key) }
+                Group.Company => { ok = read_company(&r, m, key) }
+                Group.Ip4 => { ok = read_ip(&r, m, key, false) }
+                Group.Ip6 => { ok = read_ip(&r, m, key, true) }
+                Group.WireGuard => { ok = read_wireguard(&r, m, key) }
+                Group.User => { if str_equal(key, "data") { ok = read_notes(&r, m) } else { ok = net.skip_value(m) } }
+                Group.Other => { ok = net.skip_value(m) }
+            }
+            if !ok || !net.leave(m) { return false }
+        }
+        if !leave_group(m) { return false }
+    }
+    if dr.takes_password(d.lock) { d.password = kept(r.psk) }
+    else if d.lock == dr.Lock.Company { if d.eap == dr.Eap.Tls { d.password = kept(r.key) } else { d.password = kept(r.password) } }
+    if d.kind == dr.Kind.WireGuard { d.private_key = kept(r.private) }
+    return d.uuid[0] != 0
+}

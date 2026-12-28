@@ -1,0 +1,141 @@
+// Questions that are not encrypted. There are three kinds and no other: the name of
+// the encrypted server, a local name when the user allows it, and everything when the
+// user turned encryption off. Each try has its own socket, so a new port and a new id,
+// and the socket takes datagrams from that server only.
+import dns.remote
+import dns.sys
+import dns.wire
+import shared.dns_choice
+import std.mem
+
+const MOST_ASKS = 640
+// Finding asks for the address of the encrypted server: part 0 for IPv4, 1 for IPv6.
+struct Ask {
+    used: bool, turn: i64, finding: bool, who: i64, part: i64, to: Addresses, tries: i64,
+    stream: bool, fd: i64, id: i64, next_at: i64, sent: i64, came: i64, buffer: *u8,
+}
+var asks: [MOST_ASKS]Ask
+var asks_top: i64
+var datagram: [ANSWER]u8
+
+fn message(a: *const Ask) -> []u8 {
+    if a.finding { let r = &remotes[a.who]; return r.find_text[a.part][..r.find_len[a.part]] }
+    let q = &questions[a.who]
+    return q.data[..q.len]
+}
+fn drop_socket(a: *Ask) {
+    if a.fd >= 0 { unwatch(a.fd); close_fd(a.fd) }
+    a.fd = -1; a.sent = 0; a.came = 0; a.turn += 1
+    if a.buffer != null { heap_free(a.buffer); a.buffer = null }
+}
+// Returns the place of the ask, or -1 when it could not begin. What comes of it
+// arrives in plain_answered or plain_failed, never before this returns.
+fn begin_ask(finding: bool, who: i64, part: i64, to: *const Addresses, stream: bool) -> i64 {
+    if to.count == 0 { return -1 }
+    for i in 0..MOST_ASKS {
+        let a = &asks[i]
+        if a.used { continue }
+        let turn = a.turn+1
+        *a = Ask { used:true,turn:turn,finding:finding,who:who,part:part,to:*to,stream:stream,fd:-1 }
+        if i >= asks_top { asks_top = i+1 }
+        return i
+    }
+    return -1
+}
+fn end_ask(i: i64) {
+    if i < 0 || !asks[i].used { return }
+    drop_socket(&asks[i])
+    asks[i].used = false
+    while asks_top > 0 && !asks[asks_top-1].used { asks_top -= 1 }
+}
+fn ask_failed(i: i64) {
+    let a = asks[i]
+    end_ask(i)
+    if a.finding { find_ended(a.who,a.part,datagram[..0]) } else { plain_failed(a.who) }
+}
+// The next server at once, or the first again. Every server gets a second chance.
+fn try_ask(i: i64, now: i64) {
+    let a = &asks[i]
+    loop {
+        drop_socket(a)
+        var most = a.to.count*2
+        if most < 3 { most = 3 }
+        if a.tries >= most { ask_failed(i); return }
+        let to = &a.to.list[a.tries%a.to.count]
+        a.tries += 1
+        a.next_at = now+times.step
+        var kind = DATAGRAM
+        if a.stream { kind = STREAM }
+        a.fd = new_socket(to,kind)
+        if a.fd < 0 { continue }
+        let s = sockaddr(to,53)
+        let k = key(Owner.Ask,i,a.turn,a.fd)
+        if connect(a.fd as i32,&s,s.size) != 0 && errno() != IN_PROGRESS { continue }
+        a.id = random_id()
+        put_u16(message(a),0,a.id)
+        if a.stream { if watch(a.fd,OUT,k) { return } continue }
+        let m = message(a)
+        if sendto(a.fd as i32,m.ptr,m.len as u64,QUIET as i32,null,0) == m.len && watch(a.fd,IN,k) { return }
+    }
+}
+fn take_answer(i: i64, m: []u8, now: i64) {
+    let a = &asks[i]
+    let q = message(a)
+    let turn = a.turn
+    var asked: Asked
+    let _ = read_question(q,&asked)
+    if m.len < HEAD || u16_at(m,0) != a.id || !answers(q,&asked,m) {
+        // A datagram can be anybody's. A connection is the server's, so it is broken.
+        if a.stream { try_ask(i,now) }
+        return
+    }
+    if !a.finding {
+        let who = a.who
+        // The buffer lives until the answer is on its way.
+        plain_answered(who,m,now)
+        if asks[i].turn == turn { end_ask(i) }
+        return
+    }
+    if cut_short(m) && !a.stream { a.stream = true; a.tries -= 1; try_ask(i,now); return }
+    if code(m) != 0 && code(m) != NO_NAME { try_ask(i,now); return }
+    find_ended(a.who,a.part,m)
+    if asks[i].turn == turn { end_ask(i) }
+}
+fn ask_ready(i: i64, turn: i64, what: u32, now: i64) {
+    let a = &asks[i]
+    if !a.used || (a.turn&65535) != turn { return }
+    if !a.stream {
+        let n = recvfrom(a.fd as i32,&datagram,ANSWER as u64,0,null,null)
+        if n < 0 { if errno() != TRY_AGAIN { try_ask(i,now) } return }
+        take_answer(i,datagram[..n],now)
+        return
+    }
+    let m = message(a)
+    if a.sent < m.len+2 {
+        var out: [QUESTION+2]u8
+        put_u16(out[..],0,m.len)
+        mem_copy_bytes(&out[2],m.ptr,m.len)
+        let n = sendto(a.fd as i32,&out[a.sent],(m.len+2-a.sent) as u64,QUIET as i32,null,0)
+        if n < 0 { if errno() != TRY_AGAIN { try_ask(i,now) } return }
+        a.sent += n
+        if a.sent == m.len+2 { let _ = watch(a.fd,IN,key(Owner.Ask,i,a.turn,a.fd)) }
+        return
+    }
+    if a.buffer == null { a.buffer = heap_alloc(ANSWER+2) }
+    if a.buffer == null { try_ask(i,now); return }
+    var need = 2
+    if a.came >= 2 { need = 2+u16_at(a.buffer[..2],0) }
+    let n = recvfrom(a.fd as i32,a.buffer+a.came,(need-a.came) as u64,0,null,null)
+    if n < 0 && errno() == TRY_AGAIN { return }
+    if n <= 0 { try_ask(i,now); return }
+    a.came += n
+    if a.came < 2 { return }
+    need = 2+u16_at(a.buffer[..2],0)
+    if a.came == need { take_answer(i,a.buffer[2..need],now) }
+}
+fn asks_due(now: i64) {
+    for i in 0..asks_top { if asks[i].used && now >= asks[i].next_at { try_ask(i,now) } }
+}
+fn asks_next(best: *i64) {
+    for i in 0..asks_top { if asks[i].used && asks[i].next_at < *best { *best = asks[i].next_at } }
+}

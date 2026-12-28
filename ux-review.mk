@@ -82,7 +82,7 @@ endif
 $(UX_BIN)/settings-touchscreen: private COMPILE += -I tests/shortcuts
 $(UX_BIN)/settings-touchscreen: tests/ux/named.fsc tests/displays/page.fsc tests/settings_collection_parity/ui.fsc tests/settings_frame_access/reader.fsc
 # The example of a page within a page. Only here is it a part of Settings.
-UX_INNER := network-edit-dns-custom network-edit-dns-all network-edit-ipv4 network-edit-narrow
+UX_INNER := network-edit-dns-custom network-edit-dns-all network-edit-narrow
 ifneq ($(filter $(UX_INNER),$(SCENE)),)
 ux-shot: $(UX_BIN)/inner-settings
 ux-shot: private PRIVATE_EXTRA += --ro-bind "$(CURDIR)/$(UX_BIN)/inner-settings" /opt/lopix/bin/lopix-settings
@@ -91,7 +91,8 @@ $(UX_BIN)/inner-settings: $(SETTINGS_ENTRY) tests/settings_inner/network_page.fs
 	$(COMPILE) --overlay src/settings/modules/network_page.fsc tests/settings_inner/network_page.fsc $< -o $@
 # These are of the Network page itself.
 UX_NETWORK := network-edit-list network-edit-list-narrow network-edit-basic network-edit-basic-narrow \
-	network-edit-keep network-edit-keep-failed network-edit-keep-narrow
+	network-edit-keep network-edit-keep-failed network-edit-keep-narrow \
+	network-edit-general network-edit-wifi network-edit-ipv4 network-edit-ipv6 network-edit-route network-edit-wifi-narrow network-edit-ipv4-narrow
 $(patsubst %,$(UX_BIN)/%,$(UX_INNER) $(UX_NETWORK)): tests/ux/within.fsc tests/ux/named.fsc tests/displays/page.fsc tests/settings_collection_parity/ui.fsc tests/settings_frame_access/reader.fsc
 $(patsubst %,$(UX_BIN)/%,$(UX_INNER) $(UX_NETWORK)): private COMPILE += -I tests/shortcuts
 # Something that can lock the screen, or powerd offers neither that nor sleep.

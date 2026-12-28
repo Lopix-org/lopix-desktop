@@ -95,7 +95,8 @@ UX_NETWORK := network-edit-list network-edit-list-narrow network-edit-basic netw
 	network-edit-keep network-edit-keep-failed network-edit-keep-narrow \
 	network-edit-general network-edit-wifi network-edit-ipv4 network-edit-ipv6 network-edit-route network-edit-wifi-narrow network-edit-ipv4-narrow \
 	network-edit-list-dns network-edit-dns-all network-edit-dns network-edit-dns-servers network-edit-dns-bootstrap network-edit-dns-custom \
-	network-edit-dns-narrow network-edit-dns-fault network-edit-dns-absent network-edit-dns-sign-in tray-network-dns dns-message
+	network-edit-dns-narrow network-edit-dns-fault network-edit-dns-absent network-edit-dns-sign-in tray-network-dns dns-message \
+	network-edit-security network-edit-security-narrow network-edit-vpn network-edit-vpn-narrow network-edit-peer
 $(patsubst %,$(UX_BIN)/%,$(UX_INNER) $(UX_NETWORK)): tests/ux/within.fsc tests/ux/named.fsc tests/displays/page.fsc tests/settings_collection_parity/ui.fsc tests/settings_frame_access/reader.fsc
 $(patsubst %,$(UX_BIN)/%,$(UX_INNER) $(UX_NETWORK)): private COMPILE += -I tests/shortcuts
 # Something that can lock the screen, or powerd offers neither that nor sleep.

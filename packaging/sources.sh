@@ -102,7 +102,7 @@ arch_wants() { names arch "$1" wants "    '%s: %s'\n"; }
 arch_config() { sh "$here/tree.sh" list arch "$1" | sed -n "s|^config /\(.*\)|    '\1'|p"; }
 arch_about() { printf "    pkgdesc='%s'\n" "$(describe "$1")"; }
 fill "$here/arch/PKGBUILD.in" +%F >"$out/arch/PKGBUILD"
-cp "$out/$name.tar.gz" "$out/$compiler.tar.gz" "$out/arch/"
+cp "$out/$name.tar.gz" "$out/$compiler.tar.gz" "$here/arch/lopix-desktop.install" "$out/arch/"
 
 # The folder debian/ of a source tree; the compiler lies beside the sources.
 mkdir -p "$out/debian/$name/debian/source"
@@ -116,6 +116,7 @@ for f in control changelog rules copyright; do
     fill "$here/debian/$f.in" '+%a, %d %b %Y %H:%M:%S +0000' >"$out/debian/$name/debian/$f"
 done
 chmod 755 "$out/debian/$name/debian/rules"
+cp "$here"/debian/lopix-desktop.p* "$out/debian/$name/debian/"
 printf '3.0 (native)\n' >"$out/debian/$name/debian/source/format"
 
 mkdir -p "$out/fedora"
@@ -127,7 +128,7 @@ rpm_files() {
         { n = split($2, p, "/"); d = ""; own = 0
           for (i = 2; i < n; i++) {
             d = d "/" p[i]
-            if (p[i] == "lopix" || p[i] ~ /^lopix-/ || p[i] == "Lopix") own = 1
+            if (p[i] == "lopix" || p[i] ~ /^lopix-/ || p[i] == "Lopix" || p[i] == "NetworkManager.service.wants") own = 1
             if (own) { if (!(d in seen)) print "%dir " d; seen[d] }
           }
           if ($1 == "config") print "%config(noreplace) " $2

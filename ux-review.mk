@@ -44,7 +44,7 @@ $(LIVE_STAGE)/lopix-screenshot $(LIVE_STAGE)/lopix-screenshot-overlay: $(wildcar
 	$(COMPILE) $(filter src/shell/screenshot_%.fsc,$^) -o $@
 
 $(UX_BIN)/fake-network: tests/network/fixture.fsc
-$(UX_BIN)/full-network: tests/network_ops/fixture.fsc
+$(UX_BIN)/full-network: tests/network_edit/scene.fsc tests/network_edit/fixture.fsc tests/network_ops/fixture.fsc
 $(UX_BIN)/fake-bluetooth: tests/bluetooth/fixture.fsc
 $(UX_BIN)/fake-audio: tests/audio/stand_in.fsc
 $(UX_BIN)/fake-audio: private COMPILE += --shared
@@ -82,15 +82,17 @@ endif
 $(UX_BIN)/settings-touchscreen: private COMPILE += -I tests/shortcuts
 $(UX_BIN)/settings-touchscreen: tests/ux/named.fsc tests/displays/page.fsc tests/settings_collection_parity/ui.fsc tests/settings_frame_access/reader.fsc
 # The example of a page within a page. Only here is it a part of Settings.
-UX_INNER := network-edit-basic network-edit-dns-custom network-edit-dns-all network-edit-ipv4 network-edit-narrow
+UX_INNER := network-edit-dns-custom network-edit-dns-all network-edit-ipv4 network-edit-narrow
 ifneq ($(filter $(UX_INNER),$(SCENE)),)
 ux-shot: $(UX_BIN)/inner-settings
 ux-shot: private PRIVATE_EXTRA += --ro-bind "$(CURDIR)/$(UX_BIN)/inner-settings" /opt/lopix/bin/lopix-settings
 endif
 $(UX_BIN)/inner-settings: $(SETTINGS_ENTRY) tests/settings_inner/network_page.fsc $(SETTINGS_INPUTS) ux-review.mk $(LIVE_STAMP) $(LIB_INPUTS) | $(UX_BIN)
 	$(COMPILE) --overlay src/settings/modules/network_page.fsc tests/settings_inner/network_page.fsc $< -o $@
-$(UX_INNER:%=$(UX_BIN)/%): tests/ux/within.fsc tests/ux/named.fsc tests/displays/page.fsc tests/settings_collection_parity/ui.fsc tests/settings_frame_access/reader.fsc
-$(UX_INNER:%=$(UX_BIN)/%): private COMPILE += -I tests/shortcuts
+# These are of the Network page itself.
+UX_NETWORK := network-edit-list network-edit-list-narrow network-edit-basic network-edit-basic-narrow
+$(patsubst %,$(UX_BIN)/%,$(UX_INNER) $(UX_NETWORK)): tests/ux/within.fsc tests/ux/named.fsc tests/displays/page.fsc tests/settings_collection_parity/ui.fsc tests/settings_frame_access/reader.fsc
+$(patsubst %,$(UX_BIN)/%,$(UX_INNER) $(UX_NETWORK)): private COMPILE += -I tests/shortcuts
 # Something that can lock the screen, or powerd offers neither that nor sleep.
 ifeq ($(SCENE),settings-power)
 ux-shot: $(UX_BIN)/fake-locker

@@ -28,6 +28,7 @@ $(LIVE_POWER): settings-live.mk $(SHARED_INPUTS) | build
 	mkdir -p $(@D)
 	$(COMPILE) -I tests $(firstword $(filter tests/% %/power_daemon.fsc,$^)) -o $@
 settings-live-power: $(LIVE_POWER)
+build/settings-live-network: tests/settings_live/network_edits.fsc
 LIVE_NETWORK := $(addprefix build/live-page-network/,service chooser nmcli)
 build/live-page-network/service: tests/network_edit/scene.fsc tests/network_edit/fixture.fsc tests/network_ops/fixture.fsc
 build/live-page-network/nmcli: tests/settings_live/nmcli.fsc

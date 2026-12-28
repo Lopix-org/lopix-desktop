@@ -1,0 +1,537 @@
+// A client of org.lopix.Dns1, the service for encrypted DNS: the choice for all networks,
+// how each network in use is, and the calls that change it. It never waits: one
+// connection, one event thread. A reading and one call of the user can be on their way
+// at the same time, for a password can take minutes.
+import dns.file as file
+import dns.profile as pr
+import lopix.service.bus as sd
+import lopix.service.client as svc
+import lopix.service.patience as pt
+import shared.dns_choice as dns
+import shared.network_ops as net
+import std.mem
+import std.os
+
+const NAME = "org.lopix.Dns1"
+const OBJECT = "/org/lopix/Dns1"
+const PROFILE = "org.freedesktop.NetworkManager.Settings.Connection"
+const DRIVER = "org.freedesktop.DBus"
+const MOST = 32
+const PATH = 128
+const WHY = 160
+// A password is typed by a person. The service itself ends sooner than this.
+const PERSON_US = 180000000u64
+const APPLY_US = 90000000u64
+const TEST_US = 30000000u64
+const READ_US = 10000000u64
+// So long something must be wrong that is also so for a moment while the service works.
+// Variables only for the tests.
+var sure_ms: i64 = 2500
+var gone_ms: i64 = 5000
+const AGAIN_MS = 5000
+
+enum Status { Closed, Reading, Absent, Ready, Failed }
+enum State { Ok, Failing, Off, SignIn }
+// The words of the call Test. Refused is of this file: the choice is encrypted and the
+// network is not, because NetworkManager did not take it.
+enum Reason { Fine, Bootstrap, Unreachable, Certificate, BadAnswer, Invalid, Refused }
+struct Row { profile: [PATH]u8, state: State, reason: Reason, off_since: i64, wants: bool, own: bool }
+
+enum Kind { None, SetAll, SetNetwork, Keep, GoBack, Test, SignIn }
+// Gone is the service. Its try ended with it. NoTry: the time was over already.
+enum Result { None, Working, Done, Denied, Invalid, Damaged, Unknown, Busy, NoTry, NotNow, Failed, TimedOut, Gone }
+struct Operation { id: u64, kind: Kind, result: Result, why: [WHY]u8, test: Reason, ms: i64 }
+
+// What one profile says about its DNS. Own is a choice of its own, Others are the
+// servers of another program, and Left is a network that lopix-dns leaves alone.
+enum Follows { All, Own, Others, Left }
+
+struct Slot { slot: *void, wait: pt.Patience, reply: *void, done: bool, late: bool }
+enum Step { None, All, State, Settings, Flags, Watched }
+
+struct Panel {
+    client: svc.Client, generation: u64, match_slot: *void, profile_slot: *void, match_failed: bool,
+    status: Status, serial: u64,
+    // The choice for all networks. Damaged: its file is, and names are not found.
+    known: bool, all: dns.Choice, damaged: bool,
+    rows: [MOST]Row, count: i64,
+    // The network of a page, by watch(). Its profile is read again when it changes.
+    watched: [PATH]u8, own_known: bool, own: pr.Settings,
+    operation: Operation, trying: bool, tried_ms: i64,
+    work: Slot, read: Slot, step: Step, at: i64, stale: bool, again_ms: i64,
+    next: [MOST]Row, next_count: i64, settings: pr.Settings,
+    // When the service went, or 0.
+    absent_ms: i64, woke: bool, wakes: bool, installed: bool,
+    // For the messages.
+    choice: *const dns.Choice, trial: bool, profile: *const u8,
+}
+
+fn now() -> i64 { return os_clock_ns()/1000000 }
+
+// ---- One call on its way ----------------------------------------------------------
+
+fn drop(s: *Slot) {
+    s.slot = sd.sd_bus_slot_unref(s.slot)
+    s.reply = sd.sd_bus_message_unref(s.reply)
+    *s = Slot {}
+}
+fn arrived(m: *void,data: *void,err: *void) -> i32 {
+    let s = data as *Slot
+    s.slot = sd.sd_bus_slot_unref(s.slot)
+    pt.settled(&s.wait)
+    s.reply = sd.sd_bus_message_ref(m)
+    s.done = true
+    return 1
+}
+fn waits(s: *const Slot) -> bool { return s.slot != null || s.done }
+// Frees the message.
+fn send(p: *Panel,s: *Slot,m: *void,ok: bool,us: u64) -> bool {
+    drop(s)
+    let sent = ok && sd.sd_bus_call_async(p.client.bus,&s.slot,m,arrived,s,pt.NEVER_US) >= 0
+    let _ = sd.sd_bus_message_unref(m)
+    if sent { pt.wait_for(&s.wait,us) }
+    return sent
+}
+fn call(p: *Panel,to: *const u8,path: *const u8,face: *const u8,member: *const u8) -> *void {
+    var m: *void
+    if sd.sd_bus_message_new_method_call(p.client.bus,&m,to,path,face,member) < 0 { return null }
+    return m
+}
+fn ours(p: *Panel,member: *const u8) -> *void { return call(p,&p.client.owner[0],OBJECT,NAME,member) }
+fn put(m: *void,code: u8,v: *const void) -> bool { return sd.sd_bus_message_append_basic(m,code,v) >= 0 }
+// Null is an empty map: follow all networks, or for a test the choice in use.
+fn put_choice(m: *void,c: *const dns.Choice) -> bool {
+    if sd.sd_bus_message_open_container(m,'a',"{ss}") < 0 { return false }
+    if c != null {
+        var plain = *c
+        plain.own = false
+        plain.listen[0] = 0
+        var pairs: [dns.MOST_PAIRS]dns.Pair
+        for pair in pairs[..dns.write_choice(&plain,pairs[..])] {
+            if sd.sd_bus_message_open_container(m,'e',"ss") < 0 || !put(m,'s',pair.key) || !put(m,'s',pair.value) || sd.sd_bus_message_close_container(m) < 0 { return false }
+        }
+    }
+    return sd.sd_bus_message_close_container(m) >= 0
+}
+
+// ---- Reading ----------------------------------------------------------------------
+
+fn reason_of(word: *const u8) -> Reason {
+    if str_equal(word,"ok") { return Reason.Fine }
+    if str_equal(word,"bootstrap-failed") { return Reason.Bootstrap }
+    if str_equal(word,"certificate") { return Reason.Certificate }
+    if str_equal(word,"bad-answer") { return Reason.BadAnswer }
+    if str_equal(word,"invalid") { return Reason.Invalid }
+    return Reason.Unreachable
+}
+fn state_of(word: *const u8) -> State {
+    if str_equal(word,"ok") { return State.Ok }
+    if str_equal(word,"off") { return State.Off }
+    if str_equal(word,"signin") { return State.SignIn }
+    return State.Failing
+}
+fn failed(m: *void) -> bool { return m == null || sd.sd_bus_message_get_error(m) != null }
+fn is_error(m: *void,name: *const u8) -> bool {
+    if m == null { return false }
+    let e = sd.sd_bus_message_get_error(m)
+    return e != null && e.name != null && str_equal(e.name,name)
+}
+fn read_all(p: *Panel,m: *void) -> bool {
+    if is_error(m,"org.lopix.Dns1.Error.Damaged") { p.damaged = true; p.all = dns.Choice { encryption:dns.Encryption.Https }; return true }
+    if failed(m) || sd.sd_bus_message_has_signature(m,"a{ss}") <= 0 || sd.sd_bus_message_enter_container(m,'a',"{ss}") <= 0 { return false }
+    // The texts are those of the message.
+    var pairs: [16]dns.Pair
+    var n = 0
+    while sd.sd_bus_message_enter_container(m,'e',"ss") > 0 {
+        var pair: dns.Pair
+        if n == 16 || sd.sd_bus_message_read_basic(m,'s',&pair.key) <= 0 || sd.sd_bus_message_read_basic(m,'s',&pair.value) <= 0 { return false }
+        pairs[n] = pair
+        n += 1
+        if sd.sd_bus_message_exit_container(m) < 0 { return false }
+    }
+    // One that this version does not know is not "off".
+    p.damaged = !dns.read_choice(pairs[..n],&p.all)
+    return true
+}
+fn read_state(p: *Panel,m: *void) -> bool {
+    if failed(m) || sd.sd_bus_message_has_signature(m,"a(oss)") <= 0 || sd.sd_bus_message_enter_container(m,'a',"(oss)") <= 0 { return false }
+    p.next_count = 0
+    while sd.sd_bus_message_enter_container(m,'r',"oss") > 0 {
+        var path: *const u8
+        var state: *const u8
+        var why: *const u8
+        if sd.sd_bus_message_read_basic(m,'o',&path) <= 0 || sd.sd_bus_message_read_basic(m,'s',&state) <= 0 || sd.sd_bus_message_read_basic(m,'s',&why) <= 0 ||
+            sd.sd_bus_message_exit_container(m) < 0 { return false }
+        if p.next_count == MOST || str_len(path) >= PATH { continue }
+        let r = &p.next[p.next_count]
+        *r = Row { state:state_of(state),reason:reason_of(why) }
+        mem_copy_bytes(&r.profile,path,str_len(path)+1)
+        let old = row_of(p,path)
+        if old != null && old.state == State.Off { r.off_since = old.off_since }
+        p.next_count += 1
+    }
+    return true
+}
+// The same rules as in the service, see judge() in dns.networks.
+fn follows(s: *const pr.Settings) -> Follows {
+    if s.ip4.odd || s.ip6.odd { return Follows.Others }
+    if s.damaged || s.choice.own { return Follows.Own }
+    if pr.set_by_others(s) || (s.before[0] != 0 && !str_equal(&s.before,pr.NOTHING)) { return Follows.Others }
+    if s.kind != pr.Kind.Wifi && s.kind != pr.Kind.Cable { return Follows.Left }
+    return Follows.All
+}
+// Whether this network should be encrypted.
+fn wants(p: *const Panel,s: *const pr.Settings) -> bool {
+    match follows(s) {
+        Follows.Own => { return pr.needs_listener(s,&s.choice,s.damaged) }
+        Follows.All => { return p.known && pr.needs_listener(s,&p.all,p.damaged) }
+        _ => { return false }
+    }
+}
+fn read_flags(m: *void) -> i64 {
+    var v: u32
+    if failed(m) || sd.sd_bus_message_enter_container(m,'v',"u") <= 0 || sd.sd_bus_message_read_basic(m,'u',&v) <= 0 { return -1 }
+    return v as i64
+}
+fn publish(p: *Panel) {
+    p.count = p.next_count
+    p.rows = p.next
+    p.again_ms = 0
+    let at = now()
+    for &r in p.rows[..p.count] {
+        if r.state != State.Off || !r.wants { r.off_since = 0; continue }
+        if r.off_since == 0 { r.off_since = at }
+        if at-r.off_since >= sure_ms { r.reason = Reason.Refused } else { p.again_ms = r.off_since+sure_ms }
+    }
+    p.status = Status.Ready
+    p.serial += 1
+}
+// The next question of a reading.
+fn ask_next(p: *Panel) {
+    loop {
+        var m: *void
+        match p.step {
+            Step.None => {
+                if !p.stale { return }
+                p.stale = false
+                p.step = Step.All
+                continue
+            }
+            Step.All => { m = ours(p,"GetAll") }
+            Step.State => { m = ours(p,"State") }
+            Step.Settings => {
+                if p.at == p.next_count { p.step = Step.Watched; continue }
+                m = call(p,net.SERVICE,&p.next[p.at].profile,PROFILE,"GetSettings")
+            }
+            Step.Flags => {
+                m = call(p,net.SERVICE,&p.next[p.at].profile,"org.freedesktop.DBus.Properties","Get")
+                if m != null && (!put(m,'s',PROFILE) || !put(m,'s',"Flags")) { m = sd.sd_bus_message_unref(m) }
+            }
+            Step.Watched => {
+                if p.watched[0] == 0 { publish(p); p.step = Step.None; continue }
+                m = call(p,net.SERVICE,&p.watched,PROFILE,"GetSettings")
+            }
+        }
+        if m != null && send(p,&p.read,m,true,READ_US) { return }
+        unread(p)
+        return
+    }
+}
+// Nothing new is known. What was known stays, and it is asked again.
+fn unread(p: *Panel) {
+    p.step = Step.None
+    p.stale = false
+    p.again_ms = now()+AGAIN_MS
+    if !p.known { p.status = Status.Failed; p.serial += 1 }
+}
+fn answered(p: *Panel) {
+    let m = p.read.reply
+    match p.step {
+        Step.All => { p.damaged = false; if !read_all(p,m) { unread(p) } else { p.known = true; p.step = Step.State } }
+        Step.State => { if !read_state(p,m) { unread(p) } else { p.at = 0; p.step = Step.Settings } }
+        Step.Settings => {
+            let r = &p.next[p.at]
+            let good = !failed(m) && pr.read_settings(m,&p.settings)
+            r.own = good && follows(&p.settings) == Follows.Own
+            if good && r.state == State.Off && wants(p,&p.settings) { p.step = Step.Flags } else { p.at += 1 }
+        }
+        Step.Flags => {
+            // Not those that NetworkManager made for another program.
+            let flags = read_flags(m)
+            p.next[p.at].wants = flags >= 0 && (flags&10) == 0
+            p.at += 1
+            p.step = Step.Settings
+        }
+        Step.Watched => {
+            p.own_known = !failed(m) && pr.read_settings(m,&p.own)
+            publish(p)
+            p.step = Step.None
+        }
+        _ => {}
+    }
+    drop(&p.read)
+}
+
+// ---- What the user asked for --------------------------------------------------------
+
+fn begun(p: *Panel,kind: Kind,m: *void,ok: bool,us: u64) -> Result {
+    if m == null { return Result.Failed }
+    if !send(p,&p.work,m,ok,us) { return Result.Failed }
+    p.operation = Operation { id:p.operation.id+1,kind:kind,result:Result.Working }
+    return Result.Working
+}
+fn busy(p: *const Panel) -> bool { return waits(&p.work) }
+fn hindrance(p: *const Panel) -> Result {
+    if busy(p) { return Result.Busy }
+    if !svc.available(&p.client) { return Result.Gone }
+    return Result.None
+}
+fn asks_person(m: *void) -> bool { return m != null && net.sd_bus_message_set_allow_interactive_authorization(m,1) >= 0 }
+// Every one of these returns Working when it began, and what became of it is in
+// operation. Any other answer means that nothing was sent.
+fn set_all(p: *Panel,c: *const dns.Choice,trial: bool) -> Result {
+    let no = hindrance(p)
+    if no != Result.None { return no }
+    let m = ours(p,"SetAll")
+    let flag = trial as i32
+    p.trial = trial
+    return begun(p,Kind.SetAll,m,asks_person(m) && put_choice(m,c) && put(m,'b',&flag),PERSON_US)
+}
+// Null: this network follows the choice for all.
+fn set_network(p: *Panel,profile: *const u8,c: *const dns.Choice,trial: bool) -> Result {
+    let no = hindrance(p)
+    if no != Result.None { return no }
+    let m = ours(p,"SetNetwork")
+    let flag = trial as i32
+    p.trial = trial
+    return begun(p,Kind.SetNetwork,m,asks_person(m) && put(m,'o',profile) && put_choice(m,c) && put(m,'b',&flag),PERSON_US)
+}
+fn keep(p: *Panel) -> Result {
+    let no = hindrance(p)
+    if no != Result.None { return no }
+    return begun(p,Kind.Keep,ours(p,"Keep"),true,APPLY_US)
+}
+fn go_back(p: *Panel) -> Result {
+    let no = hindrance(p)
+    if no != Result.None { return no }
+    return begun(p,Kind.GoBack,ours(p,"GoBack"),true,APPLY_US)
+}
+// Profile "/" is for all networks. Without a choice the one in use there is tested.
+fn test(p: *Panel,c: *const dns.Choice,profile: *const u8) -> Result {
+    let no = hindrance(p)
+    if no != Result.None { return no }
+    let m = ours(p,"Test")
+    return begun(p,Kind.Test,m,m != null && put_choice(m,c) && put(m,'o',profile),TEST_US)
+}
+// Only after the user said yes.
+fn sign_in(p: *Panel,profile: *const u8) -> Result {
+    let no = hindrance(p)
+    if no != Result.None { return no }
+    let m = ours(p,"SignIn")
+    return begun(p,Kind.SignIn,m,asks_person(m) && put(m,'o',profile),PERSON_US)
+}
+// Nobody waits for the answer of a test any more.
+fn forget_test(p: *Panel) {
+    if !busy(p) || p.operation.kind != Kind.Test { return }
+    drop(&p.work)
+    p.operation.result = Result.None
+}
+fn error_result(name: *const u8) -> Result {
+    let head = "org.lopix.Dns1.Error."
+    if net.starts(name,head) {
+        let words = ["Invalid" as *const u8,"Damaged","UnknownNetwork","Busy","NoTry","NotNow","Failed"]
+        let results = [Result.Invalid,Result.Damaged,Result.Unknown,Result.Busy,Result.NoTry,Result.NotNow,Result.Failed]
+        for i,w in words { if str_equal(name+str_len(head),w) { return results[i] } }
+        return Result.Failed
+    }
+    if net.ends(name,".AccessDenied") || net.ends(name,".InteractiveAuthorizationRequired") || net.ends(name,".AuthFailed") { return Result.Denied }
+    if net.ends(name,".NoReply") || net.ends(name,".Timeout") || net.ends(name,".TimedOut") { return Result.TimedOut }
+    if net.ends(name,".ServiceUnknown") || net.ends(name,".NameHasNoOwner") || net.ends(name,".Disconnected") { return Result.Gone }
+    return Result.Failed
+}
+fn worked(p: *Panel) {
+    let o = &p.operation
+    let m = p.work.reply
+    var result = Result.Done
+    if p.work.late { result = Result.TimedOut }
+    else if failed(m) {
+        result = Result.Failed
+        if m != null {
+            let e = sd.sd_bus_message_get_error(m)
+            if e != null && e.name != null { result = error_result(e.name) }
+            if e != null && e.message != null && result == Result.Invalid { let n = str_len(e.message); if n < WHY { mem_copy_bytes(&o.why,e.message,n+1) } }
+        }
+    }
+    let sets = o.kind == Kind.SetAll || o.kind == Kind.SetNetwork
+    // The service can still begin a try whose answer came too late.
+    if sets && (result == Result.Done || result == Result.TimedOut) { p.trying = p.trial; p.tried_ms = now() }
+    // Refused for another reason it is still there, and can be taken back.
+    if (o.kind == Kind.Keep || o.kind == Kind.GoBack) && (result == Result.Done || result == Result.NoTry || result == Result.Gone) { p.trying = false }
+    if o.kind == Kind.Test && result == Result.Done {
+        var word: *const u8
+        var ms: u32
+        if sd.sd_bus_message_has_signature(m,"su") > 0 && sd.sd_bus_message_read_basic(m,'s',&word) > 0 && sd.sd_bus_message_read_basic(m,'u',&ms) > 0 {
+            o.test = reason_of(word)
+            o.ms = ms as i64
+        } else { result = Result.Failed }
+    }
+    drop(&p.work)
+    o.result = result
+    if o.kind != Kind.Test { p.stale = true }
+    p.serial += 1
+}
+
+// ---- Life ---------------------------------------------------------------------------
+
+fn signalled(m: *void,data: *void,err: *void) -> i32 {
+    let p = data as *Panel
+    let sender = sd.sd_bus_message_get_sender(m)
+    if svc.available(&p.client) && sender != null && str_equal(sender,&p.client.owner) { p.stale = true }
+    return 0
+}
+fn profile_changed(m: *void,data: *void,err: *void) -> i32 {
+    let p = data as *Panel
+    let path = net.sd_bus_message_get_path(m)
+    if path != null && str_equal(path,&p.watched) { p.stale = true }
+    return 0
+}
+fn installed(m: *void,data: *void,err: *void) -> i32 {
+    if sd.sd_bus_message_get_error(m) != null { (data as *Panel).match_failed = true }
+    return 1
+}
+// Large, and it must not move while it is open. Wakes: the bus may begin the service.
+fn open(p: *Panel,system: bool,wakes: bool) -> bool {
+    if p.client.bus != null { return false }
+    *p = Panel { status:Status.Reading,wakes:wakes,installed:true }
+    if svc.open(&p.client,NAME,system) != svc.Error.None { p.status = Status.Closed; return false }
+    let rules = ["type='signal',path='/org/lopix/Dns1',interface='org.lopix.Dns1',member='Changed'" as *const u8,
+        "type='signal',sender='org.freedesktop.NetworkManager',interface='org.freedesktop.NetworkManager.Settings.Connection',member='Updated'"]
+    if sd.sd_bus_add_match_async(p.client.bus,&p.match_slot,rules[0],signalled,installed,p) < 0 ||
+        sd.sd_bus_add_match_async(p.client.bus,&p.profile_slot,rules[1],profile_changed,installed,p) < 0 { close(p); return false }
+    return true
+}
+// The service takes a try of this connection back by itself.
+fn close(p: *Panel) {
+    drop(&p.work)
+    drop(&p.read)
+    p.match_slot = sd.sd_bus_slot_unref(p.match_slot)
+    p.profile_slot = sd.sd_bus_slot_unref(p.profile_slot)
+    svc.close(&p.client)
+    *p = Panel {}
+}
+// The network whose own choice a page shows, or an empty text.
+fn watch(p: *Panel,profile: *const u8) {
+    if str_equal(&p.watched,profile) || str_len(profile) >= PATH { return }
+    p.own_known = false
+    mem_copy_bytes(&p.watched,profile,str_len(profile)+1)
+    // An answer about the network of before is not about this one.
+    if p.step == Step.Watched { drop(&p.read); p.step = Step.None }
+    p.stale = true
+}
+fn new_owner(p: *Panel) {
+    p.generation = p.client.generation
+    p.serial += 1
+    drop(&p.read)
+    p.step = Step.None
+    p.trying = false
+    if busy(p) { drop(&p.work); if p.operation.result == Result.Working { p.operation.result = Result.Gone } }
+    if svc.available(&p.client) { p.absent_ms = 0; p.stale = true; if !p.known { p.status = Status.Reading } return }
+    p.status = Status.Absent
+    p.absent_ms = now()
+    p.stale = false
+    p.again_ms = 0
+    if !p.wakes || p.woke { return }
+    // systemd starts it. Without its file there the bus says that nobody has the name.
+    p.woke = true
+    let m = call(p,DRIVER,"/org/freedesktop/DBus",DRIVER,"StartServiceByName")
+    let none = 0u32
+    if m != null { let _ = send(p,&p.read,m,put(m,'s',NAME) && put(m,'u',&none),READ_US) }
+}
+// One step. Call it again until it returns 0, then wait for interest(). Less than 0
+// means that the bus is lost: close and open again later.
+fn dispatch(p: *Panel) -> i32 {
+    var rc = svc.dispatch(&p.client)
+    if p.match_failed { svc.fail(&p.client,svc.Error.Transport); rc = -1 }
+    if rc < 0 { p.status = Status.Failed; return -1 }
+    if p.client.generation != p.generation { new_owner(p) }
+    for s in [&p.work,&p.read] {
+        if s.slot == null || !pt.is_over(&s.wait,rc) { continue }
+        s.slot = sd.sd_bus_slot_unref(s.slot)
+        s.done = true
+        s.late = true
+        pt.settled(&s.wait)
+    }
+    if p.work.done { worked(p); rc = 1 }
+    if p.read.done {
+        rc = 1
+        if p.step == Step.None { p.installed = !is_error(p.read.reply,"org.freedesktop.DBus.Error.ServiceUnknown"); p.serial += 1; drop(&p.read) }
+        else { answered(p) }
+    }
+    if p.again_ms > 0 && now() >= p.again_ms { p.again_ms = 0; p.stale = true }
+    if svc.available(&p.client) && !waits(&p.read) { ask_next(p) }
+    return rc
+}
+fn interest(p: *Panel,w: *svc.Interest) -> bool {
+    if !svc.interest(&p.client,w) { return false }
+    w.deadline_us = pt.sooner(&p.work.wait,pt.sooner(&p.read.wait,w.deadline_us))
+    // There is something to ask, as after watch(). The next dispatch() asks it.
+    if p.stale && svc.available(&p.client) && !waits(&p.read) { w.deadline_us = 1 }
+    if p.again_ms > 0 { w.deadline_us = min_us(w.deadline_us,p.again_ms) }
+    if p.absent_ms > 0 && now() < p.absent_ms+gone_ms { w.deadline_us = min_us(w.deadline_us,p.absent_ms+gone_ms) }
+    return true
+}
+fn min_us(a: u64,ms: i64) -> u64 { let b = (ms*1000) as u64; if a < b { return a } return b }
+
+// ---- What it means ------------------------------------------------------------------------
+
+// What is known is from after the last change.
+fn settled(p: *const Panel) -> bool { return !p.stale && p.step == Step.None }
+fn row_of(p: *const Panel,profile: *const u8) -> *const Row {
+    for &r in p.rows[..p.count] { if str_equal(&r.profile,profile) { return r } }
+    return null
+}
+// It does not run, and that is no short stop.
+fn gone(p: *const Panel) -> bool { return p.status == Status.Absent && now() >= p.absent_ms+gone_ms }
+
+// Blocked: names are not found, and nothing goes out unencrypted. Open: the network did
+// not take the encrypted DNS, so its names are asked unencrypted.
+enum Trouble { None, Blocked, Open }
+struct Fault { trouble: Trouble, reason: Reason, gone: bool, profile: [PATH]u8 }
+// The worst that is wrong now. An open network is worse than one without names.
+fn fault(p: *const Panel) -> Fault {
+    var f: Fault
+    if p.status == Status.Absent {
+        if !gone(p) { return f }
+        // The networks still point at it when it was encrypted before.
+        for &r in p.rows[..p.count] { if r.state != State.Off { f.trouble = Trouble.Blocked; f.gone = true; f.profile = r.profile; return f } }
+        if p.known { return f }
+        var c: dns.Choice
+        if saved_choice(&c) && c.encryption != dns.Encryption.Off { f.trouble = Trouble.Blocked; f.gone = true }
+        return f
+    }
+    for &r in p.rows[..p.count] {
+        if r.reason == Reason.Refused { return Fault { trouble:Trouble.Open,reason:r.reason,profile:r.profile } }
+        if r.state == State.Failing && f.trouble == Trouble.None { f = Fault { trouble:Trouble.Blocked,reason:r.reason,profile:r.profile } }
+    }
+    return f
+}
+// The file that the service writes, for when it is not there to be asked.
+// Null is /etc/lopix/dns.conf. A test has its own.
+var conf: *const u8
+@link_name("open")
+extern "libc.so.6" fn open_file(path: *const u8,flags: i32) -> i32
+fn saved_choice(out: *dns.Choice) -> bool {
+    var path = conf
+    if path == null { path = "/etc/lopix/dns.conf" }
+    let fd = open_file(path,0xa0800) as i64
+    if fd < 0 { return false }
+    defer os_close(fd)
+    var text: [file.MOST_FILE]u8
+    var n = 0
+    while n < file.MOST_FILE {
+        let more = os_read(fd,&text[n],file.MOST_FILE-n)
+        if more <= 0 { break }
+        n += more
+    }
+    return n < file.MOST_FILE && file.read_lines(text[..n],out)
+}

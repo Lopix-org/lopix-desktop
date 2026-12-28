@@ -1,0 +1,393 @@
+// DNS servers for the test of lopix-dns: over HTTPS with HTTP/2, over TLS, and plain.
+//   dns-server TAG KIND ADDRESS CERTIFICATE LOG [MODE] [NAME=ADDRESS ...]
+// KIND is https, tls or plain. MODE is - or one of: silent, refuse, short (a plain
+// answer over UDP says that it was cut), once (closes a connection after one answer).
+// Every question is a line in LOG: TAG KIND CONNECTION NAME TYPE ID and, over HTTPS,
+// the method, the path and the kind of content. The name that is asked decides:
+//   big.test    50000 bytes of text      mid.test   3000 bytes
+//   slow.test   after 700 ms             never.test nothing
+//   odd.test    an answer to another question, or a page that is no answer
+//   signed.test an address with a signature, and the extension record of the question
+//   others      192.0.2.77, or what NAME=ADDRESS says
+import dns.sys
+import dns.wire
+import shared.dns_choice
+import std.dynlib
+import std.io
+import std.mem
+import std.os
+
+struct Poll { fd: i32, events: i16, came: i16 }
+extern "libc.so.6" fn poll(fds: *Poll, count: u64, ms: i32) -> i32
+
+extern "libc.so.6" fn shutdown(fd: i32, how: i32) -> i32
+
+// ---- OpenSSL, whichever is here ------------------------------------------------------
+
+struct Tls {
+    method: extern fn() -> *void, new_context: extern fn(*void) -> *void, certificate: extern fn(*void,*const u8) -> i32,
+    private_key: extern fn(*void,*const u8,i32) -> i32, choose: extern fn(*void,*void,*void),
+    new: extern fn(*void) -> *void, set_fd: extern fn(*void,i32) -> i32, accept: extern fn(*void) -> i32,
+    read: extern fn(*void,*u8,i32) -> i32, write: extern fn(*void,*const u8,i32) -> i32, error: extern fn(*void,i32) -> i32, free: extern fn(*void),
+}
+var tls: Tls
+var context: *void
+fn need(ok: bool, what: *const u8) { if !ok { io_eprint("dns-server: "); io_eprintln(what); os_exit(1) } }
+fn symbol(lib: *void, name: *const u8) -> *void { let p = dynlib_sym(lib,name); need(p != null,name); return p }
+fn load(certificate: *const u8) {
+    var lib = dynlib_open_pinned("libssl.so.4",DYNLIB_NOW)
+    if lib == null { lib = dynlib_open_pinned("libssl.so.3",DYNLIB_NOW) }
+    need(lib != null,"no OpenSSL")
+    tls.method = symbol(lib,"TLS_server_method") as extern fn() -> *void
+    tls.new_context = symbol(lib,"SSL_CTX_new") as extern fn(*void) -> *void
+    tls.certificate = symbol(lib,"SSL_CTX_use_certificate_chain_file") as extern fn(*void,*const u8) -> i32
+    tls.private_key = symbol(lib,"SSL_CTX_use_PrivateKey_file") as extern fn(*void,*const u8,i32) -> i32
+    tls.choose = symbol(lib,"SSL_CTX_set_alpn_select_cb") as extern fn(*void,*void,*void)
+    tls.new = symbol(lib,"SSL_new") as extern fn(*void) -> *void
+    tls.set_fd = symbol(lib,"SSL_set_fd") as extern fn(*void,i32) -> i32
+    tls.accept = symbol(lib,"SSL_accept") as extern fn(*void) -> i32
+    tls.read = symbol(lib,"SSL_read") as extern fn(*void,*u8,i32) -> i32
+    tls.write = symbol(lib,"SSL_write") as extern fn(*void,*const u8,i32) -> i32
+    tls.error = symbol(lib,"SSL_get_error") as extern fn(*void,i32) -> i32
+    tls.free = symbol(lib,"SSL_free") as extern fn(*void)
+    context = tls.new_context(tls.method())
+    need(context != null,"no context")
+    var key: [128]u8
+    var w = Writer { text:key[..] }
+    write_text(&w,certificate)
+    // NAME.pem and NAME.key
+    mem_copy_bytes(&key[w.n-3],"key",3)
+    need(tls.certificate(context,certificate) == 1 && tls.private_key(context,&key,1) == 1,"the certificate does not load")
+    if https { tls.choose(context,choose_h2 as *void,null) }
+}
+fn choose_h2(s: *void, out: **const u8, out_len: *u8, offered: *const u8, n: u32, user: *void) -> i32 {
+    var at = 0
+    while at < n as i64 {
+        let size = offered[at] as i64
+        if size == 2 && offered[at+1] == 'h' && offered[at+2] == '2' { out[0] = offered+at+1; out_len[0] = 2; return 0 }
+        at += size+1
+    }
+    return 2
+}
+
+// ---- HTTP/2 --------------------------------------------------------------------------------
+
+extern "libnghttp2.so.14" fn nghttp2_session_callbacks_new(out: **void) -> i32
+extern "libnghttp2.so.14" fn nghttp2_session_callbacks_set_on_header_callback(c: *void, f: fn(*void,*const Frame,*const u8,u64,*const u8,u64,u8,*void) -> i32)
+extern "libnghttp2.so.14" fn nghttp2_session_callbacks_set_on_frame_recv_callback(c: *void, f: fn(*void,*const Frame,*void) -> i32)
+extern "libnghttp2.so.14" fn nghttp2_session_callbacks_set_on_data_chunk_recv_callback(c: *void, f: fn(*void,u8,i32,*const u8,u64,*void) -> i32)
+extern "libnghttp2.so.14" fn nghttp2_session_server_new(out: **void, c: *void, user: *void) -> i32
+extern "libnghttp2.so.14" fn nghttp2_session_del(s: *void)
+extern "libnghttp2.so.14" fn nghttp2_session_mem_recv(s: *void, data: *const u8, n: u64) -> i64
+extern "libnghttp2.so.14" fn nghttp2_session_mem_send(s: *void, out: **const u8) -> i64
+extern "libnghttp2.so.14" fn nghttp2_submit_settings(s: *void, flags: u8, list: *const void, n: u64) -> i32
+extern "libnghttp2.so.14" fn nghttp2_submit_response(s: *void, stream: i32, headers: *const Header, n: u64, body: *const Body) -> i32
+
+struct Frame { size: u64, stream: i32, kind: u8, flags: u8, reserved: u8 }
+struct Header { name: *const u8, value: *const u8, name_size: u64, value_size: u64, flags: u8 }
+struct Body { source: i64, read: fn(*void,i32,*u8,u64,*u32,*i64,*void) -> i64 }
+var callbacks: *void
+
+const CONNECTIONS = 32
+const STREAMS = 700
+struct Connection { used: bool, number: i64, fd: i64, ssl: *void, stood: bool, h2: *void, came: [70000]u8, n: i64 }
+// One question, until its answer is on its way.
+struct Stream { used: bool, on: i64, id: i32, data: [QUESTION]u8, n: i64, about: [128]u8, about_len: i64, at: i64, out: *u8, out_len: i64, sent: i64 }
+var connections: [CONNECTIONS]Connection
+var streams: [STREAMS]Stream
+var number: i64
+var https: bool
+var plain: bool
+var mode: *const u8
+var tag: *const u8
+var kind: *const u8
+var log: i64
+var names: [32]*const u8
+var name_count: i64
+const ROOT_SERVER: [8]u8 = [1,'a',4,'t','e','s','t',0]
+
+fn stream_of(on: i64, id: i32, make: bool) -> *Stream {
+    var free: *Stream = null
+    for &s in streams { if s.used { if s.on == on && s.id == id { return s } } else if free == null { free = s } }
+    if !make { return null }
+    need(free != null,"too many questions")
+    free.used = true; free.on = on; free.id = id; free.n = 0; free.about_len = 0; free.at = 0; free.out_len = 0; free.sent = 0
+    return free
+}
+fn end_stream(s: *Stream) { if s.out != null { heap_free(s.out); s.out = null } s.used = false }
+fn on_header(h: *void, f: *const Frame, name: *const u8, name_size: u64, value: *const u8, value_size: u64, flags: u8, user: *void) -> i32 {
+    let s = stream_of(user as i64,f.stream,true)
+    // All but what every request has. A cookie or the name of a program would show here.
+    let part = name[..name_size as i64]
+    if same_text(part,":authority"[..]) || same_text(part,":scheme"[..]) || same_text(part,"content-length"[..]) || same_text(part,"accept"[..]) { return 0 }
+    if s.about_len+value_size as i64+2 > 128 { return 0 }
+    s.about[s.about_len] = ' '
+    mem_copy_bytes(&s.about[s.about_len+1],value,value_size as i64)
+    s.about_len += value_size as i64+1
+    return 0
+}
+fn on_body(h: *void, flags: u8, id: i32, data: *const u8, n: u64, user: *void) -> i32 {
+    let s = stream_of(user as i64,id,true)
+    if s.n+n as i64 <= QUESTION { mem_copy_bytes(&s.data[s.n],data,n as i64); s.n += n as i64 }
+    return 0
+}
+fn on_frame(h: *void, f: *const Frame, user: *void) -> i32 {
+    if f.kind > 1 || (f.flags&1) == 0 { return 0 }
+    question(stream_of(user as i64,f.stream,true))
+    return 0
+}
+fn read_body(h: *void, id: i32, out: *u8, room: u64, flags: *u32, source: *i64, user: *void) -> i64 {
+    let s = stream_of(user as i64,id,false)
+    if s == null { flags[0] = 1u32; return 0 }
+    var n = s.out_len-s.sent
+    if n > room as i64 { n = room as i64 }
+    if n > 0 { mem_copy_bytes(out,s.out+s.sent,n) }
+    s.sent += n
+    if s.sent == s.out_len { flags[0] = 1u32; end_stream(s) }
+    return n
+}
+fn header(name: *const u8, value: *const u8) -> Header { return Header { name:name,value:value,name_size:str_len(name) as u64,value_size:str_len(value) as u64 } }
+
+// ---- Answers -------------------------------------------------------------------------------
+
+fn say(s: *const Stream, asked: *const Asked) {
+    var line: [512]u8
+    var w = Writer { text:line[..] }
+    write_text(&w,tag); write_byte(&w,' '); write_text(&w,kind); write_byte(&w,' '); write_number(&w,connections[s.on].number,10); write_byte(&w,' ')
+    var name: [HOST]u8
+    write_text(&w,name_of(s,name[..])); write_byte(&w,' '); write_number(&w,asked.kind,10); write_byte(&w,' '); write_number(&w,u16_at(s.data[..],0),10)
+    for b in s.about[..s.about_len] { write_byte(&w,b) }
+    write_byte(&w,'\n')
+    let _ = os_write(log,&line,w.n)
+}
+fn name_of(s: *const Stream, out: []u8) -> *const u8 {
+    var w = Writer { text:out }
+    var at = HEAD
+    while s.data[at] != 0 {
+        if w.n > 0 { write_byte(&w,'.') }
+        let n = s.data[at] as i64
+        for b in s.data[at+1..at+1+n] { write_byte(&w,lower(b)) }
+        at += n+1
+    }
+    if w.n == 0 { write_byte(&w,'.') }
+    return out.ptr
+}
+fn record(s: *Stream, kind_of: i64, ttl: i64, data: []const u8) {
+    let m = s.out[..ANSWER]
+    let at = s.out_len
+    m[at] = 0xc0; m[at+1] = 12
+    put_u16(m,at+2,kind_of); put_u16(m,at+4,1); put_u16(m,at+6,ttl/65536); put_u16(m,at+8,ttl%65536); put_u16(m,at+10,data.len)
+    mem_copy_bytes(&m[at+12],data.ptr,data.len)
+    s.out_len += 12+data.len
+    m[7] += 1
+    if m[7] == 0 { m[6] += 1 }
+}
+fn question(s: *Stream) {
+    var asked: Asked
+    if read_question(s.data[..s.n],&asked) != 0 { io_eprintln("a question that makes no sense"); end_stream(s); return }
+    say(s,&asked)
+    var text: [HOST]u8
+    let name = name_of(s,text[..])
+    if str_equal(mode,"silent") || str_equal(name,"never.test") { if s.on < 0 || plain { end_stream(s) } return }
+    let bare = Asked { end:asked.end }
+    let out = heap_alloc(ANSWER)
+    if out == null { os_exit(1); return }
+    s.out = out
+    s.out_len = write_reply(s.data[..s.n],&bare,0,false,out[..ANSWER])
+    if str_equal(mode,"refuse") { out[3] = 0x85 }
+    else if str_equal(mode,"short") && plain && connections[s.on].ssl == null && s.on == 0 { out[2] = out[2]|2 }
+    else if str_equal(name,"big.test") || str_equal(name,"mid.test") {
+        var part: [250]u8
+        for i in 0..250 { part[i] = 'x' }
+        part[0] = 249
+        var count = 12
+        if name[0] == 'b' { count = 190 }
+        for i in 0..count { record(s,16,300,part[..]) }
+    } else if str_equal(name,"odd.test") { out[13] = 'z' }
+    else if asked.kind == NS && asked.labels == 0 { record(s,NS,300,ROOT_SERVER[..]) }
+    else {
+        var one: Address
+        var there = name_count == 0
+        if there { one = Address {}; one.bytes[0] = 192; one.bytes[2] = 2; one.bytes[3] = 77 }
+        for n in names[..name_count] {
+            let size = str_len(name)
+            if str_len(n) > size && n[size] == '=' && mem_cmp_bytes(n,name,size) == 0 { there = read_address((n+size+1)[..str_len(n)-size-1],&one) }
+        }
+        if !there { out[3] = 0x83 }
+        else if asked.kind == A && !one.six { record(s,A,300,one.bytes[..4]) }
+        else if asked.kind == AAAA && one.six { record(s,AAAA,300,one.bytes[..]) }
+        if str_equal(name,"signed.test") {
+            record(s,46,300,"\x00\x01signature"[..11])
+            // The rest of the question is the extension record.
+            mem_copy_bytes(s.out+s.out_len,&s.data[asked.end],s.n-asked.end)
+            s.out_len += s.n-asked.end; out[11] = s.data[11]
+        }
+    }
+    s.at = now_ms()
+    if str_equal(name,"slow.test") { s.at += 700 }
+}
+
+fn send_all(c: *Connection, data: *const u8, size: i64) -> bool {
+    var at = 0
+    while at < size {
+        var n = 0
+        if c.ssl != null { n = tls.write(c.ssl,data+at,(size-at) as i32) as i64 } else { n = sendto(c.fd as i32,data+at,(size-at) as u64,QUIET as i32,null,0) }
+        if n > 0 { at += n; continue }
+        if c.ssl == null && errno() != TRY_AGAIN { return false }
+        if c.ssl != null { let e = tls.error(c.ssl,n as i32); if e != 2 && e != 3 { return false } }
+        var one = Poll { fd:c.fd as i32,events:4 }
+        let _ = poll(&one,1,1000)
+    }
+    return true
+}
+fn close_one(i: i64) {
+    let c = &connections[i]
+    for &s in streams { if s.used && s.on == i { end_stream(s) } }
+    if c.h2 != null { nghttp2_session_del(c.h2); c.h2 = null }
+    if c.ssl != null { tls.free(c.ssl); c.ssl = null }
+    close_fd(c.fd)
+    c.used = false
+}
+fn answer(s: *Stream) {
+    let i = s.on
+    let c = &connections[i]
+    if c.h2 != null {
+        s.at = 0
+        var status = "200"
+        var what = "application/dns-message"
+        if s.out[13] == 'z' { status = "500"; what = "text/html" }
+        let list = [header(":status",status),header("content-type",what)]
+        let body = Body { read:read_body }
+        need(nghttp2_submit_response(c.h2,s.id,&list,2,&body) == 0,"cannot answer")
+        if !push(c) { close_one(i) }
+    } else {
+        var size: [2]u8
+        put_u16(size[..],0,s.out_len)
+        // One piece, or every answer waits for the last one to be confirmed.
+        var all: [ANSWER+2]u8
+        all[0] = size[0]; all[1] = size[1]
+        mem_copy_bytes(&all[2],s.out,s.out_len)
+        let ok = send_all(c,&all,s.out_len+2)
+        end_stream(s)
+        if !ok { close_one(i); return }
+    }
+    // What the client still sends is read, or the answer would be lost with the connection.
+    if str_equal(mode,"once") && c.used { let _ = shutdown(c.fd as i32,1) }
+}
+fn push(c: *Connection) -> bool {
+    loop {
+        var data: *const u8 = null
+        let n = nghttp2_session_mem_send(c.h2,&data)
+        if n <= 0 { return n == 0 }
+        if !send_all(c,data,n) { return false }
+    }
+}
+fn read_some(i: i64) -> bool {
+    let c = &connections[i]
+    if c.ssl != null && !c.stood {
+        let r = tls.accept(c.ssl)
+        if r != 1 { let e = tls.error(c.ssl,r); return e == 2 || e == 3 }
+        c.stood = true
+        if https {
+            need(nghttp2_session_server_new(&c.h2,callbacks,i as *void) == 0 && nghttp2_submit_settings(c.h2,0,null,0) == 0,"no session")
+            if !push(c) { return false }
+        }
+    }
+    loop {
+        var n = 0
+        if c.ssl != null {
+            n = tls.read(c.ssl,&c.came[c.n],(70000-c.n) as i32) as i64
+            if n <= 0 { let e = tls.error(c.ssl,n as i32); return e == 2 || e == 3 }
+        } else {
+            n = recvfrom(c.fd as i32,&c.came[c.n],(70000-c.n) as u64,0,null,null)
+            if n < 0 { return errno() == TRY_AGAIN }
+            if n == 0 { return false }
+        }
+        if c.h2 != null { if nghttp2_session_mem_recv(c.h2,&c.came,n as u64) < 0 || !push(c) { return false } continue }
+        c.n += n
+        while c.n >= 2 && c.n >= 2+u16_at(c.came[..],0) {
+            let size = u16_at(c.came[..],0)
+            number += 1
+            let s = stream_of(i,(number&0x7fffffff) as i32,true)
+            mem_copy_bytes(&s.data,&c.came[2],size)
+            s.n = size
+            c.n -= size+2
+            mem_move_bytes(&c.came,&c.came[size+2],c.n)
+            question(s)
+        }
+    }
+}
+
+fn main(argc: i64, argv: **u8) -> i64 {
+    need(argc >= 6,"TAG KIND ADDRESS CERTIFICATE LOG [MODE] [NAME=ADDRESS ...]")
+    tag = argv[1]; kind = argv[2]; mode = "-"
+    if argc > 6 { mode = argv[6] }
+    for i in 7..argc { names[name_count] = argv[i]; name_count += 1 }
+    https = str_equal(kind,"https"); plain = str_equal(kind,"plain")
+    var at: Address
+    need(read_address(argv[3][..str_len(argv[3])],&at),"no address")
+    let _ = signal(13,1)
+    log = os_open(argv[5],OS_O_WRONLY|OS_O_CREAT|OS_O_APPEND,0x180)
+    need(log >= 0,"no log")
+    var port = 853
+    if https { port = 443 }
+    if plain { port = 53 } else { load(argv[4]) }
+    need(nghttp2_session_callbacks_new(&callbacks) == 0,"no callbacks")
+    nghttp2_session_callbacks_set_on_header_callback(callbacks,on_header)
+    nghttp2_session_callbacks_set_on_frame_recv_callback(callbacks,on_frame)
+    nghttp2_session_callbacks_set_on_data_chunk_recv_callback(callbacks,on_body)
+
+    let yes = 1i32
+    let s = sockaddr(&at,port)
+    let streams_fd = new_socket(&at,STREAM)
+    let _ = setsockopt(streams_fd as i32,1,2,&yes,4)
+    need(bind(streams_fd as i32,&s,s.size) == 0 && listen(streams_fd as i32,64) == 0,"cannot listen")
+    var datagrams = -1
+    // Place 0 is for datagrams.
+    connections[0].used = true
+    if plain {
+        datagrams = new_socket(&at,DATAGRAM)
+        need(bind(datagrams as i32,&s,s.size) == 0,"cannot listen")
+    }
+    var from: [STREAMS]Sockaddr
+    var next_from = 0
+    let _ = os_write(1,"ready\n",6)
+    loop {
+        var wait = -1
+        let now = now_ms()
+        for k in 0..STREAMS {
+            let one = &streams[k]
+            if !one.used || one.at == 0 { continue }
+            if now < one.at { if wait < 0 || one.at-now < wait { wait = one.at-now } continue }
+            if one.on != 0 { answer(one); continue }
+            let to = &from[one.id as i64]
+            let _ = sendto(datagrams as i32,one.out,one.out_len as u64,QUIET as i32,to,to.size)
+            end_stream(one)
+        }
+        var fds: [CONNECTIONS+2]Poll
+        fds[0] = Poll { fd:streams_fd as i32,events:1 }
+        fds[1] = Poll { fd:datagrams as i32,events:1 }
+        for i in 1..CONNECTIONS { fds[i+1] = Poll { fd:-1,events:1 }; if connections[i].used { fds[i+1].fd = connections[i].fd as i32 } }
+        let _ = poll(&fds,(CONNECTIONS+1) as u64,wait as i32)
+        if fds[1].came != 0 {
+            next_from = (next_from+1)%STREAMS
+            let to = &from[next_from]
+            to.size = 28
+            let one = stream_of(0,next_from as i32,true)
+            one.n = recvfrom(datagrams as i32,&one.data,QUESTION as u64,0,to,&to.size)
+            if one.n > 0 { question(one) } else { end_stream(one) }
+        }
+        for i in 1..CONNECTIONS { if fds[i+1].fd >= 0 && fds[i+1].came != 0 && connections[i].used && !read_some(i) { close_one(i) } }
+        if fds[0].came != 0 {
+            let fd = accept4(streams_fd as i32,null,null,CLOSE_LATER as i32) as i64
+            if fd < 0 { continue }
+            var i = 1
+            while i < CONNECTIONS && connections[i].used { i += 1 }
+            need(i < CONNECTIONS,"too many connections")
+            let c = &connections[i]
+            number += 1
+            c.used = true; c.number = number; c.fd = fd; c.n = 0; c.stood = false; c.h2 = null; c.ssl = null
+            if !plain { c.ssl = tls.new(context); let _ = tls.set_fd(c.ssl,fd as i32) }
+        }
+    }
+}

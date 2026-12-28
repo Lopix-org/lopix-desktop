@@ -1,0 +1,180 @@
+// DNS messages as bytes (RFC 1035, RFC 6891): what a question asks, whether an answer
+// belongs to it, the addresses in an answer, and the few messages that lopix-dns
+// writes itself. All else goes through unchanged. Nothing here opens a connection.
+import shared.dns_choice
+import std.mem
+
+const QUESTION = 2048 // Nothing that asks one question is longer.
+const ANSWER = 65535
+const HEAD = 12
+const A = 1
+const NS = 2
+const SOA = 6
+const AAAA = 28
+const OPT = 41
+const DS = 43
+const DNSKEY = 48
+const FORMAT_ERROR = 1
+const SERVER_FAILED = 2
+const NO_NAME = 3
+const NOT_KNOWN = 4
+
+fn u16_at(m: []const u8, at: i64) -> i64 { return (m[at] as i64)*256+m[at+1] as i64 }
+fn put_u16(m: []u8, at: i64, n: i64) { m[at] = ((n>>8)&255) as u8; m[at+1] = (n&255) as u8 }
+fn u32_at(m: []const u8, at: i64) -> i64 { return u16_at(m,at)*65536+u16_at(m,at+2) }
+fn code(m: []const u8) -> i64 { return (m[3]&15) as i64 }
+fn cut_short(m: []const u8) -> bool { return (m[2]&2) != 0 }
+fn is_answer(m: []const u8) -> bool { return (m[2]&128) != 0 }
+
+// What one question asks. `end` is behind its name, type and class. Room is how long
+// an answer over UDP may be.
+struct Asked { end: i64, labels: i64, kind: i64, class: i64, extended: bool, dnssec: bool, room: i64 }
+
+// Behind a name that may point to an earlier one, or -1.
+fn skip_name(m: []const u8, from: i64) -> i64 {
+    var at = from
+    while at < m.len {
+        let n = m[at] as i64
+        if n == 0 { return at+1 }
+        if n >= 192 { if at+2 > m.len { return -1 } return at+2 }
+        if n > 63 { return -1 }
+        at += n+1
+    }
+    return -1
+}
+struct Record { next: i64, kind: i64, class: i64, ttl: i64, from: i64, size: i64 }
+fn read_record(m: []const u8, at: i64, out: *Record) -> bool {
+    let h = skip_name(m,at)
+    if h < 0 || h+10 > m.len { return false }
+    out.kind = u16_at(m,h); out.class = u16_at(m,h+2); out.ttl = u32_at(m,h+4)
+    out.size = u16_at(m,h+8); out.from = h+10; out.next = h+10+out.size
+    return out.next <= m.len
+}
+// 0, or the code that says what is wrong with it. Shorter than HEAD is no message.
+fn read_question(m: []const u8, out: *Asked) -> i64 {
+    *out = Asked { end:HEAD,room:512 }
+    if m.len < HEAD { return FORMAT_ERROR }
+    if ((m[2]>>3)&15) != 0 { return NOT_KNOWN }
+    if u16_at(m,4) != 1 || u16_at(m,6) != 0 || u16_at(m,8) != 0 { return FORMAT_ERROR }
+    var at = HEAD
+    loop {
+        if at >= m.len || m[at] > 63 || at-HEAD > 254 { return FORMAT_ERROR }
+        let n = m[at] as i64
+        at += n+1
+        if n == 0 { break }
+        out.labels += 1
+    }
+    if at+4 > m.len { return FORMAT_ERROR }
+    out.kind = u16_at(m,at); out.class = u16_at(m,at+2)
+    out.end = at+4
+    at += 4
+    var r: Record
+    for i in 0..u16_at(m,10) {
+        if !read_record(m,at,&r) { return FORMAT_ERROR }
+        if r.kind == OPT {
+            if out.extended { return FORMAT_ERROR }
+            out.extended = true
+            out.dnssec = (r.ttl&0x8000) != 0
+            if r.class > 512 { out.room = r.class }
+        }
+        at = r.next
+    }
+    return 0
+}
+fn lower(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { return b+32 } return b }
+fn same_text(a: []const u8, b: []const u8) -> bool {
+    if a.len != b.len { return false }
+    for i, x in a { if lower(x) != lower(b[i]) { return false } }
+    return true
+}
+// Whether this is an answer to that question. The id is compared by the caller.
+// A server that did not understand the question may leave it out.
+fn answers(q: []const u8, asked: *const Asked, m: []const u8) -> bool {
+    if m.len < HEAD || !is_answer(m) { return false }
+    if u16_at(m,4) == 0 { return code(m) != 0 && u16_at(m,6) == 0 }
+    return u16_at(m,4) == 1 && m.len >= asked.end && same_text(m[HEAD..asked.end],q[HEAD..asked.end])
+}
+// The addresses of one kind in an answer. They may stand behind other names, as the
+// answer was asked for one name only. The shortest time that a record is good for.
+fn read_found(m: []const u8, end: i64, kind: i64, out: *Addresses, ttl: *i64) -> bool {
+    var at = end
+    var r: Record
+    for i in 0..u16_at(m,6) {
+        if !read_record(m,at,&r) { return false }
+        if r.ttl < *ttl { *ttl = r.ttl }
+        let size = r.size
+        if r.kind == kind && r.class == 1 && out.count < MOST_ADDRESSES && ((kind == A && size == 4) || (kind == AAAA && size == 16)) {
+            var a = Address { six:kind == AAAA }
+            mem_copy_bytes(&a.bytes,m.ptr+r.from,size)
+            if !no_server(&a) { out.list[out.count] = a; out.count += 1 }
+        }
+        at = r.next
+    }
+    return true
+}
+
+// The question for one name, or for the root without one. Returns its length.
+fn write_question(name: *const u8, kind: i64, out: []u8) -> i64 {
+    for i in 0..HEAD { out[i] = 0 }
+    out[2] = 1 // Please find it.
+    out[5] = 1
+    var at = HEAD
+    var from = 0
+    let n = str_len(name)
+    while from < n {
+        var end = from
+        while end < n && name[end] != '.' { end += 1 }
+        out[at] = (end-from) as u8
+        for i in from..end { out[at+1+i-from] = name[i] }
+        at += end-from+1
+        from = end+1
+    }
+    out[at] = 0
+    put_u16(out,at+1,kind); put_u16(out,at+3,1)
+    return at+5
+}
+// An answer without data to a question: a code, or that it was cut short. It has the
+// extension record of the question's kind, or the client believes that nobody knows it.
+fn write_reply(q: []const u8, asked: *const Asked, why: i64, short: bool, out: []u8) -> i64 {
+    let end = asked.end
+    mem_copy_bytes(out.ptr,q.ptr,end)
+    out[2] = (q[2]&0x79)|0x80
+    if short { out[2] = out[2]|2 }
+    out[3] = 0x80|(why as u8)
+    for i in 4..HEAD { out[i] = 0 }
+    if end > HEAD { out[5] = 1 }
+    if !asked.extended { return end }
+    out[11] = 1
+    for i in 0..11 { out[end+i] = 0 }
+    out[end+2] = OPT as u8
+    put_u16(out,end+3,4096)
+    if asked.dnssec { out[end+7] = 0x80 }
+    return end+11
+}
+
+// Whether the name that is asked is this domain or below it. No domain has no names.
+fn under(q: []const u8, domain: *const u8) -> bool {
+    var size = str_len(domain)
+    if size > 0 && domain[size-1] == '.' { size -= 1 }
+    if size == 0 || !good_host(domain[..size]) { return false }
+    var at = HEAD
+    while q[at] != 0 {
+        // The rest of the name against the domain, label by label.
+        var p = at
+        var d = 0
+        while q[p] != 0 {
+            let n = q[p] as i64
+            if d+n > size || !same_text(q[p+1..p+1+n],domain[d..d+n]) { break }
+            d += n; p += n+1
+            if d == size { return q[p] == 0 }
+            if domain[d] != '.' { break }
+            d += 1
+        }
+        at += q[at] as i64+1
+    }
+    return false
+}
+// What a program asks for a name without a dot. Records about a zone are not that.
+fn single(asked: *const Asked) -> bool {
+    return asked.labels == 1 && asked.kind != NS && asked.kind != SOA && asked.kind != DS && asked.kind != DNSKEY
+}

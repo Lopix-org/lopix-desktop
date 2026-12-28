@@ -1,0 +1,730 @@
+// lopix-dns against DNS servers of the test, in a network of its own where every
+// address leads back here. A trap reads every packet: apart from the clients' own
+// questions to the listeners, nothing may go to another port than 443 and 853 but
+// what a step names, and a name that was asked must never be readable anywhere.
+import dns.core
+import dns.remote
+import dns.sys
+import dns.wire
+import shared.dns_choice
+import std.io
+import std.mem
+import std.os
+import std.process
+import std.testing
+
+const LOG = "/tmp/log"
+struct Limits { soft: u64, hard: u64 }
+
+// ---- Servers ---------------------------------------------------------------------------
+
+fn serve(tag: *const u8, kind: *const u8, at: *const u8, certificate: *const u8, mode: *const u8, zone: []const *const u8) -> *Process {
+    var args: [16]*const u8
+    var pem: [64]u8
+    var w = Writer { text:pem[..] }
+    write_text(&w,"/certs/"); write_text(&w,certificate); write_text(&w,".pem")
+    let first = ["/build/dns-server" as *const u8,tag,kind,at,&pem,LOG,mode]
+    var n = 0
+    for a in first { args[n] = a; n += 1 }
+    for a in zone { args[n] = a; n += 1 }
+    let how = ProcOpts { stdin_mode:PROC_STDIO_NULL,stdout_mode:PROC_STDIO_PIPE,stderr_mode:PROC_STDIO_INHERIT }
+    let p = proc_spawn(args[..n],&how)
+    var line: [16]u8
+    test_expect(p != null && proc_read_stdout(p,&line,16) == 6,tag)
+    return p
+}
+fn kill_it(p: *Process) { if p == null { return } let _ = proc_kill(p); let _ = proc_wait(p,null) }
+
+var log_text: [4194304]u8
+fn logged() -> []const u8 {
+    let fd = os_open(LOG,OS_O_RDONLY,0)
+    if fd < 0 { return log_text[..0] }
+    var n = 0
+    loop {
+        let more = os_read(fd,&log_text[n],log_text[..].len-n)
+        if more <= 0 { break }
+        n += more
+    }
+    let _ = os_close(fd)
+    return log_text[..n]
+}
+fn has(text: []const u8, part: *const u8) -> bool { return times_in(text,part) > 0 }
+fn times_in(text: []const u8, part: *const u8) -> i64 {
+    let n = str_len(part)
+    var count = 0
+    for i in 0..text.len-n+1 { if mem_cmp_bytes(text.ptr+i,part,n) == 0 { count += 1 } }
+    return count
+}
+// How many lines of the log have this, since the last step.
+fn in_log(part: *const u8) -> i64 { return times_in(logged(),part) }
+// How many questions this server got since the last step.
+fn got(tag: *const u8) -> i64 {
+    let text = logged()
+    let n = str_len(tag)
+    var count = 0
+    for i in 0..text.len-n { if (i == 0 || text[i-1] == '\n') && mem_cmp_bytes(text.ptr+i,tag,n) == 0 && text[i+n] == ' ' { count += 1 } }
+    return count
+}
+// The number of the connection that this name came on.
+fn connection_of(tag: *const u8, name: *const u8) -> i64 {
+    let text = logged()
+    var from = 0
+    while from < text.len {
+        var end = from
+        while end < text.len && text[end] != '\n' { end += 1 }
+        let line = text[from..end]
+        let t = str_len(tag)
+        if line.len > t && mem_cmp_bytes(line.ptr,tag,t) == 0 && line[t] == ' ' && has(line,name) {
+            var at = t+1
+            while line[at] != ' ' { at += 1 }
+            var n = 0
+            at += 1
+            while line[at] != ' ' { n = n*10+digit(line[at]); at += 1 }
+            return n
+        }
+        from = end+1
+    }
+    return -1
+}
+
+// ---- The trap ------------------------------------------------------------------------------
+
+var trap: i64 = -1
+var packet: [70000]u8
+var plain_names: [4096]u8 // Each name that went to port 53, once, with a blank before and behind.
+var plain_len: i64
+var strange: i64    // Packets to a port that nobody should use.
+var readable: i64   // Packets with the word "hidden".
+var packets: i64
+
+fn set_trap() {
+    trap = socket(17,(DATAGRAM|CLOSE_LATER) as i32,0x300) as i64 // AF_PACKET, all protocols.
+    test_expect(trap >= 0,"the trap is set")
+    let room = 16777216i32
+    let _ = setsockopt(trap as i32,1,33,&room,4)
+}
+fn to_listener(a: []const u8) -> bool { return a.len == 4 && a[0] == 127 && a[1] == 55 }
+fn look(m: []const u8) {
+    var to = m[..0]
+    var from = m[..0]
+    var next = 0
+    var protocol = 0
+    if m.len >= 20 && (m[0]>>4) == 4 { from = m[12..16]; to = m[16..20]; next = (m[0]&15) as i64*4; protocol = m[9] as i64 }
+    else if m.len >= 40 && (m[0]>>4) == 6 { from = m[8..24]; to = m[24..40]; next = 40; protocol = m[6] as i64 }
+    else { return }
+    if to_listener(to) || to_listener(from) { return }
+    if m.len < next+8 || (protocol != 6 && protocol != 17) { return }
+    packets += 1
+    let source = u16_at(m,next)
+    let port = u16_at(m,next+2)
+    var body = m[next+8..]
+    var opens = source != 53
+    if protocol == 6 {
+        let size = (m[next+12]>>4) as i64*4
+        body = m[next+size..]
+        opens = (m[next+13]&0x12) == 2
+    }
+    if opens && port != 53 && port != 443 && port != 853 { strange += 1; io_print("a strange port: "); io_print_i64(port); io_print("\n") }
+    if has(body,"hidden") { readable += 1 }
+    if port != 53 || source == 53 { return }
+    if protocol == 6 { if body.len < 2+HEAD { return } body = body[2..] }
+    var asked: Asked
+    if body.len < HEAD || read_question(body,&asked) != 0 { return }
+    var name: [HOST+2]u8
+    var w = Writer { text:name[..] }
+    write_byte(&w,' ')
+    var at = HEAD
+    while body[at] != 0 {
+        if at > HEAD { write_byte(&w,'.') }
+        let n = body[at] as i64
+        for b in body[at+1..at+1+n] { write_byte(&w,b) }
+        at += n+1
+    }
+    write_byte(&w,' ')
+    if has(plain_names[..plain_len],&name) || plain_len+w.n >= 4096 { return }
+    mem_copy_bytes(&plain_names[plain_len],&name,w.n)
+    plain_len += w.n; plain_names[plain_len] = 0
+}
+fn read_trap() {
+    loop {
+        let n = recvfrom(trap as i32,&packet,70000,0,null,null)
+        if n <= 0 { return }
+        look(packet[..n])
+    }
+}
+// What was asked without encryption since the last step, and nothing else.
+fn asked_plainly(names: *const u8) {
+    read_trap()
+    if !str_equal(&plain_names,names) { io_print("asked without encryption:"); io_println(&plain_names) }
+    test_expect(str_equal(&plain_names,names),"nothing else was asked without encryption")
+    test_expect(strange == 0,"no other port")
+    test_expect(readable == 0,"no name can be read")
+}
+fn step(name: *const u8) {
+    read_trap()
+    plain_len = 0; plain_names[0] = 0; readable = 0
+    let fd = os_open(LOG,OS_O_WRONLY|OS_O_CREAT|OS_O_TRUNC,0x180)
+    let _ = os_close(fd)
+    io_println(name)
+}
+
+// ---- A client -------------------------------------------------------------------------------
+
+fn address(text: *const u8) -> Address { var a: Address; test_expect(read_address(text[..str_len(text)],&a),text); return a }
+var reply: [70000]u8
+var reply_len: i64
+var took: i64
+
+fn pump(ms: i64) { let end = now_ms()+ms; while now_ms() < end { let _ = turn(end-now_ms()); read_trap() } }
+// A socket that asked this. Extra goes behind the question, as the extension record.
+fn send_to(at: *const u8, name: *const u8, kind: i64, id: i64, extra: []const u8) -> i64 {
+    let a = address(at)
+    let fd = new_socket(&a,DATAGRAM)
+    let s = sockaddr(&a,53)
+    var m: [512]u8
+    let n = write_question(name,kind,m[..])
+    put_u16(m[..],0,id)
+    if extra.len > 0 { m[11] = 1; mem_copy_bytes(&m[n],extra.ptr,extra.len) }
+    test_expect(connect(fd as i32,&s,s.size) == 0 && sendto(fd as i32,&m,(n+extra.len) as u64,0,null,0) == n+extra.len,"ask")
+    return fd
+}
+fn wait_for(fd: i64, most: i64) -> bool {
+    let begun = now_ms()
+    reply_len = 0
+    while now_ms()-begun < most {
+        let n = recvfrom(fd as i32,&reply,70000,0,null,null)
+        if n > 0 { reply_len = n; took = now_ms()-begun; return true }
+        let _ = turn(5)
+        read_trap()
+    }
+    return false
+}
+fn ask_with(at: *const u8, name: *const u8, kind: i64, extra: []const u8) -> i64 {
+    let fd = send_to(at,name,kind,0x4a5b,extra)
+    let ok = wait_for(fd,8000)
+    close_fd(fd)
+    test_expect(ok && u16_at(reply[..],0) == 0x4a5b && is_answer(reply[..]),name)
+    if !ok { return -1 }
+    return code(reply[..])
+}
+fn ask(at: *const u8, name: *const u8) -> i64 { return ask_with(at,name,A,reply[..0]) }
+fn last_byte(want: i64) -> bool { return code(reply[..]) == 0 && u16_at(reply[..],6) == 1 && reply[reply_len-1] as i64 == want }
+fn works(at: *const u8, name: *const u8) {
+    let c = ask(at,name)
+    if c != 0 { io_print("code "); io_print_i64(c); io_print(" for "); io_println(name) }
+    test_expect(c == 0 && last_byte(77),name)
+}
+fn fails(at: *const u8, name: *const u8, most: i64) {
+    let c = ask(at,name)
+    test_expect(c == SERVER_FAILED,name)
+    if took > most { io_print_i64(took); io_println(" ms") }
+    test_expect(took <= most,"soon enough")
+}
+// Over a connection: two bytes for the length, then the answer.
+fn ask_stream(at: *const u8, name: *const u8) -> i64 {
+    let a = address(at)
+    let fd = new_socket(&a,STREAM)
+    let s = sockaddr(&a,53)
+    let _ = connect(fd as i32,&s,s.size)
+    var m: [512]u8
+    let n = write_question(name,A,m[2..])
+    put_u16(m[..],0,n); put_u16(m[..],2,0x1234)
+    // In two parts, and the client's side is closed behind it.
+    test_expect(sendto(fd as i32,&m,7,0,null,0) == 7,"the first part")
+    pump(5)
+    test_expect(sendto(fd as i32,&m[7],(n-5) as u64,0,null,0) == n-5 && shutdown(fd as i32,1) == 0,"the second part")
+    let begun = now_ms()
+    var got = 0
+    var done = false
+    while now_ms()-begun < 8000 && !done {
+        let more = recvfrom(fd as i32,&reply[got],(70000-got) as u64,0,null,null)
+        if more == 0 { done = true }
+        if more > 0 { got += more; continue }
+        if !done { let _ = turn(5); read_trap() }
+    }
+    close_fd(fd)
+    test_expect(done && got > 2 && u16_at(reply[..],0) == got-2 && u16_at(reply[..],2) == 0x1234,"one whole answer, then the end")
+    if got > 2 { mem_move_bytes(&reply,&reply[2],got-2) }
+    reply_len = got-2
+    return code(reply[..])
+}
+extern "libc.so.6" fn shutdown(fd: i32, how: i32) -> i32
+
+// ---- Choices ----------------------------------------------------------------------------------
+
+fn network(router: *const u8) -> Network {
+    var n: Network
+    if router[0] != 0 { test_expect(read_addresses(router[..str_len(router)],&n.routers),router) }
+    return n
+}
+fn put(out: *u8, text: *const u8) { mem_copy_bytes(out,text,str_len(text)+1) }
+fn custom(address_of: *const u8, encryption: Encryption, bootstrap: Bootstrap, extra: *const u8) -> Choice {
+    var c = Choice { server:Server.Custom,encryption:encryption,bootstrap:bootstrap }
+    put(&c.address,address_of)
+    if bootstrap == Bootstrap.Custom { put(&c.bootstrap_servers,extra) }
+    if bootstrap == Bootstrap.None { put(&c.server_ips,extra) }
+    test_expect(problem(&c) == Problem.None,address_of)
+    return c
+}
+fn listen_at(at: *const u8, c: *const Choice, n: *const Network) -> i64 {
+    let a = address(at)
+    let id = add(&a,53,c,n)
+    test_expect(id >= 0,at)
+    return id
+}
+fn is_state(id: i64, status: Status, reason: Reason) {
+    let s = state(id)
+    if s.reason != reason { io_print("the reason is "); io_println(reason_word(s.reason)) }
+    test_expect(s.status == status && s.reason == reason,reason_word(reason))
+}
+fn tries_out(c: *const Choice, n: *const Network, want: Reason) {
+    let id = test(c,n)
+    var r: Result
+    let begun = now_ms()
+    while !tested(id,&r) && now_ms()-begun < 8000 { let _ = turn(20); read_trap() }
+    if r.reason != want { io_print("the test says "); io_println(reason_word(r.reason)) }
+    test_expect(tested(id,&r) && r.reason == want && r.ms >= 0 && r.ms <= now_ms()-begun+1,reason_word(want))
+    end_test(id)
+    test_expect(!tested(id,&r),"a test that ended is gone")
+}
+const NO_EXTRA: [1]u8 = [0]
+const HERE = "127.55.0.1"
+const HERE2 = "127.55.0.2"
+
+// ---- Steps -------------------------------------------------------------------------------------
+
+// All that is the same for both kinds of encryption.
+fn both_kinds(kind: *const u8, encryption: Encryption) {
+    let https = encryption == Encryption.Https
+    var link = "doh.test"
+    if https { link = "https://doh.test/dns-query" }
+    let router = network("192.168.1.1")
+    let nothing = network("")
+    var line: [128]u8
+
+    step("the router finds a known server")
+    let quad9 = serve("q",kind,"9.9.9.9","good","-",NO_NAMES())
+    var c = Choice { server:Server.Quad9,encryption:encryption }
+    var id = listen_at(HERE,&c,&router)
+    works(HERE,"hidden1.test")
+    works(HERE,"hidden2.test")
+    is_state(id,Status.Ok,Reason.Ok)
+    test_expect(got("r") == 2 && in_log(" dns.quad9.net 1 ") == 1 && in_log(" dns.quad9.net 28 ") == 1,"its name was asked once for each kind of address")
+    let first = connection_of("q","hidden1.test")
+    test_expect(first > 0 && first == connection_of("q","hidden2.test"),"one connection")
+    if https { test_expect(in_log(" hidden1.test 1 0 POST /dns-query application/dns-message\n") == 1,"POST, id 0, and nothing about the computer") }
+    asked_plainly(" dns.quad9.net ")
+
+    step("signatures and extensions")
+    // Room for 4096 bytes, "with signatures", and an option that nobody knows.
+    let extra: [19]u8 = [0,0,41,16,0,0,0,0x80,0,0,8,0xfd,0xe9,0,4,'k','e','e','p']
+    test_expect(ask_with(HERE,"signed.test",A,extra[..]) == 0 && u16_at(reply[..],6) == 2 && u16_at(reply[..],10) == 1,"two records and the extension")
+    test_expect(has(reply[..reply_len],"signature") && mem_cmp_bytes(&reply[reply_len-19],&extra,19) == 0,"unchanged")
+
+    step("large answers")
+    test_expect(ask(HERE,"mid.test") == 0 && cut_short(reply[..]) && reply_len <= 512 && u16_at(reply[..],6) == 0,"cut short for 512 bytes")
+    test_expect(ask_with(HERE,"mid.test",16,extra[..]) == 0 && !cut_short(reply[..]) && reply_len > 3000,"whole for 4096 bytes")
+    test_expect(ask_with(HERE,"big.test",16,extra[..]) == 0 && cut_short(reply[..]) && u16_at(reply[..],10) == 1,"cut short, with the extension")
+    test_expect(ask_stream(HERE,"big.test") == 0 && u16_at(reply[..],6) == 190 && reply_len > 49000,"whole over a connection")
+
+    step("many at once")
+    many()
+    test_expect(connection_of("q","many299.test") == first,"on the same connection")
+
+    step("a slow answer")
+    let slow = send_to(HERE,"slow.test",A,7,reply[..0])
+    works(HERE,"hidden3.test")
+    test_expect(took < 400,"holds up nobody")
+    test_expect(wait_for(slow,3000) && u16_at(reply[..],0) == 7 && last_byte(77),"and comes")
+    close_fd(slow)
+
+    step("no answer, and a wrong one")
+    let never = send_to(HERE,"never.test",A,8,reply[..0])
+    works(HERE,"hidden4.test")
+    test_expect(wait_for(never,times.question+500) && code(reply[..]) == SERVER_FAILED,"an error in time")
+    close_fd(never)
+    is_state(id,Status.Ok,Reason.Ok)
+    fails(HERE,"odd.test",300)
+    pump(100)
+    is_state(id,Status.Ok,Reason.Ok)
+    works(HERE,"hidden5.test")
+    asked_plainly("")
+
+    step("another choice while it runs, and the bootstrap of the user")
+    let other = serve("o",kind,"10.0.0.1","good","-",NO_NAMES())
+    c = custom(link,encryption,Bootstrap.Custom,"8.8.8.8")
+    let before = changes()
+    test_expect(change(id,&c,&router) && changes() != before,"change it")
+    works(HERE,"hidden6.test")
+    test_expect(got("o") == 1 && got("q") == 0 && got("r") == 0 && got("b") == 2,"only the new one is asked")
+    asked_plainly(" doh.test ")
+    c = custom(link,encryption,Bootstrap.Custom,"8.8.4.4")
+    test_expect(change(id,&c,&nothing),"a bootstrap answer that was cut short")
+    works(HERE,"hidden7.test")
+    test_expect(got("s") == 4,"is asked for again over a connection")
+    asked_plainly(" doh.test ")
+
+    step("the address is known")
+    c = custom(link,encryption,Bootstrap.None,"10.0.0.1")
+    test_expect(change(id,&c,&router),"change it")
+    works(HERE,"hidden8.test")
+    if https { link = "https://10.0.0.1/dns-query" } else { link = "10.0.0.1" }
+    c = custom(link,encryption,Bootstrap.Router,"")
+    test_expect(change(id,&c,&router),"an address in the place of the name")
+    works(HERE,"hidden8.test")
+    if https { link = "https://doh.test/dns-query" } else { link = "doh.test" }
+    asked_plainly("")
+
+    step("the server moves")
+    let moving = serve("m","plain","192.168.1.2","none","-",ONE_NAME("doh.test=10.0.0.1"))
+    c = custom(link,encryption,Bootstrap.Router,"")
+    let moved = network("192.168.1.2")
+    test_expect(change(id,&c,&moved),"change it")
+    works(HERE,"hidden9.test")
+    kill_it(other); kill_it(moving)
+    let moving2 = serve("m","plain","192.168.1.2","none","-",ONE_NAME("doh.test=10.0.0.5"))
+    let other2 = serve("n",kind,"10.0.0.5","good","-",NO_NAMES())
+    works(HERE,"hidden10.test")
+    test_expect(got("n") == 1,"found again with one question")
+    asked_plainly(" doh.test ")
+
+    step("dead, and back")
+    kill_it(other2)
+    fails(HERE,"hidden11.test",times.question)
+    is_state(id,Status.Failing,Reason.Unreachable)
+    fails(HERE,"hidden12.test",30)
+    tries_out(&c,&moved,Reason.Unreachable)
+    let other3 = serve("n",kind,"10.0.0.5","good","-",NO_NAMES())
+    let begun = now_ms()
+    while state(id).status == Status.Failing && now_ms()-begun < 3000 { let _ = turn(20); read_trap() }
+    is_state(id,Status.Ok,Reason.Ok)
+    works(HERE,"hidden13.test")
+    tries_out(&c,&moved,Reason.Ok)
+    kill_it(other3); kill_it(moving2)
+    asked_plainly(" doh.test ")
+
+    step("no bootstrap")
+    fails(HERE,"hidden14.test",times.question+200)
+    c = custom(link,encryption,Bootstrap.Custom,"8.8.8.1")
+    test_expect(change(id,&c,&router),"a server that refuses")
+    fails(HERE,"hidden15.test",400)
+    is_state(id,Status.Failing,Reason.BootstrapFailed)
+    fails(HERE,"hidden16.test",30)
+    tries_out(&c,&router,Reason.BootstrapFailed)
+    c = custom(link,encryption,Bootstrap.Router,"")
+    test_expect(change(id,&c,&nothing),"no router")
+    fails(HERE,"hidden17.test",30)
+    is_state(id,Status.Failing,Reason.BootstrapFailed)
+    asked_plainly(" doh.test ")
+
+    step("certificates")
+    for name in ["wrong","stranger","old"] {
+        let bad = serve("w",kind,"10.0.0.3",name,"-",NO_NAMES())
+        c = custom(link,encryption,Bootstrap.None,"10.0.0.3")
+        test_expect(change(id,&c,&router),name)
+        fails(HERE,"hidden18.test",1000)
+        is_state(id,Status.Failing,Reason.Certificate)
+        tries_out(&c,&router,Reason.Certificate)
+        kill_it(bad)
+    }
+    test_expect(got("w") == 0,"a wrong server is told nothing")
+    asked_plainly("")
+
+    step("a server that says nothing")
+    let silent = serve("x",kind,"10.0.0.4","good","silent",NO_NAMES())
+    c = custom(link,encryption,Bootstrap.None,"10.0.0.4")
+    test_expect(change(id,&c,&router),"change it")
+    fails(HERE,"hidden19.test",times.question+200)
+    pump(times.question+200)
+    is_state(id,Status.Failing,Reason.Unreachable)
+    fails(HERE,"hidden20.test",30)
+    kill_it(silent)
+    // The kernel takes the connection, and nobody ever says hello.
+    let hole = address("10.0.0.6")
+    var port = 853
+    if https { port = 443 }
+    let s = sockaddr(&hole,port)
+    let fd = new_socket(&hole,STREAM)
+    test_expect(bind(fd as i32,&s,s.size) == 0 && listen(fd as i32,8) == 0,"a hole")
+    c = custom(link,encryption,Bootstrap.None,"10.0.0.6")
+    test_expect(change(id,&c,&router),"change it")
+    fails(HERE,"hidden21.test",times.question+200)
+    is_state(id,Status.Failing,Reason.Unreachable)
+    close_fd(fd)
+    asked_plainly("")
+
+    step("a server that closes after each answer")
+    let once = serve("e",kind,"10.0.0.7","good","once",NO_NAMES())
+    c = custom(link,encryption,Bootstrap.None,"10.0.0.7")
+    test_expect(change(id,&c,&router),"change it")
+    for name in ["hidden22.test","hidden23.test","hidden24.test"] { works(HERE,name); pump(20) }
+    kill_it(once)
+
+    step("local names")
+    var lan = router
+    put(&lan.domains[0][0],"lan"); put(&lan.domains[1][0],""); put(&lan.domains[2][0],".")
+    lan.domain_count = 3
+    c = Choice { server:Server.Quad9,encryption:encryption }
+    test_expect(change(id,&c,&lan),"without permission")
+    works(HERE,"hiddenprinter")
+    works(HERE,"hidden.lan")
+    asked_plainly(" dns.quad9.net ")
+    c.local_names = true
+    test_expect(change(id,&c,&lan),"with permission")
+    test_expect(ask(HERE,"printer") == 0 && last_byte(50),"a name without a dot")
+    test_expect(ask(HERE,"nas.LAN") == 0 && last_byte(51),"the domain of the router")
+    test_expect(ask_stream(HERE,"nas.lan") == 0,"over a connection")
+    test_expect(ask_with(HERE,"com",DS,reply[..0]) == 0,"not about a zone")
+    works(HERE,"hidden.notlan"); works(HERE,"lan.hidden.test")
+    is_state(id,Status.Ok,Reason.Ok)
+    asked_plainly(" dns.quad9.net  printer  nas.LAN  nas.lan ")
+
+    remove(id)
+    kill_it(quad9)
+    pump(50)
+}
+fn ONE_NAME(name: *const u8) -> []const *const u8 { zone[0] = name; return zone[..1] }
+fn NO_NAMES() -> []const *const u8 { return zone[..0] }
+var zone: [4]*const u8
+
+const MANY = 300
+fn many() {
+    let a = address(HERE)
+    let s = sockaddr(&a,53)
+    let fd = new_socket(&a,DATAGRAM)
+    let room = 4194304i32
+    let _ = setsockopt(fd as i32,1,8,&room,4)
+    test_expect(connect(fd as i32,&s,s.size) == 0,"one client")
+    var seen: [MANY]bool
+    for i in 0..MANY {
+        var name: [32]u8
+        var w = Writer { text:name[..] }
+        write_text(&w,"many"); write_number(&w,i,10); write_text(&w,".test")
+        var m: [64]u8
+        let n = write_question(&name,A,m[..])
+        put_u16(m[..],0,i*7)
+        test_expect(sendto(fd as i32,&m,n as u64,0,null,0) == n,"ask")
+        if i%100 == 99 { let _ = turn(0) }
+    }
+    var right = 0
+    let begun = now_ms()
+    while right < MANY && now_ms()-begun < 5000 {
+        let n = recvfrom(fd as i32,&reply,70000,0,null,null)
+        if n <= 0 { let _ = turn(5); read_trap(); continue }
+        reply_len = n
+        let i = u16_at(reply[..],0)/7
+        // The number in the name is the number of the question.
+        var number = 0
+        for b in reply[17..12+1+reply[12] as i64] { number = number*10+digit(b) }
+        if i < MANY && !seen[i] && number == i && last_byte(77) { seen[i] = true; right += 1 }
+    }
+    close_fd(fd)
+    test_eq_i64(right,MANY,"each has its own answer")
+}
+
+fn without_encryption() {
+    step("encryption off")
+    let plain = serve("p","plain","9.9.9.9","none","-",NO_NAMES())
+    var c = Choice { server:Server.Quad9,encryption:Encryption.Off }
+    let router = network("192.168.1.1")
+    let id = listen_at(HERE,&c,&router)
+    works(HERE,"open1.test")
+    test_expect(ask_stream(HERE,"big.test") == 0 && reply_len > 49000,"over a connection")
+    is_state(id,Status.Off,Reason.Ok)
+    asked_plainly(" open1.test  big.test ")
+    test_expect(got("p") == 2 && got("r") == 0,"only the chosen server")
+    kill_it(plain)
+    fails(HERE,"open2.test",times.question)
+    pump(times.question)
+    is_state(id,Status.Failing,Reason.Unreachable)
+    c = Choice { encryption:Encryption.Off }
+    test_expect(change(id,&c,&router),"automatic")
+    test_expect(ask(HERE,"printer") == 0 && last_byte(50),"is the router")
+    remove(id)
+}
+fn listeners_and_clients() {
+    step("listeners")
+    let quad9 = serve("q","https","9.9.9.9","good","-",NO_NAMES())
+    let c = Choice { server:Server.Quad9,encryption:Encryption.Https }
+    let router = network("192.168.1.1")
+    let id = listen_at(HERE,&c,&router)
+    var a = address(HERE)
+    test_expect(add(&a,53,&c,&router) == Trouble.InUse,"one for each address")
+    a = address("10.1.1.1")
+    test_expect(add(&a,53,&c,&router) == Trouble.NotLoopback,"never for other computers")
+    // Another one that fails does not touch the first.
+    let bad = custom("https://doh.test/dns-query",Encryption.Https,Bootstrap.None,"10.0.0.9")
+    let id2 = listen_at(HERE2,&bad,&router)
+    fails(HERE2,"hidden30.test",times.question)
+    works(HERE,"hidden31.test")
+    is_state(id,Status.Ok,Reason.Ok); is_state(id2,Status.Failing,Reason.Unreachable)
+    a = address("::1")
+    let six = add(&a,5353,&c,&router)
+    test_expect(six >= 0,"also on ::1")
+    remove(six)
+    let mullvad = Choice { server:Server.Mullvad,encryption:Encryption.Off }
+    test_expect(change(id2,&mullvad,&router),"a choice that is not right")
+    fails(HERE2,"hidden32.test",30)
+    is_state(id2,Status.Failing,Reason.Invalid)
+    tries_out(&mullvad,&router,Reason.Invalid)
+    remove(id2)
+    test_expect(!change(id2,&c,&router) && state(id2).status == Status.Off,"gone")
+
+    step("clients that make no sense")
+    a = address(HERE)
+    let s = sockaddr(&a,53)
+    let fd = new_socket(&a,DATAGRAM)
+    let _ = connect(fd as i32,&s,s.size)
+    var m: [3000]u8
+    let n = write_question("hidden33.test",A,m[..])
+    m[2] = 0x81
+    let _ = sendto(fd as i32,&m,n as u64,0,null,0) // An answer.
+    let _ = sendto(fd as i32,&m,5,0,null,0)
+    test_expect(!wait_for(fd,50),"no answer to an answer or to nothing")
+    m[2] = 0x28 // An update.
+    let _ = sendto(fd as i32,&m,n as u64,0,null,0)
+    test_expect(wait_for(fd,500) && code(reply[..]) == NOT_KNOWN && reply_len == HEAD,"not known")
+    m[2] = 1
+    for size in [n-1,n-6,3000] {
+        let _ = sendto(fd as i32,&m,size as u64,0,null,0)
+        test_expect(wait_for(fd,500) && code(reply[..]) == FORMAT_ERROR,"no whole question")
+    }
+    // Any byte that is another one harms nobody.
+    for i in 2..n { let was = m[i]; m[i] = 0xff; let _ = sendto(fd as i32,&m,n as u64,0,null,0); m[i] = was; let _ = turn(0) }
+    pump(300)
+    close_fd(fd)
+    works(HERE,"hidden34.test")
+
+    let last = connection_of("q","hidden34.test")
+
+    step("a changed network")
+    works(HERE,"hidden35.test")
+    test_expect(last > 0 && connection_of("q","hidden35.test") == last,"the same connection")
+    wake(id)
+    works(HERE,"hidden36.test")
+    test_expect(connection_of("q","hidden36.test") > last,"a new connection")
+    asked_plainly("")
+
+    step("at rest")
+    pump(times.client+100)
+    test_expect(wait_ms() == -1,"nothing to wait for")
+    let begun = now_ms()
+    test_expect(turn(400) == 0 && now_ms()-begun >= 395,"and nothing happens")
+    remove(id)
+    kill_it(quad9)
+}
+
+// ---- The program -----------------------------------------------------------------------------------
+
+fn write_file(path: *const u8, text: *const u8) {
+    let fd = os_open(path,OS_O_WRONLY|OS_O_CREAT|OS_O_TRUNC,0x180)
+    test_expect(os_write(fd,text,str_len(text)) == str_len(text),path)
+    let _ = os_close(fd)
+}
+fn sleeps(pid: i64) -> i64 {
+    var path: [64]u8
+    var w = Writer { text:path[..] }
+    write_text(&w,"/proc/"); write_number(&w,pid,10); write_text(&w,"/status")
+    var text: [8192]u8
+    let fd = os_open(&path,OS_O_RDONLY,0)
+    let n = os_read(fd,&text,8191)
+    let _ = os_close(fd)
+    let mark = "\nvoluntary_ctxt_switches:\t"
+    var number = 0
+    for i in 0..n-40 {
+        if mem_cmp_bytes(&text[i],mark,26) != 0 { continue }
+        var at = i+26
+        while digit(text[at]) >= 0 { number = number*10+digit(text[at]); at += 1 }
+    }
+    return number
+}
+fn output(p: *Process, out: []u8) -> i64 {
+    var n = 0
+    while n < out.len-1 {
+        let more = proc_read_stdout(p,&out[n],out.len-1-n)
+        if more <= 0 { break }
+        n += more
+    }
+    return n
+}
+fn program() {
+    step("lopix-dns")
+    let quad9 = serve("q","tls","9.9.9.9","good","-",NO_NAMES())
+    write_file("/tmp/dns","# test\nlisten=127.55.0.1\nrouter=192.168.1.1\ndomain=lan\nlopix.dns.server=quad9\nlopix.dns.encryption=tls\n")
+    write_file("/tmp/dead","listen=127.55.0.2:53\nlopix.dns.server=custom\nlopix.dns.address=https://doh.test/dns-query\nlopix.dns.bootstrap=none\nlopix.dns.server-ips=10.0.0.9\n")
+    // A proxy that nobody may use.
+    let env = [ProcEnvPair { key:"https_proxy",val:"http://10.9.9.9:3128" },ProcEnvPair { key:"ALL_PROXY",val:"http://10.9.9.9:3128" }]
+    let how = ProcOpts { env_overrides:env[..],stdin_mode:PROC_STDIO_NULL,stdout_mode:PROC_STDIO_PIPE,stderr_mode:PROC_STDIO_PIPE }
+    let args = ["/build/lopix-dns" as *const u8,"/tmp/dns"]
+    let dead = ["/build/lopix-dns" as *const u8,"/tmp/dead"]
+    let p = proc_spawn(args[..],&how)
+    let d = proc_spawn(dead[..],&how)
+    var said: [4096]u8
+    if p == null || d == null {
+        test_expect(false,"start it")
+        if p != null { kill_it(p) }
+        if d != null { kill_it(d) }
+        return
+    }
+    test_expect(proc_read_stdout(p,&said,4096) == 14 && has(said[..14],"127.55.0.1 ok\n"),"it runs")
+    test_expect(proc_read_stdout(d,&said,4096) == 17,"twice")
+    works(HERE,"hidden40.test")
+    fails(HERE2,"hidden41.test",4000)
+    pump(200)
+    let before = sleeps(proc_pid(p))
+    pump(500)
+    test_expect(before > 0 && sleeps(proc_pid(p)) == before,"it sleeps")
+    let _ = proc_kill(p); let _ = proc_kill(d)
+    let n = output(d,said[..])
+    test_expect(has(said[..n],"127.55.0.2:53 failing unreachable\n") && !has(said[..n],"hidden"),"it says how it is, and no name")
+    let _ = proc_wait(p,null); let _ = proc_wait(d,null)
+
+    let once = ["/build/lopix-dns" as *const u8,"test","/tmp/dns"]
+    let q = proc_spawn(once[..],&how)
+    if q != null {
+        let m = output(q,said[..])
+        var ended: ProcStatus
+        let _ = proc_wait(q,&ended)
+        test_expect(m > 3 && mem_cmp_bytes(&said,"ok ",3) == 0 && ended.exit_code == 0,"one test")
+    }
+    write_file("/tmp/dns","listen=127.55.0.1\nlopix.dns.server=quad9\nlopix.dns.encryption=perhaps\n")
+    let z = proc_spawn(args[..],&how)
+    if z != null {
+        var ended: ProcStatus
+        let _ = proc_wait(z,&ended)
+        test_expect(ended.exit_code == 2,"nobody guesses what a wrong value means")
+    }
+    asked_plainly(" dns.quad9.net ")
+    kill_it(quad9)
+}
+
+// ---- One test for each kind, so that they run side by side ------------------------------------------
+
+var always: [4]*Process
+fn begin() {
+    let how = ProcOpts { stdin_mode:PROC_STDIO_NULL,stdout_mode:PROC_STDIO_INHERIT,stderr_mode:PROC_STDIO_INHERIT }
+    let four = ["/usr/bin/ip" as *const u8,"route","add","local","0.0.0.0/0","dev","lo"]
+    let six = ["/usr/bin/ip" as *const u8,"-6","route","add","local","::/0","dev","lo"]
+    test_expect(proc_run(four[..],&how,null) == 0 && proc_run(six[..],&how,null) == 0,"every address leads here")
+    set_trap()
+    // Shorter than for people, long enough for a busy computer.
+    times.question = 2000; times.again = 600; times.connect = 1500; times.connect_old = 700; times.step = 300; times.find = 1200
+    times.other_kind = 100; times.pause = 150; times.pause_most = 600; times.client = 500
+    test_expect(start(),"start")
+    let zones = ["dns.quad9.net=9.9.9.9" as *const u8,"doh.test=10.0.0.1","printer=192.168.1.50","nas.lan=192.168.1.51"]
+    always[0] = serve("r","plain","192.168.1.1","none","-",zones[..])
+    always[1] = serve("b","plain","8.8.8.8","none","-",ONE_NAME("doh.test=10.0.0.1"))
+    always[2] = serve("s","plain","8.8.4.4","none","short",ONE_NAME("doh.test=10.0.0.1"))
+    always[3] = serve("f","plain","8.8.8.1","none","refuse",NO_NAMES())
+    // The trap sees a question that should not be. Nobody answers there.
+    close_fd(send_to("8.8.9.9","hidden.trap",A,1,reply[..0]))
+    read_trap()
+    test_expect(str_equal(&plain_names," hidden.trap ") && readable > 0,"the trap works")
+}
+fn finish_all() -> i64 {
+    stop()
+    test_expect(packets > 20,"the trap saw it all")
+    for p in always { kill_it(p) }
+    close_fd(trap)
+    return test_finish()
+}

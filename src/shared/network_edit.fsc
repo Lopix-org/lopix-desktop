@@ -1,0 +1,833 @@
+import lopix.service.bus as sd
+import lopix.service.client as svc
+import shared.network as nm
+import shared.network_edit_draft as dr
+import shared.network_edit_wire as wire
+import shared.network_edit_write as out
+import shared.network_ops as net
+import std.mem
+
+// One saved network of NetworkManager: read it, change it, try the change and
+// keep it or go back. One client, one event thread, one call at a time, and no
+// call that waits. The draft and its checks are in network_edit_draft, the
+// messages in network_edit_wire and network_edit_write.
+const IP4_IFACE = "org.freedesktop.NetworkManager.IP4Config"
+const IP6_IFACE = "org.freedesktop.NetworkManager.IP6Config"
+const SETTINGS_PATH = "/org/freedesktop/NetworkManager/Settings"
+const TO_DISK = 1u32
+const IN_MEMORY = 2u32
+const CONNECT_US = 60000000u64
+const MAX_DNS = 6
+
+enum Status { Closed, Absent, Ready, Failed }
+enum Kind { None, Load, Show, Save, Try, Keep, GoBack }
+// Trying: the new settings are in use and not on the disk. Changed: somebody
+// else changed this network since it was read; read it again. Refused and
+// NotConnected have a reason. Gone is the service, Removed the network.
+enum Result {
+    None, Working, Loaded, Shown, Saved, Trying, WentBack,
+    Denied, Changed, Gone, Removed, Refused, NotConnected, TimedOut, NoPassword, NothingToDo, Busy, Failed,
+}
+struct Operation { id: u64, kind: Kind, result: Result, field: dr.Field, reason: [dr.REASON]u8 }
+
+// What is true of a network that is up. An empty text or 0 is not known.
+struct Facts {
+    known: bool, link: net.Link, device: [64]u8,
+    address: [64]u8, address6: [64]u8, router: [64]u8,
+    signal: i64, bars: i64, band: dr.Band, kbit: u64,
+    dns_count: i64, dns: [MAX_DNS][64]u8,
+    // The service says that it reaches the internet.
+    internet: bool,
+}
+
+enum Step { None, Find, Look, Secrets, Flags, Fetch, Update, Reread, Reapply, Activate, Waiting }
+enum Call { None, Objects, Step }
+enum Secret { Password, PrivateKey, Shared }
+
+// What a try needs to go back.
+struct Trial {
+    // How the settings looked with the try in them. 0 is not known.
+    mark: u64, was_up: bool, reconnect: bool, applies: bool, in_memory: bool, device: [net.PATH]u8,
+    // The passwords of before. The message clears itself.
+    old: *void,
+}
+struct Panel {
+    client: svc.Client, match_slot: *void, match_failed: bool, generation: u64,
+    status: Status, profile: [net.PATH]u8, me: [dr.NAME]u8,
+    // Change draft and compare with was. serial grows when was or facts change.
+    loaded: bool, draft: dr.Draft, was: dr.Draft, facts: Facts, serial: u64,
+    operation: Operation,
+    // True from the moment the service has the new settings until Keep or GoBack.
+    trying: bool, trial: Trial,
+    source: *void, mark: u64, next: dr.Draft,
+    // The settings as they are now, and what GetSecrets gave. For one operation.
+    fresh: *void, old: *void, version: u64, unsaved: bool,
+    step: Step, after_find: Step, call: Call, moved: bool, up: bool, alive: bool, reason: u32, active_reason: u32,
+    active: [net.PATH]u8, deadline_us: u64, after: u64,
+    read_id: u64, urgent: bool, quiet: bool, quiet_at_us: u64,
+    // Only from set_password() and its like until they are sent.
+    typed: out.Secrets,
+    // Only from show_password() until hide_password().
+    shown: [dr.NAME]u8, asked: Secret, asked_key: [dr.KEY]u8,
+}
+
+// The compiler may drop plain writes to memory that nobody reads again.
+fn clear(p: *u8, n: i64) { for i in 0..n { @atomic_store(p + i, 0u8, relaxed) } }
+fn wipe(p: *Panel) { clear(&p.typed as *u8, sizeof(out.Secrets) as i64) }
+fn hide_password(p: *Panel) { clear(&p.shown[0], dr.NAME) }
+fn drop(m: **void) { *m = sd.sd_bus_message_unref(*m) }
+
+// ---- Facts
+
+// Goes to the properties of an object. With no path to the n-th that has this interface.
+fn go_object(m: *void, n: i64, path: *const u8, iface: *const u8, found: **const u8) -> bool {
+    if net.sd_bus_message_rewind(m, 1) < 0 || sd.sd_bus_message_enter_container(m, 'a', "{oa{sa{sv}}}") <= 0 { return false }
+    var left = n
+    while sd.sd_bus_message_enter_container(m, 'e', "oa{sa{sv}}") > 0 {
+        var name: *const u8
+        if sd.sd_bus_message_read_basic(m, 'o', &name) <= 0 || sd.sd_bus_message_enter_container(m, 'a', "{sa{sv}}") <= 0 { return false }
+        while sd.sd_bus_message_enter_container(m, 'e', "sa{sv}") > 0 {
+            var kind: *const u8
+            if sd.sd_bus_message_read_basic(m, 's', &kind) <= 0 { return false }
+            if str_equal(kind, iface) && (path == null || str_equal(path, name)) {
+                if left == 0 { *found = name; return sd.sd_bus_message_enter_container(m, 'a', "{sv}") > 0 }
+                left -= 1
+            }
+            if net.sd_bus_message_skip(m, "a{sv}") < 0 || !net.leave(m) { return false }
+        }
+        if !net.leave(m) || !net.leave(m) { return false }
+    }
+    return false
+}
+struct Active { path: [net.PATH]u8, profile: [net.PATH]u8, state: u32, device: [net.PATH]u8, ip4: [net.PATH]u8, ip6: [net.PATH]u8 }
+fn read_active(m: *void, a: *Active) -> bool {
+    var key: *const u8
+    loop {
+        let rc = net.property(m, &key)
+        if rc <= 0 { return rc == 0 }
+        var ok = true
+        if str_equal(key, "Connection") { ok = net.value_path(m, &a.profile[0]) }
+        else if str_equal(key, "State") { ok = net.value(m, 'u', "u", &a.state) }
+        else if str_equal(key, "Ip4Config") { ok = net.value_path(m, &a.ip4[0]) }
+        else if str_equal(key, "Ip6Config") { ok = net.value_path(m, &a.ip6[0]) }
+        else if str_equal(key, "Devices") {
+            var path: *const u8
+            ok = sd.sd_bus_message_enter_container(m, 'v', "ao") > 0 && sd.sd_bus_message_enter_container(m, 'a', "o") > 0
+            while ok && sd.sd_bus_message_read_basic(m, 'o', &path) > 0 { if a.device[0] == 0 { ok = net.set_path(&a.device[0], path) } }
+            ok = ok && net.leave(m) && net.leave(m)
+        } else { ok = net.skip_value(m) }
+        if !ok || !net.leave(m) { return false }
+    }
+}
+fn read_device(m: *void, f: *Facts, point: *u8) -> bool {
+    var key: *const u8
+    loop {
+        let rc = net.property(m, &key)
+        if rc <= 0 { return rc == 0 }
+        var ok = true
+        var v: u32
+        if str_equal(key, "Interface") { ok = net.value_text(m, &f.device[0], 64) }
+        else if str_equal(key, "ActiveAccessPoint") { ok = net.value_path(m, point) }
+        else if str_equal(key, "Bitrate") { ok = net.value(m, 'u', "u", &v); f.kbit = v as u64 }
+        else if str_equal(key, "Speed") { ok = net.value(m, 'u', "u", &v); f.kbit = v as u64 * 1000 }
+        else { ok = net.skip_value(m) }
+        if !ok || !net.leave(m) { return false }
+    }
+}
+fn read_point(m: *void, f: *Facts) -> bool {
+    var key: *const u8
+    loop {
+        let rc = net.property(m, &key)
+        if rc <= 0 { return rc == 0 }
+        var ok = true
+        if str_equal(key, "Strength") { var v: u8; ok = net.value(m, 'y', "y", &v); f.signal = v as i64; f.bars = net.bars_for(f.signal) }
+        else if str_equal(key, "Frequency") {
+            var mhz: u32
+            ok = net.value(m, 'u', "u", &mhz)
+            if mhz >= 5925 { f.band = dr.Band.Ghz6 } else if mhz >= 4900 { f.band = dr.Band.Ghz5 } else if mhz > 0 { f.band = dr.Band.Ghz24 }
+        } else { ok = net.skip_value(m) }
+        if !ok || !net.leave(m) { return false }
+    }
+}
+fn add_dns(f: *Facts, text: *const u8) {
+    if f.dns_count >= MAX_DNS || !dr.set(&f.dns[f.dns_count][0], 64, text) { return }
+    f.dns_count += 1
+}
+// The first address of a list, and for IPv6 rather one that is not only for this link.
+fn read_addresses(m: *void, dst: *u8, f: *Facts, dns: bool) -> bool {
+    if sd.sd_bus_message_enter_container(m, 'v', "aa{sv}") <= 0 || sd.sd_bus_message_enter_container(m, 'a', "a{sv}") <= 0 { return false }
+    while sd.sd_bus_message_enter_container(m, 'a', "{sv}") > 0 {
+        var key: *const u8
+        while net.property(m, &key) > 0 {
+            var text: [64]u8
+            if str_equal(key, "address") {
+                if !net.value_text(m, &text[0], 64) { return false }
+                if dns { add_dns(f, &text[0]) }
+                else if dst[0] == 0 || net.starts(dst, "fe80:") && !net.starts(&text[0], "fe80:") { let _ = dr.set(dst, 64, &text[0]) }
+            } else if !net.skip_value(m) { return false }
+            if !net.leave(m) { return false }
+        }
+        if !net.leave(m) { return false }
+    }
+    return net.leave(m) && net.leave(m)
+}
+fn read_ip(m: *void, f: *Facts, six: bool) -> bool {
+    var key: *const u8
+    loop {
+        let rc = net.property(m, &key)
+        if rc <= 0 { return rc == 0 }
+        var ok = true
+        if str_equal(key, "AddressData") { if six { ok = read_addresses(m, &f.address6[0], f, false) } else { ok = read_addresses(m, &f.address[0], f, false) } }
+        else if str_equal(key, "Gateway") && f.router[0] == 0 { ok = net.value_text(m, &f.router[0], 64) }
+        else if str_equal(key, "NameserverData") { ok = read_addresses(m, null, f, true) }
+        else if six && str_equal(key, "Nameservers") {
+            ok = sd.sd_bus_message_enter_container(m, 'v', "aay") > 0 && sd.sd_bus_message_enter_container(m, 'a', "ay") > 0
+            while ok && !wire.at_end(m) {
+                var bytes: *const void
+                var n: u64
+                var ip = dr.Ip { six: true }
+                var text: [64]u8
+                if net.sd_bus_message_read_array(m, 'y', &bytes, &n) < 0 { return false }
+                if n != 16 { continue }
+                mem_copy_bytes(&ip.bytes[0], bytes as *const u8, 16)
+                dr.ip_text(&ip, &text[0])
+                add_dns(f, &text[0])
+            }
+            ok = ok && net.leave(m) && net.leave(m)
+        } else { ok = net.skip_value(m) }
+        if !ok || !net.leave(m) { return false }
+    }
+}
+// False when the answer makes no sense. best is the connection of this network.
+fn read_facts(p: *Panel, m: *void, best: *Active) -> bool {
+    var f = Facts { known: true }
+    var path: *const u8
+    var n = 0
+    p.alive = false
+    while go_object(m, n, null, net.ACTIVE_IFACE, &path) {
+        n += 1
+        var a: Active
+        if !net.set_path(&a.path[0], path) || !read_active(m, &a) { return false }
+        if p.step == Step.Waiting && str_equal(&a.path[0], &p.active[0]) {
+            if a.state == 2 { p.up = true }
+            p.alive = net.link_for(a.state) == net.Link.Up || net.link_for(a.state) == net.Link.Connecting
+        }
+        if !str_equal(&a.profile[0], &p.profile[0]) || net.link_for(a.state) == net.Link.Down || best.state == 2 { continue }
+        *best = a
+    }
+    f.link = net.link_for(best.state)
+    var point: [net.PATH]u8
+    let device = &best.device[0]
+    if net.real(device) {
+        if go_object(m, 0, device, net.DEVICE_IFACE, &path) && !read_device(m, &f, &point[0]) { return false }
+        if go_object(m, 0, device, net.WIRELESS_IFACE, &path) && !read_device(m, &f, &point[0]) { return false }
+        if go_object(m, 0, device, net.WIRED_IFACE, &path) && !read_device(m, &f, &point[0]) { return false }
+    }
+    if net.real(&point[0]) && go_object(m, 0, &point[0], net.POINT_IFACE, &path) && !read_point(m, &f) { return false }
+    if net.real(&best.ip4[0]) && go_object(m, 0, &best.ip4[0], IP4_IFACE, &path) && !read_ip(m, &f, false) { return false }
+    if net.real(&best.ip6[0]) && go_object(m, 0, &best.ip6[0], IP6_IFACE, &path) && !read_ip(m, &f, true) { return false }
+    if go_object(m, 0, net.ROOT_PATH, net.SERVICE, &path) {
+        var key: *const u8
+        while net.property(m, &key) > 0 {
+            var v: u32
+            if str_equal(key, "Connectivity") { if !net.value(m, 'u', "u", &v) { return false }; f.internet = v == 4 }
+            else if !net.skip_value(m) { return false }
+            if !net.leave(m) { return false }
+        }
+    }
+    p.facts = f
+    p.serial += 1
+    return true
+}
+
+// ---- One operation
+
+fn say(p: *Panel, reason: *const u8) { let _ = dr.set(&p.operation.reason[0], dr.REASON, reason) }
+fn finish(p: *Panel, result: Result) {
+    drop(&p.fresh)
+    drop(&p.old)
+    // Nothing is left that could go back.
+    if result == Result.Removed { end_trial(p) }
+    p.step = Step.None
+    p.active[0] = 0
+    p.operation.result = result
+    p.urgent = true
+    p.serial += 1
+}
+fn end_trial(p: *Panel) {
+    drop(&p.trial.old)
+    p.trial = Trial {}
+    p.trying = false
+}
+// Takes settings as the ones to compare with and to start from.
+fn take(p: *Panel, m: *void) -> bool {
+    let mark = wire.fingerprint(m)
+    if mark == 0 || !wire.read(m, &p.me[0], &p.next) { p.loaded = false; return false }
+    drop(&p.source)
+    p.source = sd.sd_bus_message_ref(m)
+    p.mark = mark
+    p.was = p.next
+    p.draft = p.next
+    p.loaded = true
+    wipe(p)
+    return true
+}
+
+// The service names the setting that it did not like before a colon. The rest of
+// its text can quote what was sent, so nobody reads that.
+fn blamed(text: *const u8) -> dr.Field {
+    var group: [64]u8
+    var key: [64]u8
+    var n = 0
+    var dot = -1
+    if text == null { return dr.Field.None }
+    while text[n] != 0 && text[n] != ':' {
+        let c = text[n]
+        if n >= 63 || !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-' || c == '.' && dot < 0) { return dr.Field.None }
+        if c == '.' { dot = n }
+        n += 1
+    }
+    if text[n] != ':' || dot < 1 { return dr.Field.None }
+    mem_copy_bytes(&group[0], text, dot)
+    mem_copy_bytes(&key[0], text + dot + 1, n - dot - 1)
+    if str_equal(&key[0], "cloned-mac-address") { let _ = dr.set(&key[0], 64, "assigned-mac-address") }
+    return out.field_of(wire.group_of(&group[0]), &key[0])
+}
+fn remote_error(p: *Panel) -> Result {
+    let e = p.client.error
+    if e == svc.Error.Denied { return Result.Denied }
+    if e == svc.Error.Timeout { return Result.TimedOut }
+    if e == svc.Error.Unavailable || e == svc.Error.Transport { return Result.Gone }
+    if e != svc.Error.Remote || p.client.reply == null { return Result.Failed }
+    let detail = sd.sd_bus_message_get_error(p.client.reply)
+    if detail == null || detail.name == null { return Result.Failed }
+    let name = detail.name
+    if net.ends(name, ".PermissionDenied") { return Result.Denied }
+    if net.ends(name, ".VersionIdMismatch") { return Result.Changed }
+    if net.ends(name, ".NoSecrets") { return Result.NoPassword }
+    if net.ends(name, ".UnknownConnection") || net.ends(name, ".UnknownObject") || net.ends(name, ".UnknownMethod") || net.ends(name, ".InvalidConnection") && p.step == Step.Find {
+        return Result.Removed
+    }
+    if net.ends(name, ".ReadOnlyConnection") { say(p, "This network cannot be changed."); return Result.Refused }
+    p.operation.field = blamed(detail.message)
+    if p.operation.field == dr.Field.None { say(p, "The network service does not accept these settings.") }
+    else { say(p, "The network service does not accept this value.") }
+    return Result.Refused
+}
+fn why_down(p: *Panel) {
+    let r = p.reason
+    if r == 7 || r >= 8 && r <= 11 || p.active_reason == 9 || p.active_reason == 10 { say(p, "The password was not accepted.") }
+    else if r == 53 { say(p, "The network was not found.") }
+    else if r >= 15 && r <= 17 || r == 5 || p.active_reason == 5 { say(p, "The router gave no address.") }
+    else if r == 36 || p.active_reason == 14 { say(p, "The network adapter is gone.") }
+    else { say(p, "The connection did not come up.") }
+}
+
+// Which passwords the old settings have, for GetSecrets. Null when they have none.
+fn secret_group(d: *const dr.Draft) -> *const u8 {
+    if d.kind == dr.Kind.WireGuard { return wire.group_name(wire.Group.WireGuard) }
+    if d.lock == dr.Lock.Open || d.lock == dr.Lock.Enhanced || d.kind != dr.Kind.Wifi { return null }
+    if d.lock == dr.Lock.Company { return wire.group_name(wire.Group.Company) }
+    return wire.group_name(wire.Group.Lock)
+}
+fn touches_secrets(d: *const dr.Draft, was: *const dr.Draft) -> bool {
+    return d.new_password || d.new_private_key || dr.changed(d, was, dr.Field.Lock) || dr.changed(d, was, dr.Field.Eap) || dr.changed(d, was, dr.Field.Peers)
+}
+// Passwords come before the version: reading them counts as a change of it.
+fn first_step(p: *const Panel) -> Step {
+    if touches_secrets(&p.next, &p.was) && secret_group(&p.was) != null { return Step.Secrets }
+    return Step.Flags
+}
+// A new network name, lock or radio choice needs a new connection anyway.
+fn needs_reconnect(d: *const dr.Draft, was: *const dr.Draft) -> bool {
+    if d.new_private_key { return true }
+    for i in (dr.Field.Ssid as i64)..(dr.Field.Method4 as i64) { if i != dr.Field.Mtu as i64 && dr.changed(d, was, i as dr.Field) { return true } }
+    return false
+}
+
+fn encode_update(m: *void, data: *void) -> bool {
+    let p = data as *Panel
+    // Not marked as sensitive: its passwords are not in its own memory, see
+    // put_secret_bytes(), and sd-bus 263 crashes when it clears such a message.
+    if net.sd_bus_message_set_allow_interactive_authorization(m, 1) < 0 { return false }
+    let kind = p.operation.kind
+    var flags = TO_DISK
+    if kind == Kind.Keep {
+        // None at all means those that the service has now, passwords too.
+        if sd.sd_bus_message_open_container(m, 'a', "{sa{sv}}") < 0 || !net.leave_out(m) { return false }
+    } else {
+        var w = out.Write { source: p.fresh, d: &p.next, was: &p.was, typed: &p.typed, old: p.old }
+        if kind == Kind.GoBack {
+            w.source = p.source; w.d = &p.was; w.old = p.trial.old; w.fresh = p.fresh
+            if p.trial.in_memory { flags = IN_MEMORY }
+        }
+        if kind == Kind.Try { flags = IN_MEMORY }
+        w.side = wire.copy_of(p.client.bus, w.source)
+        if w.side == null { return false }
+        defer sd.sd_bus_message_unref(w.side)
+        if !out.put(m, &w, &p.me[0]) { return false }
+    }
+    if sd.sd_bus_message_append_basic(m, 'u', &flags) < 0 || sd.sd_bus_message_open_container(m, 'a', "{sv}") < 0 { return false }
+    if p.version != 0 && !out.put_number(m, "version-id", 't', "t", p.version as i64) { return false }
+    return net.leave_out(m)
+}
+fn encode_reapply(m: *void, data: *void) -> bool {
+    var version: u64
+    var flags: u32
+    return net.sd_bus_message_set_allow_interactive_authorization(m, 1) >= 0 && sd.sd_bus_message_open_container(m, 'a', "{sa{sv}}") >= 0 && net.leave_out(m) &&
+        sd.sd_bus_message_append_basic(m, 't', &version) >= 0 && sd.sd_bus_message_append_basic(m, 'u', &flags) >= 0
+}
+fn encode_activate(m: *void, data: *void) -> bool {
+    let p = data as *Panel
+    var device: *const u8 = "/"
+    // A plugin VPN runs on top of another connection, which the service picks.
+    if p.was.kind != dr.Kind.Vpn && net.real(&p.trial.device[0]) { device = &p.trial.device[0] }
+    return net.sd_bus_message_set_allow_interactive_authorization(m, 1) >= 0 && sd.sd_bus_message_append_basic(m, 'o', &p.profile[0]) >= 0 &&
+        sd.sd_bus_message_append_basic(m, 'o', device) >= 0 && sd.sd_bus_message_append_basic(m, 'o', "/") >= 0
+}
+fn encode_secrets(m: *void, data: *void) -> bool {
+    let p = data as *Panel
+    return net.sd_bus_message_set_allow_interactive_authorization(m, 1) >= 0 && sd.sd_bus_message_append_basic(m, 's', secret_group(&p.was)) >= 0
+}
+fn encode_interface(m: *void, data: *void) -> bool { return sd.sd_bus_message_append_basic(m, 's', net.PROFILE_IFACE) >= 0 }
+fn encode_uuid(m: *void, data: *void) -> bool { return sd.sd_bus_message_append_basic(m, 's', &(data as *Panel).was.uuid[0]) >= 0 }
+
+fn send_step(p: *Panel) -> bool {
+    var method = svc.Method { path: &p.profile[0], interface: net.PROFILE_IFACE, signature: "a{sa{sv}}", data: p }
+    var timeout = net.READ_MS
+    match p.step {
+        Step.Find => { method.path = SETTINGS_PATH; method.interface = net.SETTINGS_IFACE; method.member = "GetConnectionByUuid"; method.signature = "o"; method.encode = encode_uuid }
+        Step.Flags => { method.interface = net.PROPS_IFACE; method.member = "GetAll"; method.signature = "a{sv}"; method.encode = encode_interface }
+        Step.Fetch, Step.Reread => { method.member = "GetSettings" }
+        Step.Secrets => { method.member = "GetSecrets"; method.encode = encode_secrets; timeout = net.WRITE_MS }
+        Step.Update => { method.member = "Update2"; method.signature = "a{sv}"; method.encode = encode_update; timeout = net.WRITE_MS }
+        Step.Reapply => { method.path = &p.trial.device[0]; method.interface = net.DEVICE_IFACE; method.member = "Reapply"; method.signature = ""; method.encode = encode_reapply; timeout = net.WRITE_MS }
+        _ => { method.path = net.ROOT_PATH; method.interface = net.SERVICE; method.member = "ActivateConnection"; method.signature = "o"; method.encode = encode_activate; timeout = net.WRITE_MS }
+    }
+    if svc.request(&p.client, method, timeout) != svc.Error.None { return false }
+    p.call = Call.Step
+    return true
+}
+
+fn read_flags(p: *Panel, m: *void) -> bool {
+    p.version = 0
+    p.unsaved = false
+    if sd.sd_bus_message_enter_container(m, 'a', "{sv}") <= 0 { return false }
+    var key: *const u8
+    loop {
+        let rc = net.property(m, &key)
+        if rc <= 0 { return rc == 0 }
+        var ok = true
+        if str_equal(key, "VersionId") { ok = net.value(m, 't', "t", &p.version) }
+        else if str_equal(key, "Unsaved") { ok = net.value_bool(m, &p.unsaved) }
+        else { ok = net.skip_value(m) }
+        if !ok || !net.leave(m) { return false }
+    }
+}
+// The answer to GetSecrets, marked so that sd-bus clears it, and out of the client.
+fn take_secrets(p: *Panel) -> *void {
+    let m = p.client.reply
+    p.client.reply = null
+    if m != null { net.sd_bus_message_sensitive(m) }
+    return m
+}
+fn show(p: *Panel, m: *void) -> bool {
+    var text: *const u8 = null
+    let w = out.Write { old: m }
+    if p.asked == Secret.Shared { text = out.old_shared(&w, &p.asked_key[0]) }
+    else {
+        var key: *const u8 = "psk"
+        if p.asked == Secret.PrivateKey { key = "private-key" } else if p.was.lock == dr.Lock.Company { key = out.password_key(&p.was) }
+        if wire.go(m, secret_group(&p.was), key) && !net.value(m, 's', "s", &text) { text = null }
+    }
+    return text != null && text[0] != 0 && dr.set(&p.shown[0], dr.NAME, text)
+}
+fn fetched(p: *Panel) {
+    let m = p.client.reply
+    let kind = p.operation.kind
+    if kind == Kind.Load { if take(p, m) { finish(p, Result.Loaded) } else { finish(p, Result.Failed) }; return }
+    let mark = wire.fingerprint(m)
+    if mark == 0 { finish(p, Result.Failed); return }
+    p.fresh = sd.sd_bus_message_ref(m)
+    if kind == Kind.Keep || kind == Kind.GoBack {
+        // The settings of before are there: the try never arrived, or the service
+        // started again. Passwords do not show, so those are written all the same.
+        if kind == Kind.GoBack && mark == p.mark && mark != p.trial.mark {
+            p.step = Step.Update
+            if p.trial.old == null { p.trial.applies = false; after_update(p) }
+            return
+        }
+        if p.trial.mark != 0 && mark != p.trial.mark { end_trial(p); p.loaded = false; finish(p, Result.Changed); return }
+        p.step = Step.Update
+        return
+    }
+    if mark != p.mark { finish(p, Result.Changed); return }
+    p.step = Step.Update
+}
+fn after_update(p: *Panel) {
+    if p.operation.kind == Kind.Try {
+        p.trying = true
+        // From here the passwords of before are the only copy of them.
+        p.trial.old = p.old
+        p.old = null
+        p.trial.in_memory = p.unsaved
+    }
+    wipe(p)
+    p.step = Step.Reread
+}
+fn apply(p: *Panel) {
+    if !p.trial.was_up || !p.trial.applies { applied(p); return }
+    p.step = Step.Reapply
+    if p.trial.reconnect || p.facts.link != net.Link.Up || !net.real(&p.trial.device[0]) || p.was.kind == dr.Kind.Vpn { p.step = Step.Activate }
+}
+fn applied(p: *Panel) {
+    if p.operation.kind == Kind.Try { finish(p, Result.Trying); return }
+    end_trial(p)
+    finish(p, Result.WentBack)
+}
+fn not_applied(p: *Panel, result: Result) {
+    if p.operation.kind == Kind.GoBack { end_trial(p) }
+    finish(p, result)
+}
+fn reread(p: *Panel, failed: bool) {
+    let kind = p.operation.kind
+    if kind == Kind.Try {
+        if !failed { p.trial.mark = wire.fingerprint(p.client.reply) }
+        apply(p)
+        return
+    }
+    // Written it is. Without the new settings the page has to load them.
+    if failed || !take(p, p.client.reply) { p.loaded = false }
+    if kind == Kind.GoBack { apply(p); return }
+    if kind == Kind.Keep { end_trial(p) }
+    finish(p, Result.Saved)
+}
+fn step_done(p: *Panel) {
+    let step = p.step
+    let failed = p.client.error != svc.Error.None
+    if step == Step.Reread { reread(p, failed); return }
+    var result = Result.None
+    if failed { result = remote_error(p) }
+    match step {
+        Step.Find => {
+            var path: *const u8
+            if failed { finish(p, result) }
+            else if sd.sd_bus_message_read_basic(p.client.reply, 'o', &path) <= 0 || !net.set_path(&p.profile[0], path) { finish(p, Result.Failed) }
+            else { p.moved = false; p.step = p.after_find; p.facts.known = false; p.urgent = true }
+        }
+        Step.Flags => { if failed { finish(p, result) } else if read_flags(p, p.client.reply) { p.step = Step.Fetch } else { finish(p, Result.Failed) } }
+        Step.Fetch => { if failed { finish(p, result) } else { fetched(p) } }
+        Step.Secrets => {
+            if failed && (result != Result.NoPassword || p.operation.kind == Kind.Show) { finish(p, result); return }
+            // No password saved is no reason not to change the rest.
+            p.operation.field = dr.Field.None
+            p.operation.reason[0] = 0
+            if !failed { p.old = take_secrets(p) }
+            if p.operation.kind != Kind.Show { p.step = Step.Flags; return }
+            let ok = show(p, p.old)
+            if ok { finish(p, Result.Shown) } else { finish(p, Result.NoPassword) }
+        }
+        Step.Update => {
+            if failed && result == Result.TimedOut && p.operation.kind == Kind.Try {
+                // A question may still be open, and the settings may still arrive.
+                after_update(p)
+                finish(p, result)
+            } else if failed { finish(p, result) } else { after_update(p) }
+        }
+        Step.Reapply => {
+            if !failed { applied(p) }
+            else if result == Result.Denied || result == Result.TimedOut || result == Result.Gone { not_applied(p, result) }
+            else { p.operation.field = dr.Field.None; p.operation.reason[0] = 0; p.step = Step.Activate }
+        }
+        Step.Activate => {
+            var path: *const u8
+            if failed && (result == Result.Denied || result == Result.TimedOut || result == Result.Gone) { not_applied(p, result); return }
+            if failed || sd.sd_bus_message_read_basic(p.client.reply, 'o', &path) <= 0 || !net.set_path(&p.active[0], path) {
+                p.operation.field = dr.Field.None
+                why_down(p)
+                not_applied(p, Result.NotConnected)
+                return
+            }
+            p.step = Step.Waiting
+            p.deadline_us = nm.now_us() + CONNECT_US
+            // Only a read that starts now can show what the call did.
+            p.after = p.read_id + 1
+            p.urgent = true
+        }
+        _ => {}
+    }
+}
+fn settle(p: *Panel) {
+    if p.step != Step.Waiting || p.read_id < p.after { return }
+    if p.up { applied(p); return }
+    if p.alive { return }
+    why_down(p)
+    not_applied(p, Result.NotConnected)
+}
+
+// ---- One call after the other
+
+fn call_done(p: *Panel) {
+    let call = p.call
+    p.call = Call.None
+    if call == Call.Step { step_done(p); return }
+    var best: Active
+    if p.client.error != svc.Error.None || !read_facts(p, p.client.reply, &best) {
+        // Later again when somebody waits for it. Otherwise what was known stays.
+        if p.step == Step.Look {
+            if p.client.error == svc.Error.None { finish(p, Result.Failed) } else { finish(p, remote_error(p)) }
+        }
+        else if p.step == Step.Waiting { p.quiet = true; p.quiet_at_us = nm.now_us() + net.QUIET_US }
+        return
+    }
+    if p.step == Step.Look {
+        p.trial.was_up = p.facts.link == net.Link.Up || p.facts.link == net.Link.Connecting
+        p.trial.device = best.device
+        p.step = first_step(p)
+    }
+    settle(p)
+}
+fn pump(p: *Panel) {
+    loop {
+        if p.call != Call.None || !svc.available(&p.client) { return }
+        let now = nm.now_us()
+        let read = p.step == Step.Look || p.urgent || p.quiet && now >= p.quiet_at_us
+        if p.step != Step.None && p.step != Step.Look && p.step != Step.Waiting {
+            if send_step(p) { return }
+            finish(p, Result.Failed)
+            continue
+        }
+        if !read { return }
+        p.urgent = false
+        p.quiet = false
+        p.quiet_at_us = now + net.QUIET_US
+        p.read_id += 1
+        let method = svc.Method { path: net.OBJECTS_PATH, interface: net.OBJECTS_IFACE, member: "GetManagedObjects", signature: "a{oa{sa{sv}}}" }
+        if svc.request(&p.client, method, net.READ_MS) != svc.Error.None { if p.step != Step.None { finish(p, Result.Failed) }; return }
+        p.call = Call.Objects
+        return
+    }
+}
+fn signalled(m: *void, data: *void, err: *void) -> i32 {
+    let p = data as *Panel
+    let sender = sd.sd_bus_message_get_sender(m)
+    if !svc.available(&p.client) || sender == null || !str_equal(sender, &p.client.owner[0]) { return 0 }
+    let path = net.sd_bus_message_get_path(m)
+    let member = net.sd_bus_message_get_member(m)
+    var iface = net.sd_bus_message_get_interface(m)
+    if path == null || member == null || iface == null { return 0 }
+    if str_equal(member, "StateChanged") && p.step == Step.Waiting {
+        var state: u32
+        var reason: u32
+        if str_equal(iface, net.DEVICE_IFACE) && str_equal(path, &p.trial.device[0]) && sd.sd_bus_message_has_signature(m, "uuu") > 0 {
+            var before: u32
+            if sd.sd_bus_message_read_basic(m, 'u', &state) > 0 && sd.sd_bus_message_read_basic(m, 'u', &before) > 0 &&
+                sd.sd_bus_message_read_basic(m, 'u', &reason) > 0 && state == 120 && p.reason == 0 { p.reason = reason }
+        } else if str_equal(iface, net.ACTIVE_IFACE) && str_equal(path, &p.active[0]) && sd.sd_bus_message_has_signature(m, "uu") > 0 {
+            if sd.sd_bus_message_read_basic(m, 'u', &state) > 0 && sd.sd_bus_message_read_basic(m, 'u', &reason) > 0 {
+                if state == 2 { p.up = true }
+                if state == 4 { p.active_reason = reason }
+            }
+        }
+    }
+    if str_equal(member, "PropertiesChanged") && sd.sd_bus_message_read_basic(m, 's', &iface) <= 0 { return 0 }
+    if str_equal(iface, net.STATISTICS_IFACE) || net.starts(path, "/org/freedesktop/NetworkManager/Settings") { return 0 }
+    // Signal strength changes all the time.
+    if str_equal(iface, net.POINT_IFACE) || str_equal(iface, net.WIRELESS_IFACE) { p.quiet = true } else { p.urgent = true }
+    return 0
+}
+fn installed(m: *void, data: *void, err: *void) -> i32 {
+    if sd.sd_bus_message_get_error(m) != null { (data as *Panel).match_failed = true }
+    return 1
+}
+// A new service gives its networks new paths. A try stays, and can still go back.
+fn forget_service(p: *Panel) {
+    // Nobody knows whether it still took the new settings.
+    if p.step == Step.Update && p.operation.kind == Kind.Try && p.call == Call.Step { after_update(p) }
+    if p.step != Step.None { finish(p, Result.Gone) }
+    p.call = Call.None
+    p.facts = Facts {}
+    p.quiet = false
+    p.serial += 1
+    p.moved = p.loaded
+}
+
+// ---- For the page. A Panel is large and must not move between open() and close().
+
+// me is the login name of the user. It reads the network at once.
+fn open(p: *Panel, profile: *const u8, me: *const u8, system: bool) -> bool {
+    if p.client.bus != null { return false }
+    *p = Panel { status: Status.Absent }
+    if !net.set_path(&p.profile[0], profile) || !net.real(&p.profile[0]) || !dr.set(&p.me[0], dr.NAME, me) { p.status = Status.Closed; return false }
+    if svc.open(&p.client, net.SERVICE, system) != svc.Error.None { p.status = Status.Closed; return false }
+    if sd.sd_bus_add_match_async(p.client.bus, &p.match_slot, net.SIGNALS, signalled, installed, p) < 0 { close(p); return false }
+    p.operation = Operation { id: 1, kind: Kind.Load, result: Result.Working }
+    return true
+}
+// Go back or keep first: a try that is left alone stays until the computer restarts.
+fn close(p: *Panel) {
+    wipe(p)
+    hide_password(p)
+    drop(&p.fresh)
+    drop(&p.old)
+    drop(&p.source)
+    end_trial(p)
+    if p.match_slot != null { p.match_slot = sd.sd_bus_slot_unref(p.match_slot) }
+    svc.close(&p.client)
+    *p = Panel {}
+}
+
+// One step. Call it again until it returns 0, then wait for interest(). Less
+// than 0 means the bus is lost: close and open again later.
+fn dispatch(p: *Panel) -> i32 {
+    var rc = svc.dispatch(&p.client)
+    if p.match_failed { svc.fail(&p.client, svc.Error.Transport); rc = -1 }
+    if rc < 0 {
+        forget_service(p)
+        p.status = Status.Failed
+        return -1
+    }
+    if p.client.generation != p.generation {
+        p.generation = p.client.generation
+        forget_service(p)
+        p.urgent = true
+        p.status = Status.Absent
+        if svc.available(&p.client) {
+            p.status = Status.Ready
+            if !p.loaded && !p.trying { let _ = begin(p, Kind.Load, Step.Fetch) }
+        } else if p.operation.result == Result.Working { p.operation.result = Result.Gone }
+    }
+    if p.call != Call.None && p.client.state == svc.State.Complete { call_done(p) }
+    if p.step == Step.Waiting && nm.now_us() >= p.deadline_us { not_applied(p, Result.TimedOut) }
+    pump(p)
+    return rc
+}
+fn interest(p: *Panel, w: *svc.Interest) -> bool {
+    if !svc.interest(&p.client, w) { return false }
+    if p.step == Step.Waiting && p.deadline_us < w.deadline_us { w.deadline_us = p.deadline_us }
+    if p.quiet && p.call == Call.None && p.quiet_at_us < w.deadline_us { w.deadline_us = p.quiet_at_us }
+    return true
+}
+
+// Every operation returns Working when it began, and what became of it is in
+// operation. Any other answer means that nothing was sent.
+fn busy(p: *const Panel) -> bool { return p.step != Step.None }
+fn begin(p: *Panel, kind: Kind, step: Step) -> Result {
+    if busy(p) { return Result.Busy }
+    if p.status != Status.Ready { return Result.Gone }
+    p.operation = Operation { id: p.operation.id + 1, kind: kind, result: Result.Working }
+    p.step = step
+    if p.moved { p.after_find = step; p.step = Step.Find }
+    p.up = false
+    p.reason = 0
+    p.active_reason = 0
+    p.version = 0
+    pump(p)
+    return Result.Working
+}
+// Reads the network again and throws the draft away.
+fn load(p: *Panel) -> Result {
+    if p.trying { return Result.Busy }
+    return begin(p, Kind.Load, Step.Fetch)
+}
+fn change(p: *Panel, kind: Kind) -> Result {
+    if busy(p) || p.trying { return Result.Busy }
+    if !p.loaded { return Result.Failed }
+    if p.status != Status.Ready { return Result.Gone }
+    if dr.changes(&p.draft, &p.was) == 0 { return Result.NothingToDo }
+    var reason: [dr.REASON]u8
+    let field = dr.problem(&p.draft, &p.was, &reason[0])
+    if field != dr.Field.None {
+        p.operation = Operation { id: p.operation.id + 1, kind: kind, result: Result.Refused, field: field, reason: reason }
+        return Result.Refused
+    }
+    p.next = p.draft
+    dr.settle(&p.next, &p.was)
+    var first = Step.Look
+    if kind == Kind.Save { first = first_step(p) }
+    return begin(p, kind, first)
+}
+// To the disk at once. For a network that is not connected, or changes that need no new connection.
+fn save(p: *Panel) -> Result { return change(p, Kind.Save) }
+// Whether these changes should go through try_out().
+fn needs_try(p: *const Panel) -> bool { return p.facts.link != net.Link.Down && dr.reaches_connection(&p.draft, &p.was) }
+// Uses the new settings without saving them. Then keep() or go_back().
+fn try_out(p: *Panel) -> Result {
+    let begun = change(p, Kind.Try)
+    if begun != Result.Working { return begun }
+    p.trial = Trial { reconnect: needs_reconnect(&p.next, &p.was), applies: dr.reaches_connection(&p.next, &p.was) }
+    return begun
+}
+fn keep(p: *Panel) -> Result {
+    if !p.trying { return Result.NothingToDo }
+    return begin(p, Kind.Keep, Step.Flags)
+}
+// Also after a failed try. The draft becomes the old settings.
+fn go_back(p: *Panel) -> Result {
+    if !p.trying { return Result.NothingToDo }
+    return begin(p, Kind.GoBack, Step.Flags)
+}
+
+// ---- Passwords. The caller clears its own copy.
+
+fn type_into(dst: *u8, cap: i64, s: *const u8, n: i64) -> bool {
+    clear(dst, cap)
+    if s == null || n < 0 || n >= cap { return false }
+    mem_copy_bytes(dst, s, n)
+    return true
+}
+// Checked with dr.check_password() before.
+fn set_password(p: *Panel, s: *const u8, n: i64) -> bool {
+    if busy(p) || p.trying { return false }
+    p.draft.new_password = n > 0 && type_into(&p.typed.password[0], dr.NAME, s, n)
+    return p.draft.new_password
+}
+fn set_private_key(p: *Panel, s: *const u8, n: i64) -> bool {
+    var reason: [dr.REASON]u8
+    if busy(p) || p.trying { return false }
+    p.draft.new_private_key = type_into(&p.typed.private_key[0], dr.KEY, s, n) && dr.check_key(&p.typed.private_key[0], &reason[0])
+    if !p.draft.new_private_key { clear(&p.typed.private_key[0], dr.KEY) }
+    return p.draft.new_private_key
+}
+// The key that this peer and the computer share. No text takes it away. Set the public key first.
+fn set_shared_key(p: *Panel, peer: i64, s: *const u8, n: i64) -> bool {
+    var reason: [dr.REASON]u8
+    if busy(p) || p.trying || peer < 0 || peer >= p.draft.peer_count { return false }
+    let q = &p.draft.peers[peer]
+    var slot = -1
+    for i in 0..dr.MAX_PEERS {
+        if str_equal(&p.typed.shared[i].key[0], &q.key[0]) { slot = i; break }
+        if slot < 0 && p.typed.shared[i].key[0] == 0 { slot = i }
+    }
+    if slot < 0 || q.key[0] == 0 { return false }
+    let e = &p.typed.shared[slot]
+    q.new_shared = type_into(&e.secret[0], dr.KEY, s, n) && (n == 0 || dr.check_key(&e.secret[0], &reason[0]))
+    if !q.new_shared { clear(&e.secret[0], dr.KEY) }
+    e.key = q.key
+    return q.new_shared
+}
+// One field, or the whole draft, as it was.
+fn undo(p: *Panel, f: dr.Field) {
+    if f == dr.Field.Password { clear(&p.typed.password[0], dr.NAME) }
+    if f == dr.Field.PrivateKey { clear(&p.typed.private_key[0], dr.KEY) }
+    if f == dr.Field.Peers { clear(&p.typed.shared[0] as *u8, sizeof(out.Secrets) as i64 - offsetof(out.Secrets, shared) as i64) }
+    dr.undo(&p.draft, &p.was, f)
+    p.serial += 1
+}
+fn discard(p: *Panel) { if busy(p) || p.trying { return }; wipe(p); p.draft = p.was; p.serial += 1 }
+
+fn ask(p: *Panel, what: Secret) -> Result {
+    if !p.loaded || secret_group(&p.was) == null { return Result.NoPassword }
+    if busy(p) { return Result.Busy }
+    hide_password(p)
+    p.asked = what
+    return begin(p, Kind.Show, Step.Secrets)
+}
+// The saved password. With Shown it is in p.shown until hide_password().
+fn show_password(p: *Panel) -> Result { return ask(p, Secret.Password) }
+fn show_private_key(p: *Panel) -> Result { return ask(p, Secret.PrivateKey) }
+// Of a saved peer, by its public key.
+fn show_shared_key(p: *Panel, key: *const u8) -> Result {
+    if busy(p) || !dr.set(&p.asked_key[0], dr.KEY, key) { return Result.Busy }
+    return ask(p, Secret.Shared)
+}

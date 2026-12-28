@@ -1,0 +1,527 @@
+// A stand-in for NetworkManager and polkit, written from their published D-Bus
+// interfaces. Everything is in memory. A profile is the message it came in, so nothing
+// that lopix-dns sends is lost or added here. The driver steers it with Do(sss) -> s.
+//   add KIND NAME      a profile, answers with its path
+//   up PATH DEVICE     begins a connection          down DEVICE      ends it
+//   method PATH METHOD   IPv4 gets it, as Settings does it: without a listener there and
+//                      with nothing from the router for both kinds
+//   dump PATH          the profile, a line for each value, sorted. applied DEVICE: that in use
+//   dns DEVICE         the servers that a program on this computer would ask now
+//   router DEVICE A;B;C   what the router gives out: IPv4 servers; domains; IPv6 servers
+//   connectivity N     away, back   NetworkManager ends and begins, with other paths
+//   count WHAT         how often: update, reapply, activate, unserved, plain, checks, cancelled
+//   fault WHAT N       the next N calls of update or reapply fail
+//   polkit WHAT        yes, no, password, wait (until the next word)
+//   polkit-asked       the last question to polkit
+import dns.bus as b
+import dns.sys as sys
+import lopix.service.bus as sd
+import shared.dns_choice
+import std.env
+import std.fs
+import std.mem
+import std.os
+
+extern "libsystemd.so.0" fn sd_bus_message_seal(m: *void, cookie: u64, us: u64) -> i32
+extern "libsystemd.so.0" fn sd_bus_message_append_array(m: *void, code: u8, p: *const void, n: u64) -> i32
+extern "libsystemd.so.0" fn sd_bus_wait(bus: *void, us: u64) -> i32
+extern "libsystemd.so.0" fn sd_bus_release_name(bus: *void, name: *const u8) -> i32
+extern "libsystemd.so.0" fn sd_bus_message_at_end(m: *void, complete: i32) -> i32
+
+const NM = "org.freedesktop.NetworkManager"
+const ROOT = "/org/freedesktop/NetworkManager"
+const PROFILE = "org.freedesktop.NetworkManager.Settings.Connection"
+const DEVICE = "org.freedesktop.NetworkManager.Device"
+const ACTIVE = "org.freedesktop.NetworkManager.Connection.Active"
+const POLKIT = "org.freedesktop.PolicyKit1"
+const MOST = 40
+const DEVICES = 4
+
+struct Profile { on: bool, m: *void, version: u64, kind: [24]u8 }
+struct Device { profile: i64, active: i64, applied: *void, version: u64, four: [256]u8, domains: [256]u8, six: [256]u8 }
+var profiles: [MOST]Profile
+var devices: [DEVICES]Device
+var next_active: i64 = 1
+var base: i64 = 1       // The paths of profiles count from here. 0 is none.
+var here: bool = true
+var connectivity: u32 = 4
+var updates: i64
+var reapplies: i64
+var activations: i64
+var unserved: i64
+var plain: i64
+var checks: i64
+var cancelled: i64
+var bad_updates: i64
+var bad_reapplies: i64
+var polkit: [16]u8
+var held: *void
+var asked: [256]u8
+
+fn path(what: *const u8, i: i64) -> [b.PATH]u8 {
+    var out: [b.PATH]u8
+    var w = Writer { text:out[..] }
+    write_text(&w,ROOT); write_byte(&w,'/'); write_text(&w,what); write_byte(&w,'/'); write_number(&w,i,10)
+    return out
+}
+fn index(text: *const u8) -> i64 {
+    var n = 0
+    var at = str_len(text)
+    while at > 0 && digit(text[at-1]) >= 0 { at -= 1 }
+    while text[at] != 0 { n = n*10+digit(text[at]); at += 1 }
+    return n
+}
+fn profile_at(text: *const u8) -> i64 {
+    let i = index(text)-base
+    if i < 0 || i >= MOST || !profiles[i].on { return -1 }
+    return i
+}
+
+// ---- A profile -----------------------------------------------------------------------------------
+
+fn put(m: *void, key: *const u8, text: *const u8) { let _ = b.put_entry(m,key,'s',"s",text) }
+fn group(m: *void, name: *const u8) { let _ = b.open(m,'e',"sa{sv}") && b.put(m,'s',name) && b.open(m,'a',"{sv}") }
+fn end(m: *void) { let _ = b.close(m) && b.close(m) }
+fn texts(m: *void, key: *const u8, text: *const u8) {
+    let _ = b.open(m,'e',"sv") && b.put(m,'s',key) && b.open(m,'v',"as") && b.open(m,'a',"s") && (text[0] == 0 || b.put(m,'s',text)) && b.close(m) && b.close(m) && b.close(m)
+}
+fn is(kind: *const u8, name: *const u8) -> bool { return str_equal(kind,name) }
+fn make(kind: *const u8, name: *const u8) -> *void {
+    let m = b.new_call(NM,ROOT,NM,"Kept")
+    let _ = b.open(m,'a',"{sa{sv}}")
+    group(m,"connection")
+    put(m,"id",name); put(m,"uuid",name)
+    let vpn = is(kind,"vpn")
+    if vpn { put(m,"type","vpn") } else if is(kind,"wireguard") { put(m,"type","wireguard") } else if is(kind,"cable") { put(m,"type","802-3-ethernet") } else { put(m,"type","802-11-wireless") }
+    let stamp = 1700000000u64
+    let _ = b.put_entry(m,"timestamp",'t',"t",&stamp)
+    texts(m,"permissions","user:somebody:")
+    end(m)
+    group(m,"802-11-wireless")
+    let _ = b.open(m,'e',"sv") && b.put(m,'s',"ssid") && b.open(m,'v',"ay") && sd_bus_message_append_array(m,'y',name,str_len(name) as u64) >= 0 && b.close(m) && b.close(m)
+    let mtu = 1400u32
+    let _ = b.put_entry(m,"mtu",'u',"u",&mtu)
+    end(m)
+    group(m,"802-11-wireless-security"); put(m,"key-mgmt","wpa-psk"); end(m)
+    group(m,"proxy"); end(m)
+    let foreign = is(kind,"foreign")
+    let yes = 1i32
+    let metric = 50i64
+    group(m,"ipv4")
+    if is(kind,"six") { put(m,"method","disabled") } else if is(kind,"shared") { put(m,"method","shared") } else { put(m,"method","auto") }
+    let _ = b.put_entry(m,"route-metric",'x',"x",&metric)
+    if foreign || vpn { texts(m,"dns-data","4.4.4.4") }
+    if foreign { let _ = b.put_entry(m,"ignore-auto-dns",'b',"b",&yes) }
+    // The routes of the profile, a list of maps.
+    let prefix = 24u32
+    let _ = b.open(m,'e',"sv") && b.put(m,'s',"route-data") && b.open(m,'v',"aa{sv}") && b.open(m,'a',"a{sv}") && b.open(m,'a',"{sv}") &&
+        b.put_entry(m,"dest",'s',"s","10.1.0.0") && b.put_entry(m,"prefix",'u',"u",&prefix) && b.close(m) && b.close(m) && b.close(m) && b.close(m)
+    end(m)
+    group(m,"ipv6")
+    if is(kind,"shared") { put(m,"method","ignore") } else { put(m,"method","auto") }
+    if foreign { texts(m,"dns-data","2001:4860::8") }
+    end(m)
+    if is(kind,"noted") || is(kind,"broken") {
+        group(m,"user")
+        let _ = b.open(m,'e',"sv") && b.put(m,'s',"data") && b.open(m,'v',"a{ss}") && b.open(m,'a',"{ss}")
+        if is(kind,"noted") { let _ = b.put_pair(m,"org.example.note","keep") }
+        else { let _ = b.put_pair(m,KEY_MODE,"own") && b.put_pair(m,KEY_SERVER,"quad9") && b.put_pair(m,KEY_ENCRYPTION,"perhaps") }
+        let _ = b.close(m) && b.close(m) && b.close(m)
+        end(m)
+    }
+    let _ = b.close(m)
+    let _ = sd_bus_message_seal(m,1,0)
+    return m
+}
+
+// Each value as a line GROUP.KEY=VALUE.
+var lines: [256][400]u8
+var line_count: i64
+fn print_value(m: *void, w: *Writer) {
+    var code: u8
+    var inside: *const u8
+    if b.sd_bus_message_peek_type(m,&code,&inside) <= 0 { return }
+    match code {
+        's' => { var t: *const u8; if b.read_text(m,'s',&t) { write_text(w,t) } }
+        'o' => { var t: *const u8; if b.read_text(m,'o',&t) { write_text(w,t) } }
+        'y' => { var v: u8; let _ = sd.sd_bus_message_read_basic(m,code,&v); write_number(w,v as i64,10) }
+        'u' => { var v: u32; let _ = sd.sd_bus_message_read_basic(m,code,&v); write_number(w,v as i64,10) }
+        'i' => { var v: i32; let _ = sd.sd_bus_message_read_basic(m,code,&v); write_number(w,v as i64,10) }
+        'b' => { var v: i32; let _ = sd.sd_bus_message_read_basic(m,code,&v); write_number(w,v as i64,10) }
+        't' => { var v: i64; let _ = sd.sd_bus_message_read_basic(m,code,&v); write_number(w,v,10) }
+        'x' => { var v: i64; let _ = sd.sd_bus_message_read_basic(m,code,&v); write_number(w,v,10) }
+        _ => {
+            var kind: [64]u8
+            let _ = b.copy_text(kind[..],inside)
+            write_byte(w,code)
+            write_byte(w,'(')
+            if !b.enter(m,code,&kind) { return }
+            while sd_bus_message_at_end(m,0) == 0 { print_value(m,w); write_byte(w,' ') }
+            let _ = b.leave(m)
+            write_byte(w,')')
+        }
+    }
+}
+fn less(x: *const u8, y: *const u8) -> bool {
+    var i = 0
+    while x[i] != 0 && x[i] == y[i] { i += 1 }
+    return x[i] < y[i]
+}
+fn dump(m: *void, out: []u8) {
+    line_count = 0
+    let _ = b.sd_bus_message_rewind(m,1)
+    if !b.enter(m,'a',"{sa{sv}}") { return }
+    var name: *const u8
+    while b.next(m,"sa{sv}",'s',&name) > 0 {
+        var key: *const u8
+        let _ = b.copy_text(lines[line_count][..],name)
+        line_count += 1
+        if !b.enter(m,'a',"{sv}") { return }
+        while b.next(m,"sv",'s',&key) > 0 {
+            var w = Writer { text:lines[line_count][..] }
+            write_text(&w,name); write_byte(&w,'.'); write_text(&w,key); write_byte(&w,'=')
+            print_value(m,&w)
+            line_count += 1
+            let _ = b.leave(m)
+        }
+        let _ = b.leave(m) && b.leave(m)
+    }
+    for i in 1..line_count {
+        var k = i
+        while k > 0 && less(&lines[k],&lines[k-1]) { let t = lines[k]; lines[k] = lines[k-1]; lines[k-1] = t; k -= 1 }
+    }
+    var w = Writer { text:out }
+    for i in 0..line_count { write_text(&w,&lines[i]); write_byte(&w,'\n') }
+}
+struct Dns { servers: [512]u8, only: bool, takes: bool }
+// The DNS of one group: servers with commas.
+fn dns_of(m: *void, family: *const u8) -> Dns {
+    var d: Dns
+    var w = Writer { text:d.servers[..] }
+    var name: *const u8
+    var key: *const u8
+    if m == null { return d }
+    let _ = b.sd_bus_message_rewind(m,1)
+    if !b.enter(m,'a',"{sa{sv}}") { return d }
+    while b.next(m,"sa{sv}",'s',&name) > 0 {
+        if !str_equal(name,family) { let _ = b.skip(m,"a{sv}") && b.leave(m); continue }
+        if !b.enter(m,'a',"{sv}") { return d }
+        while b.next(m,"sv",'s',&key) > 0 {
+            if str_equal(key,"dns-data") {
+                var t: *const u8
+                if !b.enter(m,'v',"as") || !b.enter(m,'a',"s") { return d }
+                while b.read_text(m,'s',&t) { if w.n > 0 { write_byte(&w,',') } write_text(&w,t) }
+                let _ = b.leave(m) && b.leave(m)
+            } else if str_equal(key,"ignore-auto-dns") { let _ = b.value_flag(m,&d.only) }
+            else if str_equal(key,"method") {
+                var method: [32]u8
+                let _ = b.value_text(m,'s',"s",method[..])
+                d.takes = is(&method,"auto") || is(&method,"manual") || is(&method,"dhcp")
+            } else { let _ = b.skip(m,"v") }
+            let _ = b.leave(m)
+        }
+        let _ = b.leave(m) && b.leave(m)
+    }
+    return d
+}
+// Nobody may point at a listener that is not there, not for a moment.
+fn serves(d: *const Dns) {
+    let text = &d.servers
+    var at: Address
+    var port = 53
+    if b.begins(text,"127.55.") { let _ = read_address(text[..str_len(text)],&at) }
+    else if b.begins(text,"dns+udp://[::1]:") { let _ = read_address("::1"[..],&at); port = index(text) }
+    else { return }
+    let fd = sys.new_socket(&at,sys.DATAGRAM)
+    let s = sys.sockaddr(&at,port)
+    if sys.bind(fd as i32,&s,s.size) == 0 { unserved += 1 }
+    sys.close_fd(fd)
+}
+// The method takes no DNS server, and says so.
+fn wrong(m: *void) -> bool {
+    for f in ["ipv4","ipv6"] {
+        let d = dns_of(m,f)
+        if !d.takes && d.servers[0] != 0 { return true }
+        serves(&d)
+    }
+    return false
+}
+
+// ---- What programs see ------------------------------------------------------------------------------
+
+fn put_texts(m: *void, key: *const u8, list: *const u8) {
+    if list[0] == 0 { return }
+    let _ = b.open(m,'e',"sv") && b.put(m,'s',key) && b.open(m,'v',"as") && b.open(m,'a',"s") && b.put(m,'s',list) && b.close(m) && b.close(m) && b.close(m)
+}
+fn put_path(m: *void, key: *const u8, what: *const u8, i: i64) {
+    var p = path(what,i)
+    if i == 0 { let _ = b.copy_text(p[..],"/") }
+    let _ = b.put_entry(m,key,'o',"o",&p)
+}
+fn object(m: *void, p: *const u8, interface: *const u8) { let _ = b.open(m,'e',"oa{sa{sv}}") && b.put(m,'o',p) && b.open(m,'a',"{sa{sv}}"); group(m,interface) }
+fn end_object(m: *void) { end(m); end(m) }
+fn put_objects(m: *void) {
+    let _ = b.open(m,'a',"{oa{sa{sv}}}")
+    object(m,ROOT,NM)
+    let _ = b.put_entry(m,"Connectivity",'u',"u",&connectivity)
+    put_path(m,"PrimaryConnection","ActiveConnection",devices[1].active)
+    end_object(m)
+    for i in 0..MOST {
+        if !profiles[i].on { continue }
+        let p = path("Settings",base+i)
+        object(m,&p,PROFILE)
+        let flags = 0u32
+        let _ = b.put_entry(m,"Flags",'u',"u",&flags) && b.put_entry(m,"VersionId",'t',"t",&profiles[i].version)
+        end_object(m)
+    }
+    for i in 1..DEVICES {
+        let d = &devices[i]
+        var p = path("Devices",i)
+        object(m,&p,DEVICE); put(m,"Interface","lo"); end_object(m)
+        if d.active == 0 { continue }
+        p = path("ActiveConnection",d.active)
+        object(m,&p,ACTIVE)
+        let two = 2u32
+        put_path(m,"Connection","Settings",base+d.profile)
+        let _ = b.put_entry(m,"State",'u',"u",&two)
+        if is(&profiles[d.profile].kind,"vpn") { put(m,"Type","vpn") } else { put(m,"Type","802-11-wireless") }
+        p = path("Devices",i)
+        let _ = b.open(m,'e',"sv") && b.put(m,'s',"Devices") && b.open(m,'v',"ao") && b.open(m,'a',"o") && b.put(m,'o',&p) && b.close(m) && b.close(m) && b.close(m)
+        put_path(m,"Dhcp4Config","DHCP4Config",i); put_path(m,"Dhcp6Config","DHCP6Config",0)
+        put_path(m,"Ip4Config","IP4Config",i); put_path(m,"Ip6Config","IP6Config",i)
+        end_object(m)
+        p = path("DHCP4Config",i)
+        object(m,&p,"org.freedesktop.NetworkManager.DHCP4Config")
+        let _ = b.open(m,'e',"sv") && b.put(m,'s',"Options") && b.open(m,'v',"a{sv}") && b.open(m,'a',"{sv}")
+        put(m,"ip_address","192.168.1.7")
+        if d.four[0] != 0 { put(m,"domain_name_servers",&d.four) }
+        if d.domains[0] != 0 { put(m,"domain_name",&d.domains) }
+        let _ = b.close(m) && b.close(m) && b.close(m)
+        end_object(m)
+        p = path("IP4Config",i)
+        object(m,&p,"org.freedesktop.NetworkManager.IP4Config")
+        put(m,"Gateway","192.168.1.1")
+        end_object(m)
+        // Those of a router advertisement are there only while they are in use.
+        p = path("IP6Config",i)
+        object(m,&p,"org.freedesktop.NetworkManager.IP6Config")
+        var six: Address
+        if d.six[0] != 0 && !dns_of(d.applied,"ipv6").only && read_address(d.six[..str_len(&d.six)],&six) {
+            let _ = b.open(m,'e',"sv") && b.put(m,'s',"Nameservers") && b.open(m,'v',"aay") && b.open(m,'a',"ay") &&
+                sd_bus_message_append_array(m,'y',&six.bytes,16) >= 0 && b.close(m) && b.close(m) && b.close(m)
+        }
+        end_object(m)
+    }
+    let _ = b.close(m)
+}
+fn signal(p: *const u8, interface: *const u8, member: *const u8) -> *void { var m: *void; let _ = b.sd_bus_message_new_signal(b.bus,&m,p,interface,member); return m }
+fn changed(p: *const u8, interface: *const u8, key: *const u8, v: u32) {
+    if !here { return }
+    let m = signal(p,"org.freedesktop.DBus.Properties","PropertiesChanged")
+    b.send_reply(m,b.put(m,'s',interface) && b.open(m,'a',"{sv}") && b.put_entry(m,key,'u',"u",&v) && b.close(m) && b.open(m,'a',"s") && b.close(m))
+}
+fn begin(profile: i64, device: i64) {
+    let d = &devices[device]
+    d.profile = profile; d.active = next_active; d.applied = profiles[profile].m; d.version += 1
+    next_active += 1
+    let p = path("ActiveConnection",d.active)
+    changed(&p,ACTIVE,"State",2)
+}
+
+// ---- Calls ---------------------------------------------------------------------------------------------
+
+fn say_no(m: *void) { b.refuse(m,"org.freedesktop.NetworkManager.Settings.Connection.InvalidProperty","The stand-in says no") }
+fn copy(m: *void, kept: *void, version: u64, with: bool) {
+    let r = b.new_reply(m)
+    let _ = b.sd_bus_message_rewind(kept,1)
+    b.send_reply(r,b.sd_bus_message_copy(r,kept,0) >= 0 && (!with || b.put(r,'t',&version)))
+}
+fn update(m: *void, i: i64) {
+    let p = &profiles[i]
+    updates += 1
+    let _ = b.skip(m,"a{sa{sv}}")
+    var flags: u32
+    var key: *const u8
+    var version = 0u64
+    let _ = sd.sd_bus_message_read_basic(m,'u',&flags)
+    let _ = b.enter(m,'a',"{sv}")
+    while b.next(m,"sv",'s',&key) > 0 { if str_equal(key,"version-id") { let _ = b.value(m,'t',"t",&version) } let _ = b.leave(m) }
+    if bad_updates > 0 { bad_updates -= 1; say_no(m); return }
+    if version != p.version || flags != 1 || wrong(m) { say_no(m); return }
+    p.m = sd.sd_bus_message_ref(m); p.version += 1
+    let r = b.new_reply(m)
+    b.send_reply(r,b.open(r,'a',"{sv}") && b.close(r))
+    let at = path("Settings",base+i)
+    b.send_reply(signal(&at,PROFILE,"Updated"),true)
+}
+fn reapply(m: *void, i: i64) {
+    let d = &devices[i]
+    reapplies += 1
+    let _ = b.skip(m,"a{sa{sv}}")
+    var version: u64
+    let _ = sd.sd_bus_message_read_basic(m,'t',&version)
+    if bad_reapplies > 0 || version != d.version || wrong(m) { if bad_reapplies > 0 { bad_reapplies -= 1 } say_no(m); return }
+    d.applied = sd.sd_bus_message_ref(m); d.version += 1
+    b.send_reply(b.new_reply(m),true)
+    let p = path("IP4Config",i)
+    changed(&p,"org.freedesktop.NetworkManager.IP4Config","Fresh",1)
+}
+fn answer_polkit() {
+    if held == null || is(&polkit,"wait") { return }
+    var yes = 0i32
+    var could = 0i32
+    if is(&polkit,"yes") { yes = 1 }
+    if is(&polkit,"password") { could = 1 }
+    let r = b.new_reply(held)
+    b.send_reply(r,b.open(r,'r',"bba{ss}") && b.put(r,'b',&yes) && b.put(r,'b',&could) && b.open(r,'a',"{ss}") && b.close(r) && b.close(r))
+    held = null
+}
+fn check(m: *void) {
+    checks += 1
+    var w = Writer { text:asked[..] }
+    var t: *const u8
+    var flags: u32
+    let _ = b.enter(m,'r',"sa{sv}") && b.read_text(m,'s',&t)
+    write_text(&w,t); write_byte(&w,' ')
+    let _ = b.enter(m,'a',"{sv}") && b.next(m,"sv",'s',&t) > 0
+    write_text(&w,t); write_byte(&w,' ')
+    let _ = b.enter(m,'v',"s") && b.read_text(m,'s',&t)
+    write_text(&w,t); write_byte(&w,' ')
+    let _ = b.leave(m) && b.leave(m) && b.leave(m) && b.leave(m) && b.read_text(m,'s',&t)
+    write_text(&w,t); write_byte(&w,' ')
+    let _ = b.skip(m,"a{ss}") && sd.sd_bus_message_read_basic(m,'u',&flags) > 0
+    write_number(&w,flags as i64,10)
+    held = sd.sd_bus_message_ref(m)
+    answer_polkit()
+}
+var said: [16384]u8
+// The profile with this method for IPv4.
+fn with_method(kept: *void, method: *const u8) -> *void {
+    let m = b.new_call(NM,ROOT,NM,"Kept")
+    let yes = 1i32
+    var name: *const u8
+    var key: *const u8
+    let takes = is(method,"auto")
+    let _ = b.sd_bus_message_rewind(kept,1) >= 0 && b.enter(kept,'a',"{sa{sv}}") && b.open(m,'a',"{sa{sv}}")
+    while b.next(kept,"sa{sv}",'s',&name) > 0 {
+        group(m,name)
+        let four = is(name,"ipv4")
+        let six = is(name,"ipv6")
+        let _ = b.enter(kept,'a',"{sv}")
+        if four { put(m,"method",method) }
+        if four || six { let _ = b.put_entry(m,"ignore-auto-dns",'b',"b",&yes) }
+        while b.next(kept,"sv",'s',&key) > 0 {
+            if (four && (is(key,"method") || (is(key,"dns-data") && !takes))) || ((four || six) && is(key,"ignore-auto-dns")) { let _ = b.skip(kept,"v") }
+            else { let _ = b.open(m,'e',"sv") && b.put(m,'s',key) && b.sd_bus_message_copy(m,kept,0) >= 0 && b.close(m) }
+            let _ = b.leave(kept)
+        }
+        let _ = b.leave(kept) && b.leave(kept)
+        end(m)
+    }
+    let _ = b.close(m)
+    let _ = sd_bus_message_seal(m,1,0)
+    return m
+}
+fn command(what: *const u8, x: *const u8, y: *const u8) {
+    said[0] = 0
+    var w = Writer { text:said[..] }
+    if is(what,"add") {
+        var i = 0
+        while profiles[i].on { i += 1 }
+        profiles[i] = Profile { on:true,m:make(x,y),version:7 }
+        let _ = b.copy_text(profiles[i].kind[..],x)
+        let p = path("Settings",base+i)
+        write_text(&w,&p)
+        let m = signal("/org/freedesktop/NetworkManager/Settings","org.freedesktop.NetworkManager.Settings","NewConnection")
+        b.send_reply(m,b.put(m,'o',&p))
+    } else if is(what,"up") { begin(profile_at(x),index(y)) }
+    else if is(what,"down") { devices[index(x)].active = 0; changed(ROOT,NM,"State",20) }
+    else if is(what,"method") {
+        let p = &profiles[profile_at(x)]
+        p.m = with_method(p.m,y); p.version += 1
+        b.send_reply(signal(x,PROFILE,"Updated"),true)
+    } else if is(what,"dump") { dump(profiles[profile_at(x)].m,said[..]) }
+    else if is(what,"applied") { dump(devices[index(x)].applied,said[..]) }
+    else if is(what,"dns") {
+        let d = &devices[index(x)]
+        let four = dns_of(d.applied,"ipv4")
+        let six = dns_of(d.applied,"ipv6")
+        for t in [&four.servers as *const u8,&six.servers] { if t[0] != 0 { write_text(&w,t); write_byte(&w,',') } }
+        if !four.only && d.four[0] != 0 { write_text(&w,&d.four); write_byte(&w,',') }
+        if !six.only && d.six[0] != 0 { write_text(&w,&d.six); write_byte(&w,',') }
+        if w.n > 0 { said[w.n-1] = 0 }
+    } else if is(what,"router") {
+        let d = &devices[index(x)]
+        d.four[0] = 0; d.domains[0] = 0; d.six[0] = 0
+        var at = 0
+        for part in 0..3 {
+            var o = Writer { text:d.four[..] }
+            if part == 1 { o = Writer { text:d.domains[..] } }
+            if part == 2 { o = Writer { text:d.six[..] } }
+            while y[at] != 0 && y[at] != ';' { write_byte(&o,y[at]); at += 1 }
+            if y[at] == ';' { at += 1 }
+        }
+        let p = path("DHCP4Config",index(x))
+        changed(&p,"org.freedesktop.NetworkManager.DHCP4Config","Fresh",1)
+    } else if is(what,"connectivity") { connectivity = index(x) as u32; changed(ROOT,NM,"Connectivity",connectivity) }
+    else if is(what,"away") { let _ = sd_bus_release_name(b.bus,NM); here = false }
+    else if is(what,"back") {
+        base += 100
+        for i in 1..DEVICES { if devices[i].active != 0 { devices[i].active = next_active; next_active += 1 } }
+        here = true
+        let _ = b.sd_bus_request_name(b.bus,NM,0)
+    } else if is(what,"count") {
+        var n = checks
+        if is(x,"update") { n = updates } else if is(x,"reapply") { n = reapplies } else if is(x,"activate") { n = activations }
+        else if is(x,"unserved") { n = unserved } else if is(x,"cancelled") { n = cancelled }
+        write_number(&w,n,10)
+    } else if is(what,"fault") { if is(x,"update") { bad_updates = index(y) } else { bad_reapplies = index(y) } }
+    else if is(what,"polkit") { let _ = b.copy_text(polkit[..],x); answer_polkit() }
+    else if is(what,"polkit-asked") { write_text(&w,&asked) }
+}
+fn handle(m: *void) {
+    let at = b.sd_bus_message_get_path(m)
+    if b.sd_bus_message_is_method_call(m,"org.lopix.StandIn","Do") > 0 {
+        var x: *const u8
+        var y: *const u8
+        var z: *const u8
+        let _ = b.read_text(m,'s',&x) && b.read_text(m,'s',&y) && b.read_text(m,'s',&z)
+        command(x,y,z)
+        let r = b.new_reply(m)
+        b.send_reply(r,b.put(r,'s',&said))
+    } else if b.sd_bus_message_is_method_call(m,null,"GetManagedObjects") > 0 {
+        let r = b.new_reply(m)
+        put_objects(r)
+        b.send_reply(r,true)
+    } else if b.sd_bus_message_is_method_call(m,null,"CheckAuthorization") > 0 { check(m) }
+    else if b.sd_bus_message_is_method_call(m,null,"CancelCheckAuthorization") > 0 { cancelled += 1; held = null; b.send_reply(b.new_reply(m),true) }
+    else if b.sd_bus_message_is_method_call(m,NM,"ActivateConnection") > 0 {
+        var p: *const u8
+        var d: *const u8
+        activations += 1
+        let _ = b.read_text(m,'o',&p) && b.read_text(m,'o',&d)
+        begin(profile_at(p),index(d))
+        let a = path("ActiveConnection",next_active-1)
+        let r = b.new_reply(m)
+        b.send_reply(r,b.put(r,'o',&a))
+    } else if b.sd_bus_message_is_method_call(m,DEVICE,"GetAppliedConnection") > 0 { copy(m,devices[index(at)].applied,devices[index(at)].version,true) }
+    else if b.sd_bus_message_is_method_call(m,DEVICE,"Reapply") > 0 { reapply(m,index(at)) }
+    else if profile_at(at) >= 0 && b.sd_bus_message_is_method_call(m,PROFILE,"GetSettings") > 0 { copy(m,profiles[profile_at(at)].m,0,false) }
+    else if profile_at(at) >= 0 && b.sd_bus_message_is_method_call(m,PROFILE,"Update2") > 0 { update(m,profile_at(at)) }
+    else { b.refuse(m,"org.freedesktop.DBus.Error.UnknownMethod","Not here") }
+}
+fn main() -> i64 {
+    // The driver made the only system bus there is and gave its address.
+    if !env_has("DBUS_SYSTEM_BUS_ADDRESS") || fs_exists("/run/dbus/system_bus_socket") { return 1 }
+    let _ = b.copy_text(polkit[..],"yes")
+    if sd.sd_bus_open_system(&b.bus) < 0 || b.sd_bus_request_name(b.bus,NM,0) < 0 || b.sd_bus_request_name(b.bus,POLKIT,0) < 0 || b.sd_bus_request_name(b.bus,"org.lopix.StandIn",0) < 0 { return 2 }
+    loop {
+        var m: *void
+        let rc = sd.sd_bus_process(b.bus,&m)
+        if rc < 0 { return 0 }
+        if rc == 0 { let _ = sd_bus_wait(b.bus,0xffffffffffffffffu64); continue }
+        if m == null { continue }
+        if b.sd_bus_message_is_method_call(m,null,null) > 0 { handle(m) }
+        let _ = sd.sd_bus_message_unref(m)
+    }
+}

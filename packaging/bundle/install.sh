@@ -143,6 +143,8 @@ if command -v gtk-update-icon-cache >/dev/null; then gtk-update-icon-cache -qtf 
 if command -v update-desktop-database >/dev/null; then update-desktop-database -q /usr/share/applications || true; fi
 udevadm control --reload 2>/dev/null || true
 systemctl reload dbus-broker.service 2>/dev/null || systemctl reload dbus.service 2>/dev/null || true
+systemctl daemon-reload || true
+systemctl try-restart lopix-dns.service || true
 
 say "Lopix is installed"
 [ ${#left[@]} = 0 ] || printf 'Not installed, and only a part of Lopix misses it: %s\n' "${left[*]}"

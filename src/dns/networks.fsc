@@ -1,0 +1,945 @@
+// The networks as NetworkManager has them, and lopix-dns in each of them: the address
+// that it listens on, and the DNS of the profile and of the device that uses it.
+//
+// NetworkManager says when something changed. Then all of it is read again, and what is
+// not as it should be is put right, one call at a time. The order keeps every question
+// off the router: first the listener, then the profile, then the device, and a listener
+// goes away only when nothing points at it any more.
+import dns.bus as b
+import dns.core as core
+import dns.profile as pr
+import dns.remote as remote
+import dns.service as service
+import lopix.service.bus as sd
+import shared.dns_choice
+import std.io
+import std.mem
+import std.os
+
+const NM = "org.freedesktop.NetworkManager"
+const ROOT = "/org/freedesktop/NetworkManager"
+const PROFILES = "/org/freedesktop/NetworkManager/Settings/"
+const PROFILE = "org.freedesktop.NetworkManager.Settings.Connection"
+const DEVICE = "org.freedesktop.NetworkManager.Device"
+const ACTIVE = "org.freedesktop.NetworkManager.Connection.Active"
+const PROPS = "org.freedesktop.DBus.Properties"
+const FOR_ALL = "127.55.0.1"
+const PATIENCE = 10 // Seconds for one call.
+
+const MOST_PROFILES = 512
+const MOST_ACTIVES = 64
+const MOST_DEVICES = 128
+const MOST_CONFIGS = 128
+const MOST_OUTLETS = 30 // Two fewer than dns.core has.
+
+struct Profile {
+    path: [b.PATH]u8, seen: bool, fetched: bool, readable: bool, s: pr.Settings,
+    flags: u32, version: u64, listen: [64]u8,
+    // What was written last, and how NetworkManager gave it back.
+    wrote: u64, answer: u64, asked_back: bool, faults: i64, failed: u64,
+    changed: bool, // Written since this program began.
+}
+struct Active {
+    path: [b.PATH]u8, profile: [b.PATH]u8, device: [b.PATH]u8, configs: [4][b.PATH]u8, state: u32, plugin: bool, loop_back: bool,
+    network: remote.Network, kept: Addresses, // Of the time without a DNS of the profile.
+    checked: u64, tries: i64, refused: bool, others: i64, // The DNS that the device was seen to have.
+}
+struct Device { path: [b.PATH]u8, name: [32]u8, ip_name: [32]u8 }
+enum Source { Dhcp, Config }
+struct Config { path: [b.PATH]u8, source: Source, found: remote.Network, gateway: Address, has_gateway: bool }
+// One address that lopix-dns listens on. The first is that for all networks.
+struct Outlet { used: bool, listen: [64]u8, profile: [b.PATH]u8, active: [b.PATH]u8, id: i64, choice: Choice, network: remote.Network, base: Choice, wanted: bool }
+
+var profiles: [MOST_PROFILES]Profile
+var profile_count: i64
+var actives: [MOST_ACTIVES]Active
+var active_count: i64
+var before: [MOST_ACTIVES]Active
+var devices: [MOST_DEVICES]Device
+var device_count: i64
+var configs: [MOST_CONFIGS]Config
+var config_count: i64
+var outlets: [MOST_OUTLETS]Outlet
+var primary: [b.PATH]u8
+var connectivity: u32
+var too_many: bool
+
+enum Step { None, Objects, Read, Copy, Update, Applied, Reapply, Activate }
+var step: Step
+var step_path: [b.PATH]u8 // Of a profile, or of an active connection for the last three.
+var step_hash: u64
+var present: bool   // NetworkManager is on the bus.
+var known: bool     // All of it was read since it came.
+var stale: bool     // Something changed since the last read.
+var dirty: bool     // The networks or a choice changed: look at everything again.
+var settled: bool   // Nothing is left to do.
+var forget_all: bool // lopix-dns goes away from every profile.
+
+fn hash_bytes(p: *const u8, n: i64) -> u64 {
+    var h = 0xcbf29ce484222325u64
+    for i in 0..n { h = (h^(p[i] as u64))*0x100000001b3u64 }
+    return h
+}
+fn hash_dns(ip4: *const pr.Dns, ip6: *const pr.Dns) -> u64 {
+    var x = hash_bytes(&ip4.servers,str_len(&ip4.servers)+1)*31+hash_bytes(&ip6.servers,str_len(&ip6.servers)+1)
+    if ip4.only { x = x*7+1 }
+    if ip6.only { x = x*7+3 }
+    return x*2+1
+}
+fn hash_want(w: *const pr.Want, c: *const Choice) -> u64 {
+    var x = hash_dns(&w.ip4,&w.ip6)*31+hash_bytes(&w.listen,str_len(&w.listen)+1)
+    x = x*31+hash_bytes(&w.before,str_len(&w.before)+1)
+    x = x*31+(w.keys as i64) as u64
+    if w.keys == pr.Keys.New {
+        var pairs: [MOST_PAIRS]Pair
+        for p in pairs[..write_choice(c,pairs[..])] { x = x*31+hash_bytes(p.value,str_len(p.value)+1) }
+    }
+    return x*2+1
+}
+fn hash_read(s: *const pr.Settings) -> u64 {
+    return (hash_dns(&s.ip4.dns,&s.ip6.dns)*31+hash_bytes(&s.choice.listen,str_len(&s.choice.listen)+1))*31+hash_bytes(&s.before,str_len(&s.before)+1)
+}
+fn find_profile(path: *const u8) -> *Profile {
+    for i in 0..profile_count { if str_equal(&profiles[i].path,path) { return &profiles[i] } }
+    return null
+}
+fn find_active(path: *const u8) -> *Active {
+    for i in 0..active_count { if str_equal(&actives[i].path,path) { return &actives[i] } }
+    return null
+}
+// The active connection of a profile: the one that is up, or else one that begins.
+fn active_of(profile: *const u8) -> *Active {
+    var best: *Active = null
+    for i in 0..active_count {
+        let a = &actives[i]
+        if !str_equal(&a.profile,profile) || (a.state != 1 && a.state != 2) { continue }
+        if best == null || a.state == 2 { best = a }
+    }
+    return best
+}
+fn look_again() { dirty = true; settled = false }
+var moves: i64 // Another number when State may say something new.
+
+// ---- Reading what there is ---------------------------------------------------------------
+
+// The words of an option, or of a list of domains.
+fn add_servers(text: *const u8, out: *Addresses) {
+    let n = str_len(text)
+    var at = 0
+    while at < n {
+        if text[at] == ' ' || text[at] == ',' { at += 1; continue }
+        let from = at
+        while at < n && text[at] != ' ' && text[at] != ',' { at += 1 }
+        var end = from
+        // The card is known here, whatever the text calls it.
+        while end < at && text[end] != '%' { end += 1 }
+        var a: Address
+        if read_address(text[from..end],&a) { add_server(&a,out) }
+    }
+}
+fn add_server(a: *const Address, out: *Addresses) {
+    if loopback(a) || no_server(a) || out.count == MOST_ADDRESSES { return }
+    for i in 0..out.count { if same_address(&out.list[i],a) { return } }
+    out.list[out.count] = *a
+    out.count += 1
+}
+// A router can call any domain its own and would then see the questions for it. So one
+// word is taken only from this list. A longer name is believed.
+fn believed(name: []const u8) -> bool {
+    for i, c in name { if c == '.' && i > 0 { return good_host(name) } }
+    for w in ["lan","home","local","localdomain","internal","intranet","private","corp"] {
+        if name.len == str_len(w) {
+            var same = true
+            for i, c in name { if (c|32) != w[i] { same = false } }
+            if same { return true }
+        }
+    }
+    return false
+}
+fn add_domains(text: *const u8, out: *remote.Network) {
+    let n = str_len(text)
+    var at = 0
+    while at < n {
+        if text[at] == ' ' || text[at] == ',' || text[at] == '~' { at += 1; continue }
+        let from = at
+        while at < n && text[at] != ' ' && text[at] != ',' { at += 1 }
+        var end = at
+        while end > from && text[end-1] == '.' { end -= 1 }
+        if out.domain_count == remote.MOST_DOMAINS || end-from >= HOST || !believed(text[from..end]) { continue }
+        var name: [HOST]u8
+        mem_copy_bytes(&name,text+from,end-from)
+        var there = false
+        for i in 0..out.domain_count { there = there || str_equal(&out.domains[i],&name) }
+        if there { continue }
+        out.domains[out.domain_count] = name
+        out.domain_count += 1
+    }
+}
+
+fn read_options(m: *void, c: *Config) -> bool {
+    if !b.enter(m,'v',"a{sv}") || !b.enter(m,'a',"{sv}") { return false }
+    loop {
+        var key: *const u8
+        var text: *const u8
+        let more = b.next(m,"sv",'s',&key)
+        if more < 0 { return false }
+        if more == 0 { return b.leave(m) && b.leave(m) }
+        let servers = str_equal(key,"domain_name_servers") || str_equal(key,"dhcp6_name_servers")
+        let domains = str_equal(key,"domain_name") || str_equal(key,"domain_search") || str_equal(key,"dhcp6_domain_search")
+        if (servers || domains) && b.is(m,"s") {
+            if !b.enter(m,'v',"s") || !b.read_text(m,'s',&text) { return false }
+            if servers { add_servers(text,&c.found.routers) } else { add_domains(text,&c.found) }
+            if !b.leave(m) { return false }
+        } else if !b.skip(m,"v") { return false }
+        if !b.leave(m) { return false }
+    }
+}
+fn read_config(m: *void, c: *Config) -> bool {
+    loop {
+        var key: *const u8
+        var text: *const u8
+        let more = b.next(m,"sv",'s',&key)
+        if more <= 0 { return more == 0 }
+        if str_equal(key,"Options") && b.is(m,"a{sv}") { if !read_options(m,c) { return false } }
+        else if str_equal(key,"Gateway") && b.is(m,"s") {
+            if !b.enter(m,'v',"s") || !b.read_text(m,'s',&text) { return false }
+            c.has_gateway = read_address(text[..str_len(text)],&c.gateway) && !no_server(&c.gateway)
+            if !b.leave(m) { return false }
+        } else if (str_equal(key,"Domains") || str_equal(key,"Searches")) && b.is(m,"as") {
+            if !b.enter(m,'v',"as") || !b.enter(m,'a',"s") { return false }
+            while b.read_text(m,'s',&text) { add_domains(text,&c.found) }
+            if !b.leave(m) || !b.leave(m) { return false }
+        } else if str_equal(key,"NameserverData") && b.is(m,"aa{sv}") {
+            if !b.enter(m,'v',"aa{sv}") || !b.enter(m,'a',"a{sv}") { return false }
+            while b.enter(m,'a',"{sv}") {
+                loop {
+                    let one = b.next(m,"sv",'s',&key)
+                    if one < 0 { return false }
+                    if one == 0 { break }
+                    if str_equal(key,"address") && b.is(m,"s") {
+                        if !b.enter(m,'v',"s") || !b.read_text(m,'s',&text) { return false }
+                        add_servers(text,&c.found.routers)
+                        if !b.leave(m) { return false }
+                    } else if !b.skip(m,"v") { return false }
+                    if !b.leave(m) { return false }
+                }
+                if !b.leave(m) { return false }
+            }
+            if !b.leave(m) || !b.leave(m) { return false }
+        } else if str_equal(key,"Nameservers") && b.is(m,"aay") {
+            if !b.enter(m,'v',"aay") || !b.enter(m,'a',"ay") { return false }
+            loop {
+                var bytes: *const void
+                var n: u64
+                let rc = b.sd_bus_message_read_array(m,'y',&bytes,&n)
+                if rc < 0 { return false }
+                if rc == 0 { break }
+                if n != 16 { continue }
+                var a = Address { six:true }
+                mem_copy_bytes(&a.bytes,bytes as *const u8,16)
+                add_server(&a,&c.found.routers)
+            }
+            if !b.leave(m) || !b.leave(m) { return false }
+        } else if !b.skip(m,"v") { return false }
+        if !b.leave(m) { return false }
+    }
+}
+fn read_active(m: *void, a: *Active) -> bool {
+    loop {
+        var key: *const u8
+        let more = b.next(m,"sv",'s',&key)
+        if more <= 0 { return more == 0 }
+        var ok = true
+        if str_equal(key,"Connection") && b.is(m,"o") { ok = b.value_text(m,'o',"o",a.profile[..]) }
+        else if str_equal(key,"State") && b.is(m,"u") { ok = b.value(m,'u',"u",&a.state) }
+        else if str_equal(key,"Type") && b.is(m,"s") {
+            var kind: [32]u8
+            ok = b.value_text(m,'s',"s",kind[..])
+            a.plugin = str_equal(&kind,"vpn"); a.loop_back = str_equal(&kind,"loopback")
+        } else if str_equal(key,"Dhcp4Config") && b.is(m,"o") { ok = b.value_text(m,'o',"o",a.configs[0][..]) }
+        else if str_equal(key,"Dhcp6Config") && b.is(m,"o") { ok = b.value_text(m,'o',"o",a.configs[1][..]) }
+        else if str_equal(key,"Ip4Config") && b.is(m,"o") { ok = b.value_text(m,'o',"o",a.configs[2][..]) }
+        else if str_equal(key,"Ip6Config") && b.is(m,"o") { ok = b.value_text(m,'o',"o",a.configs[3][..]) }
+        else if str_equal(key,"Devices") && b.is(m,"ao") {
+            var path: *const u8
+            ok = b.enter(m,'v',"ao") && b.enter(m,'a',"o")
+            while ok && b.read_text(m,'o',&path) { if a.device[0] == 0 { let _ = b.copy_text(a.device[..],path) } }
+            ok = ok && b.leave(m) && b.leave(m)
+        } else { ok = b.skip(m,"v") }
+        if !ok || !b.leave(m) { return false }
+    }
+}
+fn read_device(m: *void, d: *Device) -> bool {
+    loop {
+        var key: *const u8
+        let more = b.next(m,"sv",'s',&key)
+        if more <= 0 { return more == 0 }
+        var ok = true
+        if str_equal(key,"Interface") && b.is(m,"s") { ok = b.value_text(m,'s',"s",d.name[..]) }
+        else if str_equal(key,"IpInterface") && b.is(m,"s") { ok = b.value_text(m,'s',"s",d.ip_name[..]) }
+        else { ok = b.skip(m,"v") }
+        if !ok || !b.leave(m) { return false }
+    }
+}
+fn read_root(m: *void) -> bool {
+    loop {
+        var key: *const u8
+        let more = b.next(m,"sv",'s',&key)
+        if more <= 0 { return more == 0 }
+        var ok = true
+        if str_equal(key,"Connectivity") && b.is(m,"u") { ok = b.value(m,'u',"u",&connectivity) }
+        else if str_equal(key,"PrimaryConnection") && b.is(m,"o") { ok = b.value_text(m,'o',"o",primary[..]) }
+        else { ok = b.skip(m,"v") }
+        if !ok || !b.leave(m) { return false }
+    }
+}
+fn read_about(m: *void, path: *const u8) -> bool {
+    var p = find_profile(path)
+    if p == null {
+        if profile_count == MOST_PROFILES {
+            if !too_many { b.say("lopix-dns: more than 512 saved networks, the rest keep the DNS of their router","") }
+            too_many = true
+            var key: *const u8
+            loop {
+                let more = b.next(m,"sv",'s',&key)
+                if more <= 0 { return more == 0 }
+                if !b.skip(m,"v") || !b.leave(m) { return false }
+            }
+        }
+        p = &profiles[profile_count]
+        profile_count += 1
+        *p = Profile {}
+        if !b.copy_text(p.path[..],path) { return false }
+    }
+    p.seen = true
+    loop {
+        var key: *const u8
+        let more = b.next(m,"sv",'s',&key)
+        if more <= 0 { return more == 0 }
+        var ok = true
+        if str_equal(key,"Flags") && b.is(m,"u") { ok = b.value(m,'u',"u",&p.flags) }
+        else if str_equal(key,"VersionId") && b.is(m,"t") { ok = b.value(m,'t',"t",&p.version) }
+        else { ok = b.skip(m,"v") }
+        if !ok || !b.leave(m) { return false }
+    }
+}
+fn read_objects(m: *void) -> bool {
+    before = actives
+    let old = active_count
+    let was = connectivity
+    active_count = 0; device_count = 0; config_count = 0
+    connectivity = 0; primary[0] = 0
+    for i in 0..profile_count { profiles[i].seen = false }
+    if !b.enter(m,'a',"{oa{sa{sv}}}") { return false }
+    loop {
+        var path: *const u8
+        let more = b.next(m,"oa{sa{sv}}",'o',&path)
+        if more < 0 { return false }
+        if more == 0 { break }
+        if !b.enter(m,'a',"{sa{sv}}") { return false }
+        loop {
+            var iface: *const u8
+            let one = b.next(m,"sa{sv}",'s',&iface)
+            if one < 0 { return false }
+            if one == 0 { break }
+            let options = str_equal(iface,"org.freedesktop.NetworkManager.DHCP4Config") || str_equal(iface,"org.freedesktop.NetworkManager.DHCP6Config")
+            let config = options || str_equal(iface,"org.freedesktop.NetworkManager.IP4Config") || str_equal(iface,"org.freedesktop.NetworkManager.IP6Config")
+            let active = str_equal(iface,ACTIVE) && active_count < MOST_ACTIVES
+            let device = str_equal(iface,DEVICE) && device_count < MOST_DEVICES
+            if !active && !device && !(config && config_count < MOST_CONFIGS) && !str_equal(iface,PROFILE) && !str_equal(iface,NM) {
+                if !b.skip(m,"a{sv}") || !b.leave(m) { return false }
+                continue
+            }
+            if !b.enter(m,'a',"{sv}") { return false }
+            var ok = false
+            if active {
+                let a = &actives[active_count]
+                *a = Active {}
+                active_count += 1
+                ok = b.copy_text(a.path[..],path) && read_active(m,a)
+            } else if device {
+                let d = &devices[device_count]
+                *d = Device {}
+                device_count += 1
+                ok = b.copy_text(d.path[..],path) && read_device(m,d)
+            } else if config {
+                let c = &configs[config_count]
+                *c = Config { source:Source.Config }
+                if options { c.source = Source.Dhcp }
+                config_count += 1
+                ok = b.copy_text(c.path[..],path) && read_config(m,c)
+            } else if str_equal(iface,PROFILE) { ok = read_about(m,path) }
+            else { ok = read_root(m) }
+            if !ok || !b.leave(m) || !b.leave(m) { return false }
+        }
+        if !b.leave(m) || !b.leave(m) { return false }
+    }
+    if connectivity == 4 && was != 4 { network_is_back() }
+    var kept = 0
+    for i in 0..profile_count {
+        if !profiles[i].seen { continue }
+        if kept != i { profiles[kept] = profiles[i] }
+        kept += 1
+    }
+    profile_count = kept
+    for i in 0..active_count {
+        for k in 0..old {
+            if !str_equal(&before[k].path,&actives[i].path) { continue }
+            actives[i].checked = before[k].checked; actives[i].tries = before[k].tries; actives[i].refused = before[k].refused; actives[i].others = before[k].others; actives[i].kept = before[k].kept
+        }
+    }
+    return true
+}
+
+extern "libc.so.6" fn if_nametoindex(name: *const u8) -> u32
+
+fn config_at(path: *const u8) -> *Config {
+    for i in 0..config_count { if str_equal(&configs[i].path,path) { return &configs[i] } }
+    return null
+}
+fn add_config(a: *Active, c: *const Config, servers: bool) {
+    if servers { for i in 0..c.found.routers.count { add_server(&c.found.routers.list[i],&a.network.routers) } }
+    for i in 0..c.found.domain_count { add_domains(&c.found.domains[i],&a.network) }
+}
+// What the router of each network gave out. DHCP says so whatever the profile wants. What
+// is in use tells it only while the profile has no DNS of its own, and it is the only
+// place for servers from router advertisements: those are kept while the network is up.
+fn join_networks() {
+    for i in 0..active_count {
+        let a = &actives[i]
+        a.network = remote.Network {}
+        let p = find_profile(&a.profile)
+        let plain = p != null && p.readable && !pr.ours(&p.s) && !pr.set_by_others(&p.s) && (a.checked == 0 || a.checked == device_hash(p))
+        if plain { a.kept = Addresses {} }
+        for k in 0..2 { let c = config_at(&a.configs[k]); if c != null { add_config(a,c,true) } }
+        for k in 2..4 {
+            let c = config_at(&a.configs[k])
+            if c == null { continue }
+            add_config(a,c,false)
+            if plain { for n in 0..c.found.routers.count { add_server(&c.found.routers.list[n],&a.kept) } }
+        }
+        for k in 0..a.kept.count { add_server(&a.kept.list[k],&a.network.routers) }
+        // A router that names no server is most often one itself.
+        for k in 2..4 {
+            let c = config_at(&a.configs[k])
+            if a.network.routers.count == 0 && c != null && c.has_gateway { add_server(&c.gateway,&a.network.routers) }
+        }
+        var card = 0u32
+        for d in 0..device_count {
+            if !str_equal(&devices[d].path,&a.device) { continue }
+            if devices[d].ip_name[0] != 0 { card = if_nametoindex(&devices[d].ip_name) }
+            if card == 0 { card = if_nametoindex(&devices[d].name) }
+        }
+        for k in 0..a.network.routers.count {
+            let r = &a.network.routers.list[k]
+            if r.six && r.bytes[0] == 0xfe && (r.bytes[1]&0xc0) == 0x80 { r.scope = card }
+        }
+    }
+}
+
+// ---- What each profile should have ------------------------------------------------------------
+
+struct Verdict { source: pr.Source, choice: Choice, broken: bool, keys: pr.Keys, forget: bool }
+
+fn judge(p: *const Profile) -> Verdict {
+    let s = &p.s
+    let leave = Verdict { source:pr.Source.Leave,choice:Choice { encryption:Encryption.Off } }
+    if !p.readable { return leave }
+    // Made by NetworkManager for a card that another program set up.
+    if (p.flags&10u32) != 0 { return leave }
+    let foreign = pr.set_by_others(s)
+    let waiting = s.before[0] != 0 && !str_equal(&s.before,pr.NOTHING)
+    if forget_all {
+        if !pr.ours(s) && s.keys == 0 { return leave }
+        return Verdict { source:pr.Source.Before,choice:leave.choice,keys:pr.Keys.None }
+    }
+    if s.ip4.odd || s.ip6.odd { return leave }
+    let o = &service.override
+    var v = Verdict { source:pr.Source.All,keys:pr.Keys.None }
+    if o.on && str_equal(&o.profile,&p.path) {
+        if !o.commit { v.keys = pr.Keys.Same }
+        if !o.follow {
+            v.source = pr.Source.Own; v.choice = o.choice
+            if o.commit { v.keys = pr.Keys.New }
+            return v
+        }
+        // From a choice of its own back to what the profile had. Without one, the DNS of
+        // another program makes room.
+        if waiting && (s.choice.own || s.damaged) { v.source = pr.Source.Before; return v }
+        v.forget = o.commit
+    } else if s.damaged || s.choice.own {
+        return Verdict { source:pr.Source.Own,choice:s.choice,broken:s.damaged,keys:pr.Keys.Same }
+    } else if foreign { return leave }
+    else if waiting { v.source = pr.Source.Before; return v }
+    if s.kind != pr.Kind.Wifi && s.kind != pr.Kind.Cable {
+        if !pr.ours(s) && !foreign && s.keys == 0 { return leave }
+        v.source = pr.Source.Before
+        return v
+    }
+    v.choice = service.for_all(); v.broken = service.damaged()
+    return v
+}
+fn want_of(p: *const Profile, v: *const Verdict) -> pr.Want {
+    let r = pr.Rule { source:v.source,choice:&v.choice,broken:v.broken,keys:v.keys,forget:v.forget,listen:&p.listen }
+    return pr.work_out(&p.s,&r)
+}
+fn uses_listener(p: *const Profile, v: *const Verdict) -> bool {
+    return (v.source == pr.Source.Own || v.source == pr.Source.All) && pr.needs_listener(&p.s,&v.choice,v.broken)
+}
+
+// ---- Listeners -----------------------------------------------------------------------------------
+
+fn read_place(text: *const u8, at: *Address, port: *i64) -> bool {
+    *port = 53
+    if b.begins(text,"127.55.") { return read_address(text[..str_len(text)],at) && !(at.bytes[2] == 0 && at.bytes[3] < 2) }
+    let head = "dns+udp://[::1]:"
+    if !b.begins(text,head) { return false }
+    var n = 0
+    let tail = text+str_len(head)
+    if str_len(tail) != 3 { return false }
+    for c in tail[..3] { if digit(c) < 0 { return false } n = n*10+digit(c) }
+    *port = n
+    return n >= FIRST_PORT && n <= LAST_PORT && read_address("::1"[..],at)
+}
+// Below 1024 only the system can listen, so nobody else can answer in our place. No
+// service is known for these.
+const FIRST_PORT = 914
+const LAST_PORT = 988
+fn taken(listen: *const u8, except: *const Profile) -> bool {
+    for i in 0..profile_count { if &profiles[i] != except && str_equal(&profiles[i].listen,listen) { return true } }
+    return false
+}
+fn number_text(head: *const u8, x: i64, y: i64, out: []u8) {
+    var w = Writer { text:out }
+    write_text(&w,head); write_number(&w,x,10)
+    if y >= 0 { write_byte(&w,'.'); write_number(&w,y,10) }
+}
+// The address of a profile: the one that it has, or a free one. Only when all profiles
+// are read, or two could get the same.
+fn give_address(p: *Profile, v: *const Verdict) {
+    let four = p.s.ip4.place
+    if four && v.source == pr.Source.All { let _ = b.copy_text(p.listen[..],FOR_ALL); return }
+    var at: Address
+    var port: i64
+    for old in [&p.listen as *const u8,&p.s.choice.listen] {
+        if read_place(old,&at,&port) && at.six != four && !taken(old,p) {
+            if old != &p.listen as *const u8 { let _ = b.copy_text(p.listen[..],old) }
+            return
+        }
+    }
+    p.listen[0] = 0
+    var text: [64]u8
+    if four {
+        for i in 256..65024 {
+            if i%256 == 0 || i%256 == 255 { continue }
+            number_text("127.55.",i/256,i%256,text[..])
+            if !taken(&text,p) { p.listen = text; return }
+        }
+    } else {
+        for n in FIRST_PORT..LAST_PORT+1 {
+            // This one belongs to the name server BIND.
+            if n == 953 { continue }
+            number_text("dns+udp://[::1]:",n,-1,text[..])
+            if !taken(&text,p) { p.listen = text; return }
+        }
+    }
+}
+
+fn same_network(x: *const remote.Network, y: *const remote.Network) -> bool {
+    if x.routers.count != y.routers.count || x.domain_count != y.domain_count { return false }
+    for i in 0..x.routers.count { if !same_address(&x.routers.list[i],&y.routers.list[i]) { return false } }
+    for i in 0..x.domain_count { if !str_equal(&x.domains[i],&y.domains[i]) { return false } }
+    return true
+}
+// A choice that dns.core answers with errors, for one that makes no sense.
+fn no_choice() -> Choice { return Choice { encryption:Encryption.Https } }
+
+fn outlet_at(listen: *const u8) -> *Outlet {
+    for i in 0..MOST_OUTLETS { if outlets[i].used && str_equal(&outlets[i].listen,listen) { return &outlets[i] } }
+    return null
+}
+// Makes this address answer with this choice, now.
+fn set_outlet(listen: *const u8, profile: *const u8, given: *const Choice, broken: bool, a: *const Active) {
+    var choice = *given
+    if broken { choice = no_choice() }
+    var network: remote.Network
+    var active: [b.PATH]u8
+    if a != null { network = a.network; active = a.path }
+    // Without NetworkManager the network is still there, only nobody tells of it.
+    let same = outlet_at(listen)
+    if !present && same != null { network = same.network; active = same.active }
+    let base = choice
+    // The user lets the router answer until they have signed in.
+    if service.signs_in(listen) { choice = Choice { encryption:Encryption.Off }; network = service.sign.network }
+    var o = outlet_at(listen)
+    if o == null {
+        var at: Address
+        var port = 53
+        if str_equal(listen,FOR_ALL) { let _ = read_address(FOR_ALL[..],&at) } else if !read_place(listen,&at,&port) { return }
+        o = free_outlet(a != null)
+        if o == null { return }
+        *o = Outlet { used:true,id:core.add(&at,port,&choice,&network),choice:choice,network:network,active:active }
+        let _ = b.copy_text(o.listen[..],listen)
+        if o.id < 0 { b.say("lopix-dns: cannot listen, names will not be found",listen) }
+    } else {
+        // Another program may have been there the last time.
+        if o.id < 0 { o.used = false; set_outlet(listen,profile,given,broken,a); return }
+        if !pr.same_choice(&o.choice,&choice) || !same_network(&o.network,&network) { let _ = core.change(o.id,&choice,&network) }
+        else if !str_equal(&o.active,&active) { core.wake(o.id) }
+        o.choice = choice; o.network = network; o.active = active
+    }
+    o.wanted = true; o.base = base
+    let _ = b.copy_text(o.profile[..],profile)
+}
+// Room for a network that is up can come from one that is not.
+fn free_outlet(up: bool) -> *Outlet {
+    for i in 0..MOST_OUTLETS { if !outlets[i].used { return &outlets[i] } }
+    if !up { return null }
+    for i in 1..MOST_OUTLETS {
+        if outlets[i].active[0] != 0 || str_equal(&outlets[i].listen,FOR_ALL) { continue }
+        core.remove(outlets[i].id)
+        return &outlets[i]
+    }
+    return null
+}
+// The network that finds the server for all networks: the one with the way to the
+// internet, or else the first.
+fn leading() -> *const Active {
+    var best: *const Active = null
+    for i in 0..active_count {
+        let a = &actives[i]
+        if a.state != 1 && a.state != 2 { continue }
+        let p = find_profile(&a.profile)
+        if p == null || !p.readable { continue }
+        let v = judge(p)
+        if v.source != pr.Source.All { continue }
+        if str_equal(&a.path,&primary) { return a }
+        if best == null || (best.state != 2 && a.state == 2) { best = a }
+    }
+    return best
+}
+// Also before NetworkManager is there: a network that begins finds its listener waiting.
+fn listen_for_all() {
+    let c = service.for_all()
+    if forget_all || !pr.encrypted(&c,service.damaged()) { return }
+    set_outlet(FOR_ALL,"",&c,service.damaged(),leading())
+}
+fn place_outlets() {
+    for i in 0..MOST_OUTLETS { outlets[i].wanted = false }
+    listen_for_all()
+    // Those that are up first.
+    for round in 0..2 {
+        for i in 0..profile_count {
+            let p = &profiles[i]
+            let a = active_of(&p.path)
+            if (a != null) != (round == 0) { continue }
+            let v = judge(p)
+            if !uses_listener(p,&v) { if round == 0 || !pr.ours(&p.s) { p.listen[0] = 0 } continue }
+            give_address(p,&v)
+            if p.listen[0] != 0 && !str_equal(&p.listen,FOR_ALL) { set_outlet(&p.listen,&p.path,&v.choice,v.broken,a) }
+        }
+    }
+}
+// Nothing points at the others any more.
+fn end_outlets() {
+    for i in 0..MOST_OUTLETS {
+        if !outlets[i].used || outlets[i].wanted { continue }
+        core.remove(outlets[i].id)
+        outlets[i].used = false
+    }
+}
+// The router may not answer any longer. This waits for no call that is on its way.
+fn end_sign_in(listen: *const u8) {
+    let o = outlet_at(listen)
+    if o != null { let _ = core.change(o.id,&o.base,&o.network); o.choice = o.base }
+}
+// The network says that a page wants something first.
+fn wants_sign_in() -> bool { return connectivity == 2 || connectivity == 3 }
+fn network_is_back() { for i in 0..MOST_OUTLETS { if outlets[i].used { core.wake(outlets[i].id) } } }
+
+// How a network is, for State. False when it is none that the user knows of.
+fn state_of(a: *const Active, status: **const u8, reason: **const u8) -> bool {
+    *status = "off"; *reason = "ok"
+    if a.loop_back || (a.state != 1 && a.state != 2) { return false }
+    let p = find_profile(&a.profile)
+    if p == null { return false }
+    let v = judge(p)
+    if p.s.kind == pr.Kind.Other && v.source != pr.Source.Own { return false }
+    if !uses_listener(p,&v) { return true }
+    let w = want_of(p,&v)
+    // NetworkManager did not take it: this network is not encrypted, and that is said.
+    if p.listen[0] == 0 || p.failed != 0 && p.failed == hash_want(&w,&v.choice) { return true }
+    let o = outlet_at(&p.listen)
+    if o == null || o.id < 0 { *status = "failing"; *reason = "unreachable"; return true }
+    if service.signs_in(&p.listen) { *status = "signin"; return true }
+    let s = core.state(o.id)
+    match s.status {
+        core.Status.Ok => { *status = "ok" }
+        core.Status.Off => { *status = "off" }
+        core.Status.Failing => { *status = "failing"; *reason = remote.reason_word(s.reason) }
+    }
+    return true
+}
+
+// ---- One call after the other --------------------------------------------------------------------
+
+fn ask_objects() {
+    stale = false
+    step = Step.Objects
+    let m = b.new_call(NM,"/org/freedesktop","org.freedesktop.DBus.ObjectManager","GetManagedObjects")
+    if !b.send_call(m,b.sd_bus_message_set_auto_start(m,0) >= 0,answered,null,PATIENCE) { lost() }
+}
+fn ask_profile(p: *Profile, what: Step) {
+    step = what; step_path = p.path
+    if !b.send_call(b.new_call(NM,&p.path,PROFILE,"GetSettings"),true,answered,null,PATIENCE) {
+        step = Step.None
+        if what == Step.Copy { wrong_answer(p,"cannot ask") } else { p.fetched = true; p.readable = false }
+    }
+}
+fn ask_device(a: *Active) {
+    step = Step.Applied; step_path = a.path
+    let m = b.new_call(NM,&a.device,DEVICE,"GetAppliedConnection")
+    let none = 0u32
+    if !b.send_call(m,m != null && b.put(m,'u',&none),answered,null,PATIENCE) {
+        step = Step.None
+        let p = find_profile(&a.profile)
+        if p != null { a.checked = device_hash(p) }
+    }
+}
+
+// Two more times, and then not until the profile or the choice changes.
+fn wrong_answer(p: *Profile, why: *const u8) {
+    p.faults += 1
+    p.fetched = false
+    if p.faults < 3 { return }
+    p.faults = 0
+    let v = judge(p)
+    let w = want_of(p,&v)
+    p.failed = hash_want(&w,&v.choice)
+    b.say("lopix-dns: NetworkManager did not take the DNS of a network",why)
+}
+fn update(p: *Profile, source: *void) {
+    var s: pr.Settings
+    if !pr.read_settings(source,&s) { wrong_answer(p,"unreadable"); return }
+    p.s = s; p.fetched = true; p.readable = true
+    let v = judge(p)
+    // It may have moved from IPv4 to IPv6 a moment ago. Then its listener comes first.
+    var w = want_of(p,&v)
+    if uses_listener(p,&v) && (p.listen[0] == 0 || b.begins(&p.listen,"127.") != p.s.ip4.place) { look_again(); return }
+    if pr.is_there(&p.s,&w,&v.choice) { look_again(); return }
+    let m = b.new_call(NM,&p.path,PROFILE,"Update2")
+    // To the disk, except when somebody tries this profile out in memory.
+    var flags = 1u32
+    if (p.flags&1u32) != 0 { flags = 2 }
+    var ok = m != null && pr.put_settings(m,source,&p.s,&w,&v.choice,true) && b.put(m,'u',&flags) && b.open(m,'a',"{sv}")
+    if ok && p.version != 0 { ok = b.put_entry(m,"version-id",'t',"t",&p.version) }
+    ok = ok && b.close(m)
+    step = Step.Update; step_path = p.path; step_hash = hash_want(&w,&v.choice)
+    if !b.send_call(m,ok,answered,null,PATIENCE) { step = Step.None; wrong_answer(p,"cannot write") }
+}
+fn reapply(a: *Active, source: *void) {
+    let p = find_profile(&a.profile)
+    if p == null { return }
+    var s: pr.Settings
+    if !pr.read_settings(source,&s) { a.checked = device_hash(p); return }
+    var version: u64
+    if sd.sd_bus_message_read_basic(source,'t',&version) <= 0 { a.checked = device_hash(p); return }
+    // The device has another network by now, which may not get the DNS of this one.
+    if !str_equal(&s.uuid,&p.s.uuid) {
+        a.others += 1
+        if a.others > 5 { a.checked = device_hash(p) } else { stale = true }
+        return
+    }
+    var w = pr.Want { write:true,ip4:p.s.ip4.dns,ip6:p.s.ip6.dns }
+    let same = pr.same_dns(&s.ip4.dns,&w.ip4) && pr.same_dns(&s.ip6.dns,&w.ip6)
+    // What another program or the user changed for later is not ours to begin now.
+    let care = pr.ours(&p.s) || p.s.keys > 0 || p.changed || pr.has_ours(&s)
+    if same || !care || a.tries >= 3 { a.checked = device_hash(p); return }
+    a.tries += 1
+    if a.refused && a.tries > 2 { activate(a); return }
+    let m = b.new_call(NM,&a.device,DEVICE,"Reapply")
+    let none = 0u32
+    let ok = m != null && pr.put_settings(m,source,&s,&w,&p.s.choice,false) && b.put(m,'t',&version) && b.put(m,'u',&none)
+    step = Step.Reapply; step_path = a.path
+    if !b.send_call(m,ok,answered,null,PATIENCE) { step = Step.None; a.refused = true; stale = true }
+}
+// The device cannot change while it is up, so the network begins anew.
+fn activate(a: *const Active) {
+    let m = b.new_call(NM,ROOT,NM,"ActivateConnection")
+    var device: *const u8 = "/"
+    if !a.plugin && a.device[0] != 0 { device = &a.device }
+    step = Step.Activate; step_path = a.path
+    if !b.send_call(m,m != null && b.put(m,'o',&a.profile) && b.put(m,'o',device) && b.put(m,'o',"/"),answered,null,PATIENCE) { step = Step.None }
+}
+fn device_hash(p: *const Profile) -> u64 { return hash_dns(&p.s.ip4.dns,&p.s.ip6.dns) }
+
+fn answered(m: *void, data: *void, err: *void) -> i32 {
+    let was = step
+    step = Step.None
+    let bad = b.error_name(m)
+    if !present { return 1 }
+    if was == Step.Objects {
+        if bad != null || !read_objects(m) { b.say("lopix-dns: NetworkManager cannot be read","") ; known = false; retry() ; return 1 }
+        look_again()
+        return 1
+    }
+    if was == Step.Applied || was == Step.Reapply || was == Step.Activate {
+        let a = find_active(&step_path)
+        if a == null { return 1 }
+        let p = find_profile(&a.profile)
+        if p == null { return 1 }
+        if was == Step.Applied {
+            if bad == null { reapply(a,m) }
+            else if a.plugin && p.changed && a.tries == 0 { a.tries += 1; a.checked = device_hash(p); activate(a) }
+            else { a.checked = device_hash(p) }
+        } else if was == Step.Reapply {
+            // Perhaps because it has another network now. So look again before the
+            // network of this device begins anew.
+            if bad != null { a.refused = true; stale = true } else { a.checked = device_hash(p); a.refused = false }
+        }
+        else {
+            a.checked = device_hash(p)
+            if bad != null { b.say("lopix-dns: a network that is up did not take its DNS",bad) }
+        }
+        return 1
+    }
+    let p = find_profile(&step_path)
+    if p == null { return 1 }
+    if was == Step.Read {
+        p.fetched = true
+        p.readable = bad == null && pr.read_settings(m,&p.s)
+        if p.asked_back { p.asked_back = false; p.answer = hash_read(&p.s) }
+        look_again()
+    } else if was == Step.Copy {
+        if bad != null { wrong_answer(p,bad) } else { update(p,m) }
+    } else if was == Step.Update {
+        if bad != null { stale = true; wrong_answer(p,bad); return 1 }
+        p.faults = 0; p.failed = 0; p.wrote = step_hash; p.asked_back = true; p.fetched = false; p.changed = true
+        for i in 0..active_count { if str_equal(&actives[i].profile,&p.path) { actives[i].tries = 0; actives[i].refused = false; actives[i].others = 0 } }
+        // Now the profile says it itself.
+        let o = &service.override
+        if o.on && o.commit && str_equal(&o.profile,&p.path) { o.on = false }
+    }
+    return 1
+}
+
+fn to_write(p: *const Profile) -> bool {
+    if !p.readable { return false }
+    let v = judge(p)
+    // No address is left for it.
+    if uses_listener(p,&v) && p.listen[0] == 0 { return false }
+    let w = want_of(p,&v)
+    if pr.is_there(&p.s,&w,&v.choice) { return false }
+    let h = hash_want(&w,&v.choice)
+    return h != p.failed && !(h == p.wrote && hash_read(&p.s) == p.answer)
+}
+// The next call, when none is on its way.
+fn pump() {
+    while step == Step.None && !settled {
+        if !present {
+            if dirty { dirty = false; place_outlets() }
+            settled = true; moves += 1
+            return
+        }
+        if stale || !known { known = true; ask_objects(); continue }
+        var next: *Profile = null
+        for i in 0..profile_count { if !profiles[i].fetched { next = &profiles[i]; break } }
+        if next != null { ask_profile(next,Step.Read); continue }
+        if dirty { dirty = false; join_networks(); place_outlets() }
+        for i in 0..profile_count { if to_write(&profiles[i]) { next = &profiles[i]; break } }
+        if next != null { ask_profile(next,Step.Copy); continue }
+        var device: *Active = null
+        for i in 0..active_count {
+            let a = &actives[i]
+            if a.state != 2 || a.loop_back || a.device[0] == 0 { continue }
+            let p = find_profile(&a.profile)
+            if p != null && p.readable && (p.flags&10u32) == 0 && a.checked != device_hash(p) { device = a; break }
+        }
+        if device != null {
+            if device.plugin {
+                // The device below it is that of another network. Only a new start helps.
+                let p = find_profile(&device.profile)
+                device.checked = device_hash(p)
+                if p.changed && device.tries == 0 { device.tries = 1; activate(device) }
+            } else { ask_device(device) }
+            continue
+        }
+        end_outlets()
+        settled = true; moves += 1
+    }
+}
+
+// ---- Following NetworkManager -----------------------------------------------------------------------
+
+var tries_left: i64
+var asked: bool // Whether NetworkManager is there is known.
+fn retry() { if tries_left > 0 { tries_left -= 1; known = false } else { settled = true } }
+fn begin_again() { tries_left = 3; stale = true; settled = false }
+fn lost() {
+    step = Step.None; present = false; known = false; settled = false
+    // The listeners stay: the profiles on the disk still point at them.
+    active_count = 0; profile_count = 0; connectivity = 0
+    service.network_manager_left()
+}
+fn owner_changed(m: *void, data: *void, err: *void) -> i32 {
+    var name: *const u8
+    var old: *const u8
+    var new: *const u8
+    if !b.read_text(m,'s',&name) || !b.read_text(m,'s',&old) || !b.read_text(m,'s',&new) || !str_equal(name,NM) { return 0 }
+    if old[0] != 0 { lost() }
+    if new[0] != 0 { present = true; begin_again() }
+    return 0
+}
+fn asked_owner(m: *void, data: *void, err: *void) -> i32 {
+    asked = true
+    if b.error_name(m) == null && !present { present = true; begin_again() }
+    return 1
+}
+fn something_changed(m: *void, data: *void, err: *void) -> i32 {
+    if !present { return 0 }
+    let path = b.sd_bus_message_get_path(m)
+    if path != null && b.begins(path,PROFILES) {
+        let p = find_profile(path)
+        if p != null { p.fetched = false; p.failed = 0 }
+    }
+    begin_again()
+    return 0
+}
+fn installed(m: *void, data: *void, err: *void) -> i32 {
+    if b.error_name(m) != null { b.say("lopix-dns: the bus does not say what changes",""); os_exit(1) }
+    return 1
+}
+fn follow() -> bool {
+    let rules = [
+        "type='signal',sender='org.freedesktop.NetworkManager',path_namespace='/org/freedesktop/NetworkManager/Settings'" as *const u8,
+        // Not the strength of Wi-Fi or the bytes that went by: at rest nothing wakes.
+        "org.freedesktop.NetworkManager",
+        "org.freedesktop.NetworkManager.Connection.Active",
+        "org.freedesktop.NetworkManager.Device",
+        "org.freedesktop.NetworkManager.IP4Config",
+        "org.freedesktop.NetworkManager.IP6Config",
+        "org.freedesktop.NetworkManager.DHCP4Config",
+        "org.freedesktop.NetworkManager.DHCP6Config"]
+    if sd.sd_bus_add_match_async(b.bus,null,"type='signal',sender='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.freedesktop.NetworkManager'",owner_changed,installed,null) < 0 { return false }
+    for i, r in rules {
+        var text: [256]u8
+        var w = Writer { text:text[..] }
+        if i > 0 { write_text(&w,"type='signal',sender='org.freedesktop.NetworkManager',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',arg0='") }
+        write_text(&w,r)
+        if i > 0 { write_byte(&w,'\'') }
+        if sd.sd_bus_add_match_async(b.bus,null,&text,something_changed,installed,null) < 0 { return false }
+    }
+    let m = b.new_call("org.freedesktop.DBus","/org/freedesktop/DBus","org.freedesktop.DBus","GetNameOwner")
+    return b.send_call(m,m != null && b.put(m,'s',NM),asked_owner,null,PATIENCE)
+}
+
+// After forget_all: 1 when a network still has something of lopix-dns.
+fn left_over() -> i64 {
+    var n = 0
+    for i in 0..profile_count {
+        let s = &profiles[i].s
+        if profiles[i].readable && !pr.ours(s) && s.keys == 0 { continue }
+        if profiles[i].readable || pr.ours(s) { n = 1; b.say("lopix-dns: this network did not get its DNS back",&profiles[i].path) }
+    }
+    return n
+}

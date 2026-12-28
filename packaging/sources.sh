@@ -17,7 +17,7 @@ composite=$(cd "${COMPOSITE_REPO:-$near/lopix-composite}" && pwd)
 apps=$(cd "${LOPIX_APPS_REPO:-$near/lopix-apps}" && pwd)
 ficsh=$(cd "${FICSH_ROOT:?}" && pwd)
 fail() { printf 'sources: %s\n' "$1" >&2; exit 1; }
-COMPILER=26.3.4.0
+COMPILER=26.3.4.1
 "$ficsh/build/ficshc" --version 2>&1 | grep -qF " $COMPILER " || fail "$ficsh is not FicshScript $COMPILER; set FICSH_ROOT"
 export LC_ALL=C TZ=UTC
 umask 022

@@ -105,6 +105,10 @@ build/lopix-recorder: $(wildcard src/record/*.fsc) $(SHARED_INPUTS) | build
 build/lopix-weather: $(wildcard src/weather/*.fsc) VERSION $(SHARED_INPUTS) | build
 	$(COMPILE) src/weather/main.fsc -o $@
 
+# Encrypted DNS.
+build/lopix-dns: $(wildcard src/dns/*.fsc) $(SHARED_INPUTS) | build
+	$(COMPILE) src/dns/main.fsc -o $@
+
 # The names of the files of the user.
 build/lopix-finder: $(wildcard src/finder/*.fsc) $(SHARED_INPUTS) | build
 	$(COMPILE) src/finder/main.fsc -o $@

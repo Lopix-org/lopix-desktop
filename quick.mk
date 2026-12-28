@@ -67,6 +67,26 @@ quick-run/weather/run: $(WEATHER_CERTS)/.ready
 quick-run/weather/run: private PRIVATE_EXTRA = --uid 0 --gid 0 --cap-add CAP_NET_BIND_SERVICE --ro-bind "$(CURDIR)/$(WEATHER_CERTS)" /certs \
 	--ro-bind "$(CURDIR)/$(WEATHER_CERTS)/hosts" "$(realpath /etc/hosts)" \
 	--ro-bind "$(CURDIR)/$(WEATHER_CERTS)/good.pem" "$(realpath /etc/ssl/certs/ca-certificates.crt)"
+# Servers for lopix-dns in a network of its own, where every address leads back. The
+# test's own authority stands in the place of all others, and only inside the sandbox.
+DNS_CERTS = build/dns-certs
+DNS_SIGN = openssl x509 -req -CA $(@D)/ca.pem -CAkey $(@D)/ca.key -copy_extensions copy -in $(@D)/$(1).csr -out $(@D)/$(1).pem $(2) 2>/dev/null
+DNS_NAMES = subjectAltName=DNS:dns.quad9.net,DNS:doh.test,IP:10.0.0.1
+DNS_KEY = -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj "/CN=Lopix test"
+$(DNS_CERTS)/.ready: quick.mk | build
+	@mkdir -p $(@D)
+	@openssl req -x509 $(DNS_KEY) -days 3650 -keyout $(@D)/ca.key -out $(@D)/ca.pem 2>/dev/null
+	@openssl req -x509 $(DNS_KEY) -days 3650 -addext "$(DNS_NAMES)" -keyout $(@D)/stranger.key -out $(@D)/stranger.pem 2>/dev/null
+	@for name in good old; do openssl req $(DNS_KEY) -addext "$(DNS_NAMES)" -keyout $(@D)/$$name.key -out $(@D)/$$name.csr 2>/dev/null || exit 1; done
+	@openssl req $(DNS_KEY) -addext "subjectAltName=DNS:other.test" -keyout $(@D)/wrong.key -out $(@D)/wrong.csr 2>/dev/null
+	@$(call DNS_SIGN,good,-days 3650)
+	@$(call DNS_SIGN,wrong,-days 3650)
+	@$(call DNS_SIGN,old,-not_before 20200101000000Z -not_after 20210101000000Z)
+	@touch $@
+DNS_TESTS = quick-run/dns/https quick-run/dns/tls quick-run/dns/program
+$(DNS_TESTS): $(DNS_CERTS)/.ready
+$(DNS_TESTS): private PRIVATE_EXTRA = --uid 0 --gid 0 --cap-add CAP_NET_BIND_SERVICE --cap-add CAP_NET_ADMIN --cap-add CAP_NET_RAW \
+	--ro-bind "$(CURDIR)/$(DNS_CERTS)" /certs --ro-bind "$(CURDIR)/$(DNS_CERTS)/ca.pem" "$(realpath /etc/ssl/certs/ca-certificates.crt)"
 $(QUICK_TESTS:%=quick-run/%): quick-run/%:
 	@log=build/quick/$*.log; from=$$(date +%s%3N); \
 	$(PRIVATE) timeout 30 dbus-run-session -- /build/quick/$* >$$log 2>&1; code=$$?; \

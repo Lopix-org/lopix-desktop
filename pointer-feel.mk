@@ -1,7 +1,7 @@
 include ux-review.mk
 
 # What a hand does on the taskbar of a laptop, in the real desktop.
-POINTER_FEEL_CASES := pointer-feel-clicks pointer-feel-previews pointer-feel-hover pointer-feel-covered
+POINTER_FEEL_CASES := pointer-feel-clicks pointer-feel-previews pointer-feel-hover pointer-feel-covered pointer-feel-expand
 .PHONY: pointer-feel-test $(POINTER_FEEL_CASES)
 pointer-feel-test: $(POINTER_FEEL_CASES)
 

@@ -1,0 +1,459 @@
+// The server that a choice names, and the questions that wait for it: finding its
+// address, connecting, asking, trying again, and knowing when it is dead.
+//
+// With encryption on a question leaves only through dns.encrypted. It fails when that
+// fails. The two exceptions are in dns.plain: the name of the server itself, and
+// local names when the choice allows them.
+import dns.core
+import dns.encrypted
+import dns.plain
+import dns.sys
+import dns.wire
+import shared.dns_choice
+import std.mem
+
+// Milliseconds. A test makes them shorter.
+struct Times {
+    question: i64,    // A client gets an answer or an error after this.
+    again: i64,       // A connection that was silent this long is left for a new one.
+    connect: i64, connect_old: i64, // To an address just found, and to one of an earlier time.
+    step: i64,        // For each try of a question that is not encrypted.
+    find: i64,        // For the address of the server.
+    other_kind: i64,  // For the IPv6 address after the IPv4 one, or the other way round.
+    pause: i64, pause_most: i64, // Between two tries of a dead server.
+    old_news: i64,    // After this a dead server may be back: the next question waits for it.
+    idle: i64,        // A connection for TLS that nobody used this long may be gone.
+    client: i64,      // A client's connection without a question.
+}
+var times: Times = Times { question:4000,again:1500,connect:3500,connect_old:1500,step:1000,find:3000,other_kind:300,
+    pause:1000,pause_most:10000,old_news:30000,idle:100000,client:10000 }
+// How often a dead server is tried again after the last question.
+const CHANCES = 4
+// Seconds that a found address is kept, whatever its record says.
+const LEAST_TTL = 60
+const MOST_TTL = 3600
+
+// Names used by the DNS service.
+enum Reason { Ok, BootstrapFailed, Unreachable, Certificate, BadAnswer, Invalid }
+fn reason_word(r: Reason) -> *const u8 {
+    match r {
+        Reason.Ok => { return "ok" }
+        Reason.BootstrapFailed => { return "bootstrap-failed" }
+        Reason.Unreachable => { return "unreachable" }
+        Reason.Certificate => { return "certificate" }
+        Reason.BadAnswer => { return "bad-answer" }
+        Reason.Invalid => { return "invalid" }
+    }
+}
+
+const MOST_DOMAINS = 4
+// What the network gave out: its DNS servers and its own domains.
+struct Network { routers: Addresses, domains: [MOST_DOMAINS][HOST]u8, domain_count: i64 }
+
+const MOST_REMOTES = 40
+struct Remote {
+    used: bool, turn: i64, test: bool, valid: bool, local_names: bool, plan: Plan, network: Network,
+    // Its address. Fresh: found since the last time that the server answered.
+    found: Addresses, found_until: i64, fresh: bool, old_address: bool,
+    finding: bool, find_at: i64, find_asks: [2]i64, find_text: [2][HOST+32]u8, find_len: [2]i64, finds: [2]Addresses, find_ttl: i64,
+    link: i64,
+    dead: bool, reason: Reason, failed_at: i64, retry_at: i64, pause: i64, chances: i64, probe: i64,
+    ended: bool, begun: i64, took: i64, // Of a test.
+}
+var remotes: [MOST_REMOTES]Remote
+
+const MOST_QUESTIONS = 512
+const SPARE = 32 // For the questions of lopix-dns itself.
+enum Kind { Client, Probe, Test }
+enum Stage { Waiting, Link, Plain }
+struct Question {
+    used: bool, kind: Kind, stage: Stage, who: i64, local: bool, retried: bool,
+    from: From, asked: Asked, own_id: i64, data: [QUESTION]u8, len: i64,
+    end_at: i64, again_at: i64, sent_at: i64, ask: i64,
+    // Of dns.encrypted.
+    link: i64, easy: *void, id: i64, written: bool, answer: *u8, got: i64, room: i64, too_long: bool,
+}
+var questions: [MOST_QUESTIONS]Question
+var questions_top: i64
+var changed: i64 // Counts what State would say anew.
+
+// ---- Remotes ----------------------------------------------------------------------
+
+fn new_remote(c: *const Choice, network: *const Network, test: bool, now: i64) -> i64 {
+    for i in 0..MOST_REMOTES {
+        let r = &remotes[i]
+        if r.used { continue }
+        let turn = r.turn+1
+        *r = Remote { used:true,turn:turn,test:test,local_names:c.local_names,network:*network,link:-1,probe:-1,begun:now }
+        r.find_asks[0] = -1; r.find_asks[1] = -1
+        r.valid = plan(c,&r.plan) == Problem.None
+        if !r.valid { r.dead = true; r.reason = Reason.Invalid; r.ended = true }
+        if r.valid && r.plan.bootstrap == Bootstrap.None { r.found = r.plan.addresses }
+        return i
+    }
+    return -1
+}
+// Its questions are answered with an error.
+fn end_remote(i: i64) {
+    let r = &remotes[i]
+    if !r.used { return }
+    for k in 0..questions_top { if questions[k].used && questions[k].who == i { fail(k) } }
+    stop_finding(r)
+    for l in 0..MOST_LINKS { if links[l].used && links[l].who == i { close_link(l) } }
+    r.used = false
+}
+// Whether its address is one that Lopix looks up, and may look up again.
+fn looks_up(r: *const Remote) -> bool { return !r.plan.target.literal && r.plan.bootstrap != Bootstrap.None }
+fn encrypts(r: *const Remote) -> bool { return r.plan.encryption != Encryption.Off }
+
+fn answered_well(who: i64, now: i64) {
+    let r = &remotes[who]
+    r.fresh = false; r.pause = 0
+    if r.test && !r.ended { r.ended = true; r.reason = Reason.Ok; r.took = now-r.begun }
+    if !r.dead { return }
+    r.dead = false; r.reason = Reason.Ok; r.chances = 0
+    changed += 1
+}
+// The server cannot be used now. All that wait for it are told at once.
+fn died(who: i64, why: Reason, now: i64) {
+    let r = &remotes[who]
+    if r.test {
+        if !r.ended { r.ended = true; r.reason = why; r.took = now-r.begun }
+    } else {
+        if !r.dead || r.reason != why { changed += 1 }
+        if !r.dead { r.chances = CHANCES }
+        r.reason = why
+        r.pause *= 2
+        if r.pause == 0 { r.pause = times.pause }
+        if r.pause > times.pause_most { r.pause = times.pause_most }
+        r.retry_at = now+r.pause
+    }
+    r.dead = true; r.failed_at = now
+    stop_finding(r)
+    if looks_up(r) { r.found.count = 0 }
+    r.fresh = false
+    for k in 0..questions_top { if questions[k].used && questions[k].who == who && !questions[k].local { fail(k) } }
+    for l in 0..MOST_LINKS { if links[l].used && links[l].who == who { close_link(l) } }
+}
+
+// ---- Finding the server -------------------------------------------------------------
+
+fn stop_finding(r: *Remote) {
+    r.finding = false
+    for p in 0..2 { let i = r.find_asks[p]; r.find_asks[p] = -1; end_ask(i) }
+}
+fn find(who: i64, now: i64) {
+    let r = &remotes[who]
+    if r.finding { return }
+    var servers = &r.network.routers
+    if r.plan.bootstrap == Bootstrap.Custom { servers = &r.plan.addresses }
+    r.finding = true; r.find_at = now+times.find; r.find_ttl = MOST_TTL
+    for p in 0..2 {
+        r.finds[p].count = 0
+        var kind = A
+        if p == 1 { kind = AAAA }
+        r.find_len[p] = write_question(&r.plan.target.host,kind,r.find_text[p][..])
+        r.find_asks[p] = begin_ask(true,who,p,servers,false)
+    }
+    if r.find_asks[0] < 0 && r.find_asks[1] < 0 { died(who,Reason.BootstrapFailed,now) }
+}
+// An answer about one kind of address, or nothing when nobody had one.
+fn find_ended(who: i64, part: i64, m: []const u8) {
+    let r = &remotes[who]
+    if !r.finding { return }
+    r.find_asks[part] = -1
+    var kind = A
+    if part == 1 { kind = AAAA }
+    if m.len > 0 { let _ = read_found(m,r.find_len[part],kind,&r.finds[part],&r.find_ttl) }
+    let now = now_ms()
+    if r.find_asks[1-part] < 0 { found(who,now) }
+    else if r.finds[part].count > 0 && r.find_at > now+times.other_kind { r.find_at = now+times.other_kind }
+}
+fn found(who: i64, now: i64) {
+    let r = &remotes[who]
+    r.found.count = 0
+    for p in 0..2 {
+        // Room for both kinds.
+        for i in 0..r.finds[p].count { if i < 4 { r.found.list[r.found.count] = r.finds[p].list[i]; r.found.count += 1 } }
+    }
+    if r.found.count == 0 { died(who,Reason.BootstrapFailed,now); return }
+    if r.find_ttl < LEAST_TTL { r.find_ttl = LEAST_TTL }
+    r.found_until = now+r.find_ttl*1000
+    r.fresh = true
+    stop_finding(r)
+    place_waiting(who,now)
+}
+fn place_waiting(who: i64, now: i64) {
+    for k in 0..questions_top { if questions[k].used && questions[k].who == who && questions[k].stage == Stage.Waiting { place(k,now) } }
+}
+
+// ---- Questions ------------------------------------------------------------------------
+
+fn new_question(kind: Kind, who: i64, m: []const u8, asked: *const Asked, now: i64) -> i64 {
+    var most = MOST_QUESTIONS
+    if kind == Kind.Client { most -= SPARE }
+    for k in 0..most {
+        let q = &questions[k]
+        if q.used { continue }
+        q.used = true; q.kind = kind; q.who = who; q.stage = Stage.Waiting; q.retried = false; q.local = false
+        q.asked = *asked; q.own_id = u16_at(m,0); q.len = m.len; q.end_at = now+times.question; q.again_at = 0
+        q.ask = -1; q.link = -1; q.easy = null; q.answer = null; q.got = 0; q.room = 0; q.too_long = false; q.written = false
+        mem_copy_bytes(&q.data,m.ptr,m.len)
+        if k >= questions_top { questions_top = k+1 }
+        return k
+    }
+    return -1
+}
+fn end_question(k: i64) {
+    let q = &questions[k]
+    leave(k)
+    q.used = false
+    if remotes[q.who].probe == k { remotes[q.who].probe = -1 }
+    while questions_top > 0 && !questions[questions_top-1].used { questions_top -= 1 }
+}
+fn leave(k: i64) {
+    let q = &questions[k]
+    leave_link(k)
+    let a = q.ask
+    q.ask = -1
+    end_ask(a)
+}
+// An error for who asked.
+fn fail(k: i64) {
+    let q = &questions[k]
+    leave(k)
+    if q.kind == Kind.Client {
+        var out: [QUESTION+16]u8
+        put_u16(q.data[..],0,q.own_id)
+        let n = write_reply(q.data[..q.len],&q.asked,SERVER_FAILED,false,out[..])
+        let from = q.from
+        let room = q.asked.room
+        end_question(k)
+        deliver(&from,out[..n],room)
+        return
+    }
+    end_question(k)
+}
+fn finish(k: i64, m: []u8) {
+    let q = &questions[k]
+    if q.kind == Kind.Client {
+        put_u16(m,0,q.own_id)
+        let from = q.from
+        if from.client < 0 && m.len > q.asked.room {
+            var out: [QUESTION+16]u8
+            put_u16(q.data[..],0,q.own_id)
+            let n = write_reply(q.data[..q.len],&q.asked,code(m),true,out[..])
+            end_question(k)
+            deliver(&from,out[..n],512)
+            return
+        }
+        let room = q.asked.room
+        end_question(k)
+        deliver(&from,m,room)
+        return
+    }
+    end_question(k)
+}
+
+fn is_local(r: *const Remote, m: []const u8, asked: *const Asked) -> bool {
+    if !r.local_names || r.plan.automatic { return false }
+    if single(asked) { return true }
+    for i in 0..r.network.domain_count { if under(m,&r.network.domains[i]) { return true } }
+    return false
+}
+// A new question of a client. False when there is no room for it.
+fn submit(who: i64, m: []const u8, asked: *const Asked, from: *const From, now: i64) -> bool {
+    let k = new_question(Kind.Client,who,m,asked,now)
+    if k < 0 { return false }
+    let q = &questions[k]
+    let r = &remotes[who]
+    q.from = *from
+    if !r.valid { fail(k); return true }
+    if is_local(r,m,asked) {
+        q.local = true
+        if !ask_plain(k,&r.network.routers) { fail(k) }
+        return true
+    }
+    if r.dead && now-r.failed_at < times.old_news {
+        fail(k)
+        r.chances = CHANCES
+        if now >= r.retry_at { probe(who,now) }
+        return true
+    }
+    place(k,now)
+    return true
+}
+fn ask_plain(k: i64, servers: *const Addresses) -> bool {
+    let q = &questions[k]
+    q.stage = Stage.Plain
+    q.ask = begin_ask(false,k,0,servers,q.kind == Kind.Client && q.from.client >= 0)
+    return q.ask >= 0
+}
+// Sends a question on its way, as far as it goes now.
+fn place(k: i64, now: i64) {
+    let q = &questions[k]
+    let r = &remotes[q.who]
+    if !encrypts(r) {
+        var servers = &r.plan.addresses
+        if r.plan.automatic { servers = &r.network.routers }
+        if !ask_plain(k,servers) { died(q.who,Reason.Unreachable,now) }
+        return
+    }
+    if r.link >= 0 && links[r.link].fd >= 0 && links[r.link].busy == 0 && now-links[r.link].used_at > times.idle { retire(r.link) }
+    if r.link < 0 {
+        if looks_up(r) && (r.found.count == 0 || now >= r.found_until) {
+            q.stage = Stage.Waiting
+            find(q.who,now)
+            return
+        }
+        r.old_address = looks_up(r) && !r.fresh
+        r.link = open_link(q.who,now)
+        if r.link < 0 { died(q.who,Reason.Unreachable,now); return }
+    }
+    let l = r.link
+    q.stage = Stage.Link
+    q.again_at = 0
+    if links[l].up { q.again_at = now+times.again }
+    if !ask_link(l,k,now) { bad_answer(k,now); return }
+    if links[l].fd >= 0 && !flush_tls(l) { link_broken(l,now) }
+}
+
+// ---- What came of it ----------------------------------------------------------------------
+
+fn encrypted_answer(k: i64, m: []u8, now: i64) {
+    let q = &questions[k]
+    if !answers(q.data[..q.len],&q.asked,m) || (q.kind != Kind.Client && code(m) != 0) { bad_answer(k,now); return }
+    answered_well(q.who,now)
+    finish(k,m)
+}
+fn plain_answered(k: i64, m: []u8, now: i64) {
+    let q = &questions[k]
+    q.ask = -1
+    if q.local { finish(k,m); return }
+    if q.kind != Kind.Client && code(m) != 0 { bad_answer(k,now); return }
+    answered_well(q.who,now)
+    finish(k,m)
+}
+fn plain_failed(k: i64) {
+    let q = &questions[k]
+    q.ask = -1
+    if q.local { fail(k) } else { unanswered(k,Reason.Unreachable,now_ms()) }
+}
+// One question went wrong on a connection that stands. The server may still be fine,
+// so it is asked something that every server knows, and only that decides.
+fn unanswered(k: i64, why: Reason, now: i64) {
+    let q = &questions[k]
+    let who = q.who
+    if q.kind != Kind.Client { died(who,why,now); return }
+    fail(k)
+    if !remotes[who].dead { probe(who,now) }
+}
+fn bad_answer(k: i64, now: i64) { unanswered(k,Reason.BadAnswer,now) }
+fn ask_root(kind: Kind, who: i64, now: i64) -> i64 {
+    var m: [64]u8
+    var asked: Asked
+    let n = write_question("",NS,m[..])
+    let _ = read_question(m[..n],&asked)
+    return new_question(kind,who,m[..n],&asked,now)
+}
+fn probe(who: i64, now: i64) {
+    let r = &remotes[who]
+    if r.probe >= 0 { return }
+    let k = ask_root(Kind.Probe,who,now)
+    r.probe = k
+    if k >= 0 { place(k,now) }
+}
+// Once more, on another connection when this one is no good. Then it is over.
+fn ask_again(k: i64, now: i64) {
+    let q = &questions[k]
+    if q.retried { unanswered(k,Reason.Unreachable,now); return }
+    q.retried = true
+    leave_link(k)
+    place(k,now)
+}
+// The connection never stood.
+fn link_failed(l: i64, why: Reason, now: i64) {
+    let who = links[l].who
+    let r = &remotes[who]
+    if links[l].retired { close_waiting(l,now); return }
+    if !looks_up(r) || r.fresh { died(who,why,now); return }
+    // The address may be another one by now.
+    r.found.count = 0
+    close_waiting(l,now)
+}
+// The connection stood and is gone, as servers do with quiet ones.
+fn link_broken(l: i64, now: i64) {
+    let turn = links[l].turn
+    retire(l)
+    for k in 0..questions_top { if questions[k].used && questions[k].link == l && links[l].turn == turn { ask_again(k,now) } }
+    if links[l].turn == turn { close_link(l) }
+}
+// Its questions go to a new connection.
+fn close_waiting(l: i64, now: i64) {
+    let who = links[l].who
+    for k in 0..questions_top { if questions[k].used && questions[k].link == l { leave_link(k); questions[k].stage = Stage.Waiting } }
+    close_link(l)
+    place_waiting(who,now)
+}
+
+// ---- Time ----------------------------------------------------------------------------------
+
+fn times_up(k: i64, now: i64) {
+    let q = &questions[k]
+    if q.local { fail(k); return }
+    let r = &remotes[q.who]
+    if q.stage == Stage.Plain { unanswered(k,Reason.Unreachable,now); return }
+    if q.stage == Stage.Waiting {
+        if q.kind == Kind.Client { fail(k) } else { died(q.who,Reason.BootstrapFailed,now) }
+        return
+    }
+    let l = &links[q.link]
+    if !l.up && q.easy != null && stood(q.easy) { l.up = true }
+    if !l.up {
+        // Long enough for any server that is there.
+        if q.kind != Kind.Client || now-l.born >= times.connect/2 { died(q.who,Reason.Unreachable,now) } else { fail(k) }
+        return
+    }
+    if q.kind == Kind.Client && l.heard > q.sent_at { fail(k); return }
+    unanswered(k,Reason.Unreachable,now)
+}
+// Others were answered meanwhile, so only this name is slow. Or nothing came at all:
+// the connection may be dead without a word, as after a change of the network.
+fn look_again(k: i64, now: i64) {
+    let q = &questions[k]
+    q.again_at = 0
+    if q.link < 0 || q.retried { return }
+    let l = &links[q.link]
+    if !l.retired { if l.heard > q.sent_at { return } retire(q.link) }
+    q.retried = true
+    leave_link(k)
+    place(k,now)
+}
+fn remotes_due(now: i64) {
+    for k in 0..questions_top {
+        let q = &questions[k]
+        if !q.used { continue }
+        if now >= q.end_at { times_up(k,now) } else if q.again_at != 0 && now >= q.again_at { look_again(k,now) }
+    }
+    for i in 0..MOST_REMOTES {
+        let r = &remotes[i]
+        if !r.used { continue }
+        if r.finding && now >= r.find_at { found(i,now) }
+        if tries(r) && now >= r.retry_at { r.chances -= 1; probe(i,now) }
+    }
+}
+fn tries(r: *const Remote) -> bool { return r.dead && r.valid && !r.test && r.chances > 0 && r.probe < 0 }
+fn remotes_next(best: *i64) {
+    for k in 0..questions_top {
+        let q = &questions[k]
+        if !q.used { continue }
+        if q.end_at < *best { *best = q.end_at }
+        if q.again_at != 0 && q.again_at < *best { *best = q.again_at }
+    }
+    for i in 0..MOST_REMOTES {
+        let r = &remotes[i]
+        if !r.used { continue }
+        if r.finding && r.find_at < *best { *best = r.find_at }
+        if tries(r) && r.retry_at < *best { *best = r.retry_at }
+    }
+}

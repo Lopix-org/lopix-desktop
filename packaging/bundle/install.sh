@@ -4,19 +4,21 @@
 # Your present desktop stays as it is: Lopix is one more choice at the login screen.
 # Nothing is copied before everything that it needs is there.
 #   sudo lopix-uninstall      takes all of it away again
+# LOPIX_ROOT is the root folder of a test. Nothing outside of it is touched then.
 set -euo pipefail
 export LC_ALL=C
 umask 022
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-state=/var/lib/lopix-bundle
+root=${LOPIX_ROOT:-}
+state=$root/var/lib/lopix-bundle
 say() { printf '\n\033[1m%s\033[0m\n' "$*"; }
 stop() { printf '\n\033[1;31mStopped: %s\033[0m\n' "$*" >&2; exit 1; }
 
-[ "$(id -u)" = 0 ] || exec sudo bash "${BASH_SOURCE[0]}" "$@"
+[ -n "$root" ] || [ "$(id -u)" = 0 ] || exec sudo bash "${BASH_SOURCE[0]}" "$@"
 [ "$(uname -m)" = x86_64 ] || stop "this build is for 64-bit Intel and AMD computers, and this one is $(uname -m)"
-[ -d /run/systemd/system ] || stop "Lopix needs systemd, which does not run here"
+[ -d "$root/run/systemd/system" ] || stop "Lopix needs systemd, which does not run here"
 
-. /etc/os-release
+. "$root/etc/os-release"
 system=
 for id in ${ID:-} ${ID_LIKE:-}; do
     case $id in
@@ -41,6 +43,7 @@ cp -a "$work/$system/." "$tree/"
 list() { awk -F '\t' -v k="$1" '!/^#/ && $2 == k { print $3 }' "$here/depends/$system.tsv" | sort -u; }
 mapfile -t needs < <(list needs; sed -n "s/^$system\t//p" "$here/depends/web.tsv" | tr ' ' '\n')
 mapfile -t wants < <(list wants)
+[ -z "$root" ] || needs=() wants=() system=test
 there() {
     case $system in
     arch) pacman -T "$1" >/dev/null 2>&1 ;;
@@ -112,15 +115,26 @@ done < <(find "$tree/usr/bin" "$tree/usr/lib/lopix" "$tree/opt/lopix-web" -type 
 (cd "$tree" && find . \( -type f -o -type l \) | sed 's/^\.//' | sort) >"$work/files"
 old=$state/files
 for path in /opt/lopix /usr/share/xsessions/lopix.desktop; do
-    [ ! -e "$path" ] || stop "$path is from an older install by hand. Remove it first"
+    [ ! -e "$root$path" ] || stop "$path is from an older install by hand. Remove it first"
 done
 strange=$(while IFS= read -r path; do
-    { [ -e "$path" ] || [ -L "$path" ]; } || continue
+    { [ -e "$root$path" ] || [ -L "$root$path" ]; } || continue
     [ "$path" != /etc/pam.d/lopix-locker ] || continue
     [ -f "$old" ] && grep -qxF -- "$path" "$old" || printf '%s\n' "$path"
 done <"$work/files")
 [ -z "$strange" ] || stop "these files are here already and are not from this installer:
 $strange"
+
+# Before the first file changes. A copy that breaks off leaves new and old programs mixed.
+declare -A size=()
+for part in "$tree"/*; do
+    place=$root/${part##*/}
+    [ -d "$place" ] || place=$root/
+    read -r free disk < <(df -k --output=avail,target -- "$place" | tail -n 1)
+    size[$disk]=$((${size[$disk]:-0} + $(du -sk "$part" | cut -f 1)))
+    [ "$free" -gt $((${size[$disk]} + 10240)) ] ||
+        stop "there is too little room on $disk: $((free / 1024)) MB. Nothing was copied. Make room and run this again"
+done
 
 say "Installing"
 mkdir -p "$state"
@@ -129,14 +143,26 @@ mkdir -p "$state"
 touch "$work/before"
 sort -u "$work/before" "$work/files" >"$state/files.new"
 mv "$state/files.new" "$old"
-[ ! -f /etc/pam.d/lopix-locker ] || rm "$tree/etc/pam.d/lopix-locker"
+# An administrator may have changed it. What we put there is kept beside the list, so that
+# lopix-uninstall can tell.
+pam=/etc/pam.d/lopix-locker
+if [ ! -f "$root$pam" ] || cmp -s "$tree$pam" "$root$pam"; then cp "$tree$pam" "$state/lopix-locker"; fi
+[ ! -f "$root$pam" ] || rm "$tree$pam"
 # New files take the place of old ones, so a Lopix that runs now goes on until you log out.
-tar -cf - -C "$tree" --owner=0 --group=0 --no-recursion \
-    --files-from <(cd "$tree" && find . \( -type f -o -type l \)) |
-    tar -xf - -C / --unlink-first --same-permissions
-comm -23 "$work/before" "$work/files" | while IFS= read -r path; do rm -f -- "$path"; done
-cp "$work/files" "$old"
+copy() {
+    tar -cf - -C "$tree" --owner=0 --group=0 --no-recursion "$@" |
+        tar -xf - -C "$root/" --unlink-first --same-permissions ||
+        stop "not everything could be copied. Run this again before you log in to Lopix, or take it away with: sudo lopix-uninstall"
+}
+# First what can take the rest away again.
+copy ./usr/bin/lopix-uninstall ./usr/lib/lopix/lopix-dns-remove
+copy --files-from <(cd "$tree" && find . \( -type f -o -type l \))
+comm -23 "$work/before" "$work/files" | while IFS= read -r path; do rm -f -- "$root$path"; done
+cp "$work/files" "$state/files.new"
+mv "$state/files.new" "$old"
 cp "$here/VERSION" "$state/version"
+cp "$here/REVISIONS" "$state/REVISIONS"
+[ -z "$root" ] || exit 0
 
 if command -v restorecon >/dev/null; then restorecon -F -T0 -f "$old" >/dev/null 2>&1 || restorecon -F -f "$old" >/dev/null 2>&1 || true; fi
 if command -v gtk-update-icon-cache >/dev/null; then gtk-update-icon-cache -qtf /usr/share/icons/hicolor || true; fi

@@ -53,6 +53,13 @@ quick-run/reachable/run: private PRIVATE_EXTRA = --ro-bind "$(CURDIR)/src" /tree
 quick-run/settings_files/run: private PRIVATE_EXTRA = --ro-bind "$(CURDIR)/src" /tree/src --ro-bind "$(CURDIR)/tests" /tree/tests
 # It reads what there is to install, and the tables that say where it goes.
 quick-run/package_tree/run: private PRIVATE_EXTRA = $(foreach d,src packaging session themes samples docs README.md,--ro-bind "$(CURDIR)/$(d)" /tree/desktop/$(d))
+# Its root folders are in build/, and one of them is a disk of 2 MB.
+quick-run/bundle/run: bundle-roots
+quick-run/bundle/run: private PRIVATE_EXTRA = --ro-bind "$(CURDIR)/packaging" /packaging --tmpfs /var/tmp \
+	--bind "$(CURDIR)/build/bundle-roots" /roots --size 2097152 --tmpfs /roots/small
+.PHONY: bundle-roots
+bundle-roots: | build
+	@rm -rf build/bundle-roots && mkdir -p build/bundle-roots
 # The certificate and the addresses of a weather service of the test. It stands in the
 # place of all certificates of the system, and only inside the sandbox.
 WEATHER_CERTS = build/weather-certs

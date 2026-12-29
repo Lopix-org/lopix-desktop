@@ -23,5 +23,5 @@ printf 'walker:%s\n' "$password" | run 'id walker >/dev/null 2>&1 || sudo userad
     sudo chpasswd
     # Of the cloud image: waits for a time server before the greeter comes.
     sudo systemctl disable --quiet systemd-time-wait-sync
-    ldd /usr/lib/lopix/* /usr/bin/lopix-server /usr/bin/larp /usr/bin/explorer /usr/bin/lopad | grep "not found" && exit 1
+    ldd /usr/lib/lopix/* /usr/bin/lopix-server /usr/bin/lopix-larp /usr/bin/lopix-explorer /usr/bin/lopix-lopad | grep "not found" && exit 1
     nohup sudo systemctl reboot >/dev/null 2>&1 &'

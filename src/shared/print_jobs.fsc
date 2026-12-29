@@ -8,6 +8,8 @@
 // that starts some too, and speak English, as their words are read here.
 import shared.event_wait as wait
 import shared.process_gate as gate
+import shared.window_rules as rules
+import std.math
 import std.mem
 import std.os
 import std.process
@@ -26,6 +28,7 @@ const MAX_OUT = 65536
 const MAX_NAME = 64
 const MAX_JOB_ID = 80
 const MAX_REASON = 160
+const MAX_SAID = 1024
 
 struct Config {
     lpstat: [256]u8,
@@ -82,6 +85,10 @@ struct Controller {
     async_deadline: i64,
     async_buf: *u8,
     async_len: i64,
+    // What the program said about a fault. It is never part of the list.
+    async_err: i32,
+    async_said: [MAX_SAID]u8,
+    async_said_len: i64,
     async_meta: RunMeta,
     async_next: Snapshot,
     async_prev_status: Status,
@@ -106,17 +113,12 @@ fn copy_slice(dst: *u8, cap: i64, src: *const u8, len: i64) -> bool {
     return true
 }
 
+// What the service takes as a name, except for a bar: Settings gets names between
+// bars. It must not look like an option, as it becomes an argument.
 fn safe_ident(src: *const u8, len: i64) -> bool {
-    if src == null || len <= 0 || len >= MAX_JOB_ID { return false }
-    if src[0] == '-' || src[0] == '.' { return false }
-    for i in 0..len {
-        let b = src[i]
-        let ok = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') ||
-                 (b >= '0' && b <= '9') || b == '_' || b == '-' || b == '.'
-        if !ok { return false }
-        if i > 0 && src[i - 1] == '.' && b == '.' { return false }
-    }
-    return true
+    if src == null || len <= 0 || len >= MAX_JOB_ID || src[0] == '-' { return false }
+    for b in src[..len] { if b <= ' ' || b == 127 || b == '/' || b == '#' || b == '|' { return false } }
+    return rules.utf8_valid(src, len)
 }
 
 fn safe_job_id(id: *const u8, len: i64) -> bool {
@@ -144,6 +146,22 @@ fn slice_eq(a: *const u8, alen: i64, lit: *const u8) -> bool {
     let blen = str_len(lit)
     if alen != blen { return false }
     return mem_cmp_bytes(a, lit, alen) == 0
+}
+
+// Any letter case. The word is in small letters.
+fn mentions(said: []const u8, word: *const u8) -> bool {
+    let n = str_len(word)
+    for i in 0..said.len - n + 1 {
+        var k: i64
+        while k < n {
+            var c = said[i + k]
+            if c >= 'A' && c <= 'Z' { c += 32 }
+            if c != word[k] { break }
+            k += 1
+        }
+        if k == n { return true }
+    }
+    return false
 }
 
 fn contains_lit(buf: *const u8, len: i64, lit: *const u8) -> bool {
@@ -205,10 +223,11 @@ fn parse_i64_slice(s: *const u8, len: i64, out: *i64) -> bool {
     return true
 }
 
+// A line that cannot be read is left out, with the reason below it. When none can,
+// it is not an answer.
 fn parse_printers(buf: *const u8, len: i64, snap: *Snapshot) -> Status {
-    if len == 0 { return Status.NoPrinters }
-    if contains_lit(buf, len, "No destinations added") { return Status.NoPrinters }
-    if contains_lit(buf, len, "scheduler is not running") { return Status.Unavailable }
+    var lines: i64
+    var last: *Printer
     var i: i64 = 0
     while i < len {
         var end = i
@@ -218,43 +237,45 @@ fn parse_printers(buf: *const u8, len: i64, snap: *Snapshot) -> Status {
         if llen > 0 && line[llen - 1] == '\r' { llen -= 1 }
         i = end + 1
         if llen == 0 { continue }
+        lines += 1
         // An indented line is what is wrong with the printer above.
         if line[0] == ' ' || line[0] == '\t' {
-            if snap.printer_count == 0 { return Status.Malformed }
-            read_reason(&snap.printers[snap.printer_count - 1], line, llen)
+            if last != null { read_reason(last, line, llen) }
             continue
         }
+        last = null
         var pos: i64 = 0
         var ts: i64 = 0
         var tl: i64 = 0
-        if !next_token(line, llen, &pos, &ts, &tl) || !slice_eq(line + ts, tl, "printer") {
-            return Status.Malformed
-        }
         var ns: i64 = 0
         var nl: i64 = 0
-        if !next_token(line, llen, &pos, &ns, &nl) || !safe_ident(line + ns, nl) {
-            return Status.Malformed
-        }
-        if snap.printer_count >= MAX_PRINTERS { return Status.Malformed }
-        var pr = &snap.printers[snap.printer_count]
-        if !copy_slice(&pr.name[0], MAX_NAME, line + ns, nl) { return Status.Malformed }
-        if contains_lit(line, llen, "is idle") {
-            pr.state = PrinterState.Idle
-            pr.enabled = true
-        } else if contains_lit(line, llen, "now printing") {
-            pr.state = PrinterState.Printing
-            pr.enabled = true
-            read_current_job(pr, line, llen, pos)
-        } else if contains_lit(line, llen, "disabled") {
-            pr.state = PrinterState.Disabled
-            pr.enabled = false
-        } else {
-            return Status.Malformed
-        }
+        if !next_token(line, llen, &pos, &ts, &tl) || !slice_eq(line + ts, tl, "printer") ||
+           !next_token(line, llen, &pos, &ns, &nl) || !safe_ident(line + ns, nl) ||
+           nl >= MAX_NAME || snap.printer_count >= MAX_PRINTERS { continue }
+        last = &snap.printers[snap.printer_count]
         snap.printer_count += 1
+        let _ = copy_slice(&last.name[0], MAX_NAME, line + ns, nl)
+        // The name can have these words too.
+        let rest = line + pos
+        let n = llen - pos
+        if contains_lit(rest, n, "is idle") {
+            last.state = PrinterState.Idle
+            last.enabled = true
+        } else if contains_lit(rest, n, "now printing") {
+            last.state = PrinterState.Printing
+            last.enabled = true
+            read_current_job(last, line, llen, pos)
+        } else if contains_lit(rest, n, "is holding new jobs") {
+            // Enabled, but what is sent to it now waits.
+            last.state = PrinterState.Disabled
+            last.enabled = true
+        } else if contains_lit(rest, n, "disabled") {
+            last.state = PrinterState.Disabled
+        }
     }
-    if snap.printer_count == 0 { return Status.NoPrinters }
-    return Status.Ready
+    if snap.printer_count > 0 { return Status.Ready }
+    if lines == 0 { return Status.NoPrinters }
+    return Status.Malformed
 }
 
 // Only the first line counts. It is cut at a whole character, and without control characters.
@@ -293,43 +314,54 @@ fn mark_job_states(snap: *Snapshot) {
     }
 }
 
+// "NAME-7 user 1024 Mon": a user of a domain can have blanks in the name, so the
+// size is the first number after it.
+fn read_job(line: *const u8, len: i64, job: *PrintJob) -> bool {
+    *job = PrintJob { state: JobState.Queued }
+    var pos: i64 = 0
+    var js: i64 = 0
+    var jl: i64 = 0
+    var from: i64 = 0
+    var n: i64 = 0
+    if !next_token(line, len, &pos, &js, &jl) || !safe_job_id(line + js, jl) ||
+       !next_token(line, len, &pos, &from, &n) { return false }
+    var end = from + n
+    loop {
+        var at: i64 = 0
+        if !next_token(line, len, &pos, &at, &n) { return false }
+        if parse_i64_slice(line + at, n, &job.size_bytes) { break }
+        end = at + n
+    }
+    var dash = jl - 1
+    while line[js + dash] != '-' { dash -= 1 }
+    if !copy_slice(&job.printer[0], MAX_NAME, line + js, dash) { return false }
+    read_owner(&job.owner[0], line[from..end])
+    return copy_slice(&job.id[0], MAX_JOB_ID, line + js, jl)
+}
+// Only shown, never sent back, so what does not fit in a field is replaced or cut.
+fn read_owner(out: *u8, name: []const u8) {
+    if !rules.utf8_valid(name.ptr, name.len) { return }
+    var n = name.len
+    if n >= MAX_NAME {
+        n = MAX_NAME - 1
+        while n > 0 && (name[n] & 0xc0) == 0x80 { n -= 1 }
+    }
+    for i in 0..n {
+        out[i] = name[i]
+        if name[i] < ' ' || name[i] == 127 || name[i] == '|' { out[i] = ' ' }
+    }
+}
+
 fn parse_jobs(buf: *const u8, len: i64, snap: *Snapshot) -> Status {
-    if len == 0 { return Status.Ready }
     var i: i64 = 0
-    while i < len {
+    while i < len && snap.job_count < MAX_JOBS {
         var end = i
         while end < len && buf[end] != '\n' { end += 1 }
         let line = buf + i
         var llen = end - i
         if llen > 0 && line[llen - 1] == '\r' { llen -= 1 }
         i = end + 1
-        if llen == 0 { continue }
-        var pos: i64 = 0
-        var js: i64 = 0
-        var jl: i64 = 0
-        var os_: i64 = 0
-        var ol: i64 = 0
-        var ss: i64 = 0
-        var sl: i64 = 0
-        if !next_token(line, llen, &pos, &js, &jl) ||
-           !next_token(line, llen, &pos, &os_, &ol) ||
-           !next_token(line, llen, &pos, &ss, &sl) {
-            return Status.Malformed
-        }
-        if !safe_job_id(line + js, jl) || !safe_ident(line + os_, ol) { return Status.Malformed }
-        var size_b: i64 = 0
-        if !parse_i64_slice(line + ss, sl, &size_b) { return Status.Malformed }
-        if snap.job_count >= MAX_JOBS { return Status.Malformed }
-        var dash: i64 = -1
-        for k in 0..jl rev { if line[js + k] == '-' { dash = k; break } }
-        if dash <= 0 || dash >= MAX_NAME { return Status.Malformed }
-        var job = &snap.jobs[snap.job_count]
-        if !copy_slice(&job.id[0], MAX_JOB_ID, line + js, jl) { return Status.Malformed }
-        if !copy_slice(&job.printer[0], MAX_NAME, line + js, dash) { return Status.Malformed }
-        if !copy_slice(&job.owner[0], MAX_NAME, line + os_, ol) { return Status.Malformed }
-        job.size_bytes = size_b
-        job.state = JobState.Queued
-        snap.job_count += 1
+        if read_job(line, llen, &snap.jobs[snap.job_count]) { snap.job_count += 1 }
     }
     mark_job_states(snap)
     return Status.Ready
@@ -339,7 +371,8 @@ fn refresh_apply_p(c: *Controller, buf: *const u8, len: i64, meta: *const RunMet
     if meta.spawn_failed { c.status = Status.Unavailable; c.last_error = Status.Unavailable; return Status.Unavailable }
     if meta.overflow { c.status = Status.Malformed; c.last_error = Status.Malformed; return Status.Malformed }
     if meta.timed_out { c.status = Status.Failed; c.last_error = Status.Failed; return Status.Failed }
-    if meta.exit_code == 2 || contains_lit(buf, len, "scheduler is not running") {
+    let said = c.async_said[..c.async_said_len]
+    if meta.exit_code == 2 || mentions(said, "scheduler is not running") || mentions(said, "unable to connect") {
         c.status = Status.Unavailable
         c.last_error = Status.Unavailable
         return Status.Unavailable
@@ -349,13 +382,14 @@ fn refresh_apply_p(c: *Controller, buf: *const u8, len: i64, meta: *const RunMet
         c.last_error = Status.Denied
         return Status.Denied
     }
-    if meta.exit_code != 0 && !contains_lit(buf, len, "No destinations added") {
+    let none = len == 0 && mentions(said, "no destinations added")
+    if meta.exit_code != 0 && !none {
         c.status = Status.Failed
         c.last_error = Status.Failed
         return Status.Failed
     }
     let ps = parse_printers(buf, len, next)
-    if ps == Status.Unavailable || ps == Status.Malformed {
+    if ps == Status.Malformed {
         c.status = ps
         c.last_error = ps
         return ps
@@ -376,7 +410,8 @@ fn refresh_apply_o(c: *Controller, buf: *const u8, len: i64, meta: *const RunMet
     if meta.spawn_failed { c.status = Status.Unavailable; c.last_error = Status.Unavailable; return Status.Unavailable }
     if meta.overflow { c.status = Status.Malformed; c.last_error = Status.Malformed; return Status.Malformed }
     if meta.timed_out { c.status = Status.Failed; c.last_error = Status.Failed; return Status.Failed }
-    if meta.exit_code == 2 || contains_lit(buf, len, "scheduler is not running") {
+    let said = c.async_said[..c.async_said_len]
+    if meta.exit_code == 2 || mentions(said, "scheduler is not running") || mentions(said, "unable to connect") {
         c.status = Status.Unavailable
         c.last_error = Status.Unavailable
         return Status.Unavailable
@@ -398,14 +433,14 @@ fn publish_ready(c: *Controller, next: *Snapshot) -> Status {
     return Status.Ready
 }
 
-struct SpawnedProc { proc: *Process, fd: i32 }
+struct SpawnedProc { proc: *Process, fd: i32, err: i32 }
 
 fn spawn_async(c: *const Controller, argv: []const *const u8, mode: *const u8, out: *SpawnedProc) -> bool {
     if c == null || argv.len == 0 || out == null { return false }
     var envs: [4]ProcEnvPair
     envs[0] = ProcEnvPair { key: "LC_ALL", val: "C.UTF-8" }
     var args_buf: [256]u8
-    var opts = ProcOpts { stdout_mode: PROC_STDIO_PIPE, stderr_mode: PROC_STDIO_NULL, stdin_mode: PROC_STDIO_NULL, env_overrides: envs[..1] }
+    var opts = ProcOpts { stdout_mode: PROC_STDIO_PIPE, stderr_mode: PROC_STDIO_PIPE, stdin_mode: PROC_STDIO_NULL, env_overrides: envs[..1] }
     if c.cfg.fixture_env {
         mem_set_bytes(&args_buf[0], 0, 256)
         var alen: i64 = 0
@@ -425,7 +460,9 @@ fn spawn_async(c: *const Controller, argv: []const *const u8, mode: *const u8, o
     if p == null { return false }
     let fd = p.stdout_fd as i32
     let _ = fcntl(fd, 4, 0x800)
-    *out = SpawnedProc { proc: p, fd: fd }
+    let err = p.stderr_fd as i32
+    let _ = fcntl(err, 4, 0x800)
+    *out = SpawnedProc { proc: p, fd: fd, err: err }
     return true
 }
 
@@ -436,6 +473,7 @@ fn async_abort(c: *Controller) {
         c.async_proc = null
     }
     c.async_fd = -1
+    c.async_err = -1
     if c.async_buf != null { heap_free(c.async_buf); c.async_buf = null }
     c.async_len = 0
     c.async_meta = RunMeta {}
@@ -468,6 +506,8 @@ fn async_begin_p(c: *Controller) -> bool {
     }
     c.async_proc = sp.proc
     c.async_fd = sp.fd
+    c.async_err = sp.err
+    c.async_said_len = 0
     c.async_phase = 1
     c.async_deadline = os_clock_ns() + c.cfg.timeout_ms * 1000000
     c.async_active = true
@@ -510,11 +550,28 @@ fn start_cancel(c: *Controller, job_id: *const u8) -> bool {
     }
     c.async_proc = sp.proc
     c.async_fd = sp.fd
+    c.async_err = sp.err
+    c.async_said_len = 0
     c.async_phase = 3
     c.async_deadline = os_clock_ns() + c.cfg.timeout_ms * 1000000
     c.async_active = true
     c.status = Status.Checking
     return true
+}
+
+// More than fits is read and dropped, so that the program never waits for room.
+fn drain_said(c: *Controller) {
+    for _ in 0..64 {
+        var fds = [PollFd { fd: c.async_err, events: 1, returned: 0 }]
+        if c.async_err < 0 || poll(&fds[0], 1, 0) <= 0 { return }
+        var chunk: [1024]u8
+        let r = proc_read_stderr(c.async_proc, &chunk[0], 1024)
+        if r == 0 { c.async_err = -1 }
+        if r <= 0 { return }
+        let n = min_i64(r, MAX_SAID - c.async_said_len)
+        mem_copy_bytes(&c.async_said[c.async_said_len], &chunk[0], n)
+        c.async_said_len += n
+    }
 }
 
 fn async_drain(c: *Controller, exited: bool) -> i64 {
@@ -539,6 +596,7 @@ fn async_drain(c: *Controller, exited: bool) -> i64 {
 fn watch(c: *const Controller, w: *wait.Wait) {
     if !c.async_active || c.async_proc == null { return }
     wait.add(w, c.async_fd, wait.READ)
+    wait.add(w, c.async_err, wait.READ)
     wait.before(w, c.async_deadline)
 }
 
@@ -550,12 +608,14 @@ fn tick_list(c: *Controller, notices_only: bool) -> i64 {
     let now = os_clock_ns()
     var st = ProcStatus {}
     var exited = proc_try_wait(c.async_proc, &st) == 1
+    drain_said(c)
     let dr = async_drain(c, exited)
     if dr < 0 {
         let was_cancel = c.async_phase == 3
         gate.stop(c.async_proc)
         c.async_proc = null
         c.async_fd = -1
+        c.async_err = -1
         if was_cancel {
             c.last_error = Status.Malformed
             c.status = c.async_prev_status
@@ -570,6 +630,7 @@ fn tick_list(c: *Controller, notices_only: bool) -> i64 {
         gate.stop(c.async_proc)
         c.async_proc = null
         c.async_fd = -1
+        c.async_err = -1
         c.async_meta.timed_out = true
         exited = true
     }
@@ -578,6 +639,7 @@ fn tick_list(c: *Controller, notices_only: bool) -> i64 {
         gate.close(c.async_proc)
         c.async_proc = null
         c.async_fd = -1
+        c.async_err = -1
         if !c.async_meta.timed_out { c.async_meta.exit_code = st.exit_code }
     }
     c.async_meta.len = c.async_len
@@ -588,8 +650,8 @@ fn tick_list(c: *Controller, notices_only: bool) -> i64 {
         if c.async_meta.spawn_failed { err = Status.Unavailable; failed = true }
         else if c.async_meta.overflow { err = Status.Malformed; failed = true }
         else if c.async_meta.exit_code == 2 { err = Status.Unavailable; failed = true }
-        else if c.async_meta.exit_code == 13 || contains_lit(c.async_buf, c.async_meta.len, "Forbidden") ||
-                contains_lit(c.async_buf, c.async_meta.len, "Permission denied") { err = Status.Denied; failed = true }
+        else if c.async_meta.exit_code == 13 || mentions(c.async_said[..c.async_said_len], "forbidden") ||
+                mentions(c.async_said[..c.async_said_len], "permission denied") { err = Status.Denied; failed = true }
         else if c.async_meta.timed_out || c.async_meta.exit_code != 0 { err = Status.Failed; failed = true }
         if failed {
             c.last_error = err
@@ -610,6 +672,8 @@ fn tick_list(c: *Controller, notices_only: bool) -> i64 {
         }
         c.async_proc = sp.proc
         c.async_fd = sp.fd
+        c.async_err = sp.err
+        c.async_said_len = 0
         c.async_phase = 1
         c.async_deadline = os_clock_ns() + c.cfg.timeout_ms * 1000000
         c.status = Status.Checking
@@ -639,6 +703,8 @@ fn tick_list(c: *Controller, notices_only: bool) -> i64 {
             }
             c.async_proc = sp.proc
             c.async_fd = sp.fd
+            c.async_err = sp.err
+            c.async_said_len = 0
             c.async_phase = 2
             c.async_deadline = os_clock_ns() + c.cfg.timeout_ms * 1000000
             c.status = Status.Checking

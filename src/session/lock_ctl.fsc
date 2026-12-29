@@ -1,6 +1,8 @@
 import lopix.x11.core as x
 import lopix.x11.monitors as mon
+import lopix.x11.properties as props
 import session.lock_coordinator as lc
+import shared.lock_mark as mark
 import shared.process_gate as gate
 import std.mem
 import std.os
@@ -8,6 +10,7 @@ import std.process
 
 extern "libc.so.6" fn pipe2(fds: *i32, flags: i32) -> i32
 extern "libc.so.6" fn fcntl(fd: i32, cmd: i32, arg: i32) -> i32
+extern "libc.so.6" fn kill(pid: i32, sig: i32) -> i32
 
 // Session authentication and screen lock controller .
 // Wraps session.lock_coordinator with real RandR monitor discovery
@@ -24,6 +27,9 @@ struct Config {
     timeout_ms: u64,
 }
 
+// Whether the locker of somebody else keeps the lock. The number is that of ours.
+type Elsewhere = fn(*const Controller, i32) -> bool
+
 struct Controller {
     cfg: Config,
     coord: lc.LockCoordinator,
@@ -38,10 +44,20 @@ struct Controller {
     held: bool,
     tried_ms: u64,
     too_soon: bool,
+    // The covers are up, but another program holds the mouse or the keyboard ('W').
+    waiting: bool,
+    // How often a lock was complete.
+    locks: u64,
+    // The screen, once sync_monitors_from_x11 has seen it.
+    d: *const x.Display,
+    elsewhere: Elsewhere,
 }
 // What the locker ends with when nothing is locked any more: another one has
 // taken over, and its password was right (LockEnd.Open).
 const LOCKER_OPEN = 7
+// Another one has taken over and asks for the password now (LockEnd.Lost). It
+// says the same when the server is gone.
+const LOCKER_LOST = 4
 // Between two starts of a locker that cannot be started or ends at once.
 const RETRY_MS = 250u64
 
@@ -95,6 +111,7 @@ fn spawn_locker_cb(ctx: *void) -> bool {
 fn spawn_locker(c: *Controller) -> bool {
     if c.cfg.locker[0] == 0 || c.has_proc { return false }
     close_status_fd(c)
+    c.waiting = false
     var pfd: [2]i32
     if pipe2(&pfd[0], 0x80000) != 0 { return false } // O_CLOEXEC
     let rfd = pfd[0]
@@ -134,7 +151,7 @@ fn spawn_locker(c: *Controller) -> bool {
 fn init(c: *Controller, cfg: *const Config) -> bool {
     if c == null || cfg == null || cfg.locker[0] == 0 { return false }
     if cfg.timeout_ms < lc.MIN_LOCK_TIMEOUT_MS || cfg.timeout_ms > lc.MAX_LOCK_TIMEOUT_MS { return false }
-    *c = Controller { cfg: *cfg, status_fd: -1 }
+    *c = Controller { cfg: *cfg, status_fd: -1, elsewhere: kept_by_another }
     lc.reset(&c.coord)
     lc.set_spawn_fn(&c.coord, spawn_locker_cb, c as *void)
     return true
@@ -144,15 +161,19 @@ fn init_preserve(c: *Controller, cfg: *const Config) -> bool {
     if c == null || cfg == null { return false }
     var saved: [MAX_MONITORS]lc.Monitor
     var cnt = c.coord.monitor_count
+    let d = c.d
     for i in 0..cnt { saved[i] = c.coord.monitors[i] }
     if !init(c, cfg) { return false }
+    c.d = d
     if cnt > 0 { let _ = lc.update_monitors(&c.coord, saved[..cnt], cnt) }
     return true
 }
 
 fn mark_status_byte(c: *Controller, b: u8) -> bool {
     if c == null { return false }
+    if b == 'W' && c.coord.state == lc.LockState.Locking { c.waiting = true; return true }
     if b == 'R' && c.coord.state == lc.LockState.Locking {
+        c.waiting = false
         for i in 0..c.coord.monitor_count {
             let m = c.coord.monitors[i]
             // Surface identity is the monitor id itself, not an invented id.
@@ -160,6 +181,7 @@ fn mark_status_byte(c: *Controller, b: u8) -> bool {
         }
         if !lc.complete_lock(&c.coord, c.active_token) { return false }
         c.held = true
+        c.locks += 1
         return true
     }
     if b == 'U' && c.coord.state == lc.LockState.Locked {
@@ -193,6 +215,7 @@ fn close(c: *Controller) {
 
 fn sync_monitors_from_x11(c: *Controller, d: *const x.Display) -> bool {
     if c == null || d == null { return false }
+    c.d = d
     var layout: mon.Layout
     if !mon.query_monitors(d, &layout) {
         if !mon.screen_layout(d, &layout) { return false }
@@ -264,6 +287,16 @@ fn lock_again(c: *Controller, now_ms: u64) {
     c.too_soon = false
 }
 
+// Two that each start their own locker again would take the lock from each other
+// for ever. The session watches the one that is named on the screen, and starts
+// another when it is gone (session.lock_guard).
+fn kept_by_another(c: *const Controller, ours: i32) -> bool {
+    var m: mark.LockMark
+    if c.d == null || !mark.screen_is_locked(c.d) || !mark.read_lock_mark(c.d, props.atom(c.d, mark.LOCK_PROPERTY[..]), &m) { return false }
+    let keeper = m.keeper as i32
+    return keeper > 0 && keeper != ours && kill(keeper, 0) == 0
+}
+
 fn drain_status(c: *Controller) -> bool {
     if c == null || !c.has_status_fd || c.status_fd < 0 { return false }
     var changed = false
@@ -286,6 +319,7 @@ fn poll_locker(c: *Controller, now_ms: u64) -> bool {
         if ended != 0 {
             // The locker is gone but its result was lost: never an unlock.
             if ended < 0 { st = ProcStatus { exit_code: -1 } }
+            let ours = proc_pid(c.locker_proc) as i32
             gate.close(c.locker_proc)
             c.locker_proc = null
             c.has_proc = false
@@ -293,7 +327,9 @@ fn poll_locker(c: *Controller, now_ms: u64) -> bool {
             let _ = drain_status(c)
             close_status_fd(c)
             if c.coord.state == lc.LockState.Locking || c.coord.state == lc.LockState.Locked {
-                let open = c.held && st.exited && st.exit_code == LOCKER_OPEN
+                // Nothing is left for us to keep: it is open, or another one keeps it.
+                let open = c.held && st.exited && (st.exit_code == LOCKER_OPEN ||
+                    (st.exit_code == LOCKER_LOST && c.elsewhere(c, ours)))
                 if (c.auth_unlocked && st.exited && st.exit_code == 0) || open {
                     c.auth_unlocked = false
                     c.held = false
@@ -314,7 +350,8 @@ fn poll_locker(c: *Controller, now_ms: u64) -> bool {
         c.tried_ms = now_ms
         let _ = spawn_locker(c)
     }
-    let expired = lc.tick(&c.coord, now_ms)
+    // It says itself when it gives up.
+    let expired = !c.waiting && lc.tick(&c.coord, now_ms)
     if expired {
         reap_locker(c, true)
         c.active_token = 0

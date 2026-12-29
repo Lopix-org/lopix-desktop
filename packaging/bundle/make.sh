@@ -7,7 +7,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 src=$(cd "$1" && pwd)
 mkdir -p "$2"
 out=$(cd "$2" && pwd)
-web=${LOPIX_WEB_REPO:?}
+web=$(cd "${LOPIX_WEB_REPO:?}" && pwd)
 work=$out/work
 rm -rf "$work"
 mkdir -p "$work/lopix/depends" "$work/tree"
@@ -31,12 +31,21 @@ done
     rm "$work/debian/$file" "$work/fedora/$file"
 done
 find "$work/arch" "$work/debian" "$work/fedora" -mindepth 1 -type d -empty -delete
-make -C "$web" --no-print-directory install DESTDIR="$work/tree" PREFIX=/usr >/dev/null
+# The commit that Lopix Web is on, never its working files, as sources.sh does for the others.
+# The engine is large: it stays where the checkout has it, and is checked against its pin.
+mkdir "$work/web"
+git -C "$web" archive --format=tar HEAD | tar -xf - -C "$work/web"
+engines=$(dirname "$(git -C "$web" rev-parse --path-format=absolute --git-common-dir)")/build/engine
+libs=$(cd "${LOPIX_LIBS_REPO:?}" && pwd)
+make -C "$work/web" --no-print-directory install DESTDIR="$work/tree" PREFIX=/usr ENGINES="$engines" LOPIX_LIBS_REPO="$libs" >/dev/null
 install -m 755 "$here/lopix-uninstall" "$work/tree/usr/bin/lopix-uninstall"
 tar --sort=name --owner=0 --group=0 --numeric-owner -cf - -C "$work" tree arch debian fedora | gzip -n -6 >"$work/lopix/lopix.tar.gz"
 cp "$here/install.sh" "$work/lopix/"
 cp "$here/web.tsv" "$work/lopix/depends/"
-basename "$src" | sed 's/^lopix-//' >"$work/lopix/VERSION"
+cp "$src/REVISIONS" "$work/lopix/"
+printf 'web %s\n' "$(git -C "$web" rev-parse HEAD)" >>"$work/lopix/REVISIONS"
+printf '%s.web%s.g%s\n' "$(basename "$src" | sed 's/^lopix-//')" "$(git -C "$web" rev-list --count HEAD)" \
+    "$(git -C "$web" rev-parse --short=7 HEAD)" >"$work/lopix/VERSION"
 (cd "$work/lopix" && find . -type f ! -name SHA256SUMS | sort | xargs sha256sum >SHA256SUMS)
 rm -f "$out/lopix.zip"
 (cd "$work" && zip -q -r -0 "$out/lopix.zip" lopix)

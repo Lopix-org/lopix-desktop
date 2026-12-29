@@ -4,6 +4,7 @@ import lopix.service.bus as sd
 import std.mem
 import std.os as os
 import std.sync
+import shared.reopen
 
 // Clean-room watched-service UDisks2 adapter. Published service
 // org.freedesktop.UDisks2 at /org/freedesktop/UDisks2, interfaces
@@ -28,22 +29,25 @@ const PROPS_IFACE = "org.freedesktop.DBus.Properties"
 const DRIVE_IFACE = "org.freedesktop.UDisks2.Drive"
 const BLOCK_IFACE = "org.freedesktop.UDisks2.Block"
 const FS_IFACE = "org.freedesktop.UDisks2.Filesystem"
+const CRYPTO_IFACE = "org.freedesktop.UDisks2.Encrypted"
 const REQUEST_TIMEOUT_MS = 1000
 const ACTION_TIMEOUT_MS = 60000 // The most a request can have. A drive writes what waits first, and a password can be asked.
 const NO_DEADLINE = 0xffffffffffffffffu64
 const MAX_DRIVES = 16
 const MAX_VOLUMES = 16
+const MAX_LOCKS = 16
 const CHANGED_RULE = "type='signal',sender='org.freedesktop.UDisks2',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged'"
 const ADDED_RULE = "type='signal',sender='org.freedesktop.UDisks2',interface='org.freedesktop.DBus.ObjectManager',member='InterfacesAdded'"
 const REMOVED_RULE = "type='signal',sender='org.freedesktop.UDisks2',interface='org.freedesktop.DBus.ObjectManager',member='InterfacesRemoved'"
 
 extern "libsystemd.so.0" fn sd_bus_message_get_path(m: *void) -> *const u8
 extern "libsystemd.so.0" fn sd_bus_message_skip(m: *void, types: *const u8) -> i32
+extern "libsystemd.so.0" fn sd_bus_message_rewind(m: *void, complete: i32) -> i32
 extern "libsystemd.so.0" fn sd_bus_message_read_array(m: *void, typ: u8, ptr: **const u8, size: *u64) -> i32
 
 enum Status { Closed, Absent, Ready, Busy, Denied, Failed, Malformed }
 enum Phase { Idle, Refreshing, Acting, Confirming }
-enum ActionKind { None, Mount, Unmount, Eject }
+enum ActionKind { None, Mount, Unmount, Eject, Lock }
 
 struct Drive {
     path: [256]u8, id: [128]u8, vendor: [64]u8, model: [64]u8,
@@ -54,9 +58,12 @@ struct Volume {
     path: [256]u8, drive_path: [256]u8, label: [128]u8, fs_type: [32]u8,
     size_bytes: u64, mounted: bool, mount_point: [256]u8, id_usage_fs: bool,
 }
+// An encrypted part that is open. Its path is that of the encrypted device, and
+// what is inside has another one.
+struct Lock { path: [256]u8, drive_path: [256]u8 }
 struct Observation {
     generation: u64, authority: u64, owner: [256]u8,
-    path: [256]u8, is_drive: bool,
+    path: [256]u8, is_drive: bool, is_lock: bool,
     removable: bool, ejectable: bool, media_available: bool,
     mounted: bool, mount_point: [256]u8, drive_path: [256]u8,
 }
@@ -64,6 +71,7 @@ struct Snapshot {
     generation: u64, authority: u64, owner: [256]u8,
     drives: [16]Drive, drive_count: i64,
     volumes: [16]Volume, volume_count: i64,
+    locks: [MAX_LOCKS]Lock, lock_count: i64,
 }
 struct Adapter {
     client: svc.Client, status: Status,
@@ -72,6 +80,8 @@ struct Adapter {
     phase: Phase, pending_generation: u64, pending_action: ActionKind,
     pending_path: [256]u8, dirty: bool, dirty_during: bool,
     current_authority: u64, need_refresh: bool,
+    // When to read the drives again after they could not be read.
+    reread: Reopen,
 }
 
 var rm_authority_counter: AtomicU64 = AtomicU64 { val: 0 }
@@ -138,11 +148,20 @@ fn no_control(src: *const u8) -> bool {
     return true
 }
 
-fn copy_bounded(dst: *u8, src: *const u8, cap: i64) -> bool {
-    if src == null || !valid_utf8(src) || !no_control(src) || str_len(src) >= cap { return false }
+// A name for people, which whoever made the medium has chosen: cut at a whole
+// character, and without control characters.
+fn copy_name(dst: *u8, src: *const u8, cap: i64) {
     mem_set_bytes(dst, 0, cap)
-    mem_copy_bytes(dst, src, str_len(src) + 1)
-    return true
+    if !valid_utf8(src) { return }
+    var n = str_len(src)
+    if n >= cap {
+        n = cap - 1
+        while n > 0 && (src[n] & 0xc0) == 0x80 { n -= 1 }
+    }
+    for i in 0..n {
+        dst[i] = src[i]
+        if src[i] < 0x20 || src[i] == 0x7f { dst[i] = ' ' }
+    }
 }
 
 fn copy_path(dst: *u8, src: *const u8) -> bool {
@@ -245,6 +264,7 @@ fn dispatch(a: *Adapter) -> i32 {
         a.dirty = false
         a.dirty_during = false
         a.current_authority = 0
+        a.reread = Reopen {}
         if was != Phase.Idle { a.status = Status.Failed }
         else if !svc.available(&a.client) { a.status = Status.Absent }
         else { a.status = Status.Absent }
@@ -304,6 +324,16 @@ fn observe_volume(a: *const Adapter, idx: i64, out: *Observation) -> bool {
     return true
 }
 
+fn observe_lock(a: *const Adapter, idx: i64, out: *Observation) -> bool {
+    if out == null || !a.has_snapshot || a.status != Status.Ready || !svc.available(&a.client) ||
+        a.client.generation != a.snapshot.generation || a.current_authority == 0 ||
+        idx < 0 || idx >= a.snapshot.lock_count { return false }
+    let l = &a.snapshot.locks[idx]
+    *out = Observation { generation: a.snapshot.generation, authority: a.snapshot.authority,
+        owner: a.snapshot.owner, path: l.path, is_lock: true, drive_path: l.drive_path }
+    return true
+}
+
 fn current(a: *const Adapter, obs: *const Observation) -> bool {
     if !svc.available(&a.client) || a.phase != Phase.Idle || a.need_refresh || a.dirty || a.dirty_during { return false }
     if !a.has_snapshot || obs == null || a.current_authority == 0 || obs.authority != a.current_authority || obs.authority == 0 { return false }
@@ -316,6 +346,12 @@ fn current(a: *const Adapter, obs: *const Observation) -> bool {
                 return d.removable == obs.removable && d.ejectable == obs.ejectable &&
                     d.media_available == obs.media_available
             }
+        }
+        return false
+    }
+    if obs.is_lock {
+        for &l in a.snapshot.locks[..a.snapshot.lock_count] {
+            if mem_cmp_bytes(&l.path, &obs.path, 256) == 0 { return mem_cmp_bytes(&l.drive_path, &obs.drive_path, 256) == 0 }
         }
         return false
     }
@@ -353,6 +389,11 @@ fn start_discovery(a: *Adapter, phase: Phase) -> bool {
     return true
 }
 
+// After a list that did not come or could not be read the next one waits, later
+// and later. After anything else it is read at once.
+fn failed_read(a: *Adapter) { lost(&a.reread) }
+fn may_read(a: *Adapter) -> bool { return a.reread.due_ms == 0 || due_now(&a.reread) }
+
 fn refresh(a: *Adapter) -> bool {
     if a.phase != Phase.Idle { return false }
     return start_discovery(a, Phase.Refreshing)
@@ -366,12 +407,12 @@ fn read_variant_bool(m: *void, out: *bool) -> bool {
     *out = v != 0
     return true
 }
-fn read_variant_string(m: *void, out: *u8, cap: i64) -> bool {
+fn read_variant_name(m: *void, out: *u8, cap: i64) -> bool {
     var value: *const u8
     if sd.sd_bus_message_enter_container(m, 'v', "s") <= 0 ||
         sd.sd_bus_message_read_basic(m, 's', &value) <= 0 ||
-        !copy_bounded(out, value, cap) ||
-        sd.sd_bus_message_exit_container(m) < 0 { return false }
+        sd.sd_bus_message_exit_container(m) < 0 || value == null { return false }
+    copy_name(out, value, cap)
     return true
 }
 fn read_variant_u64(m: *void, out: *u64) -> bool {
@@ -380,48 +421,38 @@ fn read_variant_u64(m: *void, out: *u64) -> bool {
         sd.sd_bus_message_exit_container(m) < 0 { return false }
     return true
 }
-fn read_variant_path(m: *void, out: *u8) -> bool {
-    var value: *const u8
-    if sd.sd_bus_message_enter_container(m, 'v', "o") <= 0 ||
-        sd.sd_bus_message_read_basic(m, 'o', &value) <= 0 ||
-        !copy_path(out, value) ||
-        sd.sd_bus_message_exit_container(m) < 0 { return false }
-    return true
-}
-
+// "/" stands for none, and so does here a path that is too long.
 fn read_variant_path_or_root(m: *void, out: *u8) -> bool {
     var value: *const u8
     if sd.sd_bus_message_enter_container(m, 'v', "o") <= 0 ||
-        sd.sd_bus_message_read_basic(m, 'o', &value) <= 0 ||
-        !copy_path_or_root(out, value) ||
+        sd.sd_bus_message_read_basic(m, 'o', &value) <= 0 || value == null ||
         sd.sd_bus_message_exit_container(m) < 0 { return false }
+    if !str_equal(value, "/") && !has_prefix(value, PREFIX) { return false }
+    if !copy_path_or_root(out, value) { return copy_path_or_root(out, "/") }
     return true
 }
+// Mounted counts also when the place has a name that cannot be shown. Then there
+// is nothing to open, but the volume can still be unmounted.
 fn read_variant_mount_points(m: *void, out_mounted: *bool, out_mp: *u8) -> bool {
     if sd.sd_bus_message_enter_container(m, 'v', "aay") <= 0 ||
         sd.sd_bus_message_enter_container(m, 'a', "ay") <= 0 { return false }
     *out_mounted = false
     out_mp[0] = 0
-    var ended = false
-    for _ in 0..33 {
+    loop {
         var ptr: *const u8 = null
         var sz: u64 = 0
         let rc = sd_bus_message_read_array(m, 'y', &ptr, &sz)
         if rc < 0 { return false }
-        if rc == 0 { ended = true; break }
-        if !*out_mounted {
-            if ptr == null || sz == 0 || sz > 256 { return false }
-            var n = sz as i64
-            if ptr[n - 1] == 0 { n -= 1 }
-            if n <= 0 || n >= 256 { return false }
-            var tmp: [256]u8
-            mem_set_bytes(&tmp[0], 0, 256)
-            mem_copy_bytes(&tmp[0], ptr, n)
-            if !copy_mount_point(out_mp, &tmp[0]) { return false }
-            *out_mounted = true
-        }
+        if rc == 0 { break }
+        *out_mounted = true
+        if out_mp[0] != 0 || ptr == null || sz == 0 || sz > 256 { continue }
+        var n = sz as i64
+        if ptr[n - 1] == 0 { n -= 1 }
+        if n <= 0 || n >= 256 { continue }
+        var tmp: [256]u8
+        mem_copy_bytes(&tmp[0], ptr, n)
+        let _ = copy_mount_point(out_mp, &tmp[0])
     }
-    if !ended { return false }
     return sd.sd_bus_message_exit_container(m) >= 0 && sd.sd_bus_message_exit_container(m) >= 0
 }
 
@@ -436,20 +467,6 @@ fn drive_kind(d: *const Drive) -> naming.DriveKind {
     }
     if d.removable { return naming.DriveKind.Removable }
     return naming.DriveKind.Harddisk
-}
-
-fn read_variant_string_lossy(m: *void, out: *u8, cap: i64) -> bool {
-    var value: *const u8
-    if sd.sd_bus_message_enter_container(m, 'v', "s") <= 0 ||
-        sd.sd_bus_message_read_basic(m, 's', &value) <= 0 ||
-        sd.sd_bus_message_exit_container(m) < 0 { return false }
-    if value == null || !valid_utf8(value) || !no_control(value) { return false }
-    mem_set_bytes(out, 0, cap)
-    var n = str_len(value)
-    if n >= cap { n = cap - 1 }
-    if n > 0 { mem_copy_bytes(out, value, n) }
-    out[n] = 0
-    return true
 }
 
 fn read_variant_media_compat(m: *void, out_flash: *bool) -> bool {
@@ -475,11 +492,11 @@ fn decode_drive_props(m: *void, drive: *Drive) -> bool {
         var key: *const u8
         if sd.sd_bus_message_read_basic(m, 's', &key) <= 0 || key == null || !valid_utf8(key) { return false }
         if str_equal(key, "Vendor") || str_equal(key, "IdVendor") {
-            if !read_variant_string(m, &drive.vendor[0], 64) { return false }
+            if !read_variant_name(m, &drive.vendor[0], 64) { return false }
         } else if str_equal(key, "Model") || str_equal(key, "IdModel") {
-            if !read_variant_string(m, &drive.model[0], 64) { return false }
+            if !read_variant_name(m, &drive.model[0], 64) { return false }
         } else if str_equal(key, "Id") {
-            if !read_variant_string(m, &drive.id[0], 128) { return false }
+            if !read_variant_name(m, &drive.id[0], 128) { return false }
         } else if str_equal(key, "Removable") {
             if !read_variant_bool(m, &drive.removable) { return false }
         } else if str_equal(key, "Ejectable") {
@@ -489,9 +506,9 @@ fn decode_drive_props(m: *void, drive: *Drive) -> bool {
         } else if str_equal(key, "Optical") {
             if !read_variant_bool(m, &drive.optical) { return false }
         } else if str_equal(key, "ConnectionBus") {
-            if !read_variant_string_lossy(m, &drive.connection_bus[0], 64) { return false }
+            if !read_variant_name(m, &drive.connection_bus[0], 64) { return false }
         } else if str_equal(key, "Media") {
-            if !read_variant_string_lossy(m, &drive.media[0], 64) { return false }
+            if !read_variant_name(m, &drive.media[0], 64) { return false }
         } else if str_equal(key, "MediaCompatibility") {
             if !read_variant_media_compat(m, &drive.media_flash) { return false }
         } else if sd_bus_message_skip(m, "v") < 0 { return false }
@@ -500,7 +517,7 @@ fn decode_drive_props(m: *void, drive: *Drive) -> bool {
     return ended && sd.sd_bus_message_exit_container(m) >= 0
 }
 
-fn decode_block_props(m: *void, volume: *Volume) -> bool {
+fn decode_block_props(m: *void, volume: *Volume, backing: *u8) -> bool {
     if sd.sd_bus_message_enter_container(m, 'a', "{sv}") <= 0 { return false }
     var ended = false
     for _ in 0..65 {
@@ -509,10 +526,12 @@ fn decode_block_props(m: *void, volume: *Volume) -> bool {
         if sd.sd_bus_message_read_basic(m, 's', &key) <= 0 || key == null || !valid_utf8(key) { return false }
         if str_equal(key, "Drive") {
             if !read_variant_path_or_root(m, &volume.drive_path[0]) { return false }
+        } else if str_equal(key, "CryptoBackingDevice") {
+            if !read_variant_path_or_root(m, backing) { return false }
         } else if str_equal(key, "IdLabel") {
-            if !read_variant_string(m, &volume.label[0], 128) { return false }
+            if !read_variant_name(m, &volume.label[0], 128) { return false }
         } else if str_equal(key, "IdType") {
-            if !read_variant_string(m, &volume.fs_type[0], 32) { return false }
+            if !read_variant_name(m, &volume.fs_type[0], 32) { return false }
         } else if str_equal(key, "Size") {
             if !read_variant_u64(m, &volume.size_bytes) { return false }
         } else if str_equal(key, "IdUsage") {
@@ -542,53 +561,102 @@ fn decode_fs_props(m: *void, volume: *Volume) -> bool {
     return ended && sd.sd_bus_message_exit_container(m) >= 0
 }
 
-fn decode_discovery(m: *void, out: *Snapshot) -> bool {
-    if m == null || sd.sd_bus_message_enter_container(m, 'a', "{oa{sa{sv}}}") <= 0 { return false }
-    *out = Snapshot {}
+// One object of the answer, as far as it matters here.
+struct Object { drive: Drive, volume: Volume, backing: [256]u8, is_drive: bool, has_fs: bool, fits: bool }
+fn read_object(m: *void, o: *Object) -> bool {
+    *o = Object {}
+    var path: *const u8
+    if sd.sd_bus_message_read_basic(m, 'o', &path) <= 0 || !has_prefix(path, PREFIX) { return false }
+    o.fits = copy_path(&o.volume.path[0], path)
+    mem_copy_bytes(&o.drive.path, &o.volume.path, 256)
+    if sd.sd_bus_message_enter_container(m, 'a', "{sa{sv}}") <= 0 { return false }
     var ended = false
-    for _ in 0..257 {
-        if sd.sd_bus_message_enter_container(m, 'e', "oa{sa{sv}}") <= 0 { ended = true; break }
-        var path: *const u8
-        if sd.sd_bus_message_read_basic(m, 'o', &path) <= 0 { return false }
-        var obj_path: [256]u8
-        if !copy_path(&obj_path[0], path) { return false }
-        var drive: Drive
-        var volume: Volume
-        mem_copy_bytes(&drive.path, &obj_path, 256)
-        mem_copy_bytes(&volume.path, &obj_path, 256)
-        var is_drive = false
-        var has_fs = false
-        if sd.sd_bus_message_enter_container(m, 'a', "{sa{sv}}") <= 0 { return false }
-        var ifaces_ended = false
-        for _ in 0..33 {
-            if sd.sd_bus_message_enter_container(m, 'e', "sa{sv}") <= 0 { ifaces_ended = true; break }
-            var iface: *const u8
-            if sd.sd_bus_message_read_basic(m, 's', &iface) <= 0 || iface == null || !valid_utf8(iface) { return false }
-            if str_equal(iface, DRIVE_IFACE) {
-                if !decode_drive_props(m, &drive) { return false }
-                is_drive = true
-            } else if str_equal(iface, BLOCK_IFACE) {
-                if !decode_block_props(m, &volume) { return false }
-            } else if str_equal(iface, FS_IFACE) {
-                if !decode_fs_props(m, &volume) { return false }
-                has_fs = true
-            } else if sd_bus_message_skip(m, "a{sv}") < 0 { return false }
-            if sd.sd_bus_message_exit_container(m) < 0 { return false }
-        }
-        if !ifaces_ended || sd.sd_bus_message_exit_container(m) < 0 { return false }
+    for _ in 0..33 {
+        if sd.sd_bus_message_enter_container(m, 'e', "sa{sv}") <= 0 { ended = true; break }
+        var iface: *const u8
+        if sd.sd_bus_message_read_basic(m, 's', &iface) <= 0 || iface == null || !valid_utf8(iface) { return false }
+        if str_equal(iface, DRIVE_IFACE) {
+            if !decode_drive_props(m, &o.drive) { return false }
+            o.is_drive = true
+        } else if str_equal(iface, BLOCK_IFACE) {
+            if !decode_block_props(m, &o.volume, &o.backing[0]) { return false }
+        } else if str_equal(iface, FS_IFACE) {
+            if !decode_fs_props(m, &o.volume) { return false }
+            o.has_fs = true
+        } else if sd_bus_message_skip(m, "a{sv}") < 0 { return false }
         if sd.sd_bus_message_exit_container(m) < 0 { return false }
-        if is_drive {
-            if out.drive_count >= MAX_DRIVES { return false }
-            out.drives[out.drive_count] = drive
-            out.drive_count += 1
-        }
-        if has_fs {
-            if out.volume_count >= MAX_VOLUMES { return false }
-            out.volumes[out.volume_count] = volume
-            out.volume_count += 1
+    }
+    return ended && sd.sd_bus_message_exit_container(m) >= 0
+}
+
+// Those that the user can take out. The others are listed while there is room.
+fn portable(d: *const Drive) -> bool { return d.removable || d.ejectable }
+fn portable_drive(s: *const Snapshot, path: *const u8) -> bool {
+    for &d in s.drives[..s.drive_count] { if str_equal(&d.path, path) { return portable(d) } }
+    return false
+}
+fn keep_drive(out: *Snapshot, d: *const Drive) {
+    if out.drive_count < MAX_DRIVES { out.drives[out.drive_count] = *d; out.drive_count += 1; return }
+    if !portable(d) { return }
+    for &old in out.drives { if !portable(old) { *old = *d; return } }
+}
+// Only those of a portable drive. One that is mounted goes before one that is not,
+// so that no drive is called safe while a part of it is in use.
+fn keep_volume(out: *Snapshot, v: *const Volume) {
+    if !portable_drive(out, &v.drive_path) { return }
+    if out.volume_count < MAX_VOLUMES { out.volumes[out.volume_count] = *v; out.volume_count += 1; return }
+    if !v.mounted { return }
+    for &old in out.volumes { if !old.mounted { *old = *v; return } }
+}
+
+// The objects come in any order. The first time finds the drives, the second what
+// is open of an encrypted part, the third the drive of that part, and the last
+// the volumes. A part that does not fit is left out, never the whole answer.
+enum Round { Drives, Open, Parts, Volumes }
+fn read_round(m: *void, round: i64, out: *Snapshot, o: *Object) -> bool {
+    if sd.sd_bus_message_enter_container(m, 'a', "{oa{sa{sv}}}") <= 0 { return false }
+    loop {
+        let more = sd.sd_bus_message_enter_container(m, 'e', "oa{sa{sv}}")
+        if more < 0 { return false }
+        if more == 0 { break }
+        if !read_object(m, o) || sd.sd_bus_message_exit_container(m) < 0 { return false }
+        if !o.fits { continue }
+        let open = o.backing[0] != 0 && !str_equal(&o.backing, "/")
+        match round {
+            Round.Drives => { if o.is_drive { keep_drive(out, &o.drive) } }
+            Round.Open => {
+                if open && out.lock_count < MAX_LOCKS {
+                    out.locks[out.lock_count].path = o.backing
+                    out.lock_count += 1
+                }
+            }
+            Round.Parts => {
+                for &l in out.locks[..out.lock_count] { if str_equal(&l.path, &o.volume.path) { l.drive_path = o.volume.drive_path } }
+            }
+            _ => {
+                if !o.has_fs { continue }
+                if open { for &l in out.locks[..out.lock_count] { if str_equal(&l.path, &o.backing) { o.volume.drive_path = l.drive_path } } }
+                keep_volume(out, &o.volume)
+            }
         }
     }
-    if !ended || sd.sd_bus_message_exit_container(m) < 0 { return false }
+    return sd.sd_bus_message_exit_container(m) >= 0
+}
+fn decode_discovery(m: *void, out: *Snapshot) -> bool {
+    if m == null { return false }
+    *out = Snapshot {}
+    var o: Object
+    for round in 0..4 {
+        if sd_bus_message_rewind(m, 1) < 0 || !read_round(m, round, out, &o) { return false }
+    }
+    // An encrypted part of an internal drive is not for here.
+    var n: i64
+    for i in 0..out.lock_count {
+        if !portable_drive(out, &out.locks[i].drive_path) { continue }
+        out.locks[n] = out.locks[i]
+        n += 1
+    }
+    out.lock_count = n
     return true
 }
 
@@ -619,7 +687,7 @@ fn complete(a: *Adapter) -> bool {
             } else if a.client.error == svc.Error.Denied { retire(a, Status.Denied) }
             else if a.client.error == svc.Error.Busy { retire(a, Status.Busy) }
             else { retire(a, Status.Failed) }
-        } else { retire(a, Status.Failed) }
+        } else { retire(a, Status.Failed); failed_read(a) }
         a.need_refresh = svc.available(&a.client)
         return true
     }
@@ -632,9 +700,11 @@ fn complete(a: *Adapter) -> bool {
     var next: Snapshot
     if !decode_discovery(a.client.reply, &next) {
         retire(a, Status.Malformed)
+        failed_read(a)
         a.need_refresh = true
         return true
     }
+    a.reread = Reopen {}
     if a.dirty || a.dirty_during {
         a.dirty = false
         a.dirty_during = false
@@ -656,10 +726,17 @@ fn complete(a: *Adapter) -> bool {
                 if mem_cmp_bytes(&next.volumes[i].path, &target, 256) == 0 && !next.volumes[i].mounted { ok = true }
             }
         } else if act == ActionKind.Eject {
+            // The medium goes, and the drive usually stays. Some keep even the medium.
             ok = true
-            for i in 0..next.drive_count {
-                if mem_cmp_bytes(&next.drives[i].path, &target, 256) == 0 { ok = false }
+            for &v in next.volumes[..next.volume_count] {
+                if v.mounted && str_equal(&v.drive_path, &target) { ok = false }
             }
+            for &d in next.drives[..next.drive_count] {
+                if !d.media_available && str_equal(&d.path, &target) { ok = true }
+            }
+        } else if act == ActionKind.Lock {
+            ok = true
+            for &l in next.locks[..next.lock_count] { if str_equal(&l.path, &target) { ok = false } }
         }
         if !ok { retire(a, Status.Failed); a.need_refresh = true; return true }
     }
@@ -698,13 +775,19 @@ fn start_action(a: *Adapter, obs: *const Observation, kind: ActionKind, iface: *
 }
 
 fn mount(a: *Adapter, obs: *const Observation) -> bool {
-    if obs == null || obs.is_drive || obs.mounted { a.status = Status.Failed; return false }
+    if obs == null || obs.is_drive || obs.is_lock || obs.mounted { a.status = Status.Failed; return false }
     return start_action(a, obs, ActionKind.Mount, FS_IFACE, "Mount", "s")
 }
 
 fn unmount(a: *Adapter, obs: *const Observation) -> bool {
     if obs == null || obs.is_drive || !obs.mounted { a.status = Status.Failed; return false }
     return start_action(a, obs, ActionKind.Unmount, FS_IFACE, "Unmount", "")
+}
+
+// Closes an encrypted part. The service refuses while something in it is in use.
+fn lock(a: *Adapter, obs: *const Observation) -> bool {
+    if obs == null || !obs.is_lock { a.status = Status.Failed; return false }
+    return start_action(a, obs, ActionKind.Lock, CRYPTO_IFACE, "Lock", "")
 }
 
 fn eject(a: *Adapter, obs: *const Observation) -> bool {

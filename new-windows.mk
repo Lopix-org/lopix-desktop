@@ -1,6 +1,6 @@
 include live-session.mk
 
-.PHONY: new-windows-check new-windows-plain new-windows-composite new-windows-test new-windows-live
+.PHONY: new-windows-check new-windows-plain new-windows-composite new-windows-screens new-windows-test new-windows-live
 new-windows-check: $(LIB_INPUTS)
 	$(COMPILE) -I tests --check tests/new_windows/run.fsc
 	$(COMPILE) -I tests --check tests/new_windows/live.fsc
@@ -12,7 +12,13 @@ new-windows-composite: PRIVATE_EXTRA = --ro-bind "$(abspath $(COMPOSITE))" /comp
 new-windows-plain new-windows-composite: new-windows-check build/new-windows-test build/lopix-wm
 	$(PRIVATE) timeout 90 dbus-run-session -- /build/new-windows-test
 
-new-windows-test: new-windows-plain new-windows-composite
+# Two monitors. SCREENS=dragon opens the real Dragon Player.
+build/new-windows-screens: tests/new_windows/two_screens.fsc $(wildcard tests/integration/*.fsc) new-windows.mk $(SHARED_INPUTS) | build
+	$(COMPILE) -I tests $< -o $@
+new-windows-screens: build/new-windows-screens build/lopix-wm
+	$(PRIVATE) timeout 60 dbus-run-session -- /build/new-windows-screens $(SCREENS)
+
+new-windows-test: new-windows-plain new-windows-composite new-windows-screens
 
 # Pictures of ten programs in the staged desktop. LIVE_EDGE is the panel edge
 # from layout.conf: 1 bottom, 2 top, 3 left, 4 right.

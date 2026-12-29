@@ -1,8 +1,10 @@
 import shell.tray_watch
 import shell.tray_item
 import shared.bus
+import shared.reopen
 import std.mem
 import std.os
+import std.sync
 
 //  integrated status host. One private watcher connection reconciles
 // confirmed registrations into a fixed pool of per-item consumers. Every
@@ -32,6 +34,9 @@ struct TrayHostFd {
     events: i16,
 }
 
+// A registration whose connection failed, and when to try it again.
+struct TrayHostFailed { generation: u64, again: Reopen }
+
 struct TrayHostState {
     active: bool,
     failed: bool,
@@ -43,8 +48,40 @@ struct TrayHostState {
     item_clock: u64,
     host_registered: bool,
     host_reg_token: i64,
-    failed_gens: [HOST_MAX_FAILED]u64,
+    failed_gens: [HOST_MAX_FAILED]TrayHostFailed,
     failed_count: i64,
+}
+
+// Opening a connection waits for the bus. After a failure the bus may stand still,
+// so a helper thread does it then, one at a time. It outlives the host if it must.
+enum Helper { Nobody, Opening, Opened, Abandoned }
+struct HostHelper { state: AtomicI32, result: *void }
+const HELPER_LOOK_MS = 100
+var helper: HostHelper
+
+fn host_open_aside(w: *HostHelper) {
+    let c = open_bus()
+    w.result = c
+    var expected = Helper.Opening as i32
+    if ai32_cas(&w.state,&expected,Helper.Opened as i32) { return }
+    if c != null { close_bus(c) }
+    ai32_store(&w.state,Helper.Nobody as i32)
+}
+
+fn host_begin_open() -> bool {
+    helper.result = null
+    ai32_store(&helper.state,Helper.Opening as i32)
+    var t = thread_spawn(host_open_aside,&helper)
+    if !thread_valid(t) { ai32_store(&helper.state,Helper.Nobody as i32); return false }
+    thread_detach(&t)
+    return true
+}
+
+fn host_abandon_open() {
+    var expected = Helper.Opening as i32
+    if ai32_cas(&helper.state,&expected,Helper.Abandoned as i32) || expected != Helper.Opened { return }
+    if helper.result != null { close_bus(helper.result) }
+    ai32_store(&helper.state,Helper.Nobody as i32)
 }
 
 fn host_find_slot(h: *const TrayHostState, generation: u64) -> i64 {
@@ -55,44 +92,57 @@ fn host_find_slot(h: *const TrayHostState, generation: u64) -> i64 {
     return -1
 }
 
-fn host_failed_gen(h: *const TrayHostState, generation: u64) -> bool {
-    if generation == 0 { return false }
+fn host_failed(h: *const TrayHostState, generation: u64) -> i64 {
     for i in 0..h.failed_count {
-        if h.failed_gens[i] == generation { return true }
+        if h.failed_gens[i].generation == generation { return i }
     }
-    return false
+    return -1
 }
 
 fn host_record_failed(h: *TrayHostState, generation: u64) {
-    if generation == 0 || host_failed_gen(h,generation) { return }
-    if h.failed_count >= HOST_MAX_FAILED { return }
-    let idx = h.failed_count
-    h.failed_gens[idx] = generation
-    h.failed_count = idx + 1
+    if generation == 0 { return }
+    var i = host_failed(h,generation)
+    if i < 0 {
+        if h.failed_count >= HOST_MAX_FAILED { return }
+        i = h.failed_count
+        h.failed_gens[i] = TrayHostFailed { generation: generation }
+        h.failed_count += 1
+    }
+    lost(&h.failed_gens[i].again)
 }
 
+// Forgets those that left, and those that work again.
 fn host_prune_failed(h: *TrayHostState) {
     var i: i64 = 0
     while i < h.failed_count {
-        let gen = h.failed_gens[i]
-        if !h.watch.owned || watch_find(&h.watch,gen) < 0 ||
-           host_find_slot(h,gen) >= 0 {
-            var j = i
-            while j + 1 < h.failed_count {
-                h.failed_gens[j] = h.failed_gens[j+1]
-                j += 1
-            }
+        let gen = h.failed_gens[i].generation
+        let slot = host_find_slot(h,gen)
+        if !h.watch.owned || watch_find(&h.watch,gen) < 0 || (slot >= 0 && h.slots[slot].item.subscribed) {
             h.failed_count -= 1
-            h.failed_gens[h.failed_count] = 0u64
+            for j in i..h.failed_count { h.failed_gens[j] = h.failed_gens[j+1] }
+            h.failed_gens[h.failed_count] = TrayHostFailed {}
             continue
         }
         i += 1
     }
 }
 
+// The time until a failed registration is opened again.
+fn host_retry_ms(h: *const TrayHostState) -> i32 {
+    var ms: i32 = -1
+    if !h.watch.owned || h.slot_count >= HOST_MAX_ITEMS { return ms }
+    for i in 0..h.failed_count {
+        let gen = h.failed_gens[i].generation
+        if watch_find(&h.watch,gen) >= 0 && host_find_slot(h,gen) < 0 { ms = sooner(ms,wait_ms(&h.failed_gens[i].again)) }
+    }
+    let state = ai32_load(&helper.state)
+    if ms == 0 && (state == Helper.Opening || state == Helper.Abandoned) { return HELPER_LOOK_MS }
+    return ms
+}
+
 fn host_clear_failed(h: *TrayHostState) {
     h.failed_count = 0
-    for i in 0..HOST_MAX_FAILED { h.failed_gens[i] = 0u64 }
+    for &f in h.failed_gens { *f = TrayHostFailed {} }
 }
 
 fn host_clear_slot(h: *TrayHostState, index: i64) {
@@ -134,16 +184,14 @@ fn host_release_slot(h: *TrayHostState, index: i64, retire_item: bool) {
 // Bind one confirmed watcher registration to a free fixed slot. A fresh
 // private connection is required for each registration because the item
 // consumer installs fixed match rules for the lifetime of a connection.
-fn host_bind_registration(h: *TrayHostState, reg: *const TrayRegistration) -> bool {
-    if reg == null || reg.generation == 0 { return false }
-    if h.slot_count >= HOST_MAX_ITEMS { return false }
+// Takes the connection, also when it fails.
+fn host_bind_registration(h: *TrayHostState, reg: *const TrayRegistration, c: *void) -> bool {
+    if c == null { return false }
     var index: i64 = -1
     for i in 0..HOST_MAX_ITEMS {
         if !h.slots[i].active && h.slots[i].connection == null { index = i; break }
     }
-    if index < 0 { return false }
-    let c = open_bus()
-    if c == null { return false }
+    if index < 0 { close_bus(c); return false }
     host_clear_slot(h,index)
     let sp = &h.slots[index]
     // Seed the new consumer above every earlier item revision so a revision
@@ -218,8 +266,8 @@ fn host_register_if_needed(h: *TrayHostState) {
 }
 
 // Bind confirmed registrations into free slots with an explicit bounded
-// number of fresh private connections. Failed generations are skipped until
-// the watcher retires them, so no failure causes repeated opens.
+// number of fresh private connections. A failed generation waits for its time,
+// which grows with each failure.
 fn host_bind_new(h: *TrayHostState, max_opens: i64) -> i64 {
     if !h.watch.owned || max_opens <= 0 { return 0 }
     var limit = max_opens
@@ -232,9 +280,18 @@ fn host_bind_new(h: *TrayHostState, max_opens: i64) -> i64 {
         let reg = watch_registration(&h.watch,i)
         if reg == null { continue }
         if host_find_slot(h,reg.generation) >= 0 { continue }
-        if host_failed_gen(h,reg.generation) { continue }
+        let failed = host_failed(h,reg.generation)
+        var c: *void = null
+        if failed >= 0 {
+            if wait_ms(&h.failed_gens[failed].again) != 0 { continue }
+            let state = ai32_load(&helper.state)
+            if state == Helper.Nobody && !host_begin_open() { host_record_failed(h,reg.generation) }
+            if state != Helper.Opened { continue }
+            c = helper.result
+            ai32_store(&helper.state,Helper.Nobody as i32)
+        } else { c = open_bus() }
         opens += 1
-        if host_bind_registration(h,reg) {
+        if host_bind_registration(h,reg,c) {
             bound += 1
         } else {
             host_record_failed(h,reg.generation)
@@ -277,6 +334,7 @@ fn tray_host_detach(h: *TrayHostState) {
             host_release_slot(h,i,true)
         }
     }
+    host_abandon_open()
     if h.watch_connection != null {
         watch_detach(&h.watch)
         close_bus(h.watch_connection)
@@ -300,6 +358,7 @@ fn host_terminal_loss(h: *TrayHostState) {
             host_release_slot(h,i,true)
         }
     }
+    host_abandon_open()
     if h.watch_connection != null {
         watch_detach(&h.watch)
         close_bus(h.watch_connection)
@@ -392,7 +451,7 @@ fn host_min_timeout(current: i32, value: i32) -> i32 {
 // Earliest pending deadline across the watcher and every item, 0 for queued
 // work and -1 when genuinely idle (no polling timer).
 fn tray_host_timeout(h: *TrayHostState) -> i32 {
-    var result: i32 = -1
+    var result = host_retry_ms(h)
     if h.watch_connection != null && h.watch.connection != null {
         result = host_min_timeout(result,watch_timeout(&h.watch))
     }

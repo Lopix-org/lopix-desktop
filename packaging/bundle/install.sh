@@ -39,6 +39,20 @@ tar -xzf "$here/lopix.tar.gz" -C "$work"
 tree=$work/tree
 cp -a "$work/$system/." "$tree/"
 
+# ---- Nothing of others is in the way -------------------------------------------
+(cd "$tree" && find . \( -type f -o -type l \) | sed 's/^\.//' | sort) >"$work/files"
+old=$state/files
+for path in /opt/lopix /usr/share/xsessions/lopix.desktop; do
+    [ ! -e "$root$path" ] || stop "$path is from an older install by hand. Remove it first"
+done
+strange=$(while IFS= read -r path; do
+    { [ -e "$root$path" ] || [ -L "$root$path" ]; } || continue
+    [ "$path" != /etc/pam.d/lopix-locker ] || continue
+    [ -f "$old" ] && grep -qxF -- "$path" "$old" || printf '%s\n' "$path"
+done <"$work/files")
+[ -z "$strange" ] || stop "these files are here already and are not from this installer:
+$strange"
+
 # ---- What Lopix needs from the system ----------------------------------------
 list() { awk -F '\t' -v k="$1" '!/^#/ && $2 == k { print $3 }' "$here/depends/$system.tsv" | sort -u; }
 mapfile -t needs < <(list needs; sed -n "s/^$system\t//p" "$here/depends/web.tsv" | tr ' ' '\n')
@@ -112,19 +126,6 @@ done < <(find "$tree/usr/bin" "$tree/usr/lib/lopix" "$tree/opt/lopix-web" -type 
 [ $bad = 0 ] || stop "the libraries above are missing or too old. Lopix was not installed"
 
 # ---- Copying ---------------------------------------------------------------------
-(cd "$tree" && find . \( -type f -o -type l \) | sed 's/^\.//' | sort) >"$work/files"
-old=$state/files
-for path in /opt/lopix /usr/share/xsessions/lopix.desktop; do
-    [ ! -e "$root$path" ] || stop "$path is from an older install by hand. Remove it first"
-done
-strange=$(while IFS= read -r path; do
-    { [ -e "$root$path" ] || [ -L "$root$path" ]; } || continue
-    [ "$path" != /etc/pam.d/lopix-locker ] || continue
-    [ -f "$old" ] && grep -qxF -- "$path" "$old" || printf '%s\n' "$path"
-done <"$work/files")
-[ -z "$strange" ] || stop "these files are here already and are not from this installer:
-$strange"
-
 # Before the first file changes. A copy that breaks off leaves new and old programs mixed.
 declare -A size=()
 for part in "$tree"/*; do

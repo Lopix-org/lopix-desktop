@@ -11,7 +11,7 @@ build/lock-check: tests/lock_screen/check.fsc lock-screen.mk | build
 build/lock-logind: tests/lock_screen/logind.fsc $(SHARED_INPUTS) lock-screen.mk | build
 	$(COMPILE) $< -o $@
 
-LOCK_PARTS = pictures silver sizes frames screens crash resume system above tries quiet power secrets voice picture words look days level spoken
+LOCK_PARTS = pictures silver sizes frames screens crash resume held system above tries quiet power secrets voice picture words look days level spoken
 .PHONY: lock-screen-test $(addprefix lock-screen-,$(LOCK_PARTS))
 lock-screen-test: $(addprefix lock-screen-,$(LOCK_PARTS))
 $(addprefix lock-screen-,$(LOCK_PARTS)): lock-screen-%: build/lopix-locker build/lock-screen-test build/lock-check build/lock-logind

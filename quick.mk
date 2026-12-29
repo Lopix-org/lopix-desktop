@@ -54,6 +54,8 @@ quick-run/settings_files/run: private PRIVATE_EXTRA = --ro-bind "$(CURDIR)/src" 
 # It reads what there is to install, and the tables that say where it goes.
 quick-run/package_tree/run: private PRIVATE_EXTRA = $(foreach d,src packaging session themes samples docs README.md,--ro-bind "$(CURDIR)/$(d)" /tree/desktop/$(d)) \
 	--ro-bind "$(CURDIR)/dependencies.lock" /tree/desktop/dependencies.lock --ro-bind "$(abspath $(LOPIX_LIBS))/src" /tree/libs/$(LOPIX_LIBS_REV)/src
+# It reads the pages and looks for the make files that they name.
+quick-run/doc_commands/run: private PRIVATE_EXTRA = --ro-bind "$(CURDIR)" /tree
 # Its root folders are in build/, and one of them is a disk of 2 MB.
 quick-run/bundle/run: bundle-roots
 quick-run/bundle/run: private PRIVATE_EXTRA = --ro-bind "$(CURDIR)/packaging" /packaging --tmpfs /var/tmp \

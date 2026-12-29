@@ -92,5 +92,6 @@ quick-run/dns_service/run: private PRIVATE_EXTRA += --ro-bind "$(CURDIR)/session
 $(QUICK_TESTS:%=quick-run/%): quick-run/%:
 	@log=build/quick/$*.log; from=$$(date +%s%3N); \
 	$(PRIVATE) timeout 30 dbus-run-session -- /build/quick/$* >$$log 2>&1; code=$$?; \
-	if [ $$code = 0 ]; then echo "PASS $* $$(($$(date +%s%3N) - from)) ms"; \
+	if grep -qF '[FAIL]' $$log && [ $$code = 0 ]; then code="0, but a check failed"; fi; \
+	if [ "$$code" = 0 ]; then echo "PASS $* $$(($$(date +%s%3N) - from)) ms"; \
 	else echo "FAIL $* exit $$code ($$log)"; tail -n 20 $$log; exit 1; fi

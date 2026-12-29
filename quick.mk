@@ -33,6 +33,8 @@ $(filter %.so,$(QUICK_HELPER_NAMES:%=build/%)): private COMPILE += --shared
 
 # It gets stand-in monitors in the place of the kernel's devices.
 build/quick/ddc/run: private COMPILE += --overlay src/shared/ddc_line.fsc tests/ddc/line.fsc
+# It gets one program in the place of a display.
+build/quick/open_again/early_end: private COMPILE += --overlay src/session/open_programs.fsc tests/open_again/one_window.fsc
 
 define QUICK_HELPER
 build/$(1): tests/$(2).fsc $(QUICK_SOURCES) | build

@@ -1,0 +1,194 @@
+// recorder controls, signal wakeups, disk backpressure and keeper/disk wakeups.
+import record.bytes
+import record.disk as disk
+import record.job as jobs
+import record.keeper as keep
+import record.movie as movie
+import shared.event_wait as wait
+import record.encode_work as ew
+import record.encoder as enc
+import record.lock_watch as locks
+import record.pictures as pics
+import record.sound as sound
+import record_video.reader as reader
+import record_video.scenes as scenes
+import lopix.x11.core
+import std.fs
+import std.io
+import std.mem
+import std.os
+import std.sync
+import std.testing
+
+fn drain_wake() -> bool {
+    var w: wait.Wait
+    wait.begin(&w)
+    wait.before(&w,1)
+    let _ = wait.block(&w)
+    return wait.ready(&w,0)
+}
+
+fn wakeups() {
+    // 1. Signal handler wakes event_wait immediately.
+    jobs.stop_now(15)
+    test_expect(drain_wake(),"stop_now wakes event_wait")
+    @atomic_store(&jobs.stopped,0,relaxed)
+
+    // 2. Disk failure wakes event_wait immediately.
+    var bad: disk.Disk
+    bad.fd = -1
+    var payload: Bytes
+    put_bytes(&payload,"12345678",8)
+    let _ = disk.hand(&bad,&payload,0)
+    disk.settle(&bad)
+    test_expect(bad.failed,"invalid fd fails")
+    test_expect(drain_wake(),"disk failure wakes event_wait")
+
+    // 3. Keeper completion wakes event_wait immediately.
+    var k = keep.Keeper { span:180000 }
+    let pic: [4]u8 = [1,2,3,4]
+    test_expect(keep.add(&k,pic[..],0,true,false),"add packet")
+    test_expect(movie.open_movie(&k.file,"/tmp/d25_keep_wake.mp4",100,100,false,0),"open keeper movie")
+    put_bytes(&k.file.sps,"abcd",4)
+    put_bytes(&k.file.pps,"e",1)
+    test_expect(keep.save(&k,90000,960),"save starts")
+    test_eq_i64(keep.finish_saving(&k,true),1,"save finishes")
+    test_expect(drain_wake(),"keeper completion wakes event_wait")
+    keep.close_keeper(&k)
+
+}
+
+fn pressure() {
+    for bytes in [false,true] {
+        var d = disk.Disk { running:true,no_wait:true,count:disk.WAITING }
+        if bytes { d.count = 2; d.waiting = disk.HEAVY-1 }
+        var extra: Bytes
+        put_bytes(&extra,"12345678",8)
+        test_expect(!disk.hand(&d,&extra,0) && extra.data == null,"live queue refuses the piece that would exceed its limit")
+        test_expect(d.overflow && !d.failed && disk.broken(&d) && d.waits == 0,"drain accepted pieces without waiting for room")
+        d.count = 0
+        d.waiting = 0
+        put_bytes(&extra,"12345678",8)
+        test_expect(!disk.hand(&d,&extra,0) && d.count == 0,"no hole even if space comes back")
+    }
+    var background: disk.Disk
+    test_expect(disk.open_disk(&background,"/tmp/kept"),"open the background file")
+    for i in 0..disk.WAITING+4 {
+        var piece: Bytes
+        put_bytes(&piece,"12345678",8)
+        test_expect(disk.hand(&background,&piece,0),"a background save can span more than one queue")
+    }
+    disk.close_disk(&background)
+    test_eq_i64(background.end,(disk.WAITING+4)*8,"all background pieces reached disk")
+}
+
+const W = 32
+var pixels: [W*W*4]u8
+fn open_worker(j: *jobs.Job) -> bool {
+    j.pictures.place = pics.Place { w:W,h:W }
+    j.shot = pics.Shot { width:W,height:W,stride:4*W,bytes:&pixels }
+    return enc.open_on_processor(&j.encoder,W,W,30) && enc.source(&j.encoder,&j.pictures) && ew.start(&j.worker,&j.encoder)
+}
+fn collect(j: *jobs.Job) {
+    var w: wait.Wait
+    while !ew.ready(&j.worker) { wait.begin(&w); if !wait.block(&w) { break } }
+    jobs.collect_picture(j)
+}
+// Keep the consumer stopped for 65 complete MP4 pieces, then start the real
+// writer on the queue as left by the failed handoff. No disk speed assumption.
+fn slow_drive() {
+    let path = "/tmp/slow.mp4"
+    let options = jobs.Options { quiet:true,name:"slow.mp4",folder:"/tmp" }
+    var j = jobs.Job { o:&options }
+    if !open_worker(&j) || !jobs.open_file(&j,&j.movie) {
+        test_expect(false,"open live recorder"); jobs.close_all(&j); return
+    }
+    let d = &j.movie.disk
+    d.no_wait = true
+    d.running = true
+    for i in 0..disk.WAITING+2 {
+        j.fresh = true
+        jobs.submit_picture(&j,1+i*jobs.CLOCK,true)
+        collect(&j)
+        if i <= disk.WAITING { test_expect(j.end == jobs.End.None,"room for each complete piece") }
+    }
+    test_expect(j.end == jobs.End.Drive && d.count == disk.WAITING && d.overflow && !d.failed && d.waits == 0,"live recording ends at backpressure")
+    test_expect(disk.start_writer(d),"writer resumes")
+    test_eq_i64(jobs.finish(&j),0,"return a playable partial file")
+    let info = reader.ask(path,"stream=codec_name,width,height,nb_read_packets,duration","v")
+    io_println(info)
+    reader.says(info,"codec_name=h264")
+    reader.says(info,"nb_read_packets=64")
+    test_expect(reader.pictures_of(path,"/tmp/slow.yuv"),"decode all accepted pictures with errors fatal")
+    var st: FsStat
+    test_expect(fs_lstat("/tmp/slow.yuv",&st) == 0 && st.size == disk.WAITING*W*W*3/2,"exactly the accepted frames decoded")
+}
+
+var gate: Mutex
+var changed: CondVar
+var entered: bool
+var resume: bool
+fn hold(e: *enc.Encoder,t: *const ew.Task,b: *Bytes) -> bool {
+    mutex_lock(&gate)
+    entered = true
+    cond_notify_all(&changed)
+    while !resume { cond_wait(&changed,&gate) }
+    mutex_unlock(&gate)
+    return ew.default_step(e,t,b)
+}
+fn blocked_encoder() {
+    let options = jobs.Options { keep:10,quiet:true }
+    var j = jobs.Job { o:&options,d:&scenes.d }
+    if !open_worker(&j) { test_expect(false,"open processor worker"); jobs.close_all(&j); return }
+    defer jobs.close_all(&j)
+    locks.watch_lock(&j.lock,j.d)
+    j.keeper.span = 10*jobs.CLOCK
+    j.worker.step = hold
+    j.pictures.on = true
+    j.pictures.d = j.d
+    j.pictures.dirty = true
+    j.begun = true
+    j.seen = true
+    j.base = os_clock_ns()+10000000000
+    j.want_key = true
+    jobs.submit_picture(&j,100,true)
+    mutex_lock(&gate)
+    while !entered { cond_wait(&changed,&gate) }
+    mutex_unlock(&gate)
+    var w: wait.Wait
+    test_expect(!ew.submit(&j.worker,ew.Task {}) && jobs.prepare_wait(&j,&w) && w.until == 0,"one frame in flight and no picture deadline while busy")
+    j.sounds = true
+    test_expect(jobs.prepare_wait(&j,&w) && w.until == jobs.next_sound(&j)+sound.LATE_NS,"sound can still run")
+    j.sounds = false
+    let cover = scenes.lock_screen()
+    jobs.look_at_lock(&j)
+    test_expect(j.lock.locked && j.gen == 1 && !j.seen,"pause while encoding")
+    scenes.unlock_screen(cover)
+    jobs.look_at_lock(&j)
+    test_expect(j.gen == 2 && !j.lock.locked,"resume before the first result")
+    let _ = drain_wake()
+    mutex_lock(&gate)
+    resume = true
+    cond_notify_all(&changed)
+    mutex_unlock(&gate)
+    wait.begin(&w)
+    test_expect(wait.block(&w) && wait.ready(&w,0),"completion wakes the loop")
+    jobs.collect_picture(&j)
+    test_expect(!j.worker.busy && j.want_key && j.keeper.count == 0 && j.newest == 0,"no pre-lock result or reference escapes")
+    jobs.submit_picture(&j,200,true)
+    collect(&j)
+    test_expect(j.keeper.count == 1 && j.keeper.packets[0].key && j.newest == 200,"resume with a key picture")
+    jobs.submit_picture(&j,300,false)
+    var last: ew.Result
+    test_expect(ew.join(&j.worker,&last) && last.ok && last.moment == 300 && !j.worker.running,"shutdown joins the final picture")
+}
+
+fn main() -> i64 {
+    if !wait.open_signals() { return 1 }
+    defer wait.close_signals()
+    wakeups()
+    pressure()
+    slow_drive()
+    return scenes.with_display(blocked_encoder,nothing,nothing)
+}
+fn nothing() {}

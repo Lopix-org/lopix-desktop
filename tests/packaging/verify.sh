@@ -22,9 +22,17 @@ compile "$root/tests/package_tree/run.fsc" "$work/tests/tree"
 "$work/tests/tree" "$src" || fail "a program or file is in no list"
 pass "every program and file of all repositories has its package"
 
-for system in arch debian fedora; do sh "$tree" stage "$src" "$system" "$work/$system"; done
+for release in '' 43 46; do
+    if FEDORA_RELEASE=$release sh "$tree" stage "$src" fedora "$work/bad" lopix-keyring 2>/dev/null; then
+        fail "ambiguous Fedora target selected a crypto library"
+    fi
+done
+for system in arch debian; do sh "$tree" stage "$src" "$system" "$work/$system"; done
+for release in 44 45; do
+    FEDORA_RELEASE=$release sh "$tree" stage "$src" fedora "$work/fedora$release"
+done
 (cd "$work/arch" && find . -type f -o -type l | sort) >"$work/files"
-for system in debian fedora; do
+for system in debian fedora44 fedora45; do
     (cd "$work/$system" && find . -type f -o -type l | sort) | cmp -s "$work/files" - || fail "$system has other files than arch"
 done
 [ "$(wc -l <"$work/files")" = "$(for p in $(cut -f 1 "$src/desktop/packaging/tree.tsv" | grep '^lopix' | sort -u); do sh "$tree" list arch "$p"; done | wc -l)" ] ||
@@ -33,20 +41,59 @@ if find "$work/arch" -xtype l | grep .; then fail "a link to nothing"; fi
 if find "$work/arch" ! -type l -perm /022 | grep .; then fail "others may write to it"; fi
 pass "stage and list agree for arch, debian and fedora"
 
-for system in arch debian fedora; do
-    for part in server composite desktop apps; do
+for system in arch debian fedora44 fedora45; do
+    for part in server composite desktop apps keyring keyring-desktop; do
+        repo=$part
+        if [ "$part" = keyring-desktop ]; then repo=desktop; fi
         dest=$work/$system/usr/share/licenses/lopix-$part
         for file in LICENSE NOTICE; do
-            cmp "$src/$part/$file" "$dest/$file" || fail "$system: wrong $part $file"
-            case $part in
-                apps|desktop)
-                    rev=$(sed -n 's/^LOPIX_LIBS_REV[[:space:]]*:= *//p' "$src/$part/dependencies.lock")
+            cmp "$src/$repo/$file" "$dest/$file" || fail "$system: wrong $part $file"
+            case $repo in
+                apps|desktop|keyring)
+                    rev=$(sed -n 's/^LOPIX_LIBS_REV[[:space:]]*:= *//p' "$src/$repo/dependencies.lock")
                     cmp "$src/libs/$rev/$file" "$dest/lopix-libs/$file" || fail "$system: wrong $part library $file" ;;
             esac
         done
     done
 done
 pass "each package carries its own terms and those of its pinned libraries"
+
+grep -Eq '^keyring [0-9a-f]{40}$' "$src/REVISIONS" || fail "missing keyring revision"
+[ ! -e "$src/keyring/src/login" ] && [ ! -e "$src/keyring/src/main.fsc" ] &&
+    [ ! -e "$src/keyring/tests" ] || fail "export includes test-only code"
+if grep -E '(/pam_lopix_keyring|/lopix-keyring-login|/org.freedesktop.secrets.service|/lopix-keyring.service)' "$work/files"; then
+    fail "packages must not change login or activate a provider"
+fi
+for system in arch debian fedora44 fedora45; do
+    case $system in arch|fedora45) abi=4 ;; *) abi=3 ;; esac
+    case $system in fedora*) table=fedora ;; *) table=$system ;; esac
+    private=$work/$system/usr/lib/lopix
+    for exe in "$private"/* "$work/$system"/usr/bin/*; do
+        [ -f "$exe" ] && [ ! -L "$exe" ] || continue
+        libs=$(readelf -d "$exe" 2>/dev/null | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p')
+        crypto=$(printf '%s\n' "$libs" | grep -E '^lib(crypto|ssl|sodium)\.' || :)
+        case ${exe##*/} in
+            lopix-keyring|lopix-settings|lopix-secret-agent) [ -n "$crypto" ] || fail "missing crypto in $exe" ;;
+            lopix-keyring-prompt|lopix-locker) [ -z "$crypto" ] || fail "unexpected crypto in $exe" ;;
+        esac
+        [ -z "$crypto" ] || [ "$crypto" = "libcrypto.so.$abi" ] || fail "wrong ABI in $exe"
+        case ${exe##*/} in
+            lopix-keyring) pkg=lopix-keyring ;;
+            lopix-keyring-prompt|lopix-secret-agent) pkg=lopix-keyring-desktop ;;
+            *) continue ;;
+        esac
+        [ -x "$exe" ] && [ ! -u "$exe" ] && [ ! -g "$exe" ] || fail "wrong mode for $exe"
+        awk -F '\t' -v p="$pkg" '$1 == p && $2 == "needs" { print $4 }' \
+            "$src/desktop/packaging/$table/depends.tsv" | tr ' ' '\n' |
+            sed "s/^libcrypto\.so\.3$/libcrypto.so.$abi/" >"$work/declared"
+        for lib in $libs; do
+            grep -Fxq "$lib" "$work/declared" || fail "$pkg omits $lib on $system"
+        done
+    done
+done
+pass "target crypto ABI, secret service dependencies and optional package boundaries"
+sh "$root/tests/packaging/optional.sh" "$src" "$work/bundle" || fail "optional bundle installation"
+pass "opt-in bundle install, upgrade, removal and vault preservation"
 
 if grep -rlaF -e "$HOME/" -e "$root" -e "$src" "$work/arch" ||
     grep -rlaE '@[A-Z]{3,}@' "$work/arch"; then
@@ -58,7 +105,7 @@ done
 pass "no path of the builder, no missing library"
 
 mkdir "$work/again"
-for part in server composite desktop apps libs; do cp -R "$src/$part" "$work/again/$part"; done
+for part in server composite desktop apps keyring libs; do cp -R "$src/$part" "$work/again/$part"; done
 FICSH_ROOT=$ficsh sh "$tree" build "$work/again"
 diff -r "$src/out" "$work/again/out" || fail "another folder gives other programs"
 pass "the same source gives the same programs"

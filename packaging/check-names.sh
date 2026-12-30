@@ -59,7 +59,15 @@ for d; do
         /^#/ || !NF { next }
         { n = split($3, name, / *\| */); m = split($4, item, " ")
           for (i = 1; i <= m; i++) { if (item[i] == "-") item[i] = "="
-            if (d == "fedora" && fedora == 45 && item[i] == "libcrypto.so.3") item[i] = "libcrypto.so.4"
+            if (d == "fedora" && fedora == 45) {
+                # Fedora 45 also moved the optional media libraries to FFmpeg 9.
+                if (item[i] == "libcrypto.so.3") item[i] = "libcrypto.so.4"
+                else if (item[i] == "libavutil.so.60") item[i] = "libavutil.so.61"
+                else if (item[i] == "libavcodec.so.62") item[i] = "libavcodec.so.63"
+                else if (item[i] == "libavformat.so.62") item[i] = "libavformat.so.63"
+                else if (item[i] == "libswresample.so.6") item[i] = "libswresample.so.7"
+                else if (item[i] == "libswscale.so.9") item[i] = "libswscale.so.10"
+            }
             ok = 0; for (k = 1; k <= n; k++) if ((item[i], name[k]) in has) ok = 1
             if (!ok) { print d ": " (item[i] == "=" ? "there is no " : item[i] " is not in ") $3; bad = 1 } else good++ } }
         END { print d ": " good + 0 " names, libraries and programs found"; exit bad }' "$(file_for "$d")" "$table" || bad=1

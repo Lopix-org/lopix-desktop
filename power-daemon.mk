@@ -9,7 +9,7 @@ power-daemon-check: $(LIB_INPUTS)
 	$(COMPILE) -I tests --check tests/power_daemon/run.fsc
 	$(COMPILE) -I tests --check tests/power_daemon/locker.fsc
 
-build/lopix-powerd: src/session/power_daemon.fsc $(POWER_DAEMON_INPUTS) | build
+build/lopix-powerd: src/session/power_daemon.fsc src/session/background.fsc $(POWER_DAEMON_INPUTS) | build
 	$(COMPILE) $< -o $@
 
 build/power-bus.conf: tests/power_inhibitors/bus.conf | build

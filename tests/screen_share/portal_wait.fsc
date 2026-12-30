@@ -1,0 +1,134 @@
+// older portal sessions must not overflow the poll set or starve behind newer ones.
+import session.screen_share_portal as portal
+import shared.bus
+import shared.event_wait as wait
+import std.mem
+import std.os
+import std.process
+import std.testing
+
+extern "libc.so.6" fn pipe2(ends: *i32, flags: i32) -> i32
+extern "libdbus-1.so.3" fn dbus_message_iter_open_container(it: *Iter, kind: i32, sig: *const u8, sub: *Iter) -> i32
+extern "libdbus-1.so.3" fn dbus_message_iter_close_container(it: *Iter, sub: *Iter) -> i32
+extern "libdbus-1.so.3" fn dbus_message_set_sender(m: *void, sender: *const u8) -> i32
+extern "libdbus-1.so.3" fn dbus_message_set_serial(m: *void, serial: u32)
+
+var next_serial: u32 = 1
+fn make_create(path: *const u8) -> *void {
+    let m = dbus_message_new_method_call(portal.NAME, portal.ROOT, portal.CAST, "CreateSession")
+    if m == null { return null }
+    dbus_message_set_serial(m, next_serial)
+    next_serial += 1
+    let _ = dbus_message_set_sender(m, ":1.99")
+    var it: Iter
+    var list: Iter
+    dbus_message_iter_init_append(m, &it)
+    var req: *const u8 = "/req/1"
+    var app: *const u8 = "app.test"
+    let _ = dbus_message_iter_append_basic(&it, 'o', &req as *const void)
+    let _ = dbus_message_iter_append_basic(&it, 'o', &path as *const void)
+    let _ = dbus_message_iter_append_basic(&it, 's', &app as *const void)
+    let _ = dbus_message_iter_open_container(&it, 'a', "{sv}", &list)
+    let _ = dbus_message_iter_close_container(&it, &list)
+    return m
+}
+
+fn path_for(i: i64, out: *u8) {
+    let base = "/org/freedesktop/portal/desktop/session/s"
+    let n = str_len(base)
+    mem_copy_bytes(out, base, n)
+    out[n] = ('0' + (i / 10) as u8)
+    out[n + 1] = ('0' + (i % 10) as u8)
+    out[n + 2] = 0
+}
+
+fn count_sessions() -> i64 {
+    var n = 0
+    var s = portal.first
+    while s != null { n += 1; s = s.next }
+    return n
+}
+
+fn poll_capacity() {
+    test_expect(wait.open_signals(), "signal pipe")
+    defer wait.close_signals()
+    portal.link = open_bus()
+    test_expect(portal.link != null, "private bus")
+    if portal.link == null { return }
+    defer {
+        while portal.first != null { portal.drop(portal.first) }
+        close_bus(portal.link)
+        portal.link = null
+    }
+
+    // Create 16 concurrent sessions (> old 13 child slots) with live cat children.
+    let how = ProcOpts { stdin_mode: PROC_STDIO_PIPE, stdout_mode: PROC_STDIO_PIPE, stderr_mode: PROC_STDIO_NULL }
+    var oldest: *portal.Session = null
+    for i in 0..16 {
+        var p: [64]u8
+        path_for(i, &p[0])
+        let m = make_create(&p[0])
+        test_expect(m != null, "create message")
+        if m == null { return }
+        portal.create(m)
+        dbus_message_unref(m)
+        let s = portal.find(&p[0])
+        test_expect(s != null, "session created")
+        if s == null { return }
+        if i == 0 { oldest = s }
+        s.child = proc_spawn(["/bin/cat"][..], &how)
+        test_expect(s.child != null, "cat child")
+        if s.child == null { return }
+    }
+
+    // Signal (slot 0) + bus + X = 3 fixed slots, then all 16 children must fit.
+    var dummy_bus: [2]i32
+    var dummy_x: [2]i32
+    test_expect(pipe2(&dummy_bus[0], 0x80800) == 0 && pipe2(&dummy_x[0], 0x80800) == 0, "dummy fds")
+    defer {
+        os_close(dummy_bus[0] as i64); os_close(dummy_bus[1] as i64)
+        os_close(dummy_x[0] as i64); os_close(dummy_x[1] as i64)
+    }
+
+    var w: wait.Wait
+    wait.begin(&w)
+    let _ = wait.add(&w, dummy_bus[0], wait.READ)
+    let _ = wait.add(&w, dummy_x[0], wait.READ)
+    var oldest_slot = -1
+    var fit = true
+    var s = portal.first
+    while s != null {
+        if s.child != null {
+            let at = wait.add(&w, s.child.stdout_fd as i32, wait.READ)
+            if at < 0 { fit = false }
+            if s == oldest { oldest_slot = at }
+        }
+        s = s.next
+    }
+    test_expect(fit, "all 16 active children fit in Wait alongside fixed fds")
+    test_expect(oldest_slot >= 0, "oldest session at tail of list has a poll slot")
+
+    // Signal the oldest child; block() must wake immediately with its slot ready.
+    if oldest != null && oldest.child != null && oldest_slot >= 0 {
+        let msg = "NO\n"
+        let _ = os_write(oldest.child.stdin_fd, msg, 3)
+        wait.before(&w, os_clock_ns() + 1000000000)
+        test_expect(wait.block(&w) && wait.ready(&w, oldest_slot), "oldest child wakes immediately")
+    }
+
+    // Flood beyond capacity: portal must cap admission cleanly so the poll set never overflows.
+    for i in 16..70 {
+        var p: [64]u8
+        path_for(i, &p[0])
+        let m = make_create(&p[0])
+        if m != null { portal.create(m); dbus_message_unref(m) }
+    }
+    let total = count_sessions()
+    test_expect(total <= wait.SLOTS - 3, "session admission stays within Wait slot capacity")
+    test_expect(total >= 16, "at least 16 concurrent sessions are still admitted")
+}
+
+fn main() -> i64 {
+    poll_capacity()
+    return test_finish()
+}

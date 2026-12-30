@@ -35,6 +35,7 @@ import session.date_words
 import session.desktop_look
 import session.idle_source as idle
 import session.lock_covers
+import session.lock_wait
 import shared.lock_mark
 import shared.login_session as login
 import session.lock_view
@@ -69,12 +70,6 @@ struct PollFd { fd: i32, events: i16, revents: i16 }
 // What the program ends with. The one that started it decides what is next.
 enum LockEnd { Unlocked = 0, Bad = 1, NoScreen = 2, NoGrab = 3, Lost = 4, Replaced = 5, NoServer = 6, Open = 7 }
 
-const GRAB_MS = 3000
-const GRAB_STEP_MS = 25
-// While nobody is there: how often the grabs are tried, and how much later than
-// the start of the wait input has to be to count.
-const WAIT_STEP_MS = 250
-const TOUCH_MS = 100
 // A check that hangs longer than any fingerprint reader waits.
 const CHECK_MS = 120000
 const POWER_MS = 10000
@@ -116,7 +111,7 @@ struct LockScreen {
     // What a sound or brightness key has set, until this time. 0 when nothing shows.
     clock_key: u32, level_key: u32, level: [LEVEL_TEXT]u8, level_due: i64, say_level: bool,
     picture: UserPicture,
-    login: login.Login,
+    login: login.Login, login_open: bool,
     power: pa.Adapter, can: [POWER_ACTIONS]bool, asked: i64, asking: bool, ask_again: bool,
     menu: PopupMenu, menu_notice: bool, ask: i64, asked_input: InputState, dialog: DialogView, dialog_at: Box,
     bridge: at.Bridge, slots: [LOCK_SLOTS]at.Node, reading: bool, say: bool,
@@ -747,54 +742,92 @@ fn lock_event(s: *LockScreen, raw: *const ev.Event) {
 
 // --- start and end
 
-fn hold_input(s: *LockScreen, locked: bool) -> i64 {
-    let until = lock_now()+GRAB_MS
-    var waited = false
-    loop {
-        if acquire_grabs(&s.d,&s.grabs,s.d.screen.root,0) { s.grab_waited = waited; return LockEnd.Unlocked }
-        waited = true
-        // Another locker has taken over and ended this connection.
-        if x.xcb_connection_has_error(s.d.conn) != 0 { return LockEnd.Lost }
-        // An open menu closes when it sees the covers. One that has covered
-        // the screen before never gives it back.
-        if !locked && lock_now() >= until {
-            if s.r.wait { return wait_for_input(s) }
-            return LockEnd.NoGrab
-        }
-        os_sleep_ms(GRAB_STEP_MS as i64)
+// Service covers, hotplug, look/clock changes, and (during recovery) logind
+// Unlock while waiting for another client to release keyboard/pointer grabs.
+fn wait_for_grab_poll(s: *LockScreen, locked: bool, limit_ms: i64) {
+    var fds: [4]PollFd
+    var n = 1
+    fds[0] = PollFd { fd:xcb_get_file_descriptor(s.d.conn),events:1 }
+    var limit = limit_ms
+    let us = (os_clock_ns()/1000) as u64
+    if locked && s.login_open {
+        var asks = PollFd {}
+        let asks_due = login.interest(&s.login,&asks.fd,&asks.events)
+        if asks.fd >= 0 { fds[n] = asks; n += 1 }
+        if asks_due != 0 { limit = sooner_ms(us,(asks_due/1000) as u64,limit) }
     }
-    return LockEnd.NoGrab
+    let now = lock_now()
+    if s.look_due != 0 { limit = min_i64(limit,max_i64(0,s.look_due-now)) }
+    if s.level_due != 0 { limit = min_i64(limit,max_i64(0,s.level_due-now)) }
+    poll(&fds[0],n as u64,limit as i32)
 }
 
-// Another program holds the mouse or the keyboard, and nobody may be there to end
-// that. The covers stay, and the lock is complete as soon as it lets go. When
-// somebody is there and it still does not, give up: nobody could type a password.
-fn wait_for_input(s: *LockScreen) -> i64 {
+fn hold_input(s: *LockScreen, locked: bool) -> i64 {
     let d = &s.d
+    var gw: GrabWait
+    grab_begin(&gw,locked,s.r.wait,lock_now())
     var info: sync.SyncInfo
     var counter: u32
-    if !sync.initialize(d,&info) || !idle.list_idle(d,&counter) { return LockEnd.NoGrab }
-    if s.r.ready_fd >= 0 { write(s.r.ready_fd,"W",1) }
-    let since = lock_now()
-    var touched: i64
+    var have_sync = false
     loop {
-        if acquire_grabs(d,&s.grabs,d.screen.root,0) { read_keys(s); return LockEnd.Unlocked }
-        if x.xcb_connection_has_error(d.conn) != 0 { return LockEnd.Lost }
         let now = lock_now()
-        if touched == 0 {
+        if locked && s.login_open && system_opens(s) {
+            s.open = true
+            s.grab_waited = gw.waited
+            return LockEnd.Unlocked
+        }
+        if grab_due(&gw,now) {
+            let got = acquire_grabs(d,&s.grabs,d.screen.root,0)
+            let err = !got && x.xcb_connection_has_error(d.conn) != 0
+            var has_idle = false
             var quiet: i64
-            if sync.query_counter(d,counter,&quiet) != 0 { return LockEnd.NoGrab }
-            if now-quiet > since+TOUCH_MS { touched = now }
-        } else if now >= touched+GRAB_MS { return LockEnd.NoGrab }
-        // What is typed goes to the other program. Here only the screen counts.
+            if !got && !err && grab_entering_patient(&gw,now) {
+                have_sync = sync.initialize(d,&info) && idle.list_idle(d,&counter)
+            }
+            if !got && !err && have_sync && grab_need_idle(&gw,now) {
+                has_idle = sync.query_counter(d,counter,&quiet) == 0
+            }
+            var say_wait = false
+            let act = grab_step(&gw,now,got,err,false,has_idle,quiet,&say_wait)
+            if say_wait && s.r.ready_fd >= 0 { write(s.r.ready_fd,"W",1) }
+            match act {
+                GrabAction.Acquired => {
+                    s.grab_waited = gw.waited
+                    if gw.waited { read_keys(s) }
+                    return LockEnd.Unlocked
+                }
+                GrabAction.Lost => { return LockEnd.Lost }
+                GrabAction.Unlocked => { s.open = true; s.grab_waited = gw.waited; return LockEnd.Unlocked }
+                GrabAction.GiveUp => { return LockEnd.NoGrab }
+                GrabAction.KeepWaiting => {}
+            }
+        }
+        // Stay responsive while grabs are contested: keep covers raised and
+        // cover newly attached monitors, and keep clock/look current.
         var e: ev.Event
-        while ev.next(d,false,&e) > 0 { kb.observe(&s.keys,&e); screen_changed(s,&e) }
+        loop {
+            let got = ev.next(d,false,&e)
+            if got < 0 { return LockEnd.Lost }
+            if got == 0 { break }
+            kb.observe(&s.keys,&e)
+            screen_changed(s,&e)
+        }
         if s.raise { s.raise = false; if covers_buried(d,&s.covers) { covers_raise(d,&s.covers) } }
-        if s.look_due != 0 && now >= s.look_due { follow_look(s) }
+        let after = lock_now()
+        if s.look_due != 0 && after >= s.look_due { follow_look(s) }
         level_turn(s)
         read_clock(s)
         if s.dirty { s.dirty = false; paint_screen(s) }
-        if touched == 0 { os_sleep_ms(WAIT_STEP_MS as i64) } else { os_sleep_ms(GRAB_STEP_MS as i64) }
+        if locked && s.login_open && system_opens(s) {
+            s.open = true
+            s.grab_waited = gw.waited
+            return LockEnd.Unlocked
+        }
+        // Requests above may have queued events before sleeping.
+        let more = ev.next(d,false,&e)
+        if more < 0 { return LockEnd.Lost }
+        if more > 0 { kb.observe(&s.keys,&e); screen_changed(s,&e); continue }
+        wait_for_grab_poll(s,locked,grab_timeout_ms(&gw,lock_now()))
     }
     return LockEnd.NoGrab
 }
@@ -882,6 +915,9 @@ fn cover_all(s: *LockScreen) -> i64 {
     if locked {
         let end = take_over(s,known)
         if end != LockEnd.Unlocked { return end }
+        // Listen to logind Unlock even while grabs are contested in recovery.
+        login.open(&s.login,true)
+        s.login_open = true
     }
     win.set_input_focus(d,s.covers.items[s.covers.main].window,1,0)
     let held = hold_input(s,locked)
@@ -889,6 +925,7 @@ fn cover_all(s: *LockScreen) -> i64 {
         win.set_input_focus(d,s.focus,1,0)
         return held
     }
+    if s.open { return LockEnd.Unlocked }
     if !locked && !write_lock(s) { return LockEnd.NoScreen }
     if !locked || s.grab_waited { covers_clean(d,s.mark) }
     return LockEnd.Unlocked
@@ -902,7 +939,7 @@ fn uncover(s: *LockScreen) -> bool {
     stop_reading(s)
     picture_end(&s.picture)
     pa.close(&s.power)
-    login.close(&s.login)
+    if s.login_open { login.close(&s.login); s.login_open = false }
     xcb_grab_server(d.conn)
     var now: LockMark
     let ours = !read_lock_mark(d,s.lock,&now) || now.stamp == s.r.stamp
@@ -981,11 +1018,21 @@ fn run_lock(r: LockRequest) -> i64 {
     }
     let covered = cover_all(s)
     // The server removes the windows with the connection, unless they stay on purpose.
-    if covered != LockEnd.Unlocked { x.disconnect(&s.d); return covered }
+    if covered != LockEnd.Unlocked {
+        if s.login_open { login.close(&s.login); s.login_open = false }
+        x.disconnect(&s.d)
+        return covered
+    }
+    if s.open {
+        if !uncover(s) { return LockEnd.Replaced }
+        if r.ready_fd >= 0 { write(r.ready_fd,"U",1) }
+        x.disconnect(&s.d)
+        return LockEnd.Unlocked
+    }
     if r.ready_fd >= 0 { write(r.ready_fd,"R",1) }
     open_reader(s)
     // At once, so that no Unlock is missed.
-    login.open(&s.login,true)
+    if !s.login_open { login.open(&s.login,true); s.login_open = true }
     pa.open(&s.power,true)
     // The screen is locked already, whatever happens with the picture.
     picture_ask(&s.picture,r.user)

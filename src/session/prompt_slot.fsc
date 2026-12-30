@@ -1,0 +1,90 @@
+// One private user-bus connection per native password dialog. Session sees
+// only the unique bus owner and a generation. It cannot inspect the question.
+import lopix.service.client as service
+import lopix.service.bus as sd
+import shared.bus as session
+import shared.event_wait as wait
+import std.mem
+import std.os
+const METHOD = "AcquirePrompt"
+const REVOKED = "PromptRevoked"
+const QUEUE_NS = 2000000000
+const ACTIVE_NS = 120000000000
+const RETRY_NS = 40000000
+enum State { New, Waiting, Held, Standalone, Cancelled }
+struct Slot {
+    client:service.Client, filter:*void, state:State,
+    epoch:u64, retry:i64, end:i64, revoked:bool, more:bool
+}
+extern "libsystemd.so.0" fn sd_bus_add_filter(b:*void,slot:**void,callback:sd.Handler,data:*void) -> i32
+extern "libsystemd.so.0" fn sd_bus_message_is_signal(m:*void,iface:*const u8,name:*const u8) -> i32
+extern "libsystemd.so.0" fn sd_bus_message_get_path(m:*void) -> *const u8
+fn notice(m:*void,data:*void,err:*void) -> i32 {
+    if sd_bus_message_is_signal(m,session.SERVICE,REVOKED)<=0 { return 0 }
+    let s = data as *Slot
+    let sender = sd.sd_bus_message_get_sender(m)
+    let path = sd_bus_message_get_path(m)
+    var epoch:u64
+    if sender==null || path==null || !str_equal(sender,&s.client.owner) || !str_equal(path,session.OBJECT) ||
+       sd.sd_bus_message_has_signature(m,"t")<=0 || sd.sd_bus_message_read_basic(m,'t',&epoch)<=0 { return 0 }
+    if s.epoch==0 || epoch==s.epoch { s.revoked=true }
+    return 1
+}
+fn close(s:*Slot) {
+    if s.filter!=null { sd.sd_bus_slot_unref(s.filter) }
+    if s.client.bus!=null { service.close(&s.client) }
+    *s = Slot {}
+}
+fn argument(m:*void,epoch:*void) -> bool { return sd.sd_bus_message_append_basic(m,'t',epoch)>=0 }
+fn decide(s:*Slot,now:i64) -> State {
+    if s.state==State.Cancelled { return State.Cancelled }
+    if s.state==State.New {
+        s.end = now+QUEUE_NS
+        // A standalone Polkit agent can operate without a Lopix session.
+        // Never fall back after observing a Session owner.
+        if service.open(&s.client,session.SERVICE,false)!=service.Error.None { return State.Standalone }
+        if sd_bus_add_filter(s.client.bus,&s.filter,notice,s)<0 { return State.Cancelled }
+        s.state = State.Waiting
+    }
+    if s.state==State.Standalone { return State.Standalone }
+    if now>=s.end { return State.Cancelled }
+    let c = &s.client
+    for i in 0..32 {
+        let rc = service.dispatch(c)
+        if rc<0 || c.generation>1 || s.revoked { return State.Cancelled }
+        s.more = rc>0
+        if rc==0 { break }
+    }
+    if c.state==service.State.Absent && s.epoch==0 { return State.Standalone }
+    if s.state==State.Held { return State.Held }
+    if c.state==service.State.Discovering || c.state==service.State.Pending { return State.Waiting }
+    if c.state==service.State.Complete && s.retry==0 {
+        var decision:u64
+        if c.error!=service.Error.None || sd.sd_bus_message_read_basic(c.reply,'t',&decision)<=0 || decision<2 { return State.Cancelled }
+        let epoch = decision>>1
+        if s.epoch!=0 && s.epoch!=epoch { return State.Cancelled }
+        s.epoch = epoch
+        if (decision & 1)!=0 { s.end = now+ACTIVE_NS; return State.Held }
+        s.retry = now+RETRY_NS
+    }
+    if now>=s.retry {
+        let method = service.Method { path:session.OBJECT,interface:session.SERVICE,member:METHOD,signature:"t",encode:argument,data:&s.epoch }
+        if service.request(c,method,500)!=service.Error.None { return State.Cancelled }
+        s.retry = 0
+    }
+    return State.Waiting
+}
+fn available(s:*Slot) -> bool {
+    s.state = decide(s,os_clock_ns())
+    return s.state==State.Held || s.state==State.Standalone
+}
+fn watch(s:*Slot,w:*wait.Wait) -> bool {
+    if s.state==State.Standalone { return true }
+    var interest:service.Interest
+    if !service.interest(&s.client,&interest) { return false }
+    if s.more { wait.before(w,1) }
+    if interest.deadline_us<0x20000000000000u64 { wait.before(w,interest.deadline_us as i64*1000 | 1) }
+    wait.before(w,s.retry)
+    wait.before(w,s.end)
+    return wait.add(w,interest.fd,interest.events)>=0
+}

@@ -6,7 +6,7 @@ POLKIT_AGENT_INPUTS = $(wildcard src/session/*.fsc src/shell/*.fsc) $(POLKIT_INP
 LOCKER_INPUTS = src/session/locker.fsc src/session/*.fsc $(SHARED_INPUTS) ses05.mk
 
 # Each part has its own server, bus and services, so they run side by side.
-POLKIT_PARTS := polkit-agent-dialog polkit-agent-held polkit-agent-desktop polkit-agent-session
+POLKIT_PARTS := polkit-agent-dialog polkit-agent-held polkit-agent-desktop polkit-agent-session polkit-agent-slots
 .PHONY: polkit-agent-check polkit-agent-test polkit-agent-shots $(POLKIT_PARTS)
 polkit-agent-check: $(LIB_INPUTS)
 	$(COMPILE) --check src/session/polkit_agent.fsc
@@ -33,7 +33,7 @@ build/fake_logind: $(POLKIT_DIR)/fake_logind.fsc $(SHARED_INPUTS) polkit-agent.m
 build/fake_polkitd: $(POLKIT_DIR)/fake_polkitd.fsc $(SHARED_INPUTS) polkit-agent.mk | build
 	$(COMPILE) $< -o $@
 
-build/polkit-agent-test: $(POLKIT_DIR)/run.fsc $(POLKIT_INPUTS) polkit-agent.mk | build
+build/polkit-agent-test: $(POLKIT_DIR)/run.fsc $(POLKIT_INPUTS) src/session/prompt_slot.fsc polkit-agent.mk | build
 	$(COMPILE) -I tests $< -o $@
 
 build/polkit-agent-bus.conf: $(POLKIT_DIR)/bus.conf polkit-agent.mk | build
@@ -50,6 +50,7 @@ POLKIT_TEST_DEPS = build/polkit-agent-test build/polkit-agent-bus.conf build/fak
 
 POLKIT_PRIVATE_EXTRA = --bind "$(CURDIR)/build/polkit-shots" /out --ro-bind "$(CURDIR)/build/session-noagent" /session-noagent
 polkit-agent-test: polkit-agent-check $(POLKIT_PARTS)
+polkit-agent-slots: build/lopix-keyring-prompt
 $(POLKIT_PARTS): PRIVATE_EXTRA = $(POLKIT_PRIVATE_EXTRA)
 $(POLKIT_PARTS): $(POLKIT_TEST_DEPS)
 	mkdir -p build/polkit-shots

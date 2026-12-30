@@ -1,8 +1,8 @@
 // Where the pictures of the screen come from, for a recording and for sharing. This is
 // the only file that knows it. It uses what every X server has, as other recorders do:
 // DAMAGE says when something changed and where, so nothing is asked for while the
-// screen stands still. MIT-SHM GetImage brings the changed rows. A window is read from
-// its own memory (Composite), whatever covers it. The pointer is not in any of them:
+// screen stands still. MIT-SHM GetImage brings only the changed parts, pipelined in one
+// batch. A window is read from its own memory (Composite), whatever covers it. The pointer is not in any of them:
 // XFIXES has its picture, and it is drawn in here, or told apart from the picture.
 // A recorder has one piece of memory for a picture and calls news. Who gives pictures away
 // has several, because others still read the last ones: it calls look for what is new, and fill
@@ -14,6 +14,7 @@ import record.card as cards
 import record.guard as guards
 import record.lock_watch as locks
 import shared.room as rooms
+import shared.on_screen as screen
 import shared.x11_extension as ext
 import shared.window_capture as probes
 import std.fs
@@ -73,7 +74,10 @@ const RECTS = 32
 const RAW_MOTION = 17
 const NEVER = 0x7fffffffffffffff
 const EMPTY_NS = 50000000 // At most this long to notice a real change after an empty check
-const ROWS_BETWEEN = 16 // One request for two parts that are so near
+const ROWS_BETWEEN = 16 // One request for two full-width parts that are so near
+const MERGE_PIXELS = 4096 // Upper bound on extra pixels to save one request
+const REGION_LIMIT = 4096 // Bound the work on one XFIXES reply
+const SCRATCH_MIN = 256*256*4
 const XR24 = 0x34325258u32
 
 // Whole is all monitors together.
@@ -90,7 +94,7 @@ struct Part { x: i64, y: i64, w: i64, h: i64 }
 struct Shot {
     buffer: i64, bytes: *const u8, stride: i64, width: i64, height: i64,
     // When it was taken, by os_clock_ns.
-    stamp: i64,
+    stamp: i64, generation: u64,
     // What is not as in the picture before.
     parts: [RECTS+2]Part, count: i64,
 }
@@ -116,12 +120,14 @@ struct Pictures {
     d: *const Display, on: bool, place: Place, asked: Place, card: bool, shared: bool,
     probe: probes.Capture, watch: mon.Watch,
     // What is read, and what tells of changes.
-    source: u32, depth: u8, border: i64, inset: i64, damage: u32, region: u32,
+    source: u32, source_damage: u32, watched_top: u32, depth: u8, border: i64, inset: i64, damage: u32, region: u32,
     // Something changed, all of it is new, the size is another one.
-    dirty: bool, damaged: bool, whole: bool, resized: bool, hidden: bool, gone: bool, redirected: bool,
+    dirty: bool, damaged: bool, whole: bool, resized: bool, hidden: bool, gone: bool, redirected: bool, active: bool,
+    rate_check: bool, outputs_changed: bool,
     guard: guards.Guard, lock: *locks.LockWatch,
     period: i64, due: i64,
-    own: Target, all: [TARGETS]*Target, count: i64,
+    own: Target, scratch: Target, all: [TARGETS]*Target, count: i64,
+    read_pixels: i64, read_requests: i64,
     // Whether the card can read the window's own memory. Our pixmap then misses what
     // happened meanwhile. memory[0] is that of `own`.
     gc: u32, direct: bool, memory: [2]cards.Memory,
@@ -140,8 +146,12 @@ fn available(d: *const Display) -> bool { return has(d,"DAMAGE") && has(d,"MIT-S
 // Everything on the server goes with stop.
 fn start(p: *Pictures,d: *const Display,place: *const Place,how: How) -> bool {
     *p = Pictures { d:d,place:*place,asked:*place,lock:how.lock,card:how.card,shared:how.shared,wanted:how.arrow != Arrow.None,apart:how.arrow == Arrow.Apart,
-        period:1000000000/how.rate,dirty:true,whole:true }
-    p.guard.on = how.guarded && place.kind == Kind.Window
+        period:1000000000/how.rate,dirty:true,whole:true,active:true }
+    if how.lock != null { p.active = !how.lock.locked }
+    // All processor window reads need the same isolation, including a
+    // recording borrowed from an existing compositor redirect.
+    p.guard.on = place.kind == Kind.Window && (how.guarded || !how.card)
+    p.guard.recording = !how.guarded
     probes.probe(d,&p.probe)
     p.on = p.probe.damage_ok && p.probe.xfixes_ok && begin(p)
     if !p.on { stop(p) }
@@ -163,11 +173,9 @@ fn begin(p: *Pictures) -> bool {
         return measure(p) && renew(p)
     }
     if p.place.kind == Kind.Window {
+        p.place.id = screen.frame_of(d,p.place.id)
         watched = p.place.id
         if !p.probe.composite_ok || select_events(d,watched,STRUCTURE) != 0 { return false }
-        // Its own memory also when no compositor runs.
-        if check(d,xcb_composite_redirect_window_checked(d.conn,watched,0)) != 0 { return false }
-        p.redirected = true
     }
     if p.wanted { watch_pointer(p) }
     let damage = xcb_generate_id(d.conn)
@@ -190,7 +198,7 @@ fn stop(p: *Pictures) {
     drop_pointer(p)
     if p.damage != 0 { let _ = check(d,probes.xcb_damage_destroy_checked(d.conn,p.damage)) }
     if p.region != 0 { let _ = check(d,xcb_xfixes_destroy_region_checked(d.conn,p.region)) }
-    if p.redirected { let _ = check(d,xcb_composite_unredirect_window_checked(d.conn,p.place.id,0)) }
+    release_redirect(p)
     if p.wanted {
         let _ = check(d,xcb_xfixes_select_cursor_input_checked(d.conn,d.screen.root,0))
         select_motion(p,0)
@@ -214,6 +222,8 @@ fn measure(p: *Pictures) -> bool {
     p.depth = g.depth
     match q.kind {
         Kind.Window => {
+            q.x = g.x as i64
+            q.y = g.y as i64
             if p.guard.on {
                 // Without the border, because nobody tells what is in its memory.
                 p.inset = g.border as i64
@@ -253,7 +263,41 @@ fn left(p: *const Pictures) -> i64 { if p.place.kind == Kind.Window { return p.i
 fn top(p: *const Pictures) -> i64 { if p.place.kind == Kind.Window { return p.inset } return p.place.y }
 
 fn drop_source(p: *Pictures) {
+    if p.source_damage != 0 { let _ = check(p.d,probes.xcb_damage_destroy_checked(p.d.conn,p.source_damage)); p.source_damage = 0 }
     if p.place.kind == Kind.Window && p.source != 0 { let _ = check(p.d,pix.xcb_free_pixmap_checked(p.d.conn,p.source)); p.source = 0 }
+}
+// When borrowing a compositor's redirect, watch damage on the named pixmap too:
+// if the compositor later unredirects the window, window damage arrives without
+// pixmap damage and capture falls back to its own redirect.
+fn watch_source(p: *Pictures) -> bool {
+    if p.redirected { return true }
+    let id = xcb_generate_id(p.d.conn)
+    if check(p.d,probes.xcb_damage_create_checked(p.d.conn,id,p.source,3)) != 0 { return false }
+    p.source_damage = id
+    return true
+}
+fn release_redirect(p: *Pictures) {
+    if !p.redirected { return }
+    let _ = check(p.d,xcb_composite_unredirect_window_checked(p.d.conn,p.place.id,0))
+    p.redirected = false
+}
+// Do not keep a window redirected while nobody is reading or while locked.
+fn set_active(p: *Pictures,active: bool) {
+    if !p.on || p.active == active { return }
+    p.active = active
+    if p.place.kind != Kind.Window { return }
+    if !active {
+        release_redirect(p)
+        drop_source(p)
+        if p.guard.on { p.guard.fresh = true; p.guard.due = NEVER }
+        return
+    }
+    if p.guard.on {
+        p.guard.fresh = true
+        p.guard.due = min_i64(p.guard.due,os_clock_ns())
+    } else if !p.hidden && p.source == 0 {
+        p.resized = true
+    }
 }
 fn drop_target(d: *const Display,t: *Target) {
     if t.seg != 0 { let _ = check(d,xcb_shm_detach_checked(d.conn,t.seg)) }
@@ -268,6 +312,7 @@ fn give_up_memory(p: *Pictures) {
     let d = p.d
     if !p.shared { leave(p,&p.own) }
     drop_target(d,&p.own)
+    drop_target(d,&p.scratch)
     if p.memory[1].fd > 0 { os_close(p.memory[1].fd) }
     for &m in p.memory { *m = cards.Memory {} }
     if p.gc != 0 { let _ = check(d,pix.xcb_free_gc_checked(d.conn,p.gc)) }
@@ -296,11 +341,27 @@ fn renew(p: *Pictures) -> bool {
     if p.shared { return true }
     return shared_memory(p.d,&p.own,p.place.w*p.place.h*4) && join(p,&p.own)
 }
-// The memory that the window has now. It gets another one with each new size.
+// The memory that the window has now. Try without redirecting first (a compositor
+// may already redirect it); only ask for an automatic redirect when needed.
 fn name_window(p: *Pictures) {
-    let id = xcb_generate_id(p.d.conn)
-    if check(p.d,probes.xcb_composite_name_window_pixmap_checked(p.d.conn,p.place.id,id)) != 0 { p.hidden = true; return }
-    p.source = id
+    if !p.active { return }
+    let d = p.d
+    var id = xcb_generate_id(d.conn)
+    if check(d,probes.xcb_composite_name_window_pixmap_checked(d.conn,p.place.id,id)) == 0 {
+        p.source = id
+        if watch_source(p) { return }
+        drop_source(p)
+    }
+    if !p.redirected {
+        if check(d,xcb_composite_redirect_window_checked(d.conn,p.place.id,0)) != 0 { p.hidden = true; return }
+        p.redirected = true
+        id = xcb_generate_id(d.conn)
+        if check(d,probes.xcb_composite_name_window_pixmap_checked(d.conn,p.place.id,id)) == 0 {
+            p.source = id
+            return
+        }
+    }
+    p.hidden = true
 }
 
 // Segments with a descriptor came with version 1.2.
@@ -446,10 +507,9 @@ fn drop_pointer(p: *Pictures) {
     if c.reply != null { p.d.release(c.reply as *void) }
     *c = Pointer {}
 }
-fn read_pointer(p: *Pictures) {
+fn apply_pointer(p: *Pictures,r: *u8) {
     let d = p.d
     drop_pointer(p)
-    let r = xcb_xfixes_get_cursor_image_reply(d.conn,xcb_xfixes_get_cursor_image(d.conn),null)
     if r == null { return }
     let half = r as *const u16
     let c = &p.pointer
@@ -466,18 +526,6 @@ fn read_pointer(p: *Pictures) {
     let _ = xcb_put_image(d.conn,2,map,gc,c.w as u16,c.h as u16,0,0,0,32,(c.w*c.h*4) as u32,r+32)
     let _ = check(d,pix.xcb_free_gc_checked(d.conn,gc))
     if check(d,xcb_render_create_picture_checked(d.conn,picture,map,picture_format(d,32),0,null)) == 0 { c.picture = picture }
-}
-// Where the pointer is in the picture, before anything is cut off.
-fn pointer_place(p: *const Pictures,x: *i64,y: *i64) -> bool {
-    let d = p.d
-    var id = d.screen.root
-    if p.place.kind == Kind.Window { id = p.place.id }
-    let r = xcb_query_pointer_reply(d.conn,xcb_query_pointer(d.conn,id),null)
-    if r == null { return false }
-    defer d.release(r as *void)
-    *x = r[10] as i64+p.border-left(p)-p.pointer.hot_x
-    *y = r[11] as i64+p.border-top(p)-p.pointer.hot_y
-    return (r as *const u8)[1] != 0
 }
 fn inside(p: *const Pictures,a: Part) -> Part {
     let x0 = max_i64(0,a.x)
@@ -517,10 +565,15 @@ fn put_down(p: *const Pictures,t: *Target,b: Part) {
 
 fn event(p: *Pictures,e: *const Event) {
     if !p.on { return }
-    if e.kind == p.probe.damage_event { if e.raw.words[2] == p.damage { p.damaged = true; p.dirty = true }; return }
+    if e.kind == p.probe.damage_event {
+        if p.damage != 0 && e.raw.words[2] == p.damage { p.damaged = true; p.dirty = true }
+        return
+    }
     if p.wanted && e.kind == p.probe.xfixes_event+1 { p.reshaped = true; p.dirty = true; return }
     if e.kind == 35 { if p.input != 0 && e.detail == p.input && e.raw.shorts[4] as i64 == RAW_MOTION { p.moved = true; p.dirty = true }; return }
+    let mon_ev = mon.monitor_event(&p.watch,e)
     let changed = mon.update_monitors(p.d,&p.watch,e) == 1 || (e.kind == 22 && e.window == p.watch.root)
+    if mon_ev || changed { p.outputs_changed = true; p.rate_check = true }
     if p.guard.on { guards.guard_event(p,e); return }
     if p.place.kind != Kind.Window {
         if !changed { return }
@@ -533,9 +586,12 @@ fn event(p: *Pictures,e: *const Event) {
     if e.window != p.place.id { return }
     match e.kind {
         17 => { p.gone = true; p.redirected = false; p.damage = 0 }
-        18 => { p.hidden = true }
+        18 => { p.hidden = true; release_redirect(p) }
         19 => { p.hidden = false; p.resized = true }
         22 => {
+            p.place.x = e.x as i64
+            p.place.y = e.y as i64
+            p.rate_check = true
             let b = 2*e.border as i64
             if e.width as i64+b != p.place.w || e.height as i64+b != p.place.h { p.resized = true }
         }
@@ -572,6 +628,7 @@ fn look_at(p: *Pictures,out: *Shot,now: i64) -> News {
     if !p.dirty || now < p.due || now < readable(p) { return News.None }
     p.dirty = false
     out.stamp = now
+    out.generation = p.guard.generation
     if !notice(p,out) {
         // No alarm without a new event. Further bursts leave damage pending
         // until the next check, even when the requested rate is very low.
@@ -599,47 +656,169 @@ fn follow(p: *Pictures) -> News {
 fn follow_due(p: *const Pictures) -> i64 {
     if !p.on || p.gone || p.resized { return 0 }
     if p.guard.on && p.guard.fresh { return p.guard.due }
+    if p.guard.on && p.guard.check_list { return 0 }
     return NEVER
 }
 
-// What changed since the last time, in places of the picture.
-fn changes(p: *Pictures,out: *Shot) -> bool {
-    let d = p.d
-    out.count = 0
-    // Motion alone never consumes the server's pending damage notification.
-    if !p.whole && !p.damaged { return true }
-    p.damaged = false
-    // First, so that nothing painted from here on is missed.
-    let _ = xcb_damage_subtract(d.conn,p.damage,0,p.region)
-    let r = xcb_xfixes_fetch_region_reply(d.conn,xcb_xfixes_fetch_region(d.conn,p.region),null)
-    if r == null { p.whole = true; return false }
-    defer d.release(r as *void)
-    if p.whole { out.parts[0] = Part { w:p.place.w,h:p.place.h }; out.count = 1; return true }
-    let n = (r as *const u32)[1] as i64/2
-    var list = (r+32) as *const Box
-    var many = n
-    if n > RECTS { list = (r+8) as *const Box; many = 1 } // All of them in one
-    for i in 0..many {
-        let b = list[i]
-        let part = inside(p,Part { x:b.x as i64+p.border-left(p),y:b.y as i64+p.border-top(p),w:b.w as i64,h:b.h as i64 })
-        if part.w > 0 { out.parts[out.count] = part; out.count += 1 }
-    }
-    return true
+fn box_union(a: Part,b: Part) -> Part {
+    let x0 = min_i64(a.x,b.x)
+    let y0 = min_i64(a.y,b.y)
+    let x1 = max_i64(a.x+a.w,b.x+b.w)
+    let y1 = max_i64(a.y+a.h,b.y+b.h)
+    return Part { x:x0,y:y0,w:x1-x0,h:y1-y0 }
 }
+fn merge_waste(a: Part,b: Part) -> i64 {
+    let u = box_union(a,b)
+    return u.w*u.h-a.w*a.h-b.w*b.h
+}
+fn nearby(a: Part,b: Part,waste: i64) -> bool {
+    // In particular, two points on the same scanline need not read a 4K row.
+    return waste <= min_i64(MERGE_PIXELS,max_i64(128,a.w*a.h+b.w*b.h))
+}
+fn should_merge(a: Part,b: Part,width: i64) -> bool {
+    if a.w == width && b.w == width {
+        let gap = max_i64(b.y-(a.y+a.h),a.y-(b.y+b.h))
+        if gap <= ROWS_BETWEEN { return true }
+    }
+    return nearby(a,b,merge_waste(a,b))
+}
+// Coalesce dirty rectangles without widening narrow regions into full rows.
+// Near-full-width rectangles are widened so they stream zero-copy directly into t.seg.
+fn plan_reads(parts: []const Part,width: i64,height: i64,out: []Part) -> i64 {
+    var n = 0
+    for &raw in parts {
+        let x0 = max_i64(0,raw.x)
+        let y0 = max_i64(0,raw.y)
+        let x1 = min_i64(width,raw.x+raw.w)
+        let y1 = min_i64(height,raw.y+raw.h)
+        if x1 <= x0 || y1 <= y0 || n >= out.len { continue }
+        var r = Part { x:x0,y:y0,w:x1-x0,h:y1-y0 }
+        if r.w*8 >= width*7 { r.x = 0; r.w = width }
+        out[n] = r
+        n += 1
+    }
+    var changed = true
+    while changed && n > 1 {
+        changed = false
+        var i = 0
+        while i < n && !changed {
+            var j = i+1
+            while j < n {
+                if should_merge(out[i],out[j],width) {
+                    var u = box_union(out[i],out[j])
+                    if u.w*8 >= width*7 { u.x = 0; u.w = width }
+                    out[i] = u
+                    n -= 1
+                    out[j] = out[n]
+                    changed = true
+                    break
+                }
+                j += 1
+            }
+            i += 1
+        }
+    }
+    // Order top-to-bottom, then left-to-right.
+    for i in 1..n {
+        let v = out[i]
+        var k = i
+        while k > 0 && (out[k-1].y > v.y || (out[k-1].y == v.y && out[k-1].x > v.x)) {
+            out[k] = out[k-1]
+            k -= 1
+        }
+        out[k] = v
+    }
+    return n
+}
+
 fn notice(p: *Pictures,out: *Shot) -> bool {
+    let d = p.d
     out.width = p.place.w
     out.height = p.place.h
     out.stride = p.place.w*4
     out.bytes = null
     out.buffer = 0
-    if !changes(p,out) { return false }
-    var now: Part
-    let reshaped = p.reshaped
+    out.count = 0
+    // Pipeline damage fetch, cursor shape (when changed) and pointer query into one round-trip.
+    let fetch_damage = !p.whole && p.damaged
+    var q_region = 0u32
+    var q_source = 0u32
+    if p.whole || p.damaged {
+        p.damaged = false
+        if p.whole {
+            if p.source_damage != 0 { let _ = xcb_damage_subtract(d.conn,p.source_damage,0,0) }
+            if p.damage != 0 { let _ = xcb_damage_subtract(d.conn,p.damage,0,0) }
+            out.parts[0] = Part { w:p.place.w,h:p.place.h }
+            out.count = 1
+        } else {
+            let _ = xcb_damage_subtract(d.conn,p.damage,0,p.region)
+            q_region = xcb_xfixes_fetch_region(d.conn,p.region)
+            // A queued DamageNotify can predate the last subtraction.
+            // Compare actual damage, in order, using the same temporary region.
+            if p.source_damage != 0 {
+                let _ = xcb_damage_subtract(d.conn,p.source_damage,0,p.region)
+                q_source = xcb_xfixes_fetch_region(d.conn,p.region)
+            }
+        }
+    }
+    let reshaped = p.wanted && p.reshaped
+    var q_cursor = 0u32
+    var q_ptr = 0u32
+    if p.wanted {
+        if reshaped { p.reshaped = false; q_cursor = xcb_xfixes_get_cursor_image(d.conn) }
+        var ptr_win = d.screen.root
+        if p.place.kind == Kind.Window { ptr_win = p.place.id }
+        q_ptr = xcb_query_pointer(d.conn,ptr_win)
+    }
+    var region_ok = true
+    if fetch_damage {
+        let r = xcb_xfixes_fetch_region_reply(d.conn,q_region,null)
+        if r == null { region_ok = false }
+        else {
+            defer d.release(r as *void)
+            let n = (r as *const u32)[1] as i64/2
+            var list = (r+32) as *const Box
+            var many = n
+            if n > REGION_LIMIT { list = (r+8) as *const Box; many = 1 } // Bounded fallback to the server's extents
+            for i in 0..many {
+                let b = list[i]
+                let part = inside(p,Part { x:b.x as i64+p.border-left(p),y:b.y as i64+p.border-top(p),w:b.w as i64,h:b.h as i64 })
+                if part.w <= 0 { continue }
+                if many > RECTS { out.count = accumulate(out.parts[..RECTS],out.count,part) }
+                else { out.parts[out.count] = part; out.count += 1 }
+            }
+        }
+    }
+    if q_source != 0 {
+        let source = xcb_xfixes_fetch_region_reply(d.conn,q_source,null)
+        if source == null || (out.count > 0 && (source as *const u32)[1] == 0) {
+            if p.guard.on { guards.renew_guard_now(&p.guard) } else { p.resized = true }
+            region_ok = false
+        }
+        if source != null { d.release(source as *void) }
+    }
+    var r_cursor: *u8 = null
+    if reshaped { r_cursor = xcb_xfixes_get_cursor_image_reply(d.conn,q_cursor,null) }
+    var r_ptr: *i16 = null
+    if p.wanted { r_ptr = xcb_query_pointer_reply(d.conn,q_ptr,null) }
+    if !region_ok {
+        if reshaped { p.reshaped = true }
+        if r_cursor != null { d.release(r_cursor as *void) }
+        if r_ptr != null { d.release(r_ptr as *void) }
+        p.whole = true
+        return false
+    }
     let x = p.x
     let y = p.y
-    if p.wanted {
-        if p.reshaped { p.reshaped = false; read_pointer(p) }
-        if p.pointer.pixels != null && pointer_place(p,&p.x,&p.y) { now = inside(p,Part { x:p.x,y:p.y,w:p.pointer.w,h:p.pointer.h }) }
+    if reshaped { apply_pointer(p,r_cursor) }
+    var now: Part
+    if r_ptr != null {
+        defer d.release(r_ptr as *void)
+        if p.pointer.pixels != null && (r_ptr as *const u8)[1] != 0 {
+            p.x = r_ptr[10] as i64+p.border-left(p)-p.pointer.hot_x
+            p.y = r_ptr[11] as i64+p.border-top(p)-p.pointer.hot_y
+            now = inside(p,Part { x:p.x,y:p.y,w:p.pointer.w,h:p.pointer.h })
+        }
     }
     p.moved = false
     let before = p.shown
@@ -656,62 +835,126 @@ fn notice(p: *Pictures,out: *Shot) -> bool {
     if now.w > 0 { out.parts[out.count] = now; out.count += 1 }
     return true
 }
-// In the order of the rows. With too many it is one part around all.
-fn miss(t: *Target,a: Part) {
-    if t.whole { return }
-    if t.count == RECTS {
-        var x0 = a.x
-        var y0 = a.y
-        var x1 = a.x+a.w
-        var y1 = a.y+a.h
-        for &b in t.late { x0 = min_i64(x0,b.x); y0 = min_i64(y0,b.y); x1 = max_i64(x1,b.x+b.w); y1 = max_i64(y1,b.y+b.h) }
-        t.late[0] = Part { x:x0,y:y0,w:x1-x0,h:y1-y0 }
-        t.count = 1
-        return
+// One bounded pass over the existing boxes per change, both for a large
+// DAMAGE reply and for a buffer that missed several frames. When all the
+// slots are taken, add this rectangle where it costs the fewest pixels.
+fn accumulate(parts: []Part,count: i64,a: Part) -> i64 {
+    var best = NEVER
+    var at = 0
+    for i in 0..count {
+        let waste = merge_waste(parts[i],a)
+        if waste < best { best = waste; at = i }
+        if waste <= 0 { break }
     }
-    var i = t.count
-    while i > 0 && t.late[i-1].y > a.y { t.late[i] = t.late[i-1]; i -= 1 }
-    t.late[i] = a
-    t.count += 1
+    if count == parts.len || (count > 0 && nearby(parts[at],a,best)) {
+        parts[at] = box_union(parts[at],a)
+        return count
+    }
+    parts[count] = a
+    return count+1
+}
+fn miss(t: *Target,a: Part) {
+    if !t.whole && a.w > 0 && a.h > 0 { t.count = accumulate(t.late[..],t.count,a) }
 }
 // The newest picture, in this memory. False when the source is on its way out or to
 // another size. An event tells which.
 fn fill(p: *Pictures,t: *Target,out: *Shot) -> bool {
-    if p.lock != null && p.lock.locked { return false }
+    if !p.active || p.gone || p.hidden || (p.lock != null && p.lock.locked) { return false }
+    if p.guard.on && (out.generation != p.guard.generation || (p.source != 0 && (p.guard.fresh || p.guard.check_list))) { return false }
     if t.whole { t.late[0] = Part { w:p.place.w,h:p.place.h }; t.count = 1 }
     var ok: bool
     if t.copy != 0 { ok = by_card(p,t,out) } else { ok = by_processor(p,t) }
-    if p.lock != null && !locks.can_publish(p.lock,p.d) {
+    if !ok || !picture_safe(p) {
         // A still frame can refer to this same storage, even on a partial read.
         if t.bytes != null { mem_set_bytes(t.bytes,0,t.room) }
         t.drawn = Part {}
         t.whole = true
-        afresh(p)
+        p.whole = true
+        if ok || (p.lock != null && p.lock.count != 0) { p.dirty = true }
         return false
     }
-    if !ok { t.whole = true; p.whole = true; return false }
     out.bytes = t.bytes
     t.whole = p.direct && out.buffer == 1
     t.count = 0
     return true
 }
+fn picture_safe(p: *Pictures) -> bool {
+    if p.guard.on { return guards.stable(p) }
+    return p.lock == null || locks.can_publish(p.lock,p.d)
+}
+fn ensure_scratch(p: *Pictures,need: i64) -> bool {
+    if need <= 0 { return true }
+    if p.scratch.bytes != null && p.scratch.room >= need { return true }
+    let limit = p.place.w*p.place.h*4
+    if need > limit { return false }
+    var size = max_i64(need,min_i64(SCRATCH_MIN,limit))
+    if p.scratch.room > 0 { size = min_i64(limit,max_i64(size,p.scratch.room*2)) }
+    drop_target(p.d,&p.scratch)
+    return shared_memory(p.d,&p.scratch,size)
+}
 fn by_processor(p: *Pictures,t: *Target) -> bool {
     if t.bytes == null || t.room != p.place.w*p.place.h*4 { return false }
+    p.read_pixels = 0
+    p.read_requests = 0
     lift(p,t)
-    var i = 0
-    while i < t.count {
-        // Whole rows, so they arrive where they belong. The parts are in order.
-        let from = t.late[i].y
-        var to = from+t.late[i].h
-        i += 1
-        while i < t.count && t.late[i].y <= to+ROWS_BETWEEN { to = max_i64(to,t.late[i].y+t.late[i].h); i += 1 }
-        // A window that never showed anything is black.
-        if p.source == 0 { mem_set_bytes(t.bytes+from*p.place.w*4,0,(to-from)*p.place.w*4); continue }
-        let r = xcb_shm_get_image_reply(p.d.conn,xcb_shm_get_image(p.d.conn,p.source,left(p) as i16,(top(p)+from) as i16,
-            p.place.w as u16,(to-from) as u16,0xffffffff,2,t.seg,(from*p.place.w*4) as u32),null)
-        if r == null { return false }
-        p.d.release(r as *void)
-        if p.guard.on { guards.black_out(p,t.bytes,from,to) }
+    var plan: [RECTS]Part
+    var n = plan_reads(t.late[..t.count],p.place.w,p.place.h,plan[..])
+    let stride = p.place.w*4
+    // A window that never showed anything is black.
+    if p.source == 0 {
+        for k in 0..n {
+            let r = plan[k]
+            for row in 0..r.h { mem_set_bytes(t.bytes+(r.y+row)*stride+r.x*4,0,r.w*4) }
+        }
+        if p.shown.w > 0 && !p.apart { put_down(p,t,p.shown) }
+        return true
+    }
+    var offsets: [RECTS]i64
+    var need = 0
+    for k in 0..n {
+        let r = plan[k]
+        if p.shared || r.w < p.place.w { offsets[k] = need; need += r.w*r.h*4 }
+    }
+    // PipeWire readers can already map the slot. Read into private memory
+    // until all image replies, shape masking and transition checks succeed.
+    if p.shared && need > t.room {
+        n = 1
+        plan[0] = Part { w:p.place.w,h:p.place.h }
+        offsets[0] = 0
+        need = t.room
+    }
+    if need > 0 && (need > t.room || !ensure_scratch(p,need)) {
+        if p.shared { p.gone = true; return false }
+        // Fallback when scratch SHM is unavailable: full-width pipelined row bands.
+        for k in 0..n { plan[k].x = 0; plan[k].w = p.place.w }
+        n = plan_reads(plan[..n],p.place.w,p.place.h,plan[..])
+    }
+    var cookies: [RECTS]u32
+    for k in 0..n {
+        let r = plan[k]
+        var seg = t.seg
+        var at = (r.y*stride) as u32
+        if p.shared || r.w < p.place.w { seg = p.scratch.seg; at = offsets[k] as u32 }
+        cookies[k] = xcb_shm_get_image(p.d.conn,p.source,(left(p)+r.x) as i16,(top(p)+r.y) as i16,
+            r.w as u16,r.h as u16,0xffffffff,2,seg,at)
+        p.read_pixels += r.w*r.h
+    }
+    p.read_requests = n
+    var ok = true
+    for k in 0..n {
+        let r = xcb_shm_get_image_reply(p.d.conn,cookies[k],null)
+        if r == null { ok = false } else { p.d.release(r as *void) }
+    }
+    if !ok || (p.shared && !picture_safe(p)) { return false }
+    for k in 0..n {
+        let r = plan[k]
+        if p.shared || r.w < p.place.w {
+            let row_bytes = r.w*4
+            let src = p.scratch.bytes+offsets[k]
+            if p.guard.on { guards.mask_box(p,src,r.x,r.y,r.x+r.w,r.y+r.h,r.x,r.y,r.w) }
+            if r.w == p.place.w { mem_copy_bytes(t.bytes+r.y*stride,src,r.h*stride) }
+            else { for row in 0..r.h { mem_copy_bytes(t.bytes+(r.y+row)*stride+r.x*4,src+row*row_bytes,row_bytes) } }
+        } else if p.guard.on { guards.black_out_box(p,t.bytes,r.x,r.y,r.x+r.w,r.y+r.h) }
     }
     if p.shown.w > 0 && !p.apart { put_down(p,t,p.shown) }
     return true

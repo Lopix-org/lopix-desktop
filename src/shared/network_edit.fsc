@@ -1,5 +1,8 @@
 import lopix.service.bus as sd
 import lopix.service.client as svc
+import lopix.service.secrets as sec
+import shared.network_candidate as candidate
+import shared.network_storage as storage
 import shared.network as nm
 import shared.network_edit_draft as dr
 import shared.network_edit_wire as wire
@@ -47,12 +50,13 @@ struct Facts {
     checks: bool, by_name: bool, reach4: u32, reach6: u32, main: bool,
 }
 
-enum Step { None, Find, Look, Secrets, Flags, Fetch, Update, Reread, Reapply, Activate, Waiting }
+enum Step { None, Find, Look, Secrets, Flags, Fetch, Update, Reread, Reapply, Activate, Waiting, Persist, Retire }
 enum Call { None, Objects, Step }
 enum Secret { Password, PrivateKey, Shared }
 
 // What a try needs to go back.
 struct Trial {
+    personal: bool,
     // How the settings looked with the try in them. 0 is not known.
     mark: u64, was_up: bool, reconnect: bool, applies: bool, in_memory: bool, device: [net.PATH]u8,
     // The passwords of before. The message clears itself.
@@ -75,6 +79,7 @@ struct Panel {
     read_id: u64, urgent: bool, quiet: bool, quiet_at_us: u64,
     // Only from set_password() and its like until they are sent.
     typed: out.Secrets,
+    staged: candidate.Candidate, retiring: bool, expected: dr.Kept, identity: [40]u8,
     // How often the service wanted the login while it connected. The first time it only
     // has to look it up, and after that the network has refused it.
     logins: i64,
@@ -281,6 +286,11 @@ fn read_facts(p: *Panel, m: *void, best: *Active) -> bool {
 
 fn say(p: *Panel, reason: *const u8) { let _ = dr.set(&p.operation.reason[0], dr.REASON, reason) }
 fn finish(p: *Panel, result: Result) {
+    if result!=Result.Trying {
+        candidate.clear(&p.staged)
+        p.retiring = false
+        p.identity[0] = 0
+    }
     drop(&p.fresh)
     drop(&p.old)
     // Nothing is left that could go back.
@@ -395,7 +405,9 @@ fn encode_update(m: *void, data: *void) -> bool {
     if net.sd_bus_message_set_allow_interactive_authorization(m, 1) < 0 { return false }
     let kind = p.operation.kind
     var flags = TO_DISK
-    if kind == Kind.Keep {
+    if kind==Kind.Keep && p.trial.personal && net.deferred(p.expected) {
+        if p.version==0 || !net.final_settings(m,p.fresh,p.expected) { return false }
+    } else if kind == Kind.Keep {
         // None at all means those that the service has now, passwords too.
         if sd.sd_bus_message_open_container(m, 'a', "{sa{sv}}") < 0 || !net.leave_out(m) { return false }
     } else {
@@ -404,7 +416,7 @@ fn encode_update(m: *void, data: *void) -> bool {
             w.source = p.source; w.d = &p.was; w.old = p.trial.old; w.fresh = p.fresh
             if p.trial.in_memory { flags = IN_MEMORY }
         }
-        if kind == Kind.Try { flags = IN_MEMORY }
+        if kind == Kind.Try { flags = IN_MEMORY; w.activation=true }
         w.side = wire.copy_of(p.client.bus, w.source)
         if w.side == null { return false }
         defer sd.sd_bus_message_unref(w.side)
@@ -532,10 +544,33 @@ fn not_applied(p: *Panel, result: Result) {
     if p.operation.kind == Kind.GoBack { end_trial(p) }
     finish(p, result)
 }
+// There is no transaction spanning NetworkManager and Secret Service. A
+// failed verification never changes the profile to computer-owned storage.
+fn unconfirmed(p: *Panel) {
+    p.operation.field = dr.Field.Password
+    if p.retiring { say(p,"The network was saved. A previous password may remain in Keyring. Check it in Settings.") }
+    else { say(p,"The network was saved. Its keyring password could not be verified. Reconnect and enter it again.") }
+    finish(p,Result.Failed)
+}
+fn complete_password(p: *Panel) {
+    if !p.loaded || !str_equal(&p.identity[0],&p.was.uuid[0]) ||
+       p.expected!=p.was.password || !dr.takes_password(p.was.lock) { unconfirmed(p); return }
+    let id = &p.identity[0]
+    if p.retiring {
+        let attrs = candidate.fields(id)
+        if !sec.remove(&p.staged.client,attrs[..],sec.Policy.Silent) { unconfirmed(p); return }
+        p.step=Step.Retire
+    } else if p.expected==dr.Kept.Asked { finish(p,Result.Saved) }
+    else {
+        if !candidate.reconcile(&p.staged,id) { unconfirmed(p); return }
+        p.step=Step.Persist
+    }
+}
 fn reread(p: *Panel, failed: bool) {
     let kind = p.operation.kind
     if kind == Kind.Try {
         if !failed { p.trial.mark = wire.fingerprint(p.client.reply) }
+        if p.trial.personal && p.trial.mark==0 { finish(p,Result.Failed); return }
         apply(p)
         return
     }
@@ -543,6 +578,7 @@ fn reread(p: *Panel, failed: bool) {
     if failed || !take(p, p.client.reply) { p.loaded = false }
     if kind == Kind.GoBack { apply(p); return }
     if kind == Kind.Keep { end_trial(p) }
+    if p.identity[0]!=0 { complete_password(p); return }
     finish(p, Result.Saved)
 }
 fn step_done(p: *Panel) {
@@ -632,6 +668,11 @@ fn call_done(p: *Panel) {
     }
     if p.step == Step.Look {
         p.trial.was_up = p.facts.link == net.Link.Up || p.facts.link == net.Link.Connecting
+        if p.staged.bytes.len>0 && !p.trial.was_up {
+            say(p,"Connect to this network before changing its keyring password.")
+            finish(p,Result.Refused)
+            return
+        }
         p.trial.device = best.device
         p.step = first_step(p)
     }
@@ -639,6 +680,7 @@ fn call_done(p: *Panel) {
 }
 fn pump(p: *Panel) {
     loop {
+        if p.step==Step.Persist || p.step==Step.Retire { return }
         if p.call != Call.None || !svc.available(&p.client) { return }
         let now = nm.now_us()
         let read = p.step == Step.Look || p.urgent || p.quiet && now >= p.quiet_at_us
@@ -695,6 +737,9 @@ fn installed(m: *void, data: *void, err: *void) -> i32 {
 }
 // A new service gives its networks new paths. A try stays, and can still go back.
 fn forget_service(p: *Panel) {
+    candidate.clear(&p.staged)
+    p.retiring=false
+    p.identity[0]=0
     // Nobody knows whether it still took the new settings.
     if p.step == Step.Update && p.operation.kind == Kind.Try && p.call == Call.Step { after_update(p) }
     if p.step != Step.None { finish(p, Result.Gone) }
@@ -719,6 +764,7 @@ fn open(p: *Panel, profile: *const u8, me: *const u8, system: bool) -> bool {
 }
 // Go back or keep first: a try that is left alone stays until the computer restarts.
 fn close(p: *Panel) {
+    candidate.clear(&p.staged)
     wipe(p)
     hide_password(p)
     drop(&p.fresh)
@@ -751,12 +797,29 @@ fn dispatch(p: *Panel) -> i32 {
         } else if p.operation.result == Result.Working { p.operation.result = Result.Gone }
     }
     if p.call != Call.None && p.client.state == svc.State.Complete { call_done(p) }
+    if p.step==Step.Persist {
+        match candidate.dispatch(&p.staged) {
+            candidate.State.Pending => { return rc }
+            candidate.State.Progress => { return 1 }
+            candidate.State.Confirmed => { finish(p,Result.Saved) }
+            candidate.State.Failed => { unconfirmed(p) }
+        }
+        rc=1
+    } else if p.step==Step.Retire {
+        let progress = sec.dispatch(&p.staged.client)
+        let result = p.staged.client.result
+        if result==sec.Result.Pending { if progress>0 { return 1 }; return rc }
+        if result==sec.Result.Ok || result==sec.Result.Missing { finish(p,Result.Saved) }
+        else { unconfirmed(p) }
+        rc=1
+    }
     if p.step == Step.Waiting && nm.now_us() >= p.deadline_us { not_applied(p, Result.TimedOut) }
     pump(p)
     return rc
 }
 fn interest(p: *Panel, w: *svc.Interest) -> bool {
     if !svc.interest(&p.client, w) { return false }
+    if p.step==Step.Persist || p.step==Step.Retire { return candidate.interest(&p.staged,w) }
     if p.step == Step.Waiting && p.deadline_us < w.deadline_us { w.deadline_us = p.deadline_us }
     if p.quiet && p.call == Call.None && p.quiet_at_us < w.deadline_us { w.deadline_us = p.quiet_at_us }
     return true
@@ -792,6 +855,11 @@ fn load(p: *Panel) -> Result {
     if p.trying { return Result.Busy }
     return begin(p, Kind.Load, Step.Fetch)
 }
+fn cannot_store(p: *Panel, kind: Kind, reason: *const u8) -> Result {
+    p.operation = Operation { id:p.operation.id+1,kind:kind,result:Result.Refused,field:dr.Field.Password }
+    say(p,reason)
+    return Result.Refused
+}
 fn change(p: *Panel, kind: Kind) -> Result {
     if busy(p) || p.trying { return Result.Busy }
     if !p.loaded { return Result.Failed }
@@ -805,6 +873,31 @@ fn change(p: *Panel, kind: Kind) -> Result {
     }
     p.next = p.draft
     dr.settle(&p.next, &p.was)
+    let d = &p.next
+    if d.new_password && dr.takes_password(d.lock) {
+        let previous = dr.takes_password(p.was.lock)
+        if previous && (p.was.password==dr.Kept.None || d.password==dr.Kept.None) {
+            return cannot_store(p,kind,"Another program manages this password.")
+        }
+        let save = d.password==dr.Kept.Keyring
+        let retire = previous && p.was.password==dr.Kept.Keyring && !save
+        let ask = d.password==dr.Kept.Asked
+        if save || retire || ask {
+            if p.was.who==dr.Who.Others || d.who==dr.Who.Others || !storage.uuid(&p.was.uuid[0]) {
+                return cannot_store(p,kind,"This network does not support a personal password.")
+            }
+            if save && kind!=Kind.Try {
+                return cannot_store(p,kind,"Connect to this network before changing its keyring password.")
+            }
+            if (save || retire) && !storage.available() { return cannot_store(p,kind,"The personal keyring is unavailable.") }
+            if save && !candidate.hold(&p.staged,p.typed.password[..str_len(&p.typed.password[0])]) {
+                return cannot_store(p,kind,"The new password could not be kept in protected memory.")
+            }
+            p.expected=d.password
+            p.identity=p.was.uuid
+            p.retiring=retire
+        }
+    }
     var first = Step.Look
     if kind == Kind.Save { first = first_step(p) }
     return begin(p, kind, first)
@@ -817,11 +910,15 @@ fn needs_try(p: *const Panel) -> bool { return p.facts.link != net.Link.Down && 
 fn try_out(p: *Panel) -> Result {
     let begun = change(p, Kind.Try)
     if begun != Result.Working { return begun }
-    p.trial = Trial { reconnect: needs_reconnect(&p.next, &p.was), applies: dr.reaches_connection(&p.next, &p.was) }
+    p.trial = Trial { reconnect: needs_reconnect(&p.next, &p.was), applies: dr.reaches_connection(&p.next, &p.was), personal:p.identity[0]!=0 }
     return begun
 }
 fn keep(p: *Panel) -> Result {
     if !p.trying { return Result.NothingToDo }
+    if busy(p) { return Result.Busy }
+    if p.trial.personal && (p.identity[0]==0 || p.trial.mark==0 || (p.expected==dr.Kept.Keyring || p.retiring) && !storage.available()) {
+        return cannot_store(p,Kind.Keep,"The personal password could not be verified. Go back and try again.")
+    }
     return begin(p, Kind.Keep, Step.Flags)
 }
 // Waits no longer for a connection, so that go_back() can begin.
@@ -829,6 +926,10 @@ fn give_up(p: *Panel) { if p.step == Step.Waiting { not_applied(p, Result.TimedO
 // Also after a failed try. The draft becomes the old settings.
 fn go_back(p: *Panel) -> Result {
     if !p.trying { return Result.NothingToDo }
+    if busy(p) { return Result.Busy }
+    candidate.clear(&p.staged)
+    p.retiring=false
+    p.identity[0]=0
     return begin(p, Kind.GoBack, Step.Flags)
 }
 

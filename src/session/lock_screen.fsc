@@ -453,17 +453,20 @@ fn submit(s: *LockScreen) {
 // logind says that this session is to open, for example because the user has given
 // the password to the login screen. Who may ask logind for that is its decision.
 fn system_opens(s: *LockScreen) -> bool {
+    var open = false
     loop {
         match login.turn(&s.login) {
-            login.Word.None => { return false }
-            login.Word.Unlock => { secret_wipe(&s.secret); return true }
+            login.Word.None => { break }
+            login.Word.Lock => { open = false }
+            login.Word.Unlock => { open = true }
             // logind allows less while another session is in front, as after a
             // switch of the user that has locked the screen.
             login.Word.Front => { if s.login.front == login.Front.Ours { s.ask_again = true } }
             _ => {}
         }
     }
-    return false
+    if open { secret_wipe(&s.secret) }
+    return open
 }
 
 // --- power
@@ -751,13 +754,13 @@ fn lock_event(s: *LockScreen, raw: *const ev.Event) {
 
 // Service covers, hotplug, look/clock changes, and (during recovery) logind
 // Unlock while waiting for another client to release keyboard/pointer grabs.
-fn wait_for_grab_poll(s: *LockScreen, locked: bool, limit_ms: i64) {
+fn wait_for_grab_poll(s: *LockScreen, limit_ms: i64) {
     var fds: [4]PollFd
     var n = 1
     fds[0] = PollFd { fd:xcb_get_file_descriptor(s.d.conn),events:1 }
     var limit = limit_ms
     let us = (os_clock_ns()/1000) as u64
-    if locked && s.login_open {
+    if s.login_open {
         var asks = PollFd {}
         let asks_due = login.interest(&s.login,&asks.fd,&asks.events)
         if asks.fd >= 0 { fds[n] = asks; n += 1 }
@@ -767,6 +770,31 @@ fn wait_for_grab_poll(s: *LockScreen, locked: bool, limit_ms: i64) {
     if s.look_due != 0 { limit = min_i64(limit,max_i64(0,s.look_due-now)) }
     if s.level_due != 0 { limit = min_i64(limit,max_i64(0,s.level_due-now)) }
     poll(&fds[0],n as u64,limit as i32)
+}
+
+// Service a bounded batch even when events keep arriving. A positive
+// result means more work is queued, so check deadlines before polling.
+fn service_covers(s: *LockScreen) -> i64 {
+    let d = &s.d
+    var e: ev.Event
+    for _ in 0..64 {
+        let got = ev.next(d,false,&e)
+        if got < 0 { return -1 }
+        if got == 0 { break }
+        kb.observe(&s.keys,&e)
+        screen_changed(s,&e)
+    }
+    if s.raise { s.raise = false; if covers_buried(d,&s.covers) { covers_raise(d,&s.covers) } }
+    let after = lock_now()
+    if s.look_due != 0 && after >= s.look_due { follow_look(s) }
+    level_turn(s)
+    read_clock(s)
+    if s.dirty { s.dirty = false; paint_screen(s) }
+    // Requests above may have queued events before sleeping.
+    let more = ev.next(d,false,&e)
+    if more < 0 { return -1 }
+    if more > 0 { kb.observe(&s.keys,&e); screen_changed(s,&e) }
+    return more
 }
 
 fn hold_input(s: *LockScreen, locked: bool) -> i64 {
@@ -809,32 +837,10 @@ fn hold_input(s: *LockScreen, locked: bool) -> i64 {
                 GrabAction.KeepWaiting => {}
             }
         }
-        // Stay responsive while grabs are contested: keep covers raised and
-        // cover newly attached monitors, and keep clock/look current.
-        var e: ev.Event
-        loop {
-            let got = ev.next(d,false,&e)
-            if got < 0 { return LockEnd.Lost }
-            if got == 0 { break }
-            kb.observe(&s.keys,&e)
-            screen_changed(s,&e)
-        }
-        if s.raise { s.raise = false; if covers_buried(d,&s.covers) { covers_raise(d,&s.covers) } }
-        let after = lock_now()
-        if s.look_due != 0 && after >= s.look_due { follow_look(s) }
-        level_turn(s)
-        read_clock(s)
-        if s.dirty { s.dirty = false; paint_screen(s) }
-        if locked && s.login_open && system_opens(s) {
-            s.open = true
-            s.grab_waited = gw.waited
-            return LockEnd.Unlocked
-        }
-        // Requests above may have queued events before sleeping.
-        let more = ev.next(d,false,&e)
+        let more = service_covers(s)
         if more < 0 { return LockEnd.Lost }
-        if more > 0 { kb.observe(&s.keys,&e); screen_changed(s,&e); continue }
-        wait_for_grab_poll(s,locked,grab_timeout_ms(&gw,lock_now()))
+        if more > 0 { continue }
+        wait_for_grab_poll(s,grab_timeout_ms(&gw,lock_now()))
     }
     return LockEnd.NoGrab
 }
@@ -855,6 +861,26 @@ fn write_lock(s: *LockScreen) -> bool {
     if write_lock_mark(&s.d,s.lock,LockMark { stamp:s.r.stamp,focus:s.focus,keeper:s.r.keeper }) { return true }
     covers_keep(&s.d,false)
     return false
+}
+
+// Each lock starts a new connection, so a word from before this request
+// cannot be waiting on it. GetNameOwner follows both match requests on this
+// connection. Once discovery completes, Unlock is heard even while the
+// asynchronous GetSessionByPID is outstanding (login.Login.early).
+// Do not hold GrabServer here or depend on a reply from logind. A missing
+// or unresponsive bus must still allow a local password lock.
+fn listen_before_mark(s: *LockScreen) {
+    login.open(&s.login,true)
+    s.login_open = true
+    let until = lock_now()+300
+    while s.login.client.state == svc.State.Discovering {
+        if system_opens(s) { s.open = true; return }
+        if s.login.client.state != svc.State.Discovering { break }
+        let more = service_covers(s)
+        let limit = until-lock_now()
+        if more < 0 || limit <= 0 { break }
+        if more == 0 { wait_for_grab_poll(s,limit) }
+    }
 }
 
 // Make a lock that is already there ours. Its lock screen is dead or is ended
@@ -920,11 +946,10 @@ fn cover_all(s: *LockScreen) -> i64 {
     s.focus = focus.window
     if known { s.focus = before.focus }
     if locked {
+        listen_before_mark(s)
         let end = take_over(s,known)
         if end != LockEnd.Unlocked { return end }
-        // Listen to logind Unlock even while grabs are contested in recovery.
-        login.open(&s.login,true)
-        s.login_open = true
+        if s.open { return LockEnd.Unlocked }
     }
     win.set_input_focus(d,s.covers.items[s.covers.main].window,1,0)
     let held = hold_input(s,locked)
@@ -933,7 +958,10 @@ fn cover_all(s: *LockScreen) -> i64 {
         return held
     }
     if s.open { return LockEnd.Unlocked }
-    if !locked && !write_lock(s) { return LockEnd.NoScreen }
+    if !locked {
+        listen_before_mark(s)
+        if !write_lock(s) { return LockEnd.NoScreen }
+    }
     if !locked || s.grab_waited { covers_clean(d,s.mark) }
     return LockEnd.Unlocked
 }
@@ -1058,8 +1086,6 @@ fn run_lock(r: LockRequest) -> i64 {
     decor_ask_identity(&g_decor,r.user)
     request_wall(s)
     open_reader(s)
-    // At once, so that no Unlock is missed.
-    if !s.login_open { login.open(&s.login,true); s.login_open = true }
     pa.open(&s.power,true)
     // The screen is locked already, whatever happens with the picture.
     if r.user != null && r.user[0] != 0 {

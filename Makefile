@@ -110,7 +110,7 @@ build/lopix-dns: $(wildcard src/dns/*.fsc) src/session/background.fsc $(SHARED_I
 	$(COMPILE) src/dns/main.fsc -o $@
 
 # The names of the files of the user.
-build/lopix-finder: $(wildcard src/finder/*.fsc) $(SHARED_INPUTS) | build
+build/lopix-finder: $(wildcard src/finder/*.fsc) src/session/background.fsc $(SHARED_INPUTS) | build
 	$(COMPILE) src/finder/main.fsc -o $@
 
 # Only the editor input profile changes. Keep the same entry point and Session fixtures.

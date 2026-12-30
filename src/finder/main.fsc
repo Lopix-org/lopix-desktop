@@ -4,6 +4,7 @@
 // lopix-finder [--config FILE] [--now] [--check-ms MS] [--watches N]
 // The last three are for tests: no wait at the start, a shorter time between two
 // looks at folders without a watch, and fewer watches.
+import session.background as jobs
 import shared.room as rooms
 import finder.block
 import finder.drives as drives
@@ -30,6 +31,7 @@ extern "libc.so.6" fn realpath(path: *const u8, out: *u8) -> *u8
 extern "libc.so.6" fn prctl(op: i32, a: u64, b: u64, c: u64, d: u64) -> i32
 extern "libc.so.6" fn setpriority(which: i32, who: u32, priority: i32) -> i32
 extern "libc.so.6" fn syscall(number: i64, a: i64, b: i64, c: i64) -> i64
+extern "libdbus-1.so.3" fn dbus_message_ref(m: *void) -> *void
 extern "libdbus-1.so.3" fn dbus_connection_get_unix_fd(c: *void, fd: *i32) -> i32
 extern "libdbus-1.so.3" fn dbus_connection_get_is_connected(c: *void) -> i32
 extern "libdbus-1.so.3" fn dbus_connection_has_messages_to_send(c: *void) -> i32
@@ -214,7 +216,20 @@ fn put_hits(list: *Iter, h: *const find.Hits, n: i64) -> bool {
     return true
 }
 
-fn answer(m: *void, now: i64) -> *void {
+// One active request and a bounded FIFO of the latest calls per sender.
+// Neither the folder reader nor the metadata helper ever borrows the index.
+const REQUESTS = 8
+struct Request { m: *void, until: i64 }
+struct Search {
+    q: find.Asked, cursor: find.Cursor, top: i64, stamp: u32, seconds: i64,
+    hits: find.Hits, many: i64, checking: bool,
+}
+var search: Search
+var pending: [REQUESTS]Request
+var count: i64
+var candidates: [find.LIMIT]find.Hit
+
+fn begin_search(m: *void, now: i64) {
     let x = &it.index
     var i: Iter
     var text: *const u8
@@ -224,41 +239,38 @@ fn answer(m: *void, now: i64) -> *void {
     let below = ask.take_bytes(&i)
     var many: u32
     dbus_message_iter_get_basic(&i,&many as *void)
-
     if it.begin > now { it.begin = now }
     if !it.saver.on {
         read_news(x)
         if x.loose > 0 && now-it.checked >= check_asked { it.checked = now; tree.check(x,false) }
     }
-    let reply = dbus_message_new_method_return(m)
-    if reply == null { return null }
     var seconds: disk.Time
     let _ = disk.clock_gettime(0,&seconds)
-    // A few more than asked for, because the time of the files decides at last.
-    var hits = find.Hits { most:max_i64(1,min_i64(max_i64(many as i64*4,256),x.names)) }
-    hits.list = rooms.room(hits.most*sizeof(find.Hit)) as *find.Hit
-    if hits.list == null { dbus_message_unref(reply); return null }
-    defer heap_free(hits.list as *u8)
-    var top: i64
-    var there = true
+    search.seconds = seconds.seconds
+    search.many = many as i64
+    search.hits = find.Hits { list:&candidates[0],most:min_i64(find.LIMIT,max_i64(search.many*4,256)) }
+    search.cursor.id = 1
     if below.len > 0 {
         var folder: [4096]u8
-        there = below.len < 4096
-        if there { mem_copy_bytes(&folder,below.ptr,below.len); folder[below.len] = 0; top = tree.lookup(x,&folder); there = top != 0 }
+        if below.len >= 4096 { return }
+        mem_copy_bytes(&folder,below.ptr,below.len)
+        search.top = tree.lookup(x,&folder)
+        if search.top == 0 { return }
+        search.stamp = x.folders[search.top].stamp
     }
-    var q: find.Asked
-    if there && find.ask(text,&q) {
-        find.collect(x,&q,top,seconds.seconds,&hits)
-        find.finish(x,seconds.seconds,&hits,missing)
-    }
-    find.answered(&q)
+    if many != 0 && find.ask(text,&search.q) { search.cursor.end = x.used }
+}
+
+fn answer(m: *void) -> *void {
+    let reply = dbus_message_new_method_return(m)
+    if reply == null { return null }
     var out: Iter
     var list: Iter
     var ready = is_ready()
     dbus_message_iter_init_append(reply,&out)
     var ok = dbus_message_iter_append_basic(&out,'b',&ready as *const void) != 0 &&
         ask.dbus_message_iter_open_container(&out,'a',"(aybx)",&list) != 0
-    ok = ok && put_hits(&list,&hits,min_i64(hits.count,many as i64))
+    ok = ok && put_hits(&list,&search.hits,min_i64(search.hits.count,search.many))
     if !ok || ask.dbus_message_iter_close_container(&out,&list) == 0 { dbus_message_unref(reply); return null }
     return reply
 }
@@ -278,20 +290,97 @@ fn state(m: *void) -> *void {
     return reply
 }
 
+fn send(m: *void, result: *void) {
+    var reply = result
+    if reply == null { reply = dbus_message_new_error(m,"org.lopix.Files1.Rejected","Not a question that can be answered") }
+    if reply == null { return }
+    let _ = dbus_connection_send(it.bus,reply,null)
+    dbus_message_unref(reply)
+}
+fn remove(at: i64) {
+    if at == 0 {
+        if search.checking { @atomic_store(&find.batch().cancelled,1,release) }
+        find.answered(&search.q)
+        search = Search {}
+    }
+    dbus_message_unref(pending[at].m)
+    count -= 1
+    for i in at..count { pending[i] = pending[i+1] }
+}
+fn forget(sender: *const u8, reply: bool) {
+    for i in 0..count {
+        if str_equal(dbus_message_get_sender(pending[i].m),sender) {
+            if reply { send(pending[i].m,null) }
+            remove(i)
+            return
+        }
+    }
+}
 fn questions(now: i64) {
-    loop {
+    for turn in 0..32 {
         let m = dbus_connection_pop_message(it.bus)
         if m == null { return }
         defer dbus_message_unref(m)
+        let sender = dbus_message_get_sender(m)
+        if sender == null { continue }
+        if dbus_message_is_signal(m,OWNER_CHANGE,"NameOwnerChanged") != 0 && str_equal(sender,OWNER_CHANGE) && dbus_message_has_signature(m,"sss") != 0 {
+            var i: Iter
+            var name: *const u8
+            var next: *const u8
+            dbus_message_iter_init(m,&i); dbus_message_iter_get_basic(&i,&name as *void)
+            dbus_message_iter_next(&i); dbus_message_iter_next(&i); dbus_message_iter_get_basic(&i,&next as *void)
+            if name[0] == ':' && next[0] == 0 { forget(name,false) }
+            continue
+        }
         if dbus_message_get_type(m) != 1 { continue }
-        var reply: *void
-        if dbus_message_is_method_call(m,ask.FINDER,ask.FIND) != 0 && dbus_message_has_signature(m,ask.FIND_TAKES) != 0 { reply = answer(m,now) }
-        else if dbus_message_is_method_call(m,ask.FINDER,ask.STATE) != 0 && dbus_message_has_signature(m,"") != 0 { reply = state(m) }
-        if reply == null { reply = dbus_message_new_error(m,"org.lopix.Files1.Rejected","Not a question that can be answered") }
-        if reply == null { continue }
-        let _ = dbus_connection_send(it.bus,reply,null)
-        dbus_message_unref(reply)
+        if dbus_message_is_method_call(m,ask.FINDER,ask.FIND) != 0 && dbus_message_has_signature(m,ask.FIND_TAKES) != 0 {
+            var i: Iter
+            var text: *const u8
+            dbus_message_iter_init(m,&i); dbus_message_iter_get_basic(&i,&text as *void); dbus_message_iter_next(&i)
+            if str_len(text) <= 4096 && ask.take_bytes(&i).len < 4096 {
+                forget(sender,true)
+                if count < REQUESTS {
+                    pending[count] = Request { m:dbus_message_ref(m),until:now+5*SECOND }
+                    count += 1
+                    continue
+                }
+            }
+        } else if dbus_message_is_method_call(m,ask.FINDER,ask.STATE) != 0 && dbus_message_has_signature(m,"") != 0 { send(m,state(m)); continue }
+        send(m,null)
     }
+}
+fn advance(now: i64, w: *wait.Wait) {
+    let worker = &find.worker
+    jobs.collect(worker)
+    let result = jobs.take(worker,0)
+    jobs.watch(worker,w)
+    if count == 0 { return }
+    let x = &it.index
+    let r = pending[0]
+    wait.before(w,r.until)
+    var reply: *void
+    if now < r.until && worker.pid != 0 {
+        if search.checking {
+            if result == 0 { return }
+            search.checking = false
+            if result == 1 {
+                find.finish(x,search.seconds,&search.hits,missing)
+                reply = answer(r.m)
+            }
+        } else {
+            if !jobs.free(worker,0) { return } // A cancelled batch still owns the slot.
+            if search.cursor.id == 0 { begin_search(r.m,now) }
+            if search.top != 0 && search.stamp != x.folders[search.top].stamp { search.hits.count = 0 }
+            else if search.cursor.id < search.cursor.end && !find.collect(x,&search.q,search.top,search.seconds,&search.hits,&search.cursor) {
+                wait.before(w,now); return
+            }
+            if search.hits.count == 0 { reply = answer(r.m) }
+            else if find.submit(x,&search.hits) { search.checking = true; return }
+        }
+    }
+    send(r.m,reply)
+    remove(0)
+    if count > 0 { wait.before(w,now) }
 }
 
 // ---- Life -----------------------------------------------------------------------------
@@ -379,6 +468,8 @@ fn main(argc: i64, argv: **u8) -> i64 {
     if it.choice.off { choices.close_choice(&it.choice); return 0 }
     if env_get("HOME",it.home[..]) <= 0 || it.home[0] != '/' { return 1 }
     if realpath(&it.home,&it.real) == null { it.real = it.home }
+    if !jobs.start(&find.worker,sizeof(find.Batch),find.verify) { return 1 }
+    defer { while count > 0 { remove(0) }; jobs.close(&find.worker) }
     if !wait.open_signals() { return 1 }
     signal(15,stop); signal(2,stop); signal(1,stop)
     // It has no window, and the bus of the user outlives a session. When Session
@@ -389,6 +480,7 @@ fn main(argc: i64, argv: **u8) -> i64 {
     it.bus = open_bus()
     if it.bus == null { return 1 }
     if dbus_bus_request_name(it.bus,ask.FINDER,4,null) != 1 { return 1 }
+    dbus_bus_add_match(it.bus,"type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg2=''",null)
     var bus_fd: i32
     if dbus_connection_get_unix_fd(it.bus,&bus_fd) == 0 { return 1 }
     it.begin = os_clock_ns()+patience
@@ -399,6 +491,7 @@ fn main(argc: i64, argv: **u8) -> i64 {
         let now = os_clock_ns()
         questions(now)
         wait.begin(&w)
+        advance(now,&w)
         saver.turn(&it.saver,&w)
         let x = &it.index
         if !it.saver.on {

@@ -4,6 +4,7 @@
 // come first, then the nearest.
 import finder.block
 import finder.folder as disk
+import session.background as jobs
 import finder.index as tree
 import shared.search as search
 import std.math
@@ -19,7 +20,7 @@ struct Asked {
     whole: [256]u8, whole_len: i64,
     longest: i64, short: bool,
 }
-struct Hit { rank: u32, folder: u32, at: u32, written: i64 }
+struct Hit { rank: u32, folder: u32, at: u32, stamp: u32, written: i64 }
 struct Hits { list: *Hit, count: i64, most: i64 }
 
 fn lower(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { return c+32 } return c }
@@ -128,56 +129,111 @@ fn keep(h: *Hits, one: Hit) {
 
 // The time of a folder stands for that of its files here, so this needs nothing
 // from the disk. Below: only what is in this folder, or 0.
-fn collect(x: *const tree.Index, q: *const Asked, below: i64, now: i64, h: *Hits) {
+// Never keep a pointer into the index between turns. A replacement invalidates
+// both the cursor within this folder and all hits taken from that block.
+struct Cursor { id: i64, end: i64, offset: i64, stamp: u32 }
+fn collect(x: *const tree.Index, q: *const Asked, below: i64, now: i64, h: *Hits, c: *Cursor) -> bool {
+    var left = 262144
     let w = q.words[q.longest]
     let k = q.lens[q.longest]
     let first = w[0]
     var second = 0u8
     if k > 1 { second = w[1] }
-    for id in 1..x.used {
+    for id in c.id..c.end {
+        if left <= 0 { return false }
+        left -= 64
         let f = &x.folders[id]
+        var i = c.offset
+        c.id = id+1; c.offset = 0
+        if i != 0 && f.stamp != c.stamp { continue }
         if f.len == 0 || !f.live { continue }
         // No name here could be good enough.
         if h.count == h.most && rank(0,f.written as i64,now,f.depth as i64) >= h.list[0].rank { continue }
         if below != 0 && !tree.is_below(x,id,below) { continue }
         let t = f.names
         let len = f.len as i64
-        var i: i64
         while i < len {
+            if left <= 0 { c.id = id; c.offset = i; c.stamp = f.stamp; return false }
+            left -= 1
             if small[t[i]] != first || (k > 1 && small[t[i+1]] != second) { i += 1; continue }
             if q.short && letters(t[i-1]) && letters(t[i]) && t[i-1] < 0x80 { i += 1; continue }
             var from = i
             while from > 0 && t[from-1] != 0 { from -= 1 }
             let one = block.item(t,from)
             let how = judge(q,one.key,one.key_len)
-            if how != How.Not { keep(h,Hit { rank:rank(how,f.written as i64,now,f.depth as i64),folder:id as u32,at:from as u32 }) }
+            if how != How.Not { keep(h,Hit { rank:rank(how,f.written as i64,now,f.depth as i64),folder:id as u32,at:from as u32,stamp:f.stamp }) }
+            left -= one.next-i
             i = one.next
         }
     }
+    return true
 }
 
-// Asks the disk about the candidates: those that are gone go, and the files get
-// their own time. Then the best stand first. Gone tells the folder.
+const LIMIT = 4096
+struct File { path: [4096]u8, exists: bool, written: i64 }
+struct Batch { files: [LIMIT]File, count: i64, cancelled: i32 }
+var worker: jobs.Worker
+fn batch() -> *Batch { return worker.data as *Batch }
+fn verify(data: *void, kind: u8) {
+    let b = data as *Batch
+    for i in 0..b.count {
+        if @atomic_load(&b.cancelled,acquire) != 0 { return }
+        let f = &b.files[i]
+        var facts: disk.Facts
+        f.exists = disk.statx(-100,&f.path,disk.NOFOLLOW,disk.BASIC,&facts) == 0
+        f.written = facts.written.seconds
+    }
+}
+fn current(x: *const tree.Index, h: *const Hit) -> bool {
+    let f = &x.folders[h.folder as i64]
+    return f.live && f.stamp == h.stamp && h.at < f.len
+}
+fn submit(x: *const tree.Index, h: *Hits) -> bool {
+    if !jobs.free(&worker,0) { return false }
+    let b = batch()
+    b.count = 0
+    @atomic_store(&b.cancelled,0,release)
+    for i in 0..h.count {
+        let one = h.list[i]
+        if !current(x,&one) || !path(x,&one,b.files[b.count].path[..]) { continue }
+        h.list[b.count] = one
+        b.count += 1
+    }
+    h.count = b.count
+    return jobs.give(&worker,0)
+}
+// Only the caller sees index offsets. Validate them again before ranking.
+// Merging sorted runs also bounds the work for large requests.
+var scratch: [LIMIT]Hit
 fn finish(x: *tree.Index, now: i64, h: *Hits, gone: fn(*tree.Index, i64)) {
     var n: i64
     for i in 0..h.count {
         var one = h.list[i]
-        var text: [4096]u8
-        if !path(x,&one,text[..]) { continue }
-        var facts: disk.Facts
-        if disk.statx(-100,&text,disk.NOFOLLOW,disk.BASIC,&facts) != 0 { gone(x,one.folder as i64); continue }
-        one.written = facts.written.seconds
+        if !current(x,&one) { continue }
+        let f = &batch().files[i]
+        if !f.exists { gone(x,one.folder as i64); continue }
+        one.written = f.written
         one.rank = rank((one.rank >> 24) as i64,one.written,now,x.folders[one.folder as i64].depth as i64)
         h.list[n] = one
         n += 1
     }
     h.count = n
-    // They are a few hundred.
-    for i in 1..n {
-        let one = h.list[i]
-        var k = i
-        while k > 0 && before(x,&one,&h.list[k-1]) { h.list[k] = h.list[k-1]; k -= 1 }
-        h.list[k] = one
+    var width = 1
+    while width < n {
+        var from: i64
+        while from < n {
+            let mid = min_i64(n,from+width)
+            let end = min_i64(n,mid+width)
+            var a = from
+            var b = mid
+            for i in from..end {
+                if b < end && (a >= mid || before(x,&h.list[b],&h.list[a])) { scratch[i] = h.list[b]; b += 1 }
+                else { scratch[i] = h.list[a]; a += 1 }
+            }
+            from = end
+        }
+        mem_copy_bytes(h.list as *u8,&scratch as *const u8,n*sizeof(Hit))
+        width *= 2
     }
 }
 fn before(x: *const tree.Index, a: *const Hit, b: *const Hit) -> bool {

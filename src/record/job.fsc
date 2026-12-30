@@ -16,7 +16,6 @@ import record.sound as sound
 import shared.event_wait as wait
 import shared.record_mark as mark
 import shell.capture.deliver as out
-import std.fs
 import std.io
 import std.math
 import std.os
@@ -106,7 +105,9 @@ fn open_file(j: *Job,m: *movie.Movie) -> bool {
     else { ok = ok && out.dated_name(&j.folder.bytes,"Recording-%Y-%m-%d-%H%M%S",".mp4",&name) }
     if !ok || !out.add(&j.path,&j.folder.bytes) || !out.add(&j.path,"/") || !out.add(&j.path,&name.bytes) { return false }
     let f = enc.format(&j.encoder)
-    return movie.open_movie(m,&j.path.bytes,f.width,f.height,j.sounds,j.opus.early)
+    if !movie.open_movie(m,&j.path.bytes,f.width,f.height,j.sounds,j.opus.early) { return false }
+    m.path = &j.path.bytes
+    return true
 }
 
 // ---- Pictures ----
@@ -269,25 +270,33 @@ fn save_kept(j: *Job) {
     copy(&k.file.pps,&j.pps)
     var now = os_clock_ns()
     if j.lock.locked { now = j.paused_at }
-    if !keep.save(k,ticks(j,now),opus.STEP) { let _ = movie.close_movie(&k.file,0); fs_unlink(&j.path.bytes); say_failed(j) }
+    if !keep.save(k,ticks(j,now),opus.STEP) { let _ = movie.close_movie(&k.file,0); say_failed(j) }
+}
+// A lock mark may reach us before its covers. Keep late save messages
+// off the screen throughout that transition, even after capture stops.
+fn may_notify(j: *const Job) -> bool {
+    return !j.o.quiet && j.end != End.Display && !j.lock.locked && !j.lock.maybe
 }
 fn say_failed(j: *const Job) {
     io_println("FAILED")
-    if !j.o.quiet { out.tell("The last seconds could not be saved") }
+    if may_notify(j) { out.tell("The last seconds could not be saved") }
 }
-fn saved(j: *Job,wait: bool) {
-    let r = keep.finish_saving(&j.keeper,wait)
+fn saved(j: *Job) {
+    let r = keep.finish_saving(&j.keeper,false)
     if r == 0 { return }
-    if r < 0 { fs_unlink(&j.path.bytes); say_failed(j); return }
-    io_print("SAVED ")
+    if r < 0 { say_failed(j); return }
+    var first = ""
+    if r == 1 { io_print("SAVED ") }
+    else { io_print("PART "); first = "The drive took no more, so the end is missing. " }
     io_println(&j.path.bytes)
-    if !j.o.quiet { say_saved(j,"") }
+    say_saved(j,first,r == 1)
 }
-// "Recording saved in Videos", after what went wrong.
-fn say_saved(j: *Job,first: *const u8) {
+fn say_saved(j: *Job,first: *const u8,complete: bool) {
+    if !may_notify(j) { return }
     var words: out.Text
     out.add(&words,first)
-    out.add(&words,"Recording saved in ")
+    if complete { out.add(&words,"Recording saved in ") }
+    else { out.add(&words,"Partial recording in ") }
     out.add(&words,out.last_part(&j.folder))
     out.tell_of(&words.bytes,&j.path.bytes)
 }
@@ -380,6 +389,11 @@ fn run(j: *Job) -> i64 {
     if !begin_card(j) && !begin_own(j) { return end_badly(j,"This part of the screen cannot be recorded") }
     if o.keep == 0 {
         if !open_file(j,&j.movie) { return end_badly(j,"The recording could not be saved. There is no place for it") }
+        // Even a sub-second recording needs a writer for the final sync.
+        if !disk.start_writer(&j.movie.disk) {
+            let _ = movie.close_movie(&j.movie,0)
+            return end_badly(j,"The recording could not be saved. There is no place for it")
+        }
         j.movie.disk.no_wait = true
     }
     io_print("RECORDING ")
@@ -404,18 +418,21 @@ fn run(j: *Job) -> i64 {
             if j.encoder.on_card { write_picture(j,ticks(j,now)) }
             else { submit_picture(j,ticks(j,now),false) }
         }
-        if o.keep > 0 { saved(j,false); out.reap() }
+        if o.keep > 0 { saved(j); out.reap() }
         else if disk.broken(&j.movie.disk) { j.end = End.Drive }
         if j.end == End.None { rest(j) }
     }
     return finish(j)
 }
-fn close_all(j: *Job) {
+fn close_capture(j: *Job) {
     give_up(j)
     sound.stop_sound()
     opus.close_opus(&j.opus)
-    keep.close_keeper(&j.keeper)
     close_bytes(&j.data); close_bytes(&j.file); close_bytes(&j.sps); close_bytes(&j.pps)
+}
+fn close_all(j: *Job) {
+    close_capture(j)
+    keep.close_keeper(&j.keeper)
 }
 fn end_badly(j: *Job,text: *const u8) -> i64 {
     mark.hide(j.d)
@@ -423,6 +440,32 @@ fn end_badly(j: *Job,text: *const u8) -> i64 {
     io_println("FAILED")
     if !j.o.quiet { out.tell(text) }
     return 1
+}
+
+// The sign, capture resources and audio streams are gone. A stuck disk can
+// keep this one save pending, but cannot hold the selection or take more
+// frames. Keep servicing display loss and lock changes. Never cancel a write
+// or announce success on a timeout. The worker wakes us after closing the fd.
+fn finishing(j: *Job) {
+    loop {
+        var w: wait.Wait
+        wait.begin(&w)
+        if j.d != null && j.end != End.Display {
+            var e: Event
+            for i in 0..64 {
+                let r = locks.next_event(&j.lock,j.d,&e)
+                if r < 0 { j.end = End.Display; break }
+                if r == 0 { break }
+                if locks.lock_event(&j.lock,&e) { let _ = locks.look_at_lock(&j.lock,j.d) }
+                if i == 63 { wait.before(&w,1) }
+            }
+            if j.end != End.Display { wait.add(&w,xcb_get_file_descriptor(j.d.conn),wait.READ) }
+        }
+        if j.o.keep > 0 {
+            if !j.keeper.saving || keep.ready(&j.keeper) { return }
+        } else if disk.finished(&j.movie.disk) { return }
+        if !wait.block(&w) { os_sleep_ms(25) }
+    }
 }
 
 fn finish(j: *Job) -> i64 {
@@ -434,8 +477,10 @@ fn finish(j: *Job) -> i64 {
         mark.hide(j.d)
     }
     if j.o.keep > 0 {
-        saved(j,true)
-        close_all(j)
+        close_capture(j)
+        finishing(j)
+        saved(j)
+        keep.close_keeper(&j.keeper)
         // A new screen can have another size. Session starts this again.
         return (end != End.Asked) as i64
     }
@@ -458,21 +503,29 @@ fn finish(j: *Job) -> i64 {
     close_all(j)
     if j.movie.disk.overflow {
         io_eprintln(SLOW_DRIVE)
-        if !j.o.quiet && end != End.Display { out.tell(SLOW_DRIVE) }
+        if end != End.Display && may_notify(j) { out.tell(SLOW_DRIVE) }
     }
-    let ok = movie.close_movie(&j.movie,ticks(j,now))
+    j.end = end
+    movie.finish_live(&j.movie,ticks(j,now))
+    finishing(j)
+    disk.join_writer(&j.movie.disk)
+    end = j.end
+    let ok = j.movie.complete
     let any = j.begun && movie.has_any(&j.movie)
+    if j.begun && j.movie.moved {
+        io_print("MOVED "); io_println(&j.path.bytes)
+        if may_notify(j) { out.tell("The recording ended. Its file was moved, renamed or deleted meanwhile") }
+        return 0
+    }
     if !any {
-        fs_unlink(&j.path.bytes)
         io_println("FAILED")
-        if end == End.Display || j.o.quiet { return 1 }
+        if !may_notify(j) { return 1 }
         if j.begun || end == End.Drive { out.tell("The recording could not be saved. The drive is full or cannot be written") }
         else { out.tell("Nothing was recorded: there was no picture") }
         return 1
     }
     if ok { io_print("SAVED ") } else { io_print("PART ") }
     io_println(&j.path.bytes)
-    if end == End.Display || j.o.quiet { return 0 }
     var first = ""
     match end {
         End.Gone => {
@@ -488,6 +541,6 @@ fn finish(j: *Job) -> i64 {
         }
     }
     if j.movie.disk.overflow { first = "Recording stopped because the drive was too slow. " }
-    say_saved(j,first)
+    say_saved(j,first,ok)
     return 0
 }

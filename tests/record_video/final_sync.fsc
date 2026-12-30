@@ -1,0 +1,170 @@
+// Hold the final header sync until the event loop has serviced a wake.
+// A synchronous implementation is allowed to finish so it fails by count.
+import record.bytes
+import record.job as jobs
+import record.movie as movie
+import record.keeper as keep
+import record.disk as disk
+import shell.capture.deliver as delivery
+import std.fs
+import shared.event_wait as wait
+import std.mem
+import std.os
+import std.process
+import std.sync
+import std.testing
+
+var gate: Mutex
+var step: CondVar
+var control: i64
+var writer: i64
+var on_control: i64
+var syncs: i64
+var waiting: bool
+var released: bool
+var workers_changed: bool
+var hold_at: i64 = 7
+var fail_at: i64
+
+@export
+fn fdatasync(fd: i32) -> i32 {
+    let tid = @syscall(186)
+    mutex_lock(&gate)
+    syncs += 1
+    if tid == control { on_control += 1 }
+    if writer == 0 { writer = tid }
+    if writer != tid { workers_changed = true }
+    if syncs == hold_at && tid != control {
+        waiting = true
+        wait.wake()
+        while !released { cond_wait(&step,&gate) }
+    }
+    let fail = fail_at == syncs
+    mutex_unlock(&gate)
+    if fail { return -1 }
+    return @syscall(75,fd) as i32
+}
+
+@export
+fn ppoll(slots: *wait.Slot,n: u64,limit: *const wait.Limit,mask: *const void) -> i32 {
+    mutex_lock(&gate)
+    if waiting {
+        released = true
+        cond_notify_all(&step)
+    }
+    mutex_unlock(&gate)
+    return @syscall(271,slots,n,limit,mask,8) as i32
+}
+
+fn last_seconds(fail: bool) {
+    let o = jobs.Options { quiet:true,keep:1,folder:"/tmp",name:"kept.mp4" }
+    var j = jobs.Job { o:&o,begun:true,end:jobs.End.Asked }
+    let k = &j.keeper
+    if !jobs.open_file(&j,&k.file) { test_expect(false,"keeper opens"); return }
+    put_bytes(&k.file.sps,"abcd",4)
+    put_bytes(&k.file.pps,"e",1)
+    let sample = [1u8,2,3,4]
+    test_expect(keep.add(k,sample[..],0,true,false),"keeper has one picture")
+    syncs = 0
+    waiting = false
+    released = false
+    hold_at = 5
+    if fail { hold_at = 0; fail_at = 5 }
+    if !keep.save(k,90000,960) { test_expect(false,"keeper starts"); return }
+    if fail {
+        test_eq_i64(keep.finish_saving(k,true),2,"failed final sync must not be reported as a whole saved movie")
+        keep.close_keeper(k)
+    } else {
+        test_eq_i64(jobs.finish(&j),0,"stop while keeper saves")
+        test_expect(released && syncs == 5,"keeper control loop services wakes up to the last sync")
+    }
+    let _ = fs_unlink("/tmp/kept.mp4")
+}
+
+fn reused_name() {
+    let o = jobs.Options { quiet:true,folder:"/tmp",name:"replaced.mp4" }
+    var j = jobs.Job { o:&o,end:jobs.End.Asked }
+    if !jobs.open_file(&j,&j.movie) || !disk.start_writer(&j.movie.disk) { test_expect(false,"open empty movie"); return }
+    test_expect(fs_rename(&j.path.bytes,"/tmp/moved.mp4") == 0,"old name is free")
+    let fd = os_open(&j.path.bytes,OS_O_WRONLY_CREAT_TRUNC,384)
+    test_expect(fd >= 0 && os_close(fd) == 0,"another file has the same name")
+    test_expect(jobs.finish(&j) == 1 && fs_exists(&j.path.bytes),"empty movie cleanup leaves the replacement alone")
+}
+
+// Renamed while it was recorded: the pictures are all there, under a name we
+// do not know. Not the drive's fault.
+fn renamed() {
+    let o = jobs.Options { folder:"/tmp",name:"before.mp4" }
+    var j = jobs.Job { o:&o,begun:true,end:jobs.End.Asked,base:os_clock_ns() }
+    let m = &j.movie
+    if !jobs.open_file(&j,m) { test_expect(false,"open a movie to rename"); return }
+    put_bytes(&m.sps,"abcd",4)
+    put_bytes(&m.pps,"e",1)
+    let sample = [1u8,2,3,4]
+    hold_at = 0
+    fail_at = 0
+    if !movie.add_picture(m,sample[..],0,true) || !disk.start_writer(&m.disk) { test_expect(false,"start the movie to rename"); return }
+    test_expect(fs_rename("/tmp/before.mp4","/tmp/after.mp4") == 0,"rename while recording")
+    test_expect(jobs.finish(&j) == 0 && m.moved && fs_exists("/tmp/after.mp4") && !fs_exists("/tmp/before.mp4"),"a renamed recording is kept")
+    let child = delivery.held[0]
+    var status: ProcStatus
+    if child != null { let _ = proc_wait(child,&status); delivery.held[0] = null }
+    test_expect(child != null && status.exited && status.exit_code == 0,"the message does not blame the drive")
+    let _ = fs_unlink("/tmp/after.mp4")
+}
+
+// A late lock mark can precede its covers. A second stop reason (here a
+// monitor going away) must not hide a failed sync in the desktop message.
+fn late_notice(marked: bool) {
+    let o = jobs.Options { folder:"/tmp",name:"part.mp4" }
+    var j = jobs.Job { o:&o,begun:true,end:jobs.End.Gone,base:os_clock_ns() }
+    let m = &j.movie
+    if !jobs.open_file(&j,m) { test_expect(false,"open short movie"); return }
+    put_bytes(&m.sps,"abcd",4)
+    put_bytes(&m.pps,"e",1)
+    let sample = [1u8,2,3,4]
+    syncs = 0
+    hold_at = 0
+    fail_at = 5
+    j.lock.maybe = marked
+    if !movie.add_picture(m,sample[..],0,true) || !disk.start_writer(&m.disk) { test_expect(false,"start short movie"); return }
+    test_expect(jobs.finish(&j) == 0 && syncs == 5 && !m.complete,"failed header sync leaves a partial file")
+    let child = delivery.held[0]
+    var status: ProcStatus
+    if child != null { let _ = proc_wait(child,&status); delivery.held[0] = null }
+    if marked { test_expect(child == null,"no notice over a pending lock") }
+    else { test_expect(child != null && status.exited && status.exit_code == 0,"notice identifies a partial recording") }
+    let _ = fs_unlink("/tmp/part.mp4")
+}
+
+fn main(argc: i64,argv: **u8) -> i64 {
+    if argc > 1 {
+        if argc == 3 && str_equal(argv[1],"--message") && str_equal(argv[2],"The recording ended. Its file was moved, renamed or deleted meanwhile") { return 0 }
+        if argc == 5 && str_equal(argv[1],"--message") && str_equal(argv[2],"The monitor is gone. Partial recording in tmp") { return 0 }
+        return 1
+    }
+    if !wait.open_signals() { return 2 }
+    defer wait.close_signals()
+    control = @syscall(186)
+    let o = jobs.Options { quiet:true,folder:"/tmp",name:"final.mp4" }
+    var j = jobs.Job { o:&o,begun:true,end:jobs.End.Asked,base:os_clock_ns() }
+    let m = &j.movie
+    if !jobs.open_file(&j,m) { return 2 }
+    m.disk.no_wait = true
+    put_bytes(&m.sps,"abcd",4)
+    put_bytes(&m.pps,"e",1)
+    let sample = [1u8,2,3,4]
+    test_expect(movie.add_picture(m,sample[..],0,true) && movie.add_picture(m,sample[..],90000,true),"one queued and one final piece")
+    test_eq_i64(jobs.finish(&j),0,"finished recording")
+    test_eq_i64(syncs,7,"two syncs per piece, two for the index and one for the header")
+    test_eq_i64(on_control,0,"no sync in the recorder loop")
+    test_expect(!workers_changed,"the same writer finishes the file in order")
+    test_expect(released && !m.disk.running && movie.has_any(m),"loop remained responsive through final sync and collected completion")
+    last_seconds(false)
+    last_seconds(true)
+    reused_name()
+    late_notice(false)
+    late_notice(true)
+    renamed()
+    return test_finish()
+}

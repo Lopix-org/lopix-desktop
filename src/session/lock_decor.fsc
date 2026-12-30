@@ -1,0 +1,393 @@
+// Asynchronous lock-screen decoration: account identity and wallpaper decoding .
+// Covers are mapped with a plain surface and input grabs are acquired BEFORE any
+// name-service lookup or wallpaper disk read starts.
+//
+// Threading invariants:
+//   1. Data ownership: Decor.mu guards the single pending job slot and single
+//      completed result slots. The wallpaper worker copies the job to a local
+//      struct under mu before doing file I/O or image decoding (CPU-only Cairo
+//      image surfaces, never touching X11). Ownership of decoded art.Picture
+//      buffers transfers to wall_res under mu, then to the main thread in
+//      decor_take_wall, which frees them immediately after painting to X11.
+//      Stale or overwritten results are freed by whichever thread replaces them.
+//   2. Asker gone: decor_stop marks stop=true, raises wall_cancel, and wakes
+//      the condvar. On unlock the lock-screen worker passes join=false so an
+//      uninterruptible NFS or NSS wait never stalls unlocking; Decor lives in
+//      static storage until exit_group reclaims the process. Tests pass join=true.
+//   3. Worker never returns: identity lookup runs in its own single one-shot
+//      thread and wallpaper decoding runs in its own single persistent worker
+//      thread. Neither blocks the other or the UI loop. If identity stalls,
+//      verification still authenticates by trusted kernel UID; if wallpaper
+//      stalls, covers stay plain and responsive and Solid/high-contrast updates
+//      paint directly on the UI thread.
+//   4. Ordering: every wallpaper request carries a strictly increasing gen.
+//      The pending slot has capacity 1 (latest request overwrites older
+//      unstarted work and sets wall_cancel to abort chunked reads). Main thread
+//      only applies results matching its current generation and frees older ones.
+import lopix.draw.canvas
+import lopix.theme.index
+import lopix.x11.monitors as mon
+import session.lock_view
+import session.user_picture
+import shared.monitor_limit as limit
+import shared.wallpaper_image as wi
+import shared.wallpaper_plan as walls
+import shared.wallpaper_prefs as wp
+import shell.art as art
+import std.mem
+import std.os
+import std.sync
+
+extern "libc.so.6" fn eventfd(start: u32, flags: i32) -> i32
+extern "libc.so.6" fn getuid() -> u32
+extern "libc.so.6" fn getpwuid_r(uid: u32, pwd: *Account, buf: *u8, buflen: u64, res: **Account) -> i32
+extern "libc.so.6" fn getpwnam_r(name: *const u8, pwd: *Account, buf: *u8, buflen: u64, res: **Account) -> i32
+
+const DECOR_MAX = limit.MONITORS
+const PW_BUF = 4096
+
+struct WallJob {
+    gen: u64,
+    light: bool,
+    layout: mon.Layout,
+    plan: walls.Plan,
+}
+
+struct WallResult {
+    ready: bool,
+    gen: u64,
+    count: i64,
+    pics: [DECOR_MAX]art.Picture,
+    which: [DECOR_MAX]i64,
+}
+
+// Optional override used by tests to inject deterministic decode behavior.
+type WallDecodeFn = fn(*const WallJob, *const i32, *WallResult, *void)
+
+struct Decor {
+    mu: Mutex,
+    cv: CondVar,
+    wake_fd: i32,
+    stop: bool,
+
+    // Identity one-shot thread.
+    id_started: bool,
+    id_has_user: bool,
+    id_uid: u32,
+    id_req_user: [128]u8,
+    id_ready: bool,
+    id_ok: bool,
+    id_login: [128]u8,
+    id_display: [256]u8,
+    id_thread: Thread,
+
+    // Single persistent wallpaper worker (queue capacity 1).
+    wall_started: bool,
+    wall_pending: bool,
+    wall_wanted: u64,
+    wall_cancel: i32,
+    wall_job: WallJob,
+    wall_res: WallResult,
+    wall_thread: Thread,
+    decode_fn: WallDecodeFn,
+    decode_ctx: *void,
+}
+
+fn decor_wake(d: *Decor) {
+    if d.wake_fd < 0 { return }
+    var one = 1u64
+    let _ = os_write(d.wake_fd as i64, &one as *const u8, 8)
+}
+
+fn decor_drain(d: *Decor) {
+    if d.wake_fd < 0 { return }
+    var val: u64
+    let _ = os_read(d.wake_fd as i64, &val as *u8, 8)
+}
+
+fn decor_free_pics(pics: []art.Picture, count: i64) {
+    var n = count
+    if n > pics.len { n = pics.len }
+    for i in 0..n { art.close_picture(&pics[i]) }
+}
+
+fn decor_open(d: *Decor) {
+    *d = Decor { wake_fd: eventfd(0, 0x80800) }
+}
+
+// Pure check: high contrast covers the wallpaper completely, and Solid needs no
+// image file or WebP/PNG decoding.
+fn decor_needs_wall(t: *const Theme, layout: *const mon.Layout, plan: *const walls.Plan) -> bool {
+    if high_contrast(t) || layout.count < 1 { return false }
+    var look: walls.Look
+    for i in 0..layout.count {
+        walls.look_of(plan, layout, i, &look)
+        if look.live.mode == wp.Mode.Artwork || walls.pictured(&look) { return true }
+    }
+    return false
+}
+
+// Resolve login and GECOS display name using reentrant getpwnam_r / getpwuid_r.
+fn resolve_account(has_user: bool, req_user: *const u8, uid: u32,
+                   login_out: []u8, display_out: []u8) -> bool {
+    var pwd: Account
+    var buf: [PW_BUF]u8
+    var res: *Account = null
+    var rc: i32
+    if has_user && req_user != null && req_user[0] != 0 {
+        rc = getpwnam_r(req_user, &pwd, &buf[0], PW_BUF as u64, &res)
+    } else {
+        rc = getpwuid_r(uid, &pwd, &buf[0], PW_BUF as u64, &res)
+    }
+    if rc != 0 || res == null || res.name == null || res.name[0] == 0 { return false }
+    let ln = str_len(res.name)
+    if ln <= 0 || ln >= login_out.len { return false }
+    mem_copy_bytes(login_out.ptr, res.name, ln + 1)
+    // Display name is GECOS before the first comma, else login name.
+    var dn: i64 = 0
+    if res.about != null {
+        while dn < display_out.len - 1 && res.about[dn] != 0 && res.about[dn] != ',' {
+            display_out[dn] = res.about[dn]
+            dn += 1
+        }
+    }
+    if dn > 0 {
+        display_out[dn] = 0
+    } else {
+        var copy = ln
+        if copy >= display_out.len { copy = display_out.len - 1 }
+        mem_copy_bytes(display_out.ptr, res.name, copy)
+        display_out[copy] = 0
+    }
+    return true
+}
+
+fn identity_worker(d: *Decor) {
+    mutex_lock(&d.mu)
+    let has_user = d.id_has_user
+    let uid = d.id_uid
+    var req_user = d.id_req_user
+    mutex_unlock(&d.mu)
+
+    var login: [128]u8
+    var display: [256]u8
+    let ok = resolve_account(has_user, &req_user[0], uid, login[..], display[..])
+
+    mutex_lock(&d.mu)
+    let stopped = d.stop
+    if !stopped {
+        d.id_ok = ok
+        if ok {
+            d.id_login = login
+            d.id_display = display
+        }
+        d.id_ready = true
+    }
+    mutex_unlock(&d.mu)
+    if !stopped { decor_wake(d) }
+}
+
+fn decor_ask_identity(d: *Decor, user: *const u8) {
+    mutex_lock(&d.mu)
+    if d.id_started || d.stop { mutex_unlock(&d.mu); return }
+    d.id_started = true
+    d.id_uid = getuid()
+    d.id_has_user = false
+    d.id_req_user[0] = 0
+    if user != null && user[0] != 0 {
+        let n = str_len(user)
+        if n > 0 && n < d.id_req_user[..].len {
+            mem_copy_bytes(&d.id_req_user[0], user, n + 1)
+            d.id_has_user = true
+        }
+    }
+    d.id_thread = thread_spawn(identity_worker, d)
+    if !thread_valid(d.id_thread) { d.id_started = false }
+    mutex_unlock(&d.mu)
+}
+
+fn decor_take_identity(d: *Decor, login_out: []u8, display_out: []u8) -> bool {
+    mutex_lock(&d.mu)
+    if !d.id_ready { mutex_unlock(&d.mu); return false }
+    let ok = d.id_ok
+    let login = d.id_login
+    let display = d.id_display
+    d.id_ready = false
+    mutex_unlock(&d.mu)
+    if !ok { return false }
+    let ln = str_len(&login[0])
+    if ln > 0 && ln < login_out.len { mem_copy_bytes(login_out.ptr, &login[0], ln + 1) }
+    let dn = str_len(&display[0])
+    if dn > 0 && dn < display_out.len { mem_copy_bytes(display_out.ptr, &display[0], dn + 1) }
+    return true
+}
+
+fn open_wall_picture(light: bool, live: *const wp.LiveState, path: *const u8,
+                     cancel: *const i32, out: *art.Picture) -> bool {
+    *out = art.Picture {}
+    if cancel != null && @atomic_load(cancel, acquire) != 0 { return false }
+    if live.mode == wp.Mode.Artwork {
+        var own = art.GRAPHITE
+        if light { own = art.SILVER }
+        return art.open_webp(own.ptr, own.len, out)
+    }
+    if live.mode == wp.Mode.Solid || !live.has_path || path == null || path[0] == 0 { return false }
+    var data: *u8 = null
+    var len: i64 = 0
+    var info: wi.ImageInfo
+    if wi.load_cancellable(path, cancel, &data, &len, &info) != wi.ImageError.Ok || data == null { return false }
+    defer heap_free(data)
+    if cancel != null && @atomic_load(cancel, acquire) != 0 { return false }
+    if info.is_webp { return art.open_webp(data, len, out) }
+    var stream = art.PngStream { data: data, len: len }
+    out.surface = art.cairo_image_surface_create_from_png_stream(art.png_read, &stream as *void)
+    if out.surface != null && cairo_surface_status(out.surface) == 0 { return true }
+    art.close_picture(out)
+    return false
+}
+
+// Decode each unique wallpaper image in job once, mapping every monitor to its slot.
+fn decode_wall_default(job: *const WallJob, cancel: *const i32, out: *WallResult, ctx: *void) {
+    *out = WallResult { gen: job.gen }
+    for i in 0..DECOR_MAX { out.which[i] = -1 }
+    var looks: [DECOR_MAX]walls.Look
+    var n = job.layout.count
+    if n > DECOR_MAX { n = DECOR_MAX }
+    for i in 0..n {
+        if cancel != null && @atomic_load(cancel, acquire) != 0 {
+            decor_free_pics(out.pics[..], out.count)
+            out.count = 0
+            return
+        }
+        var look: walls.Look
+        walls.look_of(&job.plan, &job.layout, i, &look)
+        if look.live.mode != wp.Mode.Artwork && !walls.pictured(&look) { continue }
+        var reuse: i64 = -1
+        for j in 0..out.count {
+            if walls.same_picture(&looks[j], &look) { reuse = j; break }
+        }
+        if reuse >= 0 {
+            out.which[i] = reuse
+            continue
+        }
+        let slot = out.count
+        looks[slot] = look
+        let _ = open_wall_picture(job.light, &look.live, &look.path[0], cancel, &out.pics[slot])
+        out.which[i] = slot
+        out.count += 1
+    }
+}
+
+fn wall_worker(d: *Decor) {
+    loop {
+        mutex_lock(&d.mu)
+        while !d.stop && !d.wall_pending {
+            cond_wait(&d.cv, &d.mu)
+        }
+        if d.stop {
+            mutex_unlock(&d.mu)
+            return
+        }
+        let job = d.wall_job
+        d.wall_pending = false
+        let decode = d.decode_fn
+        let ctx = d.decode_ctx
+        @atomic_store(&d.wall_cancel, 0, release)
+        mutex_unlock(&d.mu)
+
+        var res: WallResult
+        if decode != null {
+            decode(&job, &d.wall_cancel, &res, ctx)
+        } else {
+            decode_wall_default(&job, &d.wall_cancel, &res, null)
+        }
+
+        mutex_lock(&d.mu)
+        let keep = !d.stop && job.gen == d.wall_wanted
+        if keep {
+            if d.wall_res.ready {
+                decor_free_pics(d.wall_res.pics[..], d.wall_res.count)
+            }
+            res.ready = true
+            res.gen = job.gen
+            d.wall_res = res
+        }
+        mutex_unlock(&d.mu)
+
+        if !keep {
+            decor_free_pics(res.pics[..], res.count)
+        } else {
+            decor_wake(d)
+        }
+    }
+}
+
+fn decor_ask_wall(d: *Decor, gen: u64, light: bool, layout: *const mon.Layout, plan: *const walls.Plan) {
+    mutex_lock(&d.mu)
+    if d.stop { mutex_unlock(&d.mu); return }
+    d.wall_wanted = gen
+    d.wall_job = WallJob { gen: gen, light: light, layout: *layout, plan: *plan }
+    d.wall_pending = true
+    @atomic_store(&d.wall_cancel, 1, release)
+    if !d.wall_started {
+        d.wall_started = true
+        d.wall_thread = thread_spawn(wall_worker, d)
+        if !thread_valid(d.wall_thread) { d.wall_started = false; d.wall_pending = false }
+    }
+    cond_notify_one(&d.cv)
+    mutex_unlock(&d.mu)
+}
+
+fn decor_cancel_wall(d: *Decor, gen: u64) {
+    mutex_lock(&d.mu)
+    d.wall_wanted = gen
+    d.wall_pending = false
+    @atomic_store(&d.wall_cancel, 1, release)
+    if d.wall_res.ready && d.wall_res.gen != gen {
+        decor_free_pics(d.wall_res.pics[..], d.wall_res.count)
+        d.wall_res = WallResult {}
+    }
+    mutex_unlock(&d.mu)
+}
+
+// Take a completed wallpaper decode iff its generation matches expected_gen.
+// Any older result is freed and ignored.
+fn decor_take_wall(d: *Decor, expected_gen: u64, out: *WallResult) -> bool {
+    *out = WallResult {}
+    mutex_lock(&d.mu)
+    if !d.wall_res.ready { mutex_unlock(&d.mu); return false }
+    var taken = d.wall_res
+    d.wall_res = WallResult {}
+    mutex_unlock(&d.mu)
+    if taken.gen != expected_gen {
+        decor_free_pics(taken.pics[..], taken.count)
+        return false
+    }
+    *out = taken
+    return true
+}
+
+// Stop background work. Pass join=false on unlock so a stuck I/O or NSS thread
+// never delays uncovering the screen; pass join=true in tests that keep running.
+fn decor_stop(d: *Decor, join: bool) {
+    mutex_lock(&d.mu)
+    d.stop = true
+    d.wall_pending = false
+    @atomic_store(&d.wall_cancel, 1, release)
+    if d.wall_res.ready {
+        decor_free_pics(d.wall_res.pics[..], d.wall_res.count)
+        d.wall_res = WallResult {}
+    }
+    cond_notify_all(&d.cv)
+    let id_live = d.id_started
+    let wall_live = d.wall_started
+    mutex_unlock(&d.mu)
+    if join {
+        if id_live { let _ = thread_join(&d.id_thread) }
+        if wall_live { let _ = thread_join(&d.wall_thread) }
+        if d.wake_fd >= 0 { let _ = os_close(d.wake_fd as i64); d.wake_fd = -1 }
+    } else {
+        if id_live { let _ = thread_detach(&d.id_thread) }
+        if wall_live { let _ = thread_detach(&d.wall_thread) }
+    }
+}

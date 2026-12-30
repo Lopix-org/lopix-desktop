@@ -1,0 +1,154 @@
+//  quick test: cancellable wallpaper read, async identity lookup,
+// single-worker bounded queue (capacity 1), and generation-checked results.
+import lopix.draw.canvas
+import lopix.theme.index as theme
+import lopix.x11.monitors as mon
+import session.lock_decor as decor
+import shared.wallpaper_image as wi
+import shared.wallpaper_plan as walls
+import shared.wallpaper_prefs as wp
+import std.fs
+import std.mem
+import std.os
+import std.sync
+import std.testing
+
+extern "libc.so.6" fn poll(fds: *WaitFd, n: u64, timeout: i32) -> i32
+struct WaitFd { fd: i32, events: i16, revents: i16 }
+
+var g_decor: decor.Decor
+var g_calls: i32
+var g_first_started: i32
+var g_release_first: i32
+var g_saw_cancel: i32
+var g_last_gen: u64
+
+fn fake_decode(job: *const decor.WallJob, cancel: *const i32, out: *decor.WallResult, ctx: *void) {
+    let n = @atomic_fetch_add(&g_calls, 1, seq_cst) + 1
+    if job.gen == 1 {
+        @atomic_store(&g_first_started, 1, release)
+        while @atomic_load(&g_release_first, acquire) == 0 {
+            os_sleep_ms(1)
+        }
+        if cancel != null && @atomic_load(cancel, acquire) != 0 {
+            @atomic_store(&g_saw_cancel, 1, release)
+        }
+    }
+    @atomic_store(&g_last_gen, job.gen, release)
+    *out = decor.WallResult { gen: job.gen, count: 0 }
+    out.which[0] = n as i64
+}
+
+fn wait_wake(fd: i32) -> bool {
+    var p = WaitFd { fd: fd, events: 1 }
+    return poll(&p, 1, 2000) > 0
+}
+
+fn test_cancellable_image() {
+    // Write a minimal valid 1x1 PNG via cairo so wi.load_cancellable parses it.
+    let path = "/tmp/d08-wall.png"
+    let s = cairo_image_surface_create(1, 2, 2)
+    test_expect(s != null, "create test surface")
+    let _ = cairo_surface_write_to_png(s, path)
+    cairo_surface_destroy(s)
+    defer { let _ = fs_unlink(path) }
+
+    var cancel: i32 = 1
+    var data: *u8 = null
+    var len: i64 = 0
+    var info: wi.ImageInfo
+    let err1 = wi.load_cancellable(path, &cancel, &data, &len, &info)
+    test_expect(err1 == wi.ImageError.ReadFailed && data == null, "pre-cancelled wallpaper load aborts without reading")
+
+    cancel = 0
+    let err2 = wi.load_cancellable(path, &cancel, &data, &len, &info)
+    test_expect(err2 == wi.ImageError.Ok && data != null && info.width == 2 && info.height == 2, "uncancelled wallpaper load succeeds")
+    if data != null { heap_free(data) }
+}
+
+fn test_needs_wall() {
+    var layout: mon.Layout
+    layout.count = 1
+    layout.items[0] = mon.Monitor { width: 1920, height: 1080 }
+    var plan: walls.Plan
+    plan.all.live = wp.LiveState { mode: wp.Mode.Artwork }
+
+    var normal = theme.Theme { frame: 0x222222, ink: 0xffffff }
+    var contrast = theme.Theme { frame: 0xffffff, ink: 0xffffff }
+    test_expect(!decor.decor_needs_wall(&contrast, &layout, &plan), "high contrast skips wallpaper decode")
+    test_expect(decor.decor_needs_wall(&normal, &layout, &plan), "artwork needs wallpaper decode")
+
+    plan.all.live.mode = wp.Mode.Solid
+    test_expect(!decor.decor_needs_wall(&normal, &layout, &plan), "solid mode skips wallpaper decode")
+
+    plan.all.live.mode = wp.Mode.Image
+    plan.all.live.has_path = true
+    mem_copy_bytes(&plan.all.path[0], "/tmp/a.png", 11)
+    test_expect(decor.decor_needs_wall(&normal, &layout, &plan), "custom image needs wallpaper decode")
+}
+
+fn test_decor_worker() {
+    decor.decor_open(&g_decor)
+    g_decor.decode_fn = fake_decode
+
+    // 1. Off-thread identity resolution for an existing local account.
+    decor.decor_ask_identity(&g_decor, "root")
+    var login: [128]u8
+    var disp: [256]u8
+    var got_id = false
+    for _ in 0..50 {
+        if decor.decor_take_identity(&g_decor, login[..], disp[..]) { got_id = true; break }
+        let _ = wait_wake(g_decor.wake_fd)
+        decor.decor_drain(&g_decor)
+    }
+    test_expect(got_id && str_equal(&login[0], "root") && disp[0] != 0, "async identity resolves root off thread")
+
+    // 2. Single persistent worker with 1-slot queue: bursts collapse and stale generations drop.
+    var layout: mon.Layout
+    layout.count = 1
+    layout.items[0] = mon.Monitor { width: 1920, height: 1080 }
+    var plan: walls.Plan
+    plan.all.live = wp.LiveState { mode: wp.Mode.Artwork }
+
+    decor.decor_ask_wall(&g_decor, 1, false, &layout, &plan)
+    for _ in 0..200 {
+        if @atomic_load(&g_first_started, acquire) != 0 { break }
+        os_sleep_ms(5)
+    }
+    test_expect(@atomic_load(&g_first_started, acquire) == 1, "worker started gen 1")
+
+    // Queue gens 2..20 while gen 1 is blocked: only gen 20 should run next.
+    for g in 2..21 {
+        decor.decor_ask_wall(&g_decor, g as u64, false, &layout, &plan)
+    }
+    @atomic_store(&g_release_first, 1, release)
+
+    var res: decor.WallResult
+    var got_20 = false
+    for _ in 0..50 {
+        if decor.decor_take_wall(&g_decor, 20, &res) { got_20 = true; break }
+        let _ = wait_wake(g_decor.wake_fd)
+        decor.decor_drain(&g_decor)
+    }
+    test_expect(got_20 && res.gen == 20, "latest generation 20 accepted")
+    test_expect(@atomic_load(&g_saw_cancel, acquire) == 1, "superseded gen 1 saw cancel flag")
+    test_expect(@atomic_load(&g_calls, acquire) == 2, "bounded queue ran only gen 1 and gen 20, not all 20")
+
+    // 3. Stale result rejected by main thread if generation moved on.
+    decor.decor_ask_wall(&g_decor, 21, false, &layout, &plan)
+    for _ in 0..50 {
+        if @atomic_load(&g_last_gen, acquire) == 21 && wait_wake(g_decor.wake_fd) { break }
+        os_sleep_ms(5)
+    }
+    decor.decor_drain(&g_decor)
+    test_expect(!decor.decor_take_wall(&g_decor, 22, &res), "late gen 21 rejected when expecting gen 22")
+
+    decor.decor_stop(&g_decor, true)
+}
+
+fn main() -> i64 {
+    test_cancellable_image()
+    test_needs_wall()
+    test_decor_worker()
+    return test_finish()
+}

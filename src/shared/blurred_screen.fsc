@@ -10,14 +10,43 @@ extern "libxcb.so.1" fn xcb_get_image(c: *void, form: u8, id: u32, x: i16, y: i1
 extern "libxcb.so.1" fn xcb_get_image_reply(c: *void, cookie: u32, err: **u8) -> *u8
 extern "libxcb.so.1" fn xcb_get_image_data(reply: *const u8) -> *const u8
 extern "libxcb.so.1" fn xcb_get_image_data_length(reply: *const u8) -> i32
+extern "libxcb.so.1" fn xcb_discard_reply(c: *void, request: u32)
 extern "libxcb.so.1" fn xcb_flush(c: *void) -> i32
 
 const AHEAD = 4 // So many strips are asked for before the first is there.
 const STRIP = 64 // Rows, at least.
+const STEP_STRIPS = 2 // Strips read per main-loop turn before yielding to events.
 const REACH = 4 // Of each blur, in small pixels.
 const MOST = 67108864 // Bytes of one of the two tables.
 // Of one color of a small pixel. The fractions keep dark areas free of steps.
 const ONE = 256
+
+enum StepState { Idle, Working, Done, Failed }
+
+struct StripReply { data: *const u8, len: i64, raw: *void }
+struct StripOps {
+    ask: fn(*const Display, u32, i64, i64, i64) -> u32,
+    take: fn(*const Display, u32) -> StripReply,
+    free: fn(*const Display, *void),
+    discard: fn(*const Display, u32),
+}
+
+// Incremental screen-strip capture for blurred or sharp backdrops. Keeps at most
+// AHEAD GetImage requests in flight and completes STEP_STRIPS per turn so the
+// caller stays responsive to input and can cancel cleanly at any point.
+struct BlurJob {
+    active: bool,
+    sharp: bool,
+    drawable: u32,
+    w: i64, h: i64, part: i64,
+    across: i64, down: i64, size: i64,
+    rows: i64, strips: i64,
+    sent: i64, done: i64,
+    cookies: [AHEAD]u32,
+    sums: *u32,
+    other: *u32,
+    good: bool,
+}
 
 fn small_size(size: i64, part: i64) -> i64 { return (size+part-1)/part }
 
@@ -99,10 +128,53 @@ fn finish_pixels(sums: []const u32, out: *u32, stride: i64, w: i64, h: i64, veil
 }
 fn color_of(v: i64) -> i64 { return max_i64(0,min_i64(255*ONE,v)) }
 
-// The whole screen in the pixels of an image of small_size() of both sides, stride in
-// pixels. False when the screen cannot be read, then nothing is in it.
-fn blurred_screen(d: *const Display, w: i64, h: i64, part: i64, out: *u32, stride: i64, veil: u32, strength: i64) -> bool {
-    if d.screen.depth != 24 || part < 1 || w < 1 || h < 1 { return false }
+fn x11_ask(d: *const Display, drawable: u32, y: i64, w: i64, h: i64) -> u32 {
+    let c = xcb_get_image(d.conn,2,drawable,0,y as i16,w as u16,h as u16,0xffffffffu32)
+    xcb_flush(d.conn)
+    return c
+}
+fn x11_take(d: *const Display, cookie: u32) -> StripReply {
+    let r = xcb_get_image_reply(d.conn,cookie,null)
+    if r == null { return StripReply {} }
+    return StripReply { data:xcb_get_image_data(r),len:xcb_get_image_data_length(r) as i64,raw:r as *void }
+}
+fn x11_free(d: *const Display, raw: *void) {
+    if raw != null { d.release(raw) }
+}
+fn x11_discard(d: *const Display, cookie: u32) {
+    if d != null && d.conn != null && cookie != 0 { xcb_discard_reply(d.conn,cookie) }
+}
+fn x11_ops() -> StripOps {
+    return StripOps { ask:x11_ask,take:x11_take,free:x11_free,discard:x11_discard }
+}
+
+fn abort_job_with(d: *const Display, j: *BlurJob, ops: StripOps) {
+    if j == null { return }
+    if j.active {
+        var k = j.done
+        while k < j.sent {
+            if ops.discard != null { ops.discard(d,j.cookies[k%AHEAD]) }
+            k += 1
+        }
+    }
+    if j.sums != null { heap_free(j.sums as *u8) }
+    if j.other != null { heap_free(j.other as *u8) }
+    *j = BlurJob {}
+}
+fn abort_job(d: *const Display, j: *BlurJob) { abort_job_with(d,j,x11_ops()) }
+
+fn prime_strips(d: *const Display, j: *BlurJob, ops: StripOps) {
+    while j.sent < j.strips && j.sent-j.done < AHEAD {
+        let y = j.sent*j.rows
+        let tall = min_i64(j.rows,j.h-y)
+        j.cookies[j.sent%AHEAD] = ops.ask(d,j.drawable,y,j.w,tall)
+        j.sent += 1
+    }
+}
+
+fn begin_blur_with(d: *const Display, j: *BlurJob, drawable: u32, w: i64, h: i64, part: i64, ops: StripOps) -> bool {
+    abort_job_with(d,j,ops)
+    if d == null || d.screen == null || d.screen.depth != 24 || drawable == 0 || part < 1 || w < 1 || h < 1 { return false }
     let across = small_size(w,part)
     let down = small_size(h,part)
     let size = checked_mul_i64(checked_mul_i64(across,down),3)
@@ -110,35 +182,96 @@ fn blurred_screen(d: *const Display, w: i64, h: i64, part: i64, out: *u32, strid
     if bytes <= 0 || bytes > MOST { return false }
     let sums = heap_alloc(bytes) as *u32
     if sums == null { return false }
-    defer heap_free(sums as *u8)
     let other = heap_alloc(bytes) as *u32
-    if other == null { return false }
-    defer heap_free(other as *u8)
+    if other == null { heap_free(sums as *u8); return false }
     for i in 0..size { sums[i] = 0 }
     let rows = (STRIP+part-1)/part*part
-    let strips = small_size(h,rows)
-    var cookies: [AHEAD]u32
-    var good = true
-    for i in 0..strips+AHEAD {
-        let done = i-AHEAD
-        if done >= 0 && done < strips {
-            let reply = xcb_get_image_reply(d.conn,cookies[done%AHEAD],null)
-            let tall = min_i64(rows,h-done*rows)
-            if reply == null { good = false }
-            else {
-                if xcb_get_image_data_length(reply) as i64 < w*4*tall { good = false }
-                if good { add_rows(sums[..size],xcb_get_image_data(reply),w,tall,done*rows,part) }
-                d.release(reply as *void)
-            }
-        }
-        if i < strips {
-            cookies[i%AHEAD] = xcb_get_image(d.conn,2,d.screen.root,0,(i*rows) as i16,w as u16,min_i64(rows,h-i*rows) as u16,0xffffffffu32)
-            xcb_flush(d.conn)
-        }
+    *j = BlurJob {
+        active:true, sharp:false, drawable:drawable, w:w, h:h, part:part,
+        across:across, down:down, size:size, rows:rows, strips:small_size(h,rows),
+        sums:sums, other:other, good:true,
     }
-    if !good { return false }
-    even(sums[..size],w,h,part)
-    blur(sums[..size],other[..size],across,down)
-    finish_pixels(sums[..size],out,stride,across,down,veil,strength)
+    prime_strips(d,j,ops)
     return true
+}
+fn begin_blur(d: *const Display, j: *BlurJob, drawable: u32, w: i64, h: i64, part: i64) -> bool {
+    return begin_blur_with(d,j,drawable,w,h,part,x11_ops())
+}
+
+fn begin_sharp_with(d: *const Display, j: *BlurJob, drawable: u32, w: i64, h: i64, ops: StripOps) -> bool {
+    abort_job_with(d,j,ops)
+    if d == null || d.screen == null || d.screen.depth != 24 || drawable == 0 || w < 1 || h < 1 { return false }
+    *j = BlurJob {
+        active:true, sharp:true, drawable:drawable, w:w, h:h, part:1,
+        rows:STRIP, strips:small_size(h,STRIP), good:true,
+    }
+    prime_strips(d,j,ops)
+    return true
+}
+fn begin_sharp(d: *const Display, j: *BlurJob, drawable: u32, w: i64, h: i64) -> bool {
+    return begin_sharp_with(d,j,drawable,w,h,x11_ops())
+}
+
+fn step_blur_with(d: *const Display, j: *BlurJob, limit: i64, out: *u32, stride: i64,
+                  veil: u32, strength: i64, ops: StripOps) -> i64 {
+    if j == null || !j.active || j.sharp { return StepState.Idle }
+    var budget = limit
+    if budget < 1 { budget = 1 }
+    while j.done < j.strips && budget > 0 {
+        let reply = ops.take(d,j.cookies[j.done%AHEAD])
+        let tall = min_i64(j.rows,j.h-j.done*j.rows)
+        if reply.data == null || reply.len < j.w*4*tall { j.good = false }
+        else if j.good { add_rows(j.sums[..j.size],reply.data,j.w,tall,j.done*j.rows,j.part) }
+        if ops.free != null { ops.free(d,reply.raw) }
+        j.done += 1
+        budget -= 1
+        if !j.good { abort_job_with(d,j,ops); return StepState.Failed }
+        prime_strips(d,j,ops)
+    }
+    if j.done < j.strips { return StepState.Working }
+    even(j.sums[..j.size],j.w,j.h,j.part)
+    blur(j.sums[..j.size],j.other[..j.size],j.across,j.down)
+    finish_pixels(j.sums[..j.size],out,stride,j.across,j.down,veil,strength)
+    abort_job_with(d,j,ops)
+    return StepState.Done
+}
+fn step_blur(d: *const Display, j: *BlurJob, limit: i64, out: *u32, stride: i64, veil: u32, strength: i64) -> i64 {
+    return step_blur_with(d,j,limit,out,stride,veil,strength,x11_ops())
+}
+
+fn step_sharp_with(d: *const Display, j: *BlurJob, limit: i64, dst: *u8, stride: i64, ops: StripOps) -> i64 {
+    if j == null || !j.active || !j.sharp { return StepState.Idle }
+    if stride != j.w*4 { abort_job_with(d,j,ops); return StepState.Failed }
+    var budget = limit
+    if budget < 1 { budget = 1 }
+    while j.done < j.strips && budget > 0 {
+        let reply = ops.take(d,j.cookies[j.done%AHEAD])
+        let tall = min_i64(j.rows,j.h-j.done*j.rows)
+        if reply.data == null || reply.len < tall*stride { j.good = false }
+        else if j.good { mem_copy_bytes(dst+j.done*j.rows*stride,reply.data,tall*stride) }
+        if ops.free != null { ops.free(d,reply.raw) }
+        j.done += 1
+        budget -= 1
+        if !j.good { abort_job_with(d,j,ops); return StepState.Failed }
+        prime_strips(d,j,ops)
+    }
+    if j.done < j.strips { return StepState.Working }
+    abort_job_with(d,j,ops)
+    return StepState.Done
+}
+fn step_sharp(d: *const Display, j: *BlurJob, limit: i64, dst: *u8, stride: i64) -> i64 {
+    return step_sharp_with(d,j,limit,dst,stride,x11_ops())
+}
+
+// The whole screen in the pixels of an image of small_size() of both sides, stride in
+// pixels. False when the screen cannot be read, then nothing is in it.
+fn blurred_screen(d: *const Display, w: i64, h: i64, part: i64, out: *u32, stride: i64, veil: u32, strength: i64) -> bool {
+    var job: BlurJob
+    if !begin_blur(d,&job,d.screen.root,w,h,part) { return false }
+    while true {
+        let s = step_blur(d,&job,job.strips,out,stride,veil,strength)
+        if s == StepState.Done { return true }
+        if s != StepState.Working { return false }
+    }
+    return false
 }

@@ -11,6 +11,7 @@ import lopix.service.patience as pt
 import lopix.x11.core as x
 import lopix.x11.events as ev
 import session.agent_wait as rest
+import session.background as jobs
 import session.password_prompt
 import session.secret_input
 import shared.event_wait as wait
@@ -188,7 +189,7 @@ fn unescape_text(dst: *u8, cap: i64, src: *const u8) {
 // uses stdin/stdout for the same protocol. Passwords are written directly from
 // the one Request.pw buffer.
 
-enum ReqState { Idle = 0, CheckingLock, Grabbing, Active }
+enum ReqState { Idle = 0, LookingUp, CheckingLock, Grabbing, Active }
 enum Outcome { None = 0, Success, Failure, Broken }
 
 struct Helper {
@@ -218,6 +219,9 @@ struct Request {
     user: [MAX_USER]u8,
     uid: u32,
     pending_msg: *void,
+    generation: u64, lookup_deadline: i64,
+    pid: i64, caller: i64, message: *const u8, // Borrowed until pending_msg is released.
+
     lock_done: bool,
     lock_ok: bool,
     locked: bool,
@@ -253,6 +257,8 @@ struct Agent {
     reg_wait: pt.Patience,
     lock_wait: pt.Patience,
     owner_slot: *void,
+    discovery_slot: *void, discovery_wait: pt.Patience, startup: pt.Patience,
+    discovered: bool, announced: bool,
     exit_code: i64,
     req: Request,
     prompt: Prompt,
@@ -269,7 +275,6 @@ fn reply_ok(a: *Agent, m: *void) {
     var r: *void
     if sd_bus_message_new_method_return(m, &r) >= 0 {
         let _ = sd_bus_send(a.bus, r, null)
-        let _ = sd_bus_flush(a.bus)
         let _ = sb.sd_bus_message_unref(r)
     }
 }
@@ -278,7 +283,6 @@ fn reply_err(a: *Agent, m: *void, name: *const u8, msg: *const u8) {
     if m == null { return }
     var e = sb.BusError { name: name, message: msg }
     let _ = sd_bus_reply_method_error(m, &e)
-    let _ = sd_bus_flush(a.bus)
 }
 
 fn append_subject(m: *void, session_id: *const u8) -> bool {
@@ -309,72 +313,84 @@ fn locale_from_env(out: *u8, cap: i64) {
     if out[0] == 0 { copy_trunc(out, cap, "en_US.UTF-8") }
 }
 
-// Ask logind for the session of this process and then its Id property.
+// One outstanding discovery call. Copy each borrowed string while the
+// reply is alive. Owner changes during discovery cannot start registration
+// until both logind values have been obtained.
+fn drop_discovery(a: *Agent) {
+    a.discovery_slot = sb.sd_bus_slot_unref(a.discovery_slot)
+    pt.settled(&a.discovery_wait)
+}
+fn discovery_error(a: *Agent) {
+    drop_discovery(a)
+    io_eprintln("lopix-polkit-agent: cannot find the login session through logind")
+    a.exit_code = 6
+}
+fn begin_register(a: *Agent) {
+    a.discovered = true
+    pt.wait_for(&a.startup,STARTUP_US)
+    if !start_register(a) { a.reg_done = true }
+}
+fn got_owner(m: *void, data: *void, err: *void) -> i32 {
+    let a = data as *Agent
+    drop_discovery(a)
+    var owner: *const u8
+    let sender = sb.sd_bus_message_get_sender(m)
+    if sender != null && str_equal(sender,"org.freedesktop.DBus") &&
+       sb.sd_bus_message_has_signature(m,"s") > 0 && sb.sd_bus_message_read_basic(m,'s',&owner) > 0 &&
+       owner != null && owner[0] == ':' && str_len(owner) < 128 { copy_trunc(&a.authority_owner,128,owner) }
+    // Register also starts an authority which did not own the name yet.
+    begin_register(a)
+    return 1
+}
+fn refresh_authority_owner(a: *Agent) -> bool {
+    var m: *void
+    if sb.sd_bus_message_new_method_call(a.bus,&m,"org.freedesktop.DBus","/org/freedesktop/DBus",
+            "org.freedesktop.DBus","GetNameOwner") < 0 { return false }
+    defer sb.sd_bus_message_unref(m)
+    if sb.sd_bus_message_append_basic(m,'s',AUTHORITY_DEST) < 0 ||
+       sb.sd_bus_call_async(a.bus,&a.discovery_slot,m,got_owner,a as *void,pt.NEVER_US) < 0 { return false }
+    pt.wait_for(&a.discovery_wait,1500000)
+    return true
+}
+fn got_id(m: *void, data: *void, err: *void) -> i32 {
+    let a = data as *Agent
+    drop_discovery(a)
+    var id: *const u8
+    if sb.sd_bus_message_enter_container(m,'v',"s") <= 0 || sb.sd_bus_message_read_basic(m,'s',&id) <= 0 ||
+       sb.sd_bus_message_exit_container(m) < 0 || id == null || id[0] == 0 || str_len(id) >= 128 {
+        discovery_error(a); return 1
+    }
+    copy_trunc(&a.session_id,128,id)
+    if !refresh_authority_owner(a) { begin_register(a) }
+    return 1
+}
+fn ask_id(a: *Agent) -> bool {
+    var m: *void
+    if sb.sd_bus_message_new_method_call(a.bus,&m,LOGIND_DEST,&a.session_path,PROPS_IFACE,"Get") < 0 { return false }
+    defer sb.sd_bus_message_unref(m)
+    if sb.sd_bus_message_append_basic(m,'s',LOGIND_SESSION) < 0 || sb.sd_bus_message_append_basic(m,'s',"Id") < 0 ||
+       sb.sd_bus_call_async(a.bus,&a.discovery_slot,m,got_id,a as *void,pt.NEVER_US) < 0 { return false }
+    pt.wait_for(&a.discovery_wait,2000000)
+    return true
+}
+fn got_path(m: *void, data: *void, err: *void) -> i32 {
+    let a = data as *Agent
+    drop_discovery(a)
+    var path: *const u8
+    if sb.sd_bus_message_has_signature(m,"o") <= 0 || sb.sd_bus_message_read_basic(m,'o',&path) <= 0 ||
+       path == null || path[0] == 0 || str_len(path) >= 256 { discovery_error(a); return 1 }
+    copy_trunc(&a.session_path,256,path)
+    if !ask_id(a) { discovery_error(a) }
+    return 1
+}
 fn find_logind_session(a: *Agent) -> bool {
     var m: *void
-    if sb.sd_bus_message_new_method_call(a.bus, &m, LOGIND_DEST, LOGIND_PATH,
-            LOGIND_MANAGER, "GetSessionByPID") < 0 { return false }
-    var pid: u32 = getpid() as u32
-    if sb.sd_bus_message_append_basic(m, 'u', &pid as *const void) < 0 {
-        let _ = sb.sd_bus_message_unref(m)
-        return false
-    }
-    var reply: *void
-    let rc = sd_bus_call(a.bus, m, 2000000, null, &reply)
-    let _ = sb.sd_bus_message_unref(m)
-    if rc < 0 || reply == null { return false }
-    var path: *const u8
-    let r1 = sb.sd_bus_message_has_signature(reply, "o") > 0 &&
-        sb.sd_bus_message_read_basic(reply, 'o', &path) > 0
-    let _ = sb.sd_bus_message_unref(reply)
-    if !r1 || path == null { return false }
-    copy_trunc(&a.session_path[0], 256, path)
-    if a.session_path[0] == 0 { return false }
-
-    if sb.sd_bus_message_new_method_call(a.bus, &m, LOGIND_DEST, &a.session_path[0],
-            PROPS_IFACE, "Get") < 0 { return false }
-    if sb.sd_bus_message_append_basic(m, 's', LOGIND_SESSION) < 0 ||
-       sb.sd_bus_message_append_basic(m, 's', "Id") < 0 {
-        let _ = sb.sd_bus_message_unref(m)
-        return false
-    }
-    reply = null
-    let rc2 = sd_bus_call(a.bus, m, 2000000, null, &reply)
-    let _ = sb.sd_bus_message_unref(m)
-    if rc2 < 0 || reply == null { return false }
-    var sid: *const u8
-    let r2 = sb.sd_bus_message_enter_container(reply, 'v', "s") > 0 &&
-        sb.sd_bus_message_read_basic(reply, 's', &sid) > 0 &&
-        sb.sd_bus_message_exit_container(reply) >= 0
-    let _ = sb.sd_bus_message_unref(reply)
-    if !r2 || sid == null { return false }
-    copy_trunc(&a.session_id[0], 128, sid)
-    return a.session_id[0] != 0
-}
-
-fn refresh_authority_owner(a: *Agent) -> bool {
-    a.authority_owner[0] = 0
-    if !a.system_bus { return true }
-    var m: *void
-    if sb.sd_bus_message_new_method_call(a.bus, &m, "org.freedesktop.DBus", "/",
-            "org.freedesktop.DBus", "GetNameOwner") < 0 { return false }
-    if sb.sd_bus_message_append_basic(m, 's', AUTHORITY_DEST) < 0 {
-        let _ = sb.sd_bus_message_unref(m)
-        return false
-    }
-    var reply: *void
-    let rc = sd_bus_call(a.bus, m, 1500000, null, &reply)
-    let _ = sb.sd_bus_message_unref(m)
-    if rc < 0 || reply == null {
-        if reply != null { let _ = sb.sd_bus_message_unref(reply) }
-        return false
-    }
-    var owner: *const u8
-    let ok = sb.sd_bus_message_has_signature(reply, "s") > 0 &&
-        sb.sd_bus_message_read_basic(reply, 's', &owner) > 0
-    let _ = sb.sd_bus_message_unref(reply)
-    if !ok || owner == null || owner[0] == 0 { return false }
-    copy_trunc(&a.authority_owner[0], 128, owner)
+    if sb.sd_bus_message_new_method_call(a.bus,&m,LOGIND_DEST,LOGIND_PATH,LOGIND_MANAGER,"GetSessionByPID") < 0 { return false }
+    defer sb.sd_bus_message_unref(m)
+    var pid = getpid() as u32
+    if sb.sd_bus_message_append_basic(m,'u',&pid as *const void) < 0 ||
+       sb.sd_bus_call_async(a.bus,&a.discovery_slot,m,got_path,a as *void,pt.NEVER_US) < 0 { return false }
+    pt.wait_for(&a.discovery_wait,2000000)
     return true
 }
 
@@ -400,7 +416,11 @@ fn drop_lock_query(a: *Agent) {
 
 // Ask after every sd_bus_process, with what it returned.
 fn expire_calls(a: *Agent, rc: i32) {
-    if pt.is_over(&a.reg_wait, rc) {
+    if pt.is_over(&a.discovery_wait,rc) {
+        drop_discovery(a)
+        if a.session_id[0] != 0 { begin_register(a) } else { discovery_error(a) }
+    }
+    if pt.is_over(&a.reg_wait, rc) || (!a.reg_done && pt.is_over(&a.startup,rc)) {
         drop_register(a)
         a.reg_failed = true
         a.reg_done = true
@@ -488,16 +508,20 @@ fn on_owner_changed(m: *void, data: *void, err: *void) -> i32 {
     if sb.sd_bus_message_read_basic(m, 's', &old_owner) <= 0 { return 0 }
     if sb.sd_bus_message_read_basic(m, 's', &new_owner) <= 0 { return 0 }
     if name == null || !str_equal(name, AUTHORITY_DEST) { return 0 }
-    if old_owner != null && old_owner[0] != 0 && (new_owner == null || new_owner[0] == 0) {
+    if old_owner != null && old_owner[0] != 0 {
+        if a.req.active {
+            drop_lock_query(a)
+            end_request_cancelled(a,&a.req,ERR_CANCELLED)
+        }
         a.authority_owner[0] = 0
         a.registered = false
         drop_register(a)
-        return 0
+        a.reg_done = false
     }
     if new_owner != null && new_owner[0] != 0 {
         copy_trunc(&a.authority_owner[0], 128, new_owner)
-        if !a.registered && !a.reg_pending {
-            let _ = start_register(a)
+        if a.discovered && !a.registered && !a.reg_pending {
+            if !start_register(a) { a.reg_done = true }
         }
     }
     return 0
@@ -514,7 +538,6 @@ fn send_unregister(a: *Agent) {
         var reply: *void
         let _ = sd_bus_call(a.bus, m, 500000, null, &reply)
         if reply != null { let _ = sb.sd_bus_message_unref(reply) }
-        let _ = sd_bus_flush(a.bus)
     }
     let _ = sb.sd_bus_message_unref(m)
 }
@@ -524,7 +547,6 @@ fn reply_begin_empty(a: *Agent, p: *Request) {
     var r: *void
     if sd_bus_message_new_method_return(p.pending_msg, &r) >= 0 {
         let _ = sd_bus_send(a.bus, r, null)
-        let _ = sd_bus_flush(a.bus)
         let _ = sb.sd_bus_message_unref(r)
     }
     p.pending_msg = sb.sd_bus_message_unref(p.pending_msg)
@@ -534,7 +556,6 @@ fn reply_begin_error(a: *Agent, p: *Request, name: *const u8, msg: *const u8) {
     if p.pending_msg == null { return }
     var e = sb.BusError { name: name, message: msg }
     let _ = sd_bus_reply_method_error(p.pending_msg, &e)
-    let _ = sd_bus_flush(a.bus)
     p.pending_msg = sb.sd_bus_message_unref(p.pending_msg)
 }
 
@@ -601,6 +622,7 @@ fn drop_answer(a: *Agent, p: *Request) {
 }
 
 fn clear_request_text(p: *Request) {
+    p.message = null
     p.cookie[0] = 0
     p.action_id[0] = 0
     p.user[0] = 0
@@ -1068,6 +1090,7 @@ fn start_grab(a: *Agent, p: *Request) {
 fn request_tick(a: *Agent) {
     let p = &a.req
     reap_tick(&p.helper)
+    account_tick(a)
     if !p.active { return }
     if p.state == ReqState.CheckingLock && p.lock_done {
         p.lock_done = false
@@ -1172,9 +1195,17 @@ fn parse_identities(a: *Agent, m: *void, p: *Request) -> bool {
     return false
 }
 
-fn lookup_user(p: *Request, full: *u8) -> bool {
+// Only this uid and the names cross into the account process. In particular
+// it starts before any bus, cookie, password buffer or X connection exists.
+struct Account { uid: u32, generation: u64, user: [MAX_USER]u8, full: [MAX_USER]u8, ok: bool }
+var accounts: jobs.Worker
+fn resolve(data: *void, kind: u8) {
+    let info = data as *Account
+    info.ok = lookup_user(info,&info.full)
+}
+fn lookup_user(p: *Account, full: *u8) -> bool {
     let pw = getpwuid(p.uid)
-    if pw == null || pw.pw_name == null { return false }
+    if pw == null || pw.pw_uid != p.uid || pw.pw_name == null || str_len(pw.pw_name) >= MAX_USER { return false }
     copy_trunc(&p.user[0], MAX_USER, pw.pw_name)
     // The full name is the first part of what the account says of its owner.
     full[0] = 0
@@ -1223,7 +1254,6 @@ fn begin_authentication(a: *Agent, m: *void) {
     var cookie: *const u8
     var pid: i64 = 0
     var caller: i64 = 0
-    var full: [MAX_USER]u8
     if sb.sd_bus_message_read_basic(m, 's', &action_id) <= 0 ||
        sb.sd_bus_message_read_basic(m, 's', &message) <= 0 ||
        sb.sd_bus_message_read_basic(m, 's', &icon) <= 0 ||
@@ -1246,17 +1276,45 @@ fn begin_authentication(a: *Agent, m: *void) {
         clear_request_text(p)
         return
     }
-    if !lookup_user(p, &full[0]) {
-        reply_err(a, m, POLKIT_ERR_FAILED, "No account exists for the selected identity")
+    if !request_account(p) {
+        reply_err(a,m,POLKIT_ERR_FAILED,"The account service is unavailable")
         clear_request_text(p)
         return
     }
-    wipe_answer(a, p)
+    wipe_answer(a,p)
     p.tries = 0
-    prompt_words(&a.prompt, pid, caller, action_id, message, &full[0])
+    p.pid = pid; p.caller = caller; p.message = message
     p.outcome = Outcome.None
     p.active = true
     p.pending_msg = sb.sd_bus_message_ref(m)
+}
+fn request_account(p: *Request) -> bool {
+    if !jobs.free(&accounts,0) { return false }
+    let info = accounts.data as *Account
+    p.generation += 1
+    *info = Account { uid:p.uid,generation:p.generation }
+    if !jobs.give(&accounts,0) { return false }
+    p.state = ReqState.LookingUp
+    p.lookup_deadline = os_clock_ns()+5000000000
+    return true
+}
+fn account_tick(a: *Agent) {
+    let p = &a.req
+    jobs.collect(&accounts)
+    let result = jobs.take(&accounts,0)
+    if !p.active || p.state != ReqState.LookingUp { return }
+    if result < 0 || os_clock_ns() >= p.lookup_deadline {
+        end_request_refused(a,p,"The account service is unavailable")
+        return
+    }
+    if result == 0 { return }
+    let info = accounts.data as *Account
+    if !info.ok || info.generation != p.generation || info.uid != p.uid {
+        end_request_refused(a,p,"No account exists for the selected identity")
+        return
+    }
+    p.user = info.user
+    prompt_words(&a.prompt,p.pid,p.caller,&p.action_id,p.message,&info.full)
     if a.system_bus {
         p.state = ReqState.CheckingLock
         if !start_lock_query(a) {
@@ -1346,6 +1404,7 @@ fn at_rest(a: *const Agent) -> bool {
 }
 
 fn cleanup_all(a: *Agent) {
+    drop_discovery(a)
     let p = &a.req
     drop_lock_query(a)
     drop_register(a)
@@ -1407,6 +1466,8 @@ fn main(argc: i64, argv: **u8) -> i64 {
             return 0
         } else { return 1 }
     }
+    if !jobs.start(&accounts,sizeof(Account),resolve) { return 3 }
+    defer jobs.close(&accounts)
     let _ = wait.open_signals()
     let _ = signal(15, on_sig)
     let _ = signal(2, on_sig)
@@ -1453,52 +1514,10 @@ fn main(argc: i64, argv: **u8) -> i64 {
             cleanup_all(agent)
             return 3
         }
-        let _ = refresh_authority_owner(agent)
-        if !start_register(agent) {
-            io_eprint("lopix-polkit-agent: registration failed: ")
-            io_eprint(&agent.reg_err_name[0])
-            io_eprint(": ")
-            io_eprintln(&agent.reg_err_msg[0])
-            cleanup_all(agent)
-            return 5
-        }
-        if !agent.reg_done {
-            // Also ends the wait when polkitd leaves and nobody comes back.
-            var patience: pt.Patience
-            pt.wait_for(&patience, STARTUP_US)
-            while @atomic_load(&g_stopping, relaxed) == 0 && !agent.reg_done {
-                var msg: *void
-                let brc = sb.sd_bus_process(bus, &msg)
-                expire_calls(agent, brc)
-                if msg != null {
-                    handle_bus_call(agent, msg)
-                    let _ = sb.sd_bus_message_unref(msg)
-                }
-                if brc < 0 {
-                    cleanup_all(agent)
-                    return 3
-                }
-                if pt.is_over(&patience, brc) { break }
-                if brc == 0 { os_sleep_ms(5) }
-            }
-        }
-        if @atomic_load(&g_stopping, relaxed) != 0 {
-            cleanup_all(agent)
-            return 0
-        }
-        if agent.reg_failed || !agent.reg_done {
-            io_eprint("lopix-polkit-agent: registration failed: ")
-            if agent.reg_err_name[0] != 0 {
-                io_eprint(&agent.reg_err_name[0])
-                io_eprint(": ")
-            }
-            if agent.reg_err_msg[0] != 0 { io_eprintln(&agent.reg_err_msg[0]) }
-            else { io_eprintln("no reply from polkitd") }
-            cleanup_all(agent)
-            return 5
-        }
+    } else {
+        agent.announced = true
+        io_println("POLKIT_AGENT_READY")
     }
-    io_println("POLKIT_AGENT_READY")
 
     loop {
         if @atomic_load(&g_stopping, relaxed) != 0 { break }
@@ -1510,7 +1529,9 @@ fn main(argc: i64, argv: **u8) -> i64 {
         }
         if brc < 0 { agent.exit_code = 3; break }
         expire_calls(agent, brc)
+        if agent.exit_code != 0 { break }
         if use_system && agent.reg_done {
+            pt.settled(&agent.startup)
             agent.reg_done = false
             if agent.reg_failed {
                 io_eprint("lopix-polkit-agent: registration failed: ")
@@ -1520,6 +1541,7 @@ fn main(argc: i64, argv: **u8) -> i64 {
                 agent.exit_code = 5
                 break
             }
+            if !agent.announced { agent.announced = true; io_println("POLKIT_AGENT_READY") }
         }
         request_tick(agent)
         // Sending may also read. So first this, and then look for events.
@@ -1539,8 +1561,11 @@ fn main(argc: i64, argv: **u8) -> i64 {
         if brc != 0 || any { continue }
         // Both queues are empty now. A dialog, its helper and the wait for the
         // keyboard are looked after by the clock, but only as long as they last.
-        let due = pt.sooner(&agent.reg_wait, pt.sooner(&agent.lock_wait, rest.NEVER))
-        if !at_rest(agent) || !rest.sleep(d, bus, due) { os_sleep_ms(8) }
+        var due = pt.sooner(&agent.reg_wait,pt.sooner(&agent.lock_wait,rest.NEVER))
+        due = pt.sooner(&agent.startup,pt.sooner(&agent.discovery_wait,due))
+        let looking = agent.req.state == ReqState.LookingUp
+        if looking && (agent.req.lookup_deadline/1000) as u64 < due { due = (agent.req.lookup_deadline/1000) as u64 }
+        if (!at_rest(agent) && !looking) || !rest.sleep(d,bus,due,&accounts) { os_sleep_ms(8) }
     }
     let stopping_clean = @atomic_load(&g_stopping, relaxed) != 0
     if stopping_clean && agent.exit_code == 0 {

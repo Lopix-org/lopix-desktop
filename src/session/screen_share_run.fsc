@@ -6,10 +6,12 @@ import record.pictures as pics
 import session.screen_share_file as files
 import session.screen_share_stream as stream
 import shared.event_wait as wait
+import shared.on_screen as screen
 import shared.share_mark as sign
 import std.fs
 import std.math
 import std.os
+import lopix.draw.canvas as draw
 import lopix.x11.core
 import lopix.x11.events
 import lopix.x11.monitors as mon
@@ -26,25 +28,71 @@ struct Order {
     card: bool,
 }
 enum End { None, Asked, Gone, Display, Reader, Failed }
-struct Share { d: *const Display, o: *const Order, pictures: pics.Pictures, lock: locks.LockWatch, out: files.Out, shot: pics.Shot }
+struct Share {
+    d: *const Display, o: *const Order, pictures: pics.Pictures, lock: locks.LockWatch, out: files.Out, shot: pics.Shot,
+    outputs: rr.State, have_outputs: bool, rate: i64,
+}
 var share: Share
 
 var stopped: i32
 fn stop_now(sig: i32) { @atomic_store(&stopped,1,relaxed); wait.wake() }
 
-// How often the fastest monitor of this place shows a picture.
-fn rate_of(d: *const Display,p: *const pics.Place) -> i64 {
-    var all: rr.State
-    if !rr.read(d,&all) { return USUAL_RATE }
-    var most = 0
+// Refresh rate (Hz) of the monitor showing this target box. For a window, picks the
+// output covering the largest share of it; for an output or area, the fastest
+// overlapping active output; for Whole, the fastest active output.
+fn rate_for_box(all: *const rr.State,kind: i64,x: i64,y: i64,w: i64,h: i64) -> i64 {
+    var best_rate = 0
+    var best_area = 0
     for &o in all.outputs[..all.count] {
         let i = rr.mode_index(o,o.mode)
         if o.crtc == 0 || i < 0 { continue }
-        if p.kind == pics.Kind.Output && (o.x != p.x || o.y != p.y) { continue }
-        most = max_i64(most,(o.modes[i].millihz as i64+500)/1000)
+        let hz = (o.modes[i].millihz as i64+500)/1000
+        if hz < 1 { continue }
+        if kind == pics.Kind.Whole { best_rate = max_i64(best_rate,hz); continue }
+        let b = rr.bounds(o)
+        let ox = min_i64(x+w,b.right)-max_i64(x,o.x)
+        let oy = min_i64(y+h,b.bottom)-max_i64(y,o.y)
+        if ox <= 0 || oy <= 0 { continue }
+        if kind == pics.Kind.Window {
+            let cover = ox*oy
+            if cover > best_area || (cover == best_area && hz > best_rate) { best_area = cover; best_rate = hz }
+        } else {
+            best_rate = max_i64(best_rate,hz)
+        }
     }
-    if most < 1 { return USUAL_RATE }
-    return most
+    if best_rate >= 1 { return best_rate }
+    return USUAL_RATE
+}
+fn rate_in(d: *const Display,all: *const rr.State,p: *const pics.Place) -> i64 {
+    if p.kind == pics.Kind.Window {
+        var box: draw.Box
+        if screen.outer_box(d,screen.frame_of(d,p.id),&box) {
+            return rate_for_box(all,p.kind,box.x,box.y,box.w,box.h)
+        }
+    }
+    return rate_for_box(all,p.kind,p.x,p.y,p.w,p.h)
+}
+fn rate_of(d: *const Display,p: *const pics.Place) -> i64 {
+    var all: rr.State
+    if !rr.read(d,&all) { return USUAL_RATE }
+    return rate_in(d,&all,p)
+}
+fn follow_rate(s: *Share) {
+    let p = &s.pictures
+    if s.o.rate > 0 { p.outputs_changed = false; p.rate_check = false; return }
+    if p.outputs_changed {
+        p.outputs_changed = false
+        s.have_outputs = rr.read(s.d,&s.outputs)
+        p.rate_check = true
+    }
+    if !p.rate_check || !s.have_outputs { return }
+    p.rate_check = false
+    let q = &p.place
+    let next_rate = rate_for_box(&s.outputs,q.kind,q.x,q.y,q.w,q.h)
+    if next_rate == s.rate { return }
+    s.rate = next_rate
+    if s.o.out == null { stream.set_stream_rate(p,next_rate) }
+    else { s.out.rate = next_rate; pics.set_rate(p,next_rate,1) }
 }
 
 // The sign on the taskbar comes first, then the pictures. False when they cannot begin.
@@ -55,12 +103,21 @@ fn begin(d: *const Display,o: *const Order) -> bool {
     if !wait.open_signals() || !pics.available(d) || select_events(d,d.screen.root,PROPERTY) != 0 { return false }
     locks.watch_lock(&s.lock,d)
     var rate = o.rate
-    if rate <= 0 { rate = rate_of(d,&o.place) }
+    s.have_outputs = rr.read(d,&s.outputs)
+    if rate <= 0 {
+        if s.have_outputs { rate = rate_in(d,&s.outputs,&o.place) } else { rate = USUAL_RATE }
+    }
+    s.rate = rate
     if !sign.show(d) { return false }
     let live = o.out == null
     if pics.start(&s.pictures,d,&o.place,pics.How { lock:&s.lock,arrow:o.arrow,rate:rate,card:o.card && live,guarded:true,shared:live }) {
-        if live { if stream.open_stream(d,&s.pictures,rate) { return true } }
-        else if files.open_out(&s.out,&s.pictures,o.out,rate) { return true }
+        if live {
+            pics.set_active(&s.pictures,false)
+            if stream.open_stream(d,&s.pictures,rate) { return true }
+        } else {
+            pics.set_active(&s.pictures,!s.lock.locked)
+            if files.open_out(&s.out,&s.pictures,o.out,rate) { return true }
+        }
     }
     finish()
     return false
@@ -86,7 +143,13 @@ fn hear(s: *Share) -> End {
     }
 }
 // Behind the lock screen the last picture stays. Nothing of it is even read.
-fn look_locked(s: *Share) { if locks.look_at_lock(&s.lock,s.d) && !s.lock.locked { pics.afresh(&s.pictures) } }
+fn look_locked(s: *Share) {
+    if locks.look_at_lock(&s.lock,s.d) {
+        let live = s.o.out == null
+        pics.set_active(&s.pictures,!s.lock.locked && (!live || stream.stream_active()))
+        if !s.lock.locked { pics.afresh(&s.pictures) }
+    }
+}
 
 fn ready(s: *Share) -> bool {
     if s.o.out == null { return stream.stream_ready(&s.pictures) }
@@ -95,8 +158,10 @@ fn ready(s: *Share) -> bool {
 fn take(s: *Share) -> End {
     let live = s.o.out == null
     let p = &s.pictures
+    pics.set_active(p,!s.lock.locked && (!live || stream.stream_active()))
     let can = !s.lock.locked && ready(s)
     var r = pics.follow(p)
+    follow_rate(s)
     if r == pics.News.None && can {
         if live { r = pics.look(p,&s.shot) } else { r = pics.news(p,&s.shot) }
     }
@@ -104,7 +169,7 @@ fn take(s: *Share) -> End {
         pics.News.None => {}
         pics.News.Gone => { return End.Gone }
         pics.News.Size => { if live { stream.resize_stream(p) } else { files.resize_out(&s.out,p) } }
-        _ => { if live { stream.send_picture(p,&s.shot) } else { files.send_out(&s.out,&s.shot) } }
+        _ => { if live { stream.send_picture(p,&s.shot,&stopped) } else { files.send_out(&s.out,&s.shot) } }
     }
     return End.None
 }

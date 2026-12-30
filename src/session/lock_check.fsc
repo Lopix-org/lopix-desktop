@@ -1,0 +1,253 @@
+// Password verifier child lifecycle for the lock screen .
+// Each password check runs in a fresh child with a monotonic generation. When
+// a check exceeds its deadline (or stdin delivery fails), it is killed ONCE,
+// its stdout pipe is closed immediately so no late verdict can ever be read or
+// accepted, and the child moves to a bounded retired table watched via pidfd
+// (or a slow fallback timer if pidfd_open is unavailable). The UI loop never
+// spins at 0 ms timeout and allows immediate password retries.
+import session.asked_words
+import std.math
+import std.mem
+import std.os
+import std.process
+
+@link_name("fcntl")
+extern "libc.so.6" fn check_fcntl(fd: i32, cmd: i32, arg: i32) -> i32
+
+// A check that hangs longer than any fingerprint reader waits.
+const CHECK_MS = 120000
+// What PAM says is one line of at most this many bytes.
+const WORDS_MAX = 240
+// Bound retired uninterruptible children so a broken PAM stack cannot spawn
+// unbounded processes while still allowing local retries.
+const RETIRED_MAX = 8
+const FALLBACK_ACTIVE_MS = 25
+const FALLBACK_RETIRED_MS = 1000
+
+enum CheckEvent { None, Allowed, Wrong, Error, TimedOut, Saturated }
+
+struct RetiredCheck {
+    proc: *Process,
+    pidfd: i32,
+}
+
+type KillFn = fn(*Process) -> i64
+
+struct Verifier {
+    active: *Process,
+    active_gen: u64,
+    next_gen: u64,
+    due_ms: i64,
+    stdout_eof: bool,
+    pidfd: i32,
+    verdict: u8,
+    pam_error: bool,
+    heard: [WORDS_MAX+1]u8,
+    heard_len: i64,
+    words: [WORDS_MAX+1]u8,
+    retired: [RETIRED_MAX]RetiredCheck,
+    retired_count: i64,
+    retired_next_ms: i64,
+    kills_sent: i64,
+    kill_fn: KillFn,
+}
+
+fn check_busy(v: *const Verifier) -> bool {
+    return v.active != null
+}
+
+fn check_open_pidfd(p: *Process) -> i32 {
+    let pid = proc_pid(p) as i32
+    if pid <= 0 { return -1 }
+    let fd = @syscall(434, pid, 0) as i32 // pidfd_open (O_CLOEXEC by default)
+    if fd < 0 { return -1 }
+    return fd
+}
+
+// Reap any retired verifier that has finally exited. Its output was closed at
+// retirement and its exit status is never used to unlock the screen.
+fn check_reap_retired(v: *Verifier) {
+    var i: i64 = 0
+    while i < v.retired_count {
+        let r = &v.retired[i]
+        if proc_try_wait(r.proc, null) != 0 {
+            if r.pidfd >= 0 { let _ = os_close(r.pidfd as i64) }
+            proc_close(r.proc)
+            v.retired_count -= 1
+            if i < v.retired_count { v.retired[i] = v.retired[v.retired_count] }
+            v.retired[v.retired_count] = RetiredCheck { pidfd: -1 }
+            continue
+        }
+        i += 1
+    }
+}
+
+// Kill the active verifier ONCE, close its stdout so no late verdict can ever
+// arrive, and move it into the retired table (or reap it immediately if gone).
+fn check_retire_active(v: *Verifier, now_ms: i64) {
+    if v.active == null { return }
+    check_reap_retired(v)
+    let p = v.active
+    let pfd = v.pidfd
+    v.active = null
+    v.active_gen = 0
+    v.due_ms = 0
+    v.stdout_eof = true
+    v.pidfd = -1
+    v.verdict = 0
+    v.pam_error = false
+    v.heard_len = 0
+    if p.stdout_fd >= 0 {
+        let _ = os_close(p.stdout_fd)
+        p.stdout_fd = -1
+    }
+    if proc_try_wait(p, null) == 0 {
+        if v.kill_fn != null { let _ = v.kill_fn(p) } else { let _ = proc_kill(p) }
+        v.kills_sent += 1
+    }
+    if proc_try_wait(p, null) != 0 {
+        if pfd >= 0 { let _ = os_close(pfd as i64) }
+        proc_close(p)
+        return
+    }
+    if v.retired_count < RETIRED_MAX {
+        v.retired[v.retired_count] = RetiredCheck { proc: p, pidfd: pfd }
+        v.retired_count += 1
+        v.retired_next_ms = now_ms + FALLBACK_RETIRED_MS
+    } else {
+        if pfd >= 0 { let _ = os_close(pfd as i64) }
+        proc_close(p)
+    }
+}
+
+// Start one password check. Caller wipes its own password buffer right after.
+fn check_start(v: *Verifier, argv: []const *const u8, payload: *const u8, payload_len: i64,
+               now_ms: i64, timeout_ms: i64) -> CheckEvent {
+    check_reap_retired(v)
+    if v.active != null { return CheckEvent.None }
+    if v.retired_count >= RETIRED_MAX { return CheckEvent.Saturated }
+    let how = ProcOpts { stdin_mode: PROC_STDIO_PIPE, stdout_mode: PROC_STDIO_PIPE, stderr_mode: PROC_STDIO_NULL }
+    v.verdict = 0
+    v.pam_error = false
+    v.heard_len = 0
+    v.words[0] = 0
+    let p = proc_spawn(argv, &how)
+    if p == null { return CheckEvent.Error }
+    let sent = proc_write_stdin(p, payload, payload_len) == payload_len
+    proc_close_stdin(p)
+    let nonblocking = check_fcntl(p.stdout_fd as i32, 4, 2048) >= 0 // O_NONBLOCK
+    v.next_gen += 1
+    if v.next_gen == 0 { v.next_gen = 1 }
+    v.active = p
+    v.active_gen = v.next_gen
+    v.due_ms = now_ms + timeout_ms
+    v.stdout_eof = false
+    v.pidfd = check_open_pidfd(p)
+    if !sent || !nonblocking {
+        check_retire_active(v, now_ms)
+        return CheckEvent.Error
+    }
+    return CheckEvent.None
+}
+
+fn check_read_stdout(v: *Verifier) {
+    if v.active == null || v.stdout_eof || v.active.stdout_fd < 0 { return }
+    while v.heard_len < WORDS_MAX + 1 {
+        let n = proc_read_stdout(v.active, &v.heard[v.heard_len], WORDS_MAX + 1 - v.heard_len)
+        if n == -4 { continue } // EINTR
+        if n == -11 { break } // EAGAIN: still open, no more bytes right now
+        if n <= 0 {
+            v.stdout_eof = true
+            break
+        }
+        v.heard_len += n
+        v.verdict = v.heard[0]
+    }
+    if v.heard_len >= WORDS_MAX + 1 { v.stdout_eof = true }
+}
+
+// Null when PAM has said nothing usable.
+fn check_told_by_pam(v: *Verifier) -> *const u8 {
+    var text: [WORDS_MAX+1]u8
+    if v.heard_len > 1 { mem_copy_bytes(&text[0], &v.heard[1], v.heard_len - 1) }
+    if !plain_words(&text[0], v.words[..]) { return null }
+    return &v.words[0]
+}
+
+fn check_turn(v: *Verifier, now_ms: i64) -> CheckEvent {
+    check_reap_retired(v)
+    if v.retired_count > 0 && now_ms >= v.retired_next_ms {
+        v.retired_next_ms = now_ms + FALLBACK_RETIRED_MS
+    }
+    if v.active == null { return CheckEvent.None }
+    // A late exit and the deadline can wake the same poll. Retire before
+    // reading either the reply or the exit status, even if both are ready.
+    if now_ms >= v.due_ms {
+        check_retire_active(v, now_ms)
+        return CheckEvent.TimedOut
+    }
+    check_read_stdout(v)
+    var st = ProcStatus {}
+    let ended = proc_try_wait(v.active, &st)
+    if ended == 0 { return CheckEvent.None }
+    // It may have written between the last read and its exit.
+    check_read_stdout(v)
+    if v.pidfd >= 0 { let _ = os_close(v.pidfd as i64); v.pidfd = -1 }
+    proc_close(v.active)
+    v.active = null
+    v.active_gen = 0
+    v.due_ms = 0
+    v.stdout_eof = true
+    let clean = ended > 0 && st.exited
+    if clean && st.exit_code == 0 && v.verdict == 'Y' {
+        return CheckEvent.Allowed
+    }
+    if clean && v.verdict == 'N' {
+        return CheckEvent.Wrong
+    }
+    v.pam_error = clean && v.verdict == 'E'
+    return CheckEvent.Error
+}
+
+// Fill descriptors and tighten poll timeout without ever spinning at 0 ms after
+// stdout EOF or retirement.
+fn check_watch(v: *const Verifier, now_ms: i64, fds: []i32, count: *i64, limit_ms: *i64) {
+    if v.active != null {
+        if !v.stdout_eof && v.active.stdout_fd >= 0 && *count < fds.len {
+            fds[*count] = v.active.stdout_fd as i32
+            *count += 1
+        }
+        if v.pidfd >= 0 {
+            if *count < fds.len { fds[*count] = v.pidfd; *count += 1 }
+        } else if v.stdout_eof || v.verdict != 0 {
+            *limit_ms = min_i64(*limit_ms, FALLBACK_ACTIVE_MS)
+        }
+        *limit_ms = min_i64(*limit_ms, max_i64(0, v.due_ms - now_ms))
+    }
+    var need_fallback = false
+    for i in 0..v.retired_count {
+        if v.retired[i].pidfd >= 0 {
+            if *count < fds.len { fds[*count] = v.retired[i].pidfd; *count += 1 }
+        } else {
+            need_fallback = true
+        }
+    }
+    if need_fallback {
+        *limit_ms = min_i64(*limit_ms, max_i64(1, v.retired_next_ms - now_ms))
+    }
+}
+
+// Release all active and retired handles on unlock without blocking on D-state exit.
+fn check_close(v: *Verifier) {
+    if v.active != null {
+        let _ = proc_kill(v.active)
+        if v.pidfd >= 0 { let _ = os_close(v.pidfd as i64); v.pidfd = -1 }
+        proc_close(v.active)
+        v.active = null
+    }
+    for i in 0..v.retired_count {
+        if v.retired[i].pidfd >= 0 { let _ = os_close(v.retired[i].pidfd as i64) }
+        proc_close(v.retired[i].proc)
+    }
+    v.retired_count = 0
+}

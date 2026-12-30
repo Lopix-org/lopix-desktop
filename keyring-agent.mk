@@ -6,7 +6,7 @@ NETWORK_AGENT_INPUTS = $(wildcard src/network_agent/*.fsc) $(SHARED_INPUTS) src/
 keyring-agent: build/lopix-secret-agent
 build/lopix-secret-agent: $(NETWORK_AGENT_INPUTS) | build
 	$(COMPILE) src/network_agent/main.fsc -o $@
-build/network-agent-test: tests/keyring_network/run.fsc tests/integration/private_bus.fsc $(NETWORK_AGENT_INPUTS) | build
+build/network-agent-test: tests/keyring_network/run.fsc tests/keyring_network/trials.fsc tests/integration/private_bus.fsc $(NETWORK_AGENT_INPUTS) | build
 	$(COMPILE) -I tests $< -o $@
 keyring-agent-test: build/lopix-secret-agent build/network-agent-test
 	timeout 30 bwrap --die-with-parent --new-session --unshare-all --clearenv \

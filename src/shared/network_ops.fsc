@@ -1,3 +1,4 @@
+import shared.network_trial_agent as once
 import dns.profile as names
 import lopix.service.bus as sd
 import lopix.service.client as svc
@@ -115,7 +116,7 @@ struct Profile {
 
 enum Call { None, Objects, Profile, Scan, Step }
 enum Step { None, Fetch, Add, Activate, Waiting, Save, DropOld, DropNew, Deactivate, Delete, Switch, Update,
-            Version, Check, Verify, Persist, Recheck, Retire, RemoveSecret }
+            Version, Check, Verify, Persist, Recheck, Retire, RemoveSecret, Register }
 
 struct Job {
     storage: dr.Kept, previous_flags: u32, previous_uuid: [40]u8,
@@ -129,7 +130,7 @@ struct Job {
 }
 
 struct Panel {
-    staged: candidate.Candidate,
+    grant: once.Grant, staged: candidate.Candidate,
     client: svc.Client, match_slot: *void, match_failed: bool,
     generation: u64, status: Status, error: Result,
     view: View, next: View, operation: Operation, job: Job,
@@ -825,6 +826,7 @@ fn rearrange(p: *Panel) {
 fn drop_source(p: *Panel) { p.job.source = sd.sd_bus_message_unref(p.job.source) }
 
 fn finish(p: *Panel, result: Result) {
+    once.stop(&p.grant)
     candidate.clear(&p.staged)
     wipe(p)
     drop_source(p)
@@ -834,6 +836,7 @@ fn finish(p: *Panel, result: Result) {
 }
 // Give up on a connection, and take back the profile that was made for it.
 fn abandon(p: *Panel, result: Result) {
+    once.stop(&p.grant)
     candidate.clear(&p.staged)
     wipe(p)
     p.job.outcome = result
@@ -896,7 +899,12 @@ fn settle(p: *Panel) {
     }
     // Once up, the password was right, also when it went down again since.
     if state == 2 || p.job.up {
-        if p.job.fresh && deferred(p.job.storage) { p.job.step=Step.Version }
+        if p.job.fresh && deferred(p.job.storage) {
+            if !p.grant.delivered { abandon(p,Result.Failed); return }
+            once.stop(&p.grant)
+            if p.job.storage==dr.Kept.Asked { candidate.clear(&p.staged) }
+            p.job.step=Step.Version
+        }
         else if p.job.fresh { p.job.step = Step.Save } else { finish(p, Result.Done) }
     } else if state == 4 || real(&p.job.device[0]) && device_at(p, &p.job.device[0]) < 0 { abandon(p, failure(p)) }
 }
@@ -949,6 +957,7 @@ fn put_copy(m: *void, source: *void, change: bool, auto: bool, panel: *const Pan
         let about = str_equal(group, "connection")
         if !open_group(m, group) || sd.sd_bus_message_enter_container(source, 'a', "{sv}") <= 0 { return false }
         if change && about && !put_flag(m, "autoconnect", auto) { return false }
+        if !change && about && deferred(panel.job.storage) && !put_text(m,"uuid",&panel.job.expected[0]) { return false }
         if replacing && !put_security(m,panel) { return false }
         loop {
             var key: *const u8
@@ -969,6 +978,7 @@ fn put_new(m: *void, p: *Panel) -> bool {
     var name: [100]u8
     readable(&name[0], 100, &p.job.ssid[0], p.job.ssid_len)
     if !open_group(m, "connection") || !put_text(m, "id", &name[0]) || !put_text(m, "type", "802-11-wireless") { return false }
+    if deferred(p.job.storage) && !put_text(m,"uuid",&p.job.expected[0]) { return false }
     if p.job.storage==dr.Kept.Keyring {
         var permission: [264]u8
         if !storage.login(permission[..]) || sd.sd_bus_message_open_container(m,'e',"sv")<0 ||
@@ -991,9 +1001,10 @@ fn put_security(m: *void,p: *const Panel) -> bool {
     if p.job.security==Security.Enhanced { key="owe" }
     if !put_text(m,"key-mgmt",key) { return false }
     if !takes_password(p.job.security) { return true }
-    // NetworkManager ignores an activation value with AGENT_OWNED or
-    // NOT_SAVED. This is only the persist=memory AddAndActivate call.
-    return storage.flags(p.job.storage)>=0 && put_text(m,"psk",&p.secret[0]) && put_psk_flags(m,0)
+    // The trial agent supplies a single credential during activation.
+    // Personal and one-off passwords never enter a settings message.
+    if deferred(p.job.storage) { return put_psk_flags(m,2) }
+    return p.job.storage==dr.Kept.Service && put_text(m,"psk",&p.secret[0]) && put_psk_flags(m,0)
 }
 fn put_psk_flags(m: *void, flags: u32) -> bool {
     return sd.sd_bus_message_open_container(m,'e',"sv")>=0 &&
@@ -1093,6 +1104,12 @@ fn send(p: *Panel, call: Call, method: svc.Method, timeout_ms: i64) -> bool {
     return true
 }
 fn send_step(p: *Panel) -> bool {
+    if p.job.step==Step.Add && deferred(p.job.storage) && p.grant.slot==null {
+        if !once.register(&p.grant,&p.client,&p.staged,"",p.job.security==Security.Sae) { return false }
+        p.call=Call.Step
+        p.job.step=Step.Register
+        return true
+    }
     let step = p.job.step
     var method = svc.Method { path: ROOT_PATH, interface: SERVICE, signature: "", encode: encode_nothing, data: p }
     var timeout = WRITE_MS
@@ -1141,6 +1158,12 @@ fn step_done(p: *Panel) {
     let failed = p.client.error != svc.Error.None
     var result = Result.None
     if failed { result = remote_error(p) }
+    if step==Step.Register {
+        if p.job.cancelled { finish(p,Result.Cancelled) }
+        else if failed { finish(p,result) }
+        else { p.grant.active=true; p.job.step=Step.Add }
+        return
+    }
     if step == Step.DropNew { finish(p, p.job.outcome); return }
     if step == Step.DropOld { if failed { p.operation.kept=false }; finish(p, Result.Done); return }
     if step==Step.Version {
@@ -1163,13 +1186,13 @@ fn step_done(p: *Panel) {
         let id = &profile.uuid[0]
         let retiring = step==Step.Retire
         var flags = storage.flags(j.storage) as u32
-        if step==Step.Check { flags=0 }
+        if step==Step.Check { flags=2 }
         if failed || !read_profile(p.client.reply,&profile) || profile.who!=j.who ||
            profile.kind!=ProfileKind.Wifi || !takes_password(profile.security) || !storage.uuid(id) ||
            !same_name(&profile.ssid[0],profile.ssid_len,&j.ssid[0],j.ssid_len) ||
            retiring && (profile.flags!=j.previous_flags || !str_equal(id,&j.previous_uuid[0])) ||
            !retiring && (profile.flags!=flags || profile.security!=j.security || str_equal(id,&j.previous_uuid[0])) ||
-           (step==Step.Verify || step==Step.Recheck) && !str_equal(id,&j.expected[0]) {
+           !retiring && !str_equal(id,&j.expected[0]) {
             p.operation.kept=false
             finish(p,Result.Done)
         } else if step==Step.Check { j.expected=profile.uuid; j.source=sd.sd_bus_message_ref(p.client.reply); j.step=Step.Save }
@@ -1367,6 +1390,7 @@ fn open(p: *Panel, system: bool) -> bool {
     return true
 }
 fn close(p: *Panel) {
+    once.stop(&p.grant)
     candidate.clear(&p.staged)
     wipe(p)
     drop_source(p)
@@ -1375,6 +1399,16 @@ fn close(p: *Panel) {
     *p = Panel { wifi_device: -1 }
 }
 
+fn credential_step(p: *Panel) -> i32 {
+    let outcome = candidate.dispatch(&p.staged)
+    if outcome==candidate.State.Progress { return 1 }
+    if outcome==candidate.State.Pending { return 0 }
+    p.operation.kept = outcome==candidate.State.Confirmed
+    candidate.clear(&p.staged)
+    if p.operation.kept { p.job.step = Step.Recheck }
+    else { finish(p,Result.Done) }
+    return 1
+}
 // One step. Call it again until it returns 0, then wait for interest(). Less
 // than 0 means the bus is lost: close and open again later.
 fn dispatch(p: *Panel) -> i32 {
@@ -1395,13 +1429,8 @@ fn dispatch(p: *Panel) -> i32 {
     }
     if p.call != Call.None && p.client.state == svc.State.Complete { call_done(p) }
     if p.job.step==Step.Persist {
-        let outcome = candidate.dispatch(&p.staged)
-        if outcome==candidate.State.Progress { return 1 }
-        if outcome==candidate.State.Pending { return rc }
-        p.operation.kept = outcome==candidate.State.Confirmed
-        candidate.clear(&p.staged)
-        if p.operation.kept { p.job.step = Step.Recheck }
-        else { finish(p,Result.Done) }
+        if credential_step(p)>0 { return 1 }
+        return rc
     } else if p.job.step==Step.RemoveSecret {
         let more = sec.dispatch(&p.staged.client)
         let result = p.staged.client.result
@@ -1477,7 +1506,7 @@ fn join(p: *Panel, ssid: *const u8, n: i64, security: Security, point: *const u8
     j.storage = kept
     if kept==dr.Kept.Keyring { j.who=dr.Who.OnlyMe }
     if old>=0 { j.previous_flags = p.profiles[old].flags; j.previous_uuid = p.profiles[old].uuid }
-    if kept==dr.Kept.Keyring && !candidate.hold(&p.staged,password[0..len]) {
+    if deferred(kept) && (!candidate.hold(&p.staged,password[0..len]) || !once.generate(j.expected[..])) {
         finish(p,Result.Failed)
         return Result.Failed
     }
@@ -1491,13 +1520,14 @@ fn join(p: *Panel, ssid: *const u8, n: i64, security: Security, point: *const u8
     j.device = p.devices[p.wifi_device].path
     let _ = set_path(&j.point[0], point)
     if old >= 0 { if typed { j.old = p.profiles[old].path } else { j.profile = p.profiles[old].path } }
-    if typed { mem_copy_bytes(&p.secret[0], password, len); p.secret_len = len }
+    if deferred(kept) { p.staged.uuid=j.expected }
+    else if typed { mem_copy_bytes(&p.secret[0], password, len); p.secret_len = len }
     pump(p)
     return Result.Working
 }
 // No password means the saved one. The caller clears its own copy.
 fn connect(p: *Panel, network: *const Network, password: *const u8, len: i64) -> Result {
-    if !network.saved { return connect_with(p,network,password,len,dr.Kept.Service) }
+    if !network.saved { return connect_with(p,network,password,len,dr.Kept.Asked) }
     return connect_with(p,network,password,len,dr.Kept.None)
 }
 fn connect_with(p: *Panel, network: *const Network, password: *const u8, len: i64, kept: dr.Kept) -> Result {
@@ -1512,7 +1542,7 @@ fn connect_with(p: *Panel, network: *const Network, password: *const u8, len: i6
 }
 fn connect_hidden(p: *Panel, ssid: *const u8, n: i64, security: Security, password: *const u8, len: i64) -> Result {
     if ssid!=null && n>0 && n<=SSID_MAX && saved_for(p,ssid,n,security)<0 {
-        return connect_hidden_with(p,ssid,n,security,password,len,dr.Kept.Service)
+        return connect_hidden_with(p,ssid,n,security,password,len,dr.Kept.Asked)
     }
     return connect_hidden_with(p,ssid,n,security,password,len,dr.Kept.None)
 }
@@ -1603,7 +1633,9 @@ fn cancel(p: *Panel) -> bool {
     let step = p.job.step
     if p.operation.kind != Kind.Connect || p.job.cancelled { return false }
     if step == Step.Waiting { p.job.cancelled = true; abandon(p, Result.Cancelled); pump(p); return true }
-    if step != Step.Fetch && step != Step.Add && step != Step.Activate { return false }
+    if step!=Step.Register && step != Step.Fetch && step != Step.Add && step != Step.Activate { return false }
+    once.stop(&p.grant)
+    candidate.clear(&p.staged)
     if p.call == Call.Step { p.job.cancelled = true } else { finish(p, Result.Cancelled); pump(p) }
     return true
 }

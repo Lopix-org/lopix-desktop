@@ -22,7 +22,6 @@ RULE_RE = re.compile(r'^([a-z0-9][a-z0-9 -]*):(?![=:])', re.M)
 INCLUDE_RE = re.compile(r'^include\s', re.M)
 NESTED_RE = re.compile(r'\$\(MAKE\)')
 TABLE = 'feature-suites.tsv'
-MARKS = ('<!-- suites: feature-suites.py --table writes this -->', '<!-- end of suites -->')
 # Programs a suite takes from the caller. The value is the default, if any.
 TOOLS = {
     'SERVER': '../lopix-server/build/lopix-server',
@@ -90,7 +89,7 @@ def load(root):
 
 
 def write_table(root, suites, left):
-    """Put the present suites into docs/daily-run.md, between its two marks."""
+    """Print a Markdown inventory of the current suites."""
     def names(items):
         return textwrap.fill(', '.join(items), 78, break_long_words=False, break_on_hyphens=False) + '\n'
     quick = [line.split()[0] for line in (root / 'tests/quick.tsv').read_text().splitlines() if re.match('[a-z]', line)]
@@ -98,9 +97,7 @@ def write_table(root, suites, left):
     parts = [f'### Quick: {len(quick)} tests\n', names(quick), f'### Deep: {len(deep)} suites\n',
              names(deep), '### Left out\n', '| Suite | Targets | Why |\n| --- | --- | --- |']
     parts += [f'| {mk.removesuffix(".mk")} | {" ".join(t).replace("(none)", "")} | {note} |' for mk, t, note in left]
-    doc = root / 'docs/daily-run.md'
-    head, rest = doc.read_text().split(MARKS[0] + '\n')
-    doc.write_text(head + MARKS[0] + '\n' + '\n'.join(parts) + '\n' + MARKS[1] + rest.split(MARKS[1])[1])
+    print('\n'.join(parts))
     return 0
 
 
@@ -212,7 +209,7 @@ def main():
     ap.add_argument('--jobs', default='16')
     ap.add_argument('--lanes', type=int, default=6, help='suites that run at the same time')
     ap.add_argument('--list', action='store_true')
-    ap.add_argument('--table', action='store_true', help='write the lists of docs/daily-run.md again')
+    ap.add_argument('--table', action='store_true', help='print the suite list as Markdown')
     ap.add_argument('--only', nargs='*', help='run only these makefiles')
     args = ap.parse_args()
     root = Path(args.root).resolve()

@@ -91,7 +91,19 @@ pack "$out/$compiler.tar.gz" 1 "$ficsh" --transform="s,^,$compiler/," build/fics
 
 # ---- Recipes ----------------------------------------------------------------
 names() { # DISTRIBUTION PACKAGE needs|wants FORMAT; %1$s is the name, %2$s what for
-    awk -F '\t' -v p="$2" -v k="$3" -v f="$4" '$1 == p && $2 == k { printf f, $3, $5 }' "$here/$1/depends.tsv"
+    awk -F '\t' -v distro="$1" -v p="$2" -v k="$3" -v f="$4" '
+        $1 == p && $2 == k {
+            name = $3
+            if (index(name, " | ") && distro == "arch") {
+                # optdepends takes one package name per entry.
+                if (k != "wants") exit 1
+                n = split(name, alternatives, / [|] /)
+                for (i = 1; i <= n; ++i) printf f, alternatives[i], $5
+                next
+            }
+            if (distro == "fedora" && gsub(/ [|] /, " or ", name)) name = "(" name ")"
+            printf f, name, $5
+        }' "$here/$1/depends.tsv"
 }
 hash() { sha256sum "$out/$1" | cut -d ' ' -f 1; }
 # Fills the words in @ of a recipe. A line that is only @name:PACKAGE@ becomes

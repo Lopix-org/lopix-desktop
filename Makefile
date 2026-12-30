@@ -114,8 +114,9 @@ build/lopix-finder: $(wildcard src/finder/*.fsc) src/session/background.fsc $(SH
 	$(COMPILE) src/finder/main.fsc -o $@
 
 # Only the editor input profile changes. Keep the same entry point and Session fixtures.
-NATIVE_SESSION_PROFILE = -I tests --overlay tests/session/profile.fsc tests/settings_session/native.fsc
-build/settings-session-test: tests/session/run.fsc $(wildcard tests/settings_session/*.fsc tests/session/*.fsc tests/integration/*.fsc tests/response/*.fsc tests/workflows/*.fsc src/session/*.fsc) $(SHARED_INPUTS) | build
+NATIVE_SESSION_PROFILE = -I tests -I tests/shortcuts --overlay tests/session/profile.fsc tests/settings_session/native.fsc
+build/settings-session-test: tests/session/run.fsc tests/settings_frame_access/reader.fsc tests/settings_collection_parity/ui.fsc tests/shortcuts/product.fsc \
+    $(wildcard tests/settings_session/*.fsc tests/session/*.fsc tests/integration/*.fsc tests/response/*.fsc tests/workflows/*.fsc src/session/*.fsc) $(SHARED_INPUTS) | build
 	$(COMPILE) $(NATIVE_SESSION_PROFILE) --check $<
 	$(COMPILE) $(NATIVE_SESSION_PROFILE) $< -o $@
 

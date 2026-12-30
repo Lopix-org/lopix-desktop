@@ -143,19 +143,28 @@ fn finish_stops() {
 
 // Compatibility API. std.process maps one page per Process. Serialize
 // mapping/unmapping to order successive owners of the same page .
-// No UI launch or reaper operation below needs this mutex.
+// The mutex never covers a fork, chdir or exec. A returned Process
+// means fork succeeded. Failed setup or exec exits 127. In particular,
+// only the locker's separate readiness pipe can attest to screen cover.
 var gate: Mutex
 fn spawn(argv: []const *const u8, opts: *const ProcOpts) -> @acquire_res("process", fail=null) *Process {
     return spawn_passing(argv,opts,-1)
 }
 fn spawn_passing(argv: []const *const u8, opts: *const ProcOpts, fd: i32) -> @acquire_res("process", fail=null) *Process {
-    if !reserve() { return null }
     mutex_lock(&gate)
-    if fd >= 0 { let _ = fcntl(fd,2,0) }
-    let p = proc_spawn(argv,opts)
-    if fd >= 0 { let _ = fcntl(fd,2,1) }
+    let p = os_mmap_aligned(4096,4096,null as **u8) as *Process
     mutex_unlock(&gate)
-    if p == null { release(0,false) }
+    if p == null { return null }
+    var c: Child
+    if !start_child(argv,opts,fd,false,false,&c) {
+        mutex_lock(&gate)
+        os_munmap_aligned(p as *u8,4096,null as *u8)
+        mutex_unlock(&gate)
+        return null
+    }
+    // Transfer the reservation and owned streams. The caller polls the
+    // Process itself and may close it before the program has even run.
+    *p = Process { pid:c.pid as i64,stdin_fd:c.input as i64,stdout_fd:c.out as i64,stderr_fd:c.err as i64 }
     return p
 }
 fn dispose(@release_res("process") p: *Process, stop_it: bool) {
@@ -174,7 +183,7 @@ fn close(@release_res("process") p: *Process) { dispose(p,false) }
 fn stop(@release_res("process") p: *Process) { dispose(p,true) }
 
 // Asynchronous launches. The caller owns Child and all its pipes until
-// finish. Only absolute paths, inherited/null/piped streams and one
+// finish. Only absolute paths, inherited/null/piped/borrowed streams and one
 // optional extra descriptor. All environment and argv work precedes fork.
 extern "libc.so.6" fn fork() -> i32
 extern "libc.so.6" fn _exit(code: i32)
@@ -202,7 +211,14 @@ struct Plan {
     argv: [65]*const u8, env: **const u8, folder: *const u8, parent: i32,
     streams: [3]i32, pass: i32, exec: i32,
 }
-fn stream(mode: i32, input: bool, ours: *i32, theirs: *i32) -> bool {
+fn stream(mode: i32, fd: i64, input: bool, ours: *i32, theirs: *i32, nonblocking: bool) -> bool {
+    if mode == PROC_STDIO_FD {
+        // Duplicate borrowed descriptors above stdio, including when a
+        // decoder supplies overlapping inputs or descriptors 0, 1 and 2.
+        if fd < 0 || fd > 2147483647 { return false }
+        *theirs = fcntl(fd as i32,1030,3) // F_DUPFD_CLOEXEC
+        return *theirs >= 3
+    }
     if mode == PROC_STDIO_INHERIT { return true }
     if mode == PROC_STDIO_NULL {
         *theirs = os_open("/dev/null",(CLOEXEC|2) as i64,0) as i32
@@ -211,7 +227,7 @@ fn stream(mode: i32, input: bool, ours: *i32, theirs: *i32) -> bool {
     var ends: [2]i32
     if mode != PROC_STDIO_PIPE || pipe2(&ends,CLOEXEC) < 0 { return false }
     if input { *ours = ends[1]; *theirs = ends[0] } else { *ours = ends[0]; *theirs = ends[1] }
-    return ends[0] >= 3 && ends[1] >= 3 && fcntl(*ours,4,NONBLOCK) == 0
+    return ends[0] >= 3 && ends[1] >= 3 && (!nonblocking || fcntl(*ours,4,NONBLOCK) == 0)
 }
 
 // Only async-signal-safe work in this copy. In particular the parent
@@ -231,16 +247,19 @@ fn child(p: *Plan) {
     if ok && p.folder != null { ok = chdir(p.folder) == 0 }
     if ok { let _ = execve(p.argv[0],&p.argv[0],p.env) }
     let code = *__errno_location()
-    let _ = os_write(p.exec as i64,(&code) as *const u8,4)
+    if p.exec >= 0 { let _ = os_write(p.exec as i64,(&code) as *const u8,4) }
     _exit(127)
 }
 
 fn start(args: []const *const u8, opts: *const ProcOpts, pass: i32, group: bool, c: *Child) -> bool {
+    return start_child(args,opts,pass,group,true,c)
+}
+fn start_child(args: []const *const u8, opts: *const ProcOpts, pass: i32, group: bool, report: bool, c: *Child) -> bool {
     if c.pid != 0 || args.len < 1 || args.len > 64 || args[0] == null || args[0][0] != '/' || (pass >= 0 && pass < 3) { return false }
     var how: ProcOpts
     if opts != null { how = *opts }
     var p = Plan { folder:how.cwd,pass:pass,streams:[-1i32,-1,-1],exec:-1 }
-    for i,a in args { p.argv[i] = a }
+    for i,a in args { if a == null { return false }; p.argv[i] = a }
     if group { p.parent = getpid() }
     let symbol = dlsym(null,"environ") as ***const u8
     if symbol == null { return false }
@@ -257,11 +276,11 @@ fn start(args: []const *const u8, opts: *const ProcOpts, pass: i32, group: bool,
     if !reserve() { return false }
     var next = Child { input:-1,out:-1,err:-1,exec:-1,ended:-1 }
     var ends = [-1i32,-1]
-    if stream(how.stdin_mode,true,&next.input,&p.streams[0]) &&
-       stream(how.stdout_mode,false,&next.out,&p.streams[1]) &&
-       stream(how.stderr_mode,false,&next.err,&p.streams[2]) && pipe2(&ends,CLOEXEC|NONBLOCK) == 0 {
+    if stream(how.stdin_mode,how.stdin_fd,true,&next.input,&p.streams[0],report) &&
+       stream(how.stdout_mode,how.stdout_fd,false,&next.out,&p.streams[1],report) &&
+       stream(how.stderr_mode,how.stderr_fd,false,&next.err,&p.streams[2],report) && (!report || pipe2(&ends,CLOEXEC|NONBLOCK) == 0) {
         next.exec = ends[0]; p.exec = ends[1]
-        if p.exec >= 3 && next.exec >= 3 {
+        if !report || (p.exec >= 3 && next.exec >= 3) {
             next.pid = fork()
             if next.pid == 0 { child(&p) }
         }
@@ -274,7 +293,7 @@ fn start(args: []const *const u8, opts: *const ProcOpts, pass: i32, group: bool,
         return false
     }
     if group { let _ = setpgid(next.pid,next.pid) }
-    next.ended = pidfd(next.pid)
+    if report { next.ended = pidfd(next.pid) }
     *c = next
     return true
 }

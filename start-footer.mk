@@ -2,7 +2,7 @@ include ux-review.mk
 
 # The footer of Start in the real desktop, with stand-ins for the login service
 # and the lock screen. SCALE=200 and THEME=silver work too.
-START_FOOTER_CASES := start-footer-ask start-footer-refuse start-footer-picture
+START_FOOTER_CASES := start-footer-ask start-footer-refuse start-footer-picture start-footer-hover
 .PHONY: start-footer-test $(START_FOOTER_CASES)
 start-footer-test: $(START_FOOTER_CASES)
 

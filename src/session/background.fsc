@@ -1,0 +1,95 @@
+// One helper, started once while the program is still single threaded, before
+// opening X, the bus or files. A crash closes its socket. A stuck syscall can
+// occupy the helper but cannot hold a parent lock or delay process exit.
+//
+// Each kind has one separate, pointer-free slot in the anonymous mapping.
+// Sending the number hands that slot to the child, receiving it back hands
+// it to the parent. FIFO in both directions. Never reuse a timed-out slot
+// before its return. Only explicit cancellation flags may change in between.
+import shared.event_wait as wait
+import shared.process_gate as gate
+import std.os
+
+extern "libc.so.6" fn mmap(base: *void, size: i64, prot: i32, flags: i32, fd: i32, offset: i64) -> *void
+extern "libc.so.6" fn munmap(base: *void, size: i64) -> i32
+extern "libc.so.6" fn socketpair(domain: i32, kind: i32, protocol: i32, pair: *i32) -> i32
+extern "libc.so.6" fn fork() -> i32
+extern "libc.so.6" fn _exit(code: i32)
+extern "libc.so.6" fn getpid() -> i32
+extern "libc.so.6" fn getppid() -> i32
+extern "libc.so.6" fn prctl(op: i32, a: u64, b: u64, c: u64, d: u64) -> i32
+extern "libc.so.6" fn close_range(first: u32, last: u32, flags: i32) -> i32
+extern "libc.so.6" fn send(fd: i32, data: *const u8, size: i64, flags: i32) -> i64
+extern "libc.so.6" fn recv(fd: i32, data: *u8, size: i64, flags: i32) -> i64
+extern "libc.so.6" fn kill(pid: i32, sig: i32) -> i32
+extern "libc.so.6" fn __errno_location() -> *i32
+
+type Run = fn(*void,u8)
+struct Worker { data: *void, bytes: i64, pid: i32, fd: i32, busy: u32, ready: u32 }
+
+fn serve(fd: i32, parent: i32, data: *void, run: Run) {
+    if prctl(1,9,0,0,0) != 0 || getppid() != parent { return }
+    if fd > 3 && close_range(3,fd as u32-1,0) != 0 { return }
+    if close_range(fd as u32+1,0xffffffff,0) != 0 { return }
+    var kind: u8
+    loop {
+        let n = os_read(fd as i64,&kind,1)
+        if n == -4 { continue }
+        if n != 1 { return }
+        run(data,kind)
+        if send(fd,&kind,1,0x4000) != 1 { return }
+    }
+}
+fn start(w: *Worker, bytes: i64, run: Run) -> bool {
+    let data = mmap(null,bytes,3,0x21,-1,0) // MAP_SHARED | MAP_ANONYMOUS
+    if data as i64 == -1 { return false }
+    var pair: [2]i32
+    if socketpair(1,0x80005,0,&pair) != 0 { munmap(data,bytes); return false }
+    let parent = getpid()
+    let pid = fork()
+    if pid == 0 { os_close(pair[0] as i64); serve(pair[1],parent,data,run); _exit(0) }
+    os_close(pair[1] as i64)
+    if pid < 0 { os_close(pair[0] as i64); munmap(data,bytes); return false }
+    *w = Worker { data:data,bytes:bytes,pid:pid,fd:pair[0] }
+    return true
+}
+fn retire(w: *Worker) {
+    if w.pid == 0 { return }
+    os_close(w.fd as i64)
+    if gate.waitpid(w.pid,null,1) == 0 { kill(w.pid,9); gate.leave(w.pid) }
+    w.pid = 0
+}
+fn close(w: *Worker) {
+    retire(w)
+    if w.data != null { munmap(w.data,w.bytes) }
+    *w = Worker {}
+}
+fn watch(w: *const Worker, poll: *wait.Wait) {
+    if w.pid != 0 { wait.add(poll,w.fd,wait.READ) }
+}
+fn free(w: *const Worker, kind: u8) -> bool { return w.pid != 0 && (w.busy & (1u32 << kind)) == 0 }
+fn give(w: *Worker, kind: u8) -> bool {
+    if !free(w,kind) || send(w.fd,&kind,1,0x4040) != 1 { return false }
+    w.busy |= 1u32 << kind
+    return true
+}
+fn collect(w: *Worker) {
+    while w.pid != 0 {
+        var kind: u8
+        let n = recv(w.fd,&kind,1,0x40)
+        if n < 0 && (*__errno_location() == 11 || *__errno_location() == 4) { break }
+        if n != 1 || kind >= 32 { retire(w); break }
+        w.ready |= 1u32 << kind
+    }
+}
+// -1 lost the helper, 0 still working, 1 slot returned.
+fn take(w: *Worker, kind: u8) -> i64 {
+    let bit = 1u32 << kind
+    if (w.ready & bit) == 0 {
+        if w.pid == 0 { return -1 }
+        return 0
+    }
+    w.ready &= ~bit
+    w.busy &= ~bit
+    return 1
+}

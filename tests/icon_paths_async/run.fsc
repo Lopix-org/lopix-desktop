@@ -1,0 +1,129 @@
+// Tray IconThemePath validation must not stat the filesystem on the UI
+// thread, and notification file/theme icons must load off the paint thread
+// with generation checks, bounded queuing, and preserved security limits.
+import lopix.draw.canvas
+import shell.notice_icon as ni
+import shell.tray_item as tray
+import std.fs
+import std.os
+import std.sync
+import std.testing
+
+extern "libcairo.so.2" fn cairo_surface_write_to_png(s: *void, path: *const u8) -> i32
+
+const TMP_DIR = "/tmp/lopix-d13-test"
+const PNG_PATH = "/tmp/lopix-d13-test/one.png"
+const PNG_URI = "file:///tmp/lopix-d13-test/one.png"
+const BIG_PNG = "/tmp/lopix-d13-test/big.png"
+const BAD_SVG = "/tmp/lopix-d13-test/bad.svg"
+
+fn write_png(path: *const u8, w: i32, h: i32) -> bool {
+    var c: Canvas
+    if !image(w, h, 1.0, &c) { return false }
+    defer finish(&c)
+    clear(&c, 0x336699)
+    return cairo_surface_write_to_png(c.surface, path) == 0
+}
+
+fn wait_slot_done(path: *const u8) -> bool {
+    for _ in 0..2000 {
+        let _ = ni.take_ready()
+        let st = ni.slot_state(path)
+        if st == ni.SlotState.Ready || st == ni.SlotState.Failed { return true }
+        os_sleep_ms(1)
+    }
+    return false
+}
+
+// Controlled gate decoder to test stale generation discard and bounded queue
+// without timing races.
+var gate_lock: Mutex
+var gate_cv: CondVar
+var gate_entered: bool
+var gate_release: bool
+var gate_calls: i64
+
+fn gated_decode(name: *const u8, sym: *bool) -> *void {
+    *sym = false
+    mutex_lock(&gate_lock)
+    gate_calls += 1
+    gate_entered = true
+    cond_notify_all(&gate_cv)
+    while !gate_release { cond_wait(&gate_cv, &gate_lock) }
+    mutex_unlock(&gate_lock)
+    var c: Canvas
+    if !image(8, 8, 1.0, &c) { return null }
+    let surf = c.surface
+    cairo_destroy(c.cr)
+    return surf
+}
+
+fn main() -> i64 {
+    defer ni.shutdown()
+    let _ = fs_mkdir_p(TMP_DIR, 448)
+    test_expect(write_png(PNG_PATH, 16, 16), "write valid 16x16 PNG fixture")
+    test_expect(write_png(BIG_PNG, 1025, 16), "write oversized 1025x16 PNG fixture")
+    let sfd = os_open(BAD_SVG, OS_O_WRONLY_CREAT_TRUNC, 420)
+    if sfd >= 0 { let _ = os_write(sfd, "<svg/>", 6); os_close(sfd) }
+
+    // 1. Tray theme path validation must check syntax only (no UI-thread fs_stat).
+    test_expect(tray.t_valid_theme_path("/nonexistent/slow-mount/icons"),
+        "syntactically valid unmounted theme path passes without UI-thread stat")
+    test_expect(!tray.t_valid_theme_path("relative/icons") &&
+        !tray.t_valid_theme_path("/a/../b") &&
+        !tray.t_valid_theme_path("/a/..") &&
+        !tray.t_valid_theme_path("/a\\b") &&
+        !tray.t_valid_theme_path("/bad\x01path"),
+        "relative, traversal, backslash and control-char paths stay rejected")
+
+    // 2. Notification file icon loads off the paint thread and delivers via take_ready.
+    ni.forget()
+    var sym = false
+    test_expect(ni.picture(PNG_PATH, &sym) == null && ni.slot_state(PNG_PATH) == ni.SlotState.Pending,
+        "first notice_icon.picture call returns fallback immediately without UI-thread file I/O")
+    test_expect(wait_slot_done(PNG_PATH) && ni.slot_state(PNG_PATH) == ni.SlotState.Ready,
+        "background worker decodes valid PNG")
+    test_expect(ni.picture(PNG_PATH, &sym) != null, "adopted PNG is served from cache")
+
+    // 3. file:// URI loads off-thread too; security limits stay enforced on the worker.
+    test_expect(ni.picture(PNG_URI, &sym) == null && wait_slot_done(PNG_URI) &&
+        ni.picture(PNG_URI, &sym) != null, "file:// URI decodes asynchronously")
+    test_expect(ni.picture(BIG_PNG, &sym) == null && wait_slot_done(BIG_PNG) &&
+        ni.slot_state(BIG_PNG) == ni.SlotState.Failed && ni.picture(BIG_PNG, &sym) == null,
+        "oversized PNG (>1024px) stays rejected on worker")
+    test_expect(ni.picture(BAD_SVG, &sym) == null && wait_slot_done(BAD_SVG) &&
+        ni.slot_state(BAD_SVG) == ni.SlotState.Failed,
+        "SVG outside /usr/share/ stays rejected on worker")
+    test_expect(ni.picture("http://example.com/icon.png", &sym) == null &&
+        ni.slot_state("http://example.com/icon.png") == ni.SlotState.Empty,
+        "remote URI rejected immediately without queueing")
+
+    // 4. Generation invalidation discards in-flight decode & bounded queue never blocks UI.
+    ni.forget()
+    ni.worker.decode = gated_decode
+    test_expect(ni.picture("/stale/a.png", &sym) == null, "enqueue gated job")
+    mutex_lock(&gate_lock)
+    while !gate_entered { cond_wait(&gate_cv, &gate_lock) }
+    mutex_unlock(&gate_lock)
+    // While worker is blocked on a hung path, UI can enqueue up to QUEUE more without blocking.
+    for i in 0..(ni.QUEUE + 5) {
+        var path: [32]u8
+        path[0] = '/'; path[1] = 'h'; path[2] = '/'; path[3] = ('a' + (i % 26) as u8); path[4] = ('0' + (i / 26) as u8); path[5] = 0
+        let _ = ni.picture(&path[0], &sym)
+    }
+    // forget() bumps generation and clears queued stale jobs.
+    ni.forget()
+    mutex_lock(&gate_lock)
+    gate_release = true
+    cond_notify_all(&gate_cv)
+    mutex_unlock(&gate_lock)
+    ni.shutdown()
+    ni.worker.decode = null
+    test_expect(!ni.take_ready() && ni.slot_state("/stale/a.png") == ni.SlotState.Empty && gate_calls == 1,
+        "stale in-flight decode discarded on generation mismatch and queued stale jobs skipped")
+
+    let _ = fs_unlink(PNG_PATH)
+    let _ = fs_unlink(BIG_PNG)
+    let _ = fs_unlink(BAD_SVG)
+    return test_finish()
+}

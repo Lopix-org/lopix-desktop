@@ -9,6 +9,7 @@ import shared.bus as bus
 import shared.workspace_bus as api
 import shared.workspace_plan as plan
 import shared.workspaces as ws
+import shell.loop_wait as wait
 import shell.menus as menus
 import shell.platform as platform
 import shell.run_dialog as dialog
@@ -46,15 +47,66 @@ fn put(at: *i64, s: *const u8) {
 }
 fn tell(text: *const u8) { menus.say(text,null,room,theme,null,null) }
 
-// One request on the newest list. Null for out leaves the answer away.
-fn change(op: api.WorkspaceOp, id: u32, position: i64, name: *const u8, out: *plan.Plan) -> bool {
-    let c = bus.open_bus()
-    if c == null { return false }
-    defer bus.close_bus(c)
-    var p: plan.Plan
-    if !api.workspace_request(c,api.WorkspaceEdit { op:api.WorkspaceOp.Get },&p) { return false }
-    let e = api.WorkspaceEdit { op:op,revision:p.revision,id:id,position:position as u32,name:name }
-    return api.workspace_request(c,e,out)
+// One edit at a time. In particular, Undo cannot replace the removed
+// desktop or its list of windows before its reply arrives.
+var action: bus.SessionAction
+var source: wait.Wait
+var pending: api.WorkspaceEdit
+var label: [ws.NAME_BYTES+1]u8
+var neighbor: [ws.NAME_BYTES+1]u8
+var done: fn(*const plan.Plan)
+var restoring: bool
+
+fn change(op: api.WorkspaceOp,id: u32,position: i64,name: *const u8,after: fn(*const plan.Plan)) -> bool {
+    if action.until != 0 || (name != null && !ws.valid_name(api.bounded_name(name))) ||
+       !bus.begin_action(&action,3000,null) { return false }
+    pending = api.WorkspaceEdit { op:op,id:id,position:position as u32 }
+    if name != null { mem_copy_bytes(&label,name,str_len(name)+1); pending.name = &label }
+    done = after
+    wait.until(&source,-1,0,0)
+    return true
+}
+fn stop_change() {
+    wait.end(&source)
+    if action.until != 0 { bus.end_action(&action) }
+    restoring = false
+}
+fn turn_change() {
+    if action.until == 0 { return }
+    loop {
+        let step = bus.progress(&action)
+        if step == bus.Progress.Waiting {
+            let w = &action.interest
+            wait.until(&source,w.fd,w.events as i32,wait.from_us(w.deadline_us))
+            return
+        }
+        if step == bus.Progress.Ready {
+            var read = api.WorkspaceEdit { op:api.WorkspaceOp.Get }
+            if !api.send_edit(&action,&read) { break }
+            continue
+        }
+        var p: plan.Plan
+        if step != bus.Progress.Answer || !api.take_plan(&action,&p) { break }
+        if pending.revision == 0 {
+            pending.revision = p.revision
+            if !api.send_edit(&action,&pending) { break }
+            continue
+        }
+        if restoring && pending.op == api.WorkspaceOp.Add {
+            back = Return { id:p.spaces.order[p.spaces.count-1].id,revision:p.revision }
+            if gone.place < p.spaces.count-1 {
+                pending = api.WorkspaceEdit { op:api.WorkspaceOp.Reorder,id:back.id,revision:p.revision,position:gone.place as u32 }
+                if !api.send_edit(&action,&pending) { break }
+                continue
+            }
+        }
+        if restoring { back.revision = p.revision }
+        stop_change()
+        if done != null { done(&p) }
+        return
+    }
+    stop_change()
+    tell(SILENT)
 }
 
 // ---- Rename ----
@@ -78,8 +130,7 @@ fn save_name(name: *const u8, why: []u8) -> bool {
     if n > ws.NAME_BYTES { return refuse(why,"This name is too long.") }
     if !ws.valid_name(name[0..n]) { return refuse(why,"This name has a character that cannot be used.") }
     if str_equal(name,&old_name) { return true }
-    var p: plan.Plan
-    if change(api.WorkspaceOp.Rename,renamed,0,name,&p) { return true }
+    if change(api.WorkspaceOp.Rename,renamed,0,name,null) { return true }
     if ws.index(&spaces.live.spaces,renamed) < 0 { return refuse(why,"This desktop is no longer there.") }
     return refuse(why,SILENT)
 }
@@ -103,16 +154,16 @@ fn add(work: Box, colors: *const Theme) {
         text[k+1] = 0
         if !has_name(&text) { break }
     }
-    var p: plan.Plan
-    if !change(api.WorkspaceOp.Add,0,0,&text,&p) { tell(SILENT); return }
+    if !change(api.WorkspaceOp.Add,0,0,&text,added_ok) { tell(SILENT) }
+}
+fn added_ok(p: *const plan.Plan) {
     added = p.spaces.order[p.spaces.count-1].id
     var at: i64
-    put(&at,&text); put(&at," added")
+    put(&at,&label); put(&at," added")
     menus.say(&words,"Undo",room,theme,undo_add,null)
 }
 fn undo_add(data: *void, token: i64) {
-    var p: plan.Plan
-    if !change(api.WorkspaceOp.Remove,added,0,null,&p) { tell(SILENT) }
+    if !change(api.WorkspaceOp.Remove,added,0,null,null) { tell(SILENT) }
 }
 
 // ---- Remove ----
@@ -130,6 +181,7 @@ fn collect(place: i64) {
 
 fn remove(id: u32, work: Box, colors: *const Theme) {
     room = work; theme = colors
+    if action.until != 0 || back.id != 0 { tell(SILENT); return }
     let list = &spaces.live.spaces
     let place = ws.index(list,id)
     if place < 0 || list.count < 2 { return }
@@ -142,25 +194,30 @@ fn remove(id: u32, work: Box, colors: *const Theme) {
     gone.current = list.current == id
     collect(place)
     back = Return {}
-    var p: plan.Plan
-    if !change(api.WorkspaceOp.Remove,id,0,null,&p) { tell(SILENT); return }
+    mem_copy_bytes(&neighbor,buttons.name(next),ws.NAME_BYTES+1)
+    if !change(api.WorkspaceOp.Remove,id,0,null,removed_ok) { tell(SILENT) }
+}
+fn removed_ok(p: *const plan.Plan) {
     var at: i64
     put(&at,&gone.name); put(&at," removed")
     if gone.count > 0 {
         if gone.count == 1 { put(&at,". Its window is now on ") }
         else { put(&at,". Its windows are now on ") }
-        put(&at,buttons.name(next))
+        put(&at,&neighbor)
     }
     menus.say(&words,"Undo",room,theme,undo_remove,null)
 }
 
 // The same name at the same place. Its windows follow in settle.
 fn undo_remove(data: *void, token: i64) {
-    var p: plan.Plan
-    if !change(api.WorkspaceOp.Add,0,0,&gone.name,&p) { tell(SILENT); return }
-    let id = p.spaces.order[p.spaces.count-1].id
-    if gone.place < p.spaces.count-1 { change(api.WorkspaceOp.Reorder,id,gone.place,null,&p) }
-    back = Return { id:id,revision:p.revision }
+    if !change(api.WorkspaceOp.Add,0,0,&gone.name,restored) { tell(SILENT); return }
+    restoring = true
+}
+fn restored(p: *const plan.Plan) { settle(menus.display) }
+
+// DestroyNotify invalidates a window even if its number is reused.
+fn lost_workspace_window(id: u32) {
+    for i in 0..gone.count { if gone.windows[i] == id { gone.windows[i] = 0 } }
 }
 
 // After each new list of desktops. A window that has meanwhile gone elsewhere
@@ -173,7 +230,7 @@ fn settle(d: *const Display) {
     if from < 0 || ws.index(&spaces.live.spaces,id) < 0 { return }
     let follow = gone.current && spaces.live.spaces.current == gone.neighbor
     for w in gone.windows[..gone.count] {
-        if spaces.home(d,w) == from { spaces.send(d,w,id,0,false) }
+        if w != 0 && spaces.home(d,w) == from { spaces.send(d,w,id,0,false) }
     }
     if follow { spaces.send(d,0,id,0,false) }
 }

@@ -41,7 +41,17 @@ tar -xf "$work/web.tar" -C "$work/web"
 rm "$work/web.tar"
 engines=${ENGINES:-$(dirname "$(git -C "$web" rev-parse --path-format=absolute --git-common-dir)")/build/engine}
 libs=$(cd "${LOPIX_LIBS_REPO:?}" && pwd)
-make -C "$work/web" --no-print-directory install DESTDIR="$work/tree" PREFIX=/usr ENGINES="$engines" LOPIX_LIBS_REPO="$libs" >/dev/null
+# Ficsh embeds standard library paths in diagnostics. Use a relative include path
+# here too, just as tree.sh does for the other programs.
+ln -s "$src/toolchain" "$work/toolchain"
+make -C "$work/web" --no-print-directory install DESTDIR="$work/tree" PREFIX=/usr ENGINES="$engines" \
+    FICSH_ROOT=../toolchain FICSHC=../toolchain/build/ficshc LOPIX_LIBS_REPO="$libs" >/dev/null
+if LC_ALL=C grep -alF -e "$HOME/" -e "$work/" -e "$(readlink -f "$src/toolchain")/std/" "$work/tree/usr/bin/lopix-web"; then
+    echo "Lopix Web contains a local build path" >&2
+    exit 1
+else
+    [ "$?" -eq 1 ] || exit 1
+fi
 install -m 755 "$here/lopix-uninstall" "$work/tree/usr/bin/lopix-uninstall"
 tar --sort=name --owner=0 --group=0 --numeric-owner -cf - -C "$work" tree arch debian fedora | gzip -n -6 >"$work/lopix/lopix.tar.gz"
 cp "$here/install.sh" "$work/lopix/"

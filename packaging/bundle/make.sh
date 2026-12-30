@@ -34,8 +34,12 @@ find "$work/arch" "$work/debian" "$work/fedora" -mindepth 1 -type d -empty -dele
 # The commit that Lopix Web is on, never its working files, as sources.sh does for the others.
 # The engine is large: it stays where the checkout has it, and is checked against its pin.
 mkdir "$work/web"
-git -C "$web" archive --format=tar HEAD | tar -xf - -C "$work/web"
-engines=$(dirname "$(git -C "$web" rev-parse --path-format=absolute --git-common-dir)")/build/engine
+webrev=$(git -C "$web" rev-parse --verify HEAD)
+git -C "$web" archive --format=tar --output="$work/web.tar" "$webrev" -- \
+    Makefile dependencies.lock src data engine fetch helper
+tar -xf "$work/web.tar" -C "$work/web"
+rm "$work/web.tar"
+engines=${ENGINES:-$(dirname "$(git -C "$web" rev-parse --path-format=absolute --git-common-dir)")/build/engine}
 libs=$(cd "${LOPIX_LIBS_REPO:?}" && pwd)
 make -C "$work/web" --no-print-directory install DESTDIR="$work/tree" PREFIX=/usr ENGINES="$engines" LOPIX_LIBS_REPO="$libs" >/dev/null
 install -m 755 "$here/lopix-uninstall" "$work/tree/usr/bin/lopix-uninstall"
@@ -43,9 +47,9 @@ tar --sort=name --owner=0 --group=0 --numeric-owner -cf - -C "$work" tree arch d
 cp "$here/install.sh" "$work/lopix/"
 cp "$here/web.tsv" "$work/lopix/depends/"
 cp "$src/REVISIONS" "$work/lopix/"
-printf 'web %s\n' "$(git -C "$web" rev-parse HEAD)" >>"$work/lopix/REVISIONS"
-printf '%s.web%s.g%s\n' "$(basename "$src" | sed 's/^lopix-//')" "$(git -C "$web" rev-list --count HEAD)" \
-    "$(git -C "$web" rev-parse --short=7 HEAD)" >"$work/lopix/VERSION"
+printf 'web %s\n' "$webrev" >>"$work/lopix/REVISIONS"
+printf '%s.web%s.g%.12s\n' "$(basename "$src" | sed 's/^lopix-//')" \
+    "$(git -C "$web" show -s --format=%ct "$webrev")" "$webrev" >"$work/lopix/VERSION"
 (cd "$work/lopix" && find . -type f ! -name SHA256SUMS | sort | xargs sha256sum >SHA256SUMS)
 rm -f "$out/lopix.zip"
 (cd "$work" && zip -q -r -0 "$out/lopix.zip" lopix)

@@ -17,6 +17,8 @@ composite=$(cd "${COMPOSITE_REPO:-$near/lopix-composite}" && pwd)
 apps=$(cd "${LOPIX_APPS_REPO:-$near/lopix-apps}" && pwd)
 ficsh=$(cd "${FICSH_ROOT:?}" && pwd)
 fail() { printf 'sources: %s\n' "$1" >&2; exit 1; }
+git -C "$root" diff --quiet HEAD -- package.mk packaging/ ||
+    fail "commit packaging changes before generating a package"
 COMPILER=26.3.4.1
 "$ficsh/build/ficshc" --version 2>&1 | grep -qF " $COMPILER " || fail "$ficsh is not FicshScript $COMPILER; set FICSH_ROOT"
 export LC_ALL=C TZ=UTC
@@ -27,45 +29,57 @@ out=$(cd "$1" && pwd)
 work=$out/.work
 rm -rf "$work"; mkdir -p "$work/libs"
 
-# An export of the test queue has no git. Then its files are taken as they are.
-count=0 newest=1
+# Archive only the inputs used by tree.sh. Never fall back to the working tree.
+newest=1
 take() {
-    mkdir -p "$work/$1"
-    if top=$(git -C "$2" rev-parse --show-toplevel 2>/dev/null) && [ "$top" -ef "$2" ]; then
-        git -C "$2" archive --format=tar HEAD -- . $3 | tar -xf - -C "$work/$1"
-        rev=$(git -C "$2" rev-parse HEAD)
-        count=$((count + $(git -C "$2" rev-list --count HEAD)))
-        t=$(git -C "$2" show -s --format=%ct HEAD)
-        [ "$t" -le "$newest" ] || newest=$t
-    else
-        tar -cf - -C "$2" --exclude=./build --exclude=./tests . | tar -xf - -C "$work/$1"
-        rev=unknown
-    fi
-    printf '%s %s\n' "$1" "$rev" >>"$work/REVISIONS"
+    part=$1 repo=$2
+    shift 2
+    top=$(git -C "$repo" rev-parse --show-toplevel) || fail "$part needs a Git checkout"
+    [ "$top" -ef "$repo" ] || fail "$repo must be its own repository"
+    rev=$(git -C "$repo" rev-parse --verify HEAD)
+    mkdir "$work/$part"
+    git -C "$repo" archive --format=tar --output="$out/.input.tar" "$rev" -- "$@"
+    tar -xf "$out/.input.tar" -C "$work/$part"
+    rm "$out/.input.tar"
+    t=$(git -C "$repo" show -s --format=%ct "$rev")
+    [ "$t" -le "$newest" ] || newest=$t
+    printf '%s %s\n' "$part" "$rev" >>"$work/REVISIONS"
 }
-take server "$server" ''
-take composite "$composite" ':(exclude)tests'
-take desktop "$desktop" ':(exclude)tests'
-take apps "$apps" ':(exclude)tests'
+take server "$server" src VERSION docs/lopix-server.1 docs/lopix-display-check.1 \
+    tests/display_check.fsc tests/display_hardware.fsc tests/dri3_live.fsc tests/present_live.fsc tests/vkms/timing.fsc
+take composite "$composite" src VERSION
+take desktop "$desktop" src VERSION docs/own-widgets.md dependencies.lock packaging samples session themes
+take apps "$apps" src data dependencies.lock
 for repo in desktop apps; do
     rev=$(sed -n 's/^LOPIX_LIBS_REV[[:space:]]*:= *//p' "$work/$repo/dependencies.lock")
     [ "${#rev}" = 40 ] || fail "$repo/dependencies.lock names no revision of lopix-libs"
     [ -d "$work/libs/$rev" ] && continue
     mkdir "$work/libs/$rev"
-    git -C "$libs" archive --format=tar "$rev" src VERSION | tar -xf - -C "$work/libs/$rev"
+    git -C "$libs" archive --format=tar --output="$out/.input.tar" "$rev" src VERSION
+    tar -xf "$out/.input.tar" -C "$work/libs/$rev"
+    rm "$out/.input.tar"
     printf 'libs %s\n' "$rev" >>"$work/REVISIONS"
 done
 
-# All packages have the version of the desktop and the number of commits in all
-# repositories. So any new commit makes a newer version of all of them.
-number=$(sed 's/-dev$//' "$desktop/VERSION")
-dev=
-[ "$number" = "$(cat "$desktop/VERSION")" ] || dev=dev
-change=r$count.g$(git -C "$desktop" rev-parse --short=7 HEAD 2>/dev/null || echo unknown)
-version=$number$dev.$change
+# A development build is ordered by commit time. The digest covers all inputs.
+value=$(cat "$work/desktop/VERSION")
+printf '%s\n' "$value" | grep -Eq '^[0-9]+[.][0-9]+[.][0-9]+(-dev)?$' || fail 'invalid desktop version'
+number=${value%-dev}
+version=$number
+dist=$number
+if [ "$number" != "$value" ]; then
+    change=r$(date -u -d "@$newest" +%Y%m%d%H%M%S).g$(sha256sum "$work/REVISIONS" | cut -c1-12)
+    version=${number}dev.$change
+    dist=$number~dev.$change
+fi
+# Local recipes use a non-routable address unless the packager supplies one.
+email=${LOPIX_MAINTAINER_EMAIL:-lopix@localhost}
+case $email in *[!A-Za-z0-9.@_+-]*|*@*@*|@*|*@) fail 'invalid maintainer email' ;; *@*) ;; *) fail 'missing maintainer email' ;; esac
 name=lopix-$version
 rm -rf "${out:?}/$name" "$out/arch" "$out/debian" "$out/fedora"
 mv "$work" "$out/$name"
+# Use the same revision for recipes, tables and the installed files.
+here=$out/$name/desktop/packaging
 pack() { # ARCHIVE TIME FOLDER NAMES...
     archive=$1 time=$2 folder=$3; shift 3
     tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$time" --mode=go=rX,u+w \
@@ -83,7 +97,7 @@ hash() { sha256sum "$out/$1" | cut -d ' ' -f 1; }
 # Fills the words in @ of a recipe. A line that is only @name:PACKAGE@ becomes
 # what the function name prints.
 fill() {
-    sed -e "s|@VERSION@|$version|g" -e "s|@NUMBER@|$number|g" -e "s|@DEV@|$dev|g" -e "s|@CHANGE@|$change|g" \
+    sed -e "s|@VERSION@|$version|g" -e "s|@DIST_VERSION@|$dist|g" -e "s|@MAINTAINER_EMAIL@|$email|g" \
         -e "s|@COMPILER@|$compiler|g" -e "s|@EPOCH@|$newest|g" \
         -e "s|@DATE@|$(date -u -d "@$newest" "$2")|g" \
         -e "s|@SOURCE_SHA@|$(hash "$name.tar.gz")|g" -e "s|@COMPILER_SHA@|$(hash "$compiler.tar.gz")|g" "$1" |

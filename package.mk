@@ -24,13 +24,13 @@ export LOPIX_WEB_REPO
 recipes:
 	sh packaging/sources.sh "$(OUT)"
 programs: recipes
-	sh packaging/tree.sh build "$(OUT)/$$(cat "$(OUT)/current")"
+	sh "$(OUT)/$$(cat "$(OUT)/current")/desktop/packaging/tree.sh" build "$(OUT)/$$(cat "$(OUT)/current")"
 stage: programs
 	@test -n "$(DESTDIR)" || { echo "DESTDIR is not set" >&2; exit 1; }
-	sh packaging/tree.sh stage "$(OUT)/$$(cat "$(OUT)/current")" "$(DISTRO)" "$(abspath $(DESTDIR))" $(PACKAGES)
+	sh "$(OUT)/$$(cat "$(OUT)/current")/desktop/packaging/tree.sh" stage "$(OUT)/$$(cat "$(OUT)/current")" "$(DISTRO)" "$(abspath $(DESTDIR))" $(PACKAGES)
 package-test: programs
 	sh tests/packaging/verify.sh "$(OUT)/$$(cat "$(OUT)/current")"
 package-clean:
 	rm -rf "$(OUT)"
 bundle: programs
-	sh packaging/bundle/make.sh "$(OUT)/$$(cat "$(OUT)/current")" "$(OUT)/bundle"
+	sh "$(OUT)/$$(cat "$(OUT)/current")/desktop/packaging/bundle/make.sh" "$(OUT)/$$(cat "$(OUT)/current")" "$(OUT)/bundle"

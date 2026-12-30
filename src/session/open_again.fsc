@@ -12,6 +12,9 @@ import session.idle_preferences
 import session.service as service
 import session.notice as notice
 import session.log_files as logs
+import session.background as jobs
+import session.storage as storage
+import session.open_save as saves
 import session.open_entries as entries
 import session.open_list as list
 import session.open_programs as programs
@@ -27,6 +30,7 @@ import shared.row
 import shared.text_sink as text_sink
 import shared.window_title as title
 import lopix.x11.properties
+import std.fs
 import std.io
 import std.mem
 import std.os
@@ -65,6 +69,13 @@ var good_at: i64
 var last: Sink
 var kept: list.List
 var save_due: i64
+var generation: u64
+var in_flight: bool
+var launch_until: i64
+var final_sent: bool
+var final_until: i64
+var choosing: *void
+var choice_until: i64
 var saved_at: i64
 var frozen: bool
 var leaving: Leaving
@@ -142,6 +153,8 @@ fn prepare(d: *const Display, path: *const u8) {
     if before.windows.len > 0 { let _ = start.announce(d,&before) }
 }
 fn forget_before() {
+    launch_until = 0
+    cancel_save()
     if coming_until != 0 || before.windows.len > 0 { start.silence(screen) }
     list.close_list(&before)
     list.open_list(&before)
@@ -166,21 +179,42 @@ fn begin() {
 }
 fn start_them() {
     asks = false
-    // Written down before anything starts, so that a crash is known afterwards.
+    cancel_save()
+    // A save requested while the question was up may still own the slot.
+    // No restored program starts before its crash marker is durable.
+    launch_until = os_clock_ns()+5*SECOND
     for i in 0..before.programs.len { if !started.data[i] { before.programs.data[i].tries += 1 } }
-    start.leave_to_login(&before,started.data[0..started.len])
     before.begun = 1
+    launch_marker(os_clock_ns())
+}
+fn cannot_start() {
+    io_eprintln("lopix-session: cannot save the list of open programs, so none is started")
+    forget_before()
+}
+fn launch_marker(now: i64) {
+    if launch_until == 0 { return }
+    if now >= launch_until || storage.worker.pid == 0 || choice == api.Choice.Never { cannot_start(); return }
+    if in_flight || !jobs.free(&storage.worker,storage.CHOICE) { return }
+    let j = storage.saving()
+    if !saves.pack(j,&before) || j.programs != started.len || j.programs*sizeof(bool) >= text_sink.MAX_SINK-j.used { cannot_start(); return }
+    for i in 0..started.len { saves.starts(j)[i] = started.data[i] }
+    generation += 1
+    j.generation = generation
+    j.login = true
+    @atomic_store(&j.cancelled,0,release)
+    in_flight = jobs.give(&storage.worker,storage.SAVE)
+    if !in_flight { cannot_start() }
+}
+fn marker_written(j: *saves.Save) {
     let now = os_clock_ns()
+    if !j.wrote || now >= launch_until || j.programs != started.len { cannot_start(); return }
+    launch_until = 0
+    for i in 0..started.len { started.data[i] = saves.starts(j)[i] }
     next_start = 0
-    if !write_list(&before) {
-        // Without that a program that ends the session would do it for ever.
-        io_eprintln("lopix-session: cannot save the list of open programs, so none is started")
-        forget_before()
-        return
-    }
     step_due = now
     good_at = now+GOOD_NS
     coming_until = now+COMING_NS
+    later()
 }
 fn start_next(now: i64) {
     while next_start < before.programs.len && started.data[next_start] { next_start += 1 }
@@ -223,26 +257,82 @@ fn discard_old(l: *const list.List) {
         if !used { let _ = start.run_words(&kept,p.discard,null,0) }
     }
 }
-fn save(always: bool) {
-    let now = os_clock_ns()
+// No X calls or disk operations here. One slot is enough: a change
+// during collection schedules another pass, and logout takes priority.
+fn save(always: bool) -> bool {
     save_due = 0
-    if !on || frozen || choice == api.Choice.Never || layout.safe_mode() { return }
+    if !on || frozen || choice == api.Choice.Never || layout.safe_mode() || launch_until != 0 || !jobs.free(&storage.worker,storage.CHOICE) { return false }
+    if !jobs.free(&storage.worker,storage.SAVE) {
+        if !always && storage.worker.pid != 0 { later() }
+        return false
+    }
+    let j = storage.saving()
+    if !saves.pack(j,&before) { return false }
+    generation += 1
+    j.generation = generation
+    j.login = false
+    j.always = always
+    j.asks = asks
+    j.coming = coming_until != 0
+    j.early = good_at != 0
+    j.with_display = screen != null
+    @atomic_store(&j.cancelled,0,release)
+    in_flight = jobs.give(&storage.worker,storage.SAVE)
+    return in_flight
+}
+fn finished() {
+    if !in_flight { return }
+    let result = jobs.take(&storage.worker,storage.SAVE)
+    if result == 0 { return }
+    in_flight = false
+    if result != 1 { return }
+    let j = storage.saving()
+    if j.generation != generation { return }
+    if j.login { marker_written(j); return }
+    if !j.complete { return }
+    saves.returned(j,&before)
+    if j.wrote { saved_at = os_clock_ns() }
+}
+fn cancel_save() {
+    generation += 1
+    if in_flight { @atomic_store(&storage.saving().cancelled,1,release) }
+}
+
+// Only in the storage process. before borrows the snapshot for this turn,
+// kept and last are private to the child across successive writes.
+fn collect(j: *saves.Save) {
+    j.complete = false
+    j.wrote = false
+    defer protocol.close_server()
+    if @atomic_load(&j.cancelled,acquire) != 0 || !saves.unpack(j,&before) { return }
+    if j.login {
+        start.leave_to_login(&before,saves.starts(j)[..j.programs])
+        if @atomic_load(&j.cancelled,acquire) == 0 { j.wrote = write_list(&before) }
+        return
+    }
+    var d: Display
+    if j.with_display && !connect(null,&d) { return }
+    defer { if j.with_display { disconnect(&d) } }
+    asks = j.asks
+    coming_until = j.coming as i64
+    let always = j.always
     var l: list.List
     list.open_list(&l)
     // Also at a logout: a program whose window is there again must not be carried as well.
-    programs.collect(screen,&l,&before)
+    programs.collect(&d,&l,&before)
+    j.complete = list.whole(&l)
     carry(&l)
-    if good_at != 0 && !always { l.begun = 1 }
+    if j.early && !always { l.begun = 1 }
     if asks { l.begun = before.begun }
     var text: Sink
     list.encode(&l,&text,false)
     let same = text.len == last.len && last.len > 0 && mem_cmp_bytes(text.data,last.data,text.len) == 0
-    if !list.whole(&l) || text.failed || (same && !always) || !write_list(&l) {
+    if !list.whole(&l) || text.failed || (same && !always) || @atomic_load(&j.cancelled,acquire) != 0 || !write_list(&l) {
         close_sink(&text)
         list.close_list(&l)
         return
     }
-    saved_at = now
+    j.wrote = true
     discard_old(&l)
     close_sink(&last)
     list.close_list(&kept)
@@ -317,6 +407,9 @@ fn end_programs(m: *void) {
     protocol.ask_all()
 }
 fn thaw() {
+    if launch_until == 0 { cancel_save() }
+    final_sent = false
+    final_until = 0
     frozen = false
     leaving = Leaving.No
     thaw_at = 0
@@ -345,11 +438,21 @@ fn follow_end(now: i64) {
         thaw()
         return
     }
-    if protocol.ending == protocol.End.Agreed && thaw_at == 0 {
-        // What the programs said while they saved.
-        frozen = false
-        save(true)
-        frozen = true
+    if protocol.ending == protocol.End.Agreed && thaw_at == 0 && leaving != Leaving.Closing {
+        // The last snapshot includes what clients just saved. Its deadline
+        // applies only after agreement. It can never close an open question.
+        tell_at = 0
+        if final_until == 0 { final_until = now+2*SECOND }
+        if now < final_until {
+            if in_flight || choosing != null { return }
+            if !final_sent {
+                frozen = false
+                final_sent = save(true)
+                frozen = true
+                if final_sent { return }
+            }
+        } else { cancel_save() }
+        final_until = 0
         if leaving == Leaving.Logout { leaving = Leaving.Closing; protocol.die_all() }
         else { answer(api.Ending.Agreed); thaw_at = now+THAW_NS }
     }
@@ -362,10 +465,19 @@ fn follow_end(now: i64) {
 fn close_again() {
     if !on { return }
     if leaving == Leaving.Power && protocol.ending == protocol.End.Agreed { protocol.die_all() }
-    if good_at != 0 && !frozen && kept.programs.len > 0 {
-        // Somebody ended it in order, so the list is not to blame.
-        kept.begun = 0
-        let _ = write_list(&kept)
+    if choosing != null { dbus_message_unref(choosing); choosing = null }
+    if good_at != 0 && !frozen && jobs.give(&storage.worker,storage.CLEAN) {
+        // At orderly exit allow one short drain. Never join a blocked writer.
+        let until = os_clock_ns()+100000000
+        while os_clock_ns() < until {
+            jobs.collect(&storage.worker)
+            if jobs.take(&storage.worker,storage.CLEAN) != 0 { break }
+            var w: wait.Wait
+            wait.begin(&w)
+            jobs.watch(&storage.worker,&w)
+            wait.before(&w,until)
+            if !wait.block(&w) { break }
+        }
     }
     answer(api.Ending.Refused)
     protocol.close_server()
@@ -387,6 +499,9 @@ fn tick() {
     for i in 0..8 { if !protocol.turn() { break } }
     if protocol.changed { protocol.changed = false; later() }
     let now = os_clock_ns()
+    finished()
+    finish_choice(now)
+    launch_marker(now)
     follow_end(now)
     if coming_until != 0 {
         if now >= step_due && leaving == Leaving.No { start_next(now) }
@@ -398,7 +513,7 @@ fn tick() {
 fn watch(w: *wait.Wait) {
     if !on { return }
     protocol.watch(w)
-    for due in [save_due,good_at,coming_until,thaw_at,answer_at,orphan_at,tell_at] { wait.before(w,due) }
+    for due in [save_due,good_at,coming_until,thaw_at,answer_at,orphan_at,tell_at,final_until,choice_until,launch_until] { wait.before(w,due) }
     // While the session may end nothing starts, see tick.
     if coming_until != 0 && leaving == Leaving.No && next_start < before.programs.len { wait.before(w,step_due) }
 }
@@ -431,22 +546,65 @@ fn say_question(out: *Sink) {
         }
     }
 }
+// Serialized with saves. Never is acknowledged only after any earlier
+// writer has returned and the old file has been removed.
+fn clean_exit() {
+    if kept.programs.len == 0 { return }
+    kept.begun = 0
+    let _ = write_list(&kept)
+}
+fn write_choice(s: *storage.Setting) {
+    s.success = false
+    let text = [(48+s.value) as u8,'\n']
+    if @atomic_load(&s.cancelled,acquire) != 0 { return }
+    if s.value == api.Choice.Never {
+        var path: [logs.PATH]u8
+        if !layout.safe_mode() && list_path(path[..]) {
+            let result = fs_unlink(&path)
+            if result != 0 && result != -2 { return }
+        }
+        close_sink(&last)
+        list.close_list(&kept)
+    }
+    s.success = config.atomic_write(&s.path,text[..])
+}
 fn set_choice(m: *void) -> bool {
     let value = api.number_in(m,api.Choice.Never)
-    var path: [4096]u8
-    if value < 0 || !sibling_path(desktop,CHOICE_FILE,&path) { return false }
-    let text = [(48+value) as u8,'\n']
-    if !config.atomic_write(&path,text[..]) { return false }
-    let was = choice
-    choice = value
-    if value == api.Choice.Never {
-        save_due = 0
-        // Nobody needs it now, and it says what was open.
-        var file: [logs.PATH]u8
-        if !layout.safe_mode() && list_path(file[..]) { let _ = protocol.unlink(&file) }
-        close_sink(&last)
-    } else if was == api.Choice.Never { later() }
+    if value < 0 || choosing != null || !jobs.free(&storage.worker,storage.CHOICE) { return false }
+    let s = storage.setting()
+    if !sibling_path(desktop,CHOICE_FILE,&s.path) { return false }
+    s.value = value
+    @atomic_store(&s.cancelled,0,release)
+    if !jobs.give(&storage.worker,storage.CHOICE) { return false }
+    if value == api.Choice.Never { cancel_save() }
+    choosing = dbus_message_ref(m)
+    choice_until = os_clock_ns()+5*SECOND
     return true
+}
+fn finish_choice(now: i64) {
+    let state = jobs.take(&storage.worker,storage.CHOICE)
+    // A timed-out write can already be in rename or directory sync. Never
+    // recreate a list until the serial writer has reported the real choice.
+    if state == 0 && (choosing == null || now < choice_until) { return }
+    if state < 0 && choosing == null { return }
+    let s = storage.setting()
+    var reply: *void
+    if state == 1 && s.success {
+        choice = s.value
+        if choice == api.Choice.Never { save_due = 0; asks = false; forget_before() } else { later() }
+        if choosing == null { return }
+        reply = dbus_message_new_method_return(choosing)
+        if reply != null { api.put_number(reply,choice) }
+    } else {
+        if state == 1 { later() }
+        if choosing == null { return }
+        @atomic_store(&s.cancelled,1,release)
+        reply = dbus_message_new_error(choosing,"org.freedesktop.DBus.Error.Failed","Cannot save this choice")
+    }
+    if reply != null { dbus_connection_send(connection,reply,null); dbus_message_unref(reply) }
+    dbus_message_unref(choosing)
+    choosing = null
+    choice_until = 0
 }
 // True when the message was for this.
 fn take_message(b: *void, m: *void) -> bool {
@@ -461,7 +619,7 @@ fn take_message(b: *void, m: *void) -> bool {
     let reply_to = dbus_message_is_method_call(m,SERVICE,api.ANSWER_QUESTION) != 0
     if !write && !question && !reply_to && dbus_message_is_method_call(m,SERVICE,api.GET_CHOICE) == 0 { return false }
     var good = true
-    if write { good = set_choice(m) }
+    if write { if set_choice(m) { return true }; good = false }
     if reply_to {
         let yes = api.number_in(m,1)
         good = yes >= 0

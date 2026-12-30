@@ -1,3 +1,5 @@
+import session.background as jobs
+import session.storage as storage
 import session.display_profiles as profiles
 import std.os
 import std.mem
@@ -24,6 +26,7 @@ struct Preview {
     whole: bool,
     // For the announcements. Null in a test without a bus.
     bus: *void,
+    pending: *void, owner: [256]u8, generation: u64, until: i64, saving: profiles.Action,
 }
 const TRIAL_NS = 15000000000
 
@@ -56,8 +59,83 @@ fn announce(p: *const Preview) {
     dbus_connection_flush(p.bus)
 }
 
-fn remember(d: *const Display) {
-    if !profiles.keep(d) { io_println("lopix-session: the kept display settings could not be written and last until the session ends") }
+const DEFERRED = -2
+extern "libdbus-1.so.3" fn dbus_message_ref(m: *void) -> *void
+
+fn submit(p: *Preview, m: *void, action: profiles.Action, before: *const rr.State) -> i64 {
+    let sender = dbus_message_get_sender(m)
+    if p.pending != null || !jobs.free(&storage.worker,storage.DISPLAY) || sender == null || str_len(sender) >= 256 { return -1 }
+    let e = storage.edit()
+    p.generation += 1
+    e.generation = p.generation
+    e.before = *before
+    e.action = action
+    @atomic_store(&e.cancelled,0,release)
+    if !jobs.give(&storage.worker,storage.DISPLAY) { return -1 }
+    p.saving = action
+    p.pending = dbus_message_ref(m)
+    mem_copy_bytes(&p.owner,sender,str_len(sender)+1)
+    p.until = os_clock_ns()+5000000000
+    return DEFERRED
+}
+
+fn remember(p: *Preview, d: *const Display, m: *void) -> i64 {
+    var live: rr.State
+    if rr.read_all(d,&live) && submit(p,m,profiles.Action.Keep,&live) == DEFERRED { return DEFERRED }
+    io_println("lopix-session: the kept display settings could not be written and last until the session ends")
+    return 1
+}
+fn may_abandon(p: *const Preview) -> bool { return p.saving != profiles.Action.Keep }
+fn abandon(p: *Preview) {
+    if p.pending == null { return }
+    @atomic_store(&storage.edit().cancelled,1,release)
+    dbus_message_unref(p.pending)
+    p.owner[0] = 0
+    p.pending = null
+    p.until = 0
+}
+fn completed(p: *Preview, d: *const Display) {
+    let result = jobs.take(&storage.worker,storage.DISPLAY)
+    if p.pending == null || (result == 0 && os_clock_ns() < p.until) { return }
+    var value = -1
+    let e = storage.edit()
+    if result == 1 && e.generation == p.generation {
+        value = e.result
+        if p.saving == profiles.Action.Recall {
+            value = -1
+            if e.result == 1 && os_clock_ns() < p.until {
+                mark(d,TRIAL_RUNS)
+                if rr.arrange(d,&e.before,&e.desired,&p.applied) {
+                    p.before = e.before
+                    p.whole = false
+                    value = 1
+                    if db.only_primary(&p.before,&p.applied) {
+                        let m = dbus_message_ref(p.pending)
+                        defer dbus_message_unref(m)
+                        abandon(p)
+                        mark(d,0)
+                        if remember(p,d,m) == DEFERRED { return }
+                        p.pending = dbus_message_ref(m)
+                    } else { begin_trial(p,&p.owner) }
+                }
+                if p.editor[0] == 0 { mark(d,0) }
+            }
+        }
+    }
+    if p.saving == profiles.Action.Keep && value != 1 {
+        io_println("lopix-session: the kept display settings could not be written and last until the session ends")
+        value = 1
+    }
+    let response = answer(p.pending,value)
+    if response != null { dbus_connection_send(p.bus,response,null); dbus_message_unref(response) }
+    abandon(p)
+}
+
+fn begin_trial(p: *Preview, sender: *const u8) {
+    mem_copy_bytes(&p.editor,sender,str_len(sender)+1)
+    p.deadline = os_clock_ns()+TRIAL_NS
+    p.next_check = 0
+    announce(p)
 }
 
 // Before the window manager starts, so that no window has to move.
@@ -97,6 +175,7 @@ fn event(p: *Preview, e: *const Event) {
 }
 
 fn watch(p: *const Preview, w: *wait.Wait) {
+    wait.before(w,p.until)
     if p.editor[0] != 0 {
         wait.before(w,p.deadline)
         if p.event_base == 0 { wait.before(w,p.next_check) }
@@ -121,6 +200,7 @@ fn rollback_display(p: *Preview, d: *const Display) -> bool {
 }
 
 fn tick(p: *Preview, d: *const Display, force: bool) {
+    completed(p,d)
     if p.editor[0] == 0 {
         if p.retry_until != 0 {
             if os_clock_ns() >= p.next_check { rollback_display(p,d) }
@@ -159,10 +239,10 @@ fn operation(m: *void) -> Op {
 
 fn handle(p: *Preview, d: *const Display, op: Op, m: *void, sender: *const u8) -> i64 {
     if op == Op.Preview || op == Op.Position || op == Op.Profile || op == Op.Save || op == Op.Forget || op == Op.Recall || op == Op.Setup {
-        if p.editor[0] != 0 || p.retry_until != 0 || sender[0] != ':' || str_len(sender) >= 256 { return -1 }
+        if p.pending != null || p.editor[0] != 0 || p.retry_until != 0 || sender[0] != ':' || str_len(sender) >= 256 { return -1 }
         p.whole = op == Op.Setup
         if !look(p,d,&p.before) { return -1 }
-        let changes = op == Op.Preview || op == Op.Position || op == Op.Recall || op == Op.Setup
+        let changes = op == Op.Preview || op == Op.Position || op == Op.Setup
         if changes { mark(d,TRIAL_RUNS) }
         defer { if changes && p.editor[0] == 0 { mark(d,0) } }
         if op == Op.Setup {
@@ -184,14 +264,10 @@ fn handle(p: *Preview, d: *const Display, op: Op, m: *void, sender: *const u8) -
             if op == Op.Save { action = profiles.Action.Save }
             if op == Op.Forget { action = profiles.Action.Forget }
             if op == Op.Recall { action = profiles.Action.Recall }
-            let result = profiles.request(d,&p.before,action,&p.applied)
-            if op != Op.Recall || result != 1 { return result }
+            return submit(p,m,action,&p.before)
         }
-        if db.only_primary(&p.before,&p.applied) { remember(d); return 1 }
-        mem_copy_bytes(&p.editor,sender,str_len(sender)+1)
-        p.deadline = os_clock_ns()+TRIAL_NS
-        p.next_check = 0
-        announce(p)
+        if db.only_primary(&p.before,&p.applied) { return remember(p,d,m) }
+        begin_trial(p,sender)
         return 1
     }
     if dbus_message_has_signature(m,"") == 0 { return -1 }
@@ -215,15 +291,13 @@ fn handle(p: *Preview, d: *const Display, op: Op, m: *void, sender: *const u8) -
         // The user chose which displays are on. No saved layout may undo that.
         if p.whole { p.auto.initialized = false }
         // Keep holds for this session even if the disk refuses the file.
-        remember(d)
-        return 1
+        return remember(p,d,m)
     }
     if op == Op.Revert && rollback_display(p,d) { return 1 }
     return -1
 }
 
-fn reply(p: *Preview, d: *const Display, op: Op, m: *void, sender: *const u8) -> *void {
-    let result = handle(p,d,op,m,sender)
+fn answer(m: *void, result: i64) -> *void {
     if result < 0 { return dbus_message_new_error(m,"org.lopix.Session1.Rejected","Invalid, stale or unavailable display edit") }
     let response = dbus_message_new_method_return(m)
     if response == null { return null }

@@ -68,7 +68,7 @@ done <"$work/files")
 $strange"
 
 # ---- What Lopix needs from the system ----------------------------------------
-list() { awk -F '\t' -v k="$1" -v opt="$keyring" '!/^#/ && $2 == k && (opt == "yes" || $1 !~ /^lopix-keyring/) { print $3 }' "$here/depends/$system.tsv" | sort -u; }
+list() { awk -F '\t' -v k="$1" -v opt="$keyring" '!/^#/ && $1 != "lopix-keyring-login" && $2 == k && (opt == "yes" || $1 !~ /^lopix-keyring/) { print $3 }' "$here/depends/$system.tsv" | sort -u; }
 mapfile -t needs < <(list needs; sed -n "s/^$system\t//p" "$here/depends/web.tsv" | tr ' ' '\n')
 mapfile -t wants < <(list wants)
 [ -z "$root" ] || needs=() wants=() system=test

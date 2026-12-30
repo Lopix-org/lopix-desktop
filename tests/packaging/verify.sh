@@ -59,10 +59,12 @@ done
 pass "each package carries its own terms and those of its pinned libraries"
 
 grep -Eq '^keyring [0-9a-f]{40}$' "$src/REVISIONS" || fail "missing keyring revision"
-[ ! -e "$src/keyring/src/login" ] && [ ! -e "$src/keyring/src/main.fsc" ] &&
+[ -f "$src/keyring/src/login/pam.fsc" ] && [ -f "$src/keyring/src/login/relay.fsc" ] ||
+    fail "missing login profile sources"
+[ ! -e "$src/keyring/src/main.fsc" ] &&
     [ ! -e "$src/keyring/tests" ] || fail "export includes test-only code"
 if grep -E '(/pam_lopix_keyring|/lopix-keyring-login|/org.freedesktop.secrets.service|/lopix-keyring.service)' "$work/files"; then
-    fail "packages must not change login or activate a provider"
+    fail "default packages must not change login or activate a provider"
 fi
 for system in arch debian fedora44 fedora45; do
     case $system in arch|fedora45) abi=4 ;; *) abi=3 ;; esac
@@ -109,6 +111,8 @@ for part in server composite desktop apps keyring libs; do cp -R "$src/$part" "$
 FICSH_ROOT=$ficsh sh "$tree" build "$work/again"
 diff -r "$src/out" "$work/again/out" || fail "another folder gives other programs"
 pass "the same source gives the same programs"
+sh "$root/tests/packaging/login.sh" "$work/again" "$work/login" || fail "greetd package boundary"
+pass "Debian 13 login profile, exports, dependencies and manual enrollment"
 
 compile "$root/tests/packaging/smoke.fsc" "$work/tests/smoke"
 timeout 150 bwrap --unshare-all --die-with-parent --new-session --clearenv \

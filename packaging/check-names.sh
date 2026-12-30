@@ -57,6 +57,7 @@ for d; do
     awk -F '\t' -v d="$d" -v fedora="$FEDORA" '
         NR == FNR { split($0, a, " "); has[a[1], a[2]] = 1; next }
         /^#/ || !NF { next }
+        d == "ubuntu" && $1 == "lopix-keyring-login" { next }
         { n = split($3, name, / *\| */); m = split($4, item, " ")
           for (i = 1; i <= m; i++) { if (item[i] == "-") item[i] = "="
             if (d == "fedora" && fedora == 45) {

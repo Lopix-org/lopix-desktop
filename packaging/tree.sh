@@ -1,6 +1,7 @@
 #!/bin/sh
 # The files of the packages, from packaging/tree.tsv. See docs/packaging.md.
 #   tree.sh build SOURCES [DISTRIBUTION]            default builds both crypto ABIs
+#   tree.sh build-login SOURCES debian              separate Debian 13 greetd profile
 #   tree.sh stage SOURCES DISTRIBUTION DESTDIR [PACKAGE...]
 #   tree.sh list DISTRIBUTION PACKAGE               one line per file: kind path
 # SOURCES holds server, composite, desktop, apps, keyring and libs/REVISION, as
@@ -10,7 +11,11 @@ set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 tab=$(printf '\t')
 fail() { printf 'tree: %s\n' "$1" >&2; exit 1; }
-rows() { sed -e '/^#/d' -e '/^$/d' "$here/tree.tsv"; }
+# The login profile is never part of an implicit selection, even on Debian.
+login=0
+rows() {
+    awk -F '\t' -v login="$login" '!/^#/ && NF && ($1 == "lopix-keyring-login") == login' "$here/tree.tsv"
+}
 
 # Sets the places of one distribution and `replace`, which fills them in.
 places() {
@@ -36,9 +41,10 @@ abi_for() {
 # One program: PROGRAM is repository:path. Only relative paths are given to the
 # compiler, so that the same source gives the same program in any folder.
 compile() {
-    abi=$2 repo=${3%%:*} path=${3#*:}
+    abi=$2 repo=${3%%:*} path=${3#*:} kind=$4
     cd "$1/$repo"
     set -- -I src
+    if [ "$kind" = module ]; then set -- "$@" --shared; fi
     if [ -f dependencies.lock ]; then
         rev=$(sed -n 's/^LOPIX_LIBS_REV[[:space:]]*:= *//p' dependencies.lock)
         [ -d "../out/$abi/libs/$rev/src" ] || fail "libs/$rev is not there"
@@ -53,30 +59,36 @@ compile() {
 }
 
 case ${1-} in
-compile) compile "$2" "$3" "$4" ;;
-build)
+compile) compile "$2" "$3" "$4" "$5" ;;
+build|build-login)
     src=$(cd "$2" && pwd)
     [ -x "${FICSH_ROOT:?}/build/ficshc" ] || fail "no build/ficshc in $FICSH_ROOT"
     ln -sfn "$(cd "$FICSH_ROOT" && pwd)" "$src/toolchain"
     abis='3 4'
     if [ $# -gt 2 ]; then abis=$(abi_for "$3"); fi
-    rm -rf "$src/out"
+    if [ "$1" = build-login ]; then
+        [ "${3:-}" = debian ] || fail "the login profile only supports Debian 13"
+        login=1
+    else
+        rm -rf "$src/out"
+    fi
     for abi in $abis; do
         out=$src/out/$abi
         mkdir -p "$out"
+        rm -rf "$out/libs"
         cp -R "$src/libs" "$out/libs"
         # Change only the reviewed extern declarations in a private build copy.
         if [ "$abi" = 4 ]; then
             find "$out/libs" -path '*/src/lopix/service/secret_*.fsc' -exec \
                 sed -i 's/^extern "libcrypto\.so\.3"/extern "libcrypto.so.4"/' {} +
         fi
-        rows | awk -F '\t' '$2 == "program" { print $3 }' |
-            xargs -P "${JOBS:-$(nproc)}" -n 1 sh "$here/tree.sh" compile "$src" "$abi"
+        rows | awk -F '\t' '$2 == "program" || $2 == "root-program" || $2 == "module" { print $3, $2 }' |
+            xargs -P "${JOBS:-$(nproc)}" -n 2 sh "$here/tree.sh" compile "$src" "$abi"
         rm -rf "$out/libs"
     done ;;
 stage)
     [ $# -ge 4 ] || fail "usage: tree.sh stage SOURCES DISTRIBUTION DESTDIR [PACKAGE...]"
-    src=$2 to=$4
+    src=$2 system=$3 to=$4
     abi=$(abi_for "$3")
     [ -d "$src/out/$abi" ] || fail "build for $3 (libcrypto.so.$abi) before staging"
     places "$3"
@@ -85,6 +97,11 @@ stage)
     [ $# -gt 0 ] || set -- $(rows | cut -f 1 | uniq)
     umask 022
     for package; do
+        login=0
+        if [ "$package" = lopix-keyring-login ]; then
+            [ "$system" = debian ] || fail "the login profile only supports Debian 13"
+            login=1
+        fi
         rows | grep -q "^$package$tab" || fail "tree.tsv has no package $package"
         rows | while IFS=$tab read -r name kind from target; do
             [ "$name" = "$package" ] || continue
@@ -94,7 +111,10 @@ stage)
             mkdir -p "$(dirname "$target")"
             path=$src/$(printf '%s' "$from" | sed 's,:,/,')
             case $kind in
-            program) install -m 755 "$src/out/$abi/${from%%:*}/$(printf '%s' "${from#*:}" | sed 's,\.fsc$,,')" "$target" ;;
+            program|root-program|module)
+                case $kind in program) mode=755 ;; root-program) mode=700 ;; module) mode=644 ;; esac
+                source=${from#*:}
+                install -m "$mode" "$src/out/$abi/${from%%:*}/${source%.fsc}" "$target" ;;
             file) install -m 644 "$path" "$target" ;;
             text | config) sed "$replace" "$path" >"$target"; chmod 644 "$target" ;;
             link) ln -sr "$to$from" "$target" ;;
@@ -104,6 +124,7 @@ stage)
     done ;;
 list)
     places "$2"
+    if [ "$2" = debian ] && [ "$3" = lopix-keyring-login ]; then login=1; fi
     rows | while IFS=$tab read -r name kind _ target; do
         if [ "$name" = "$3" ]; then printf '%s %s\n' "$kind" "$(filled "$target")"; fi
     done ;;

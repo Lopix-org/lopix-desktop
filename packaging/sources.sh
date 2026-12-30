@@ -51,7 +51,7 @@ take server "$server" src LICENSE NOTICE docs/package.md VERSION docs/lopix-serv
 take composite "$composite" src LICENSE NOTICE docs/package.md VERSION
 take desktop "$desktop" src LICENSE NOTICE manifest.toml tools/emoji-names.py docs/packaging.md package.mk keyring-agent.mk VERSION docs/own-widgets.md dependencies.lock packaging samples session themes
 take apps "$apps" src LICENSE NOTICE data dependencies.lock
-take keyring "$keyring" src/daemon.fsc src/keyring dependencies.lock LICENSE NOTICE VERSION manifest.toml docs/provider.md docs/vault-v1.md
+take keyring "$keyring" src/daemon.fsc src/keyring src/login dependencies.lock LICENSE NOTICE VERSION manifest.toml docs/provider.md docs/vault-v1.md
 for repo in desktop apps keyring; do
     rev=$(sed -n 's/^LOPIX_LIBS_REV[[:space:]]*:= *//p' "$work/$repo/dependencies.lock")
     [ "${#rev}" = 40 ] || fail "$repo/dependencies.lock names no revision of lopix-libs"
@@ -106,8 +106,9 @@ names() { # DISTRIBUTION PACKAGE needs|wants FORMAT; %1$s is the name, %2$s what
             # Keep bare package names in depends.tsv for the index and installer.
             if (name == "openssl") name = name ">=4"
             if (name == "openssl-libs") name = name " >= %{lopix_openssl_min}"
+            if (name == "libc6" && p == "lopix-keyring-login") name = name " (>= 2.39)"
             if (name == "libssl3t64") name = name " (>= 3.2)"
-            if (name == "libsystemd0") name = name " (>= 245)"
+            if (name == "libsystemd0") name = name (p == "lopix-keyring-login" ? " (>= 254)" : " (>= 245)")
             if (name == "systemd-libs") name = name (distro == "arch" ? ">=245" : " >= 245")
             if (index(name, " | ") && distro == "arch") {
                 # optdepends takes one package name per entry.

@@ -1,0 +1,251 @@
+// Session owns permission to interact and the restart budget. Its private
+// channel carries single-byte lifecycle events, never replies to a prompt.
+import shared.keyring_choice as choice
+import shared.layout_file as layout
+import shared.login_session as seat
+import shared.event_wait as wait
+import shared.bus as session_bus
+import session.service as svc
+import session.restart as restart
+import session.idle_preferences as saved
+import session.children as ch
+import session.optional_daemons as od
+import session.sleep_hold as sleep
+import session.notice as notice
+import lopix.config.file
+import std.mem
+import std.fs
+import std.os
+import std.process
+extern "libc.so.6" fn socketpair(domain:i32,kind:i32,protocol:i32,fds:*i32) -> i32
+extern "libc.so.6" fn send(fd:i32,data:*const u8,n:u64,flags:i32) -> i64
+extern "libc.so.6" fn recv(fd:i32,data:*u8,n:u64,flags:i32) -> i64
+extern "libc.so.6" fn __errno_location() -> *i32
+extern "libdbus-1.so.3" fn dbus_message_iter_recurse(it: *Iter, sub: *Iter)
+extern "libdbus-1.so.3" fn dbus_message_iter_get_arg_type(it: *Iter) -> i32
+
+const PROVIDER = "/usr/lib/lopix/lopix-keyring"
+const AGENT = "/usr/lib/lopix/lopix-secret-agent"
+const START_NS = 3000000000
+const ACK_NS = 350000000
+struct State {
+    path:[4096]u8, prefs:i64, enabled:bool, child:ch.Child, agent:od.DaemonSlot,
+    fd:i32, connected:bool, ready:bool, pending:u8, applied:u8, deadline:i64,
+    begin:u32, starting_lock:bool, sleeping:sleep.Hold, watching:bool, force:bool,
+}
+fn read(s:*State) -> i64 {
+    var data:[4]u8
+    if read_file(&s.path,data[..])!=2 || data[0]<'0' || data[0]>'3' || data[1]!='\n' { return 0 }
+    return data[0] as i64-48
+}
+fn handle(s:*State,bus:*void,m:*void) -> bool {
+    let set = dbus_message_is_method_call(m,session_bus.SERVICE,choice.SET)!=0
+    if dbus_message_has_path(m,OBJECT)==0 || (!set && dbus_message_is_method_call(m,session_bus.SERVICE,choice.GET)==0) { return false }
+    var ok = s.path[0]!=0
+    var n:u32
+    var it:Iter
+    if set {
+        ok = ok && dbus_message_has_signature(m,"u")!=0 && dbus_message_iter_init(m,&it)!=0
+        if ok { dbus_message_iter_get_basic(&it,&n as *void); ok = n<=3 }
+        if ok {
+            let line = [(48u32+n) as u8,10u8]
+            ok = atomic_write(&s.path,line[..])
+            // Selection changes only on next login. Lock policy changes now.
+            if ok { s.prefs = n as i64 }
+        }
+    } else {
+        ok = ok && dbus_message_has_signature(m,"")!=0
+        if ok { n = s.prefs as u32 }
+    }
+    var reply:*void
+    if ok { reply = dbus_message_new_method_return(m) }
+    if reply!=null {
+        dbus_message_iter_init_append(reply,&it)
+        if dbus_message_iter_append_basic(&it,'u',&n as *const void)==0 { dbus_message_unref(reply); reply = null }
+    }
+    if reply==null { reply = dbus_message_new_error(m,"org.lopix.Session1.Rejected","Keyring preferences are unavailable") }
+    if reply!=null { svc.send(bus,reply,null) }
+    return true
+}
+// Query the broker only. Never activate a service to find out who owns it.
+fn free_name(bus:*void,method:*const u8) -> bool {
+    if bus==null { return false }
+    let m = dbus_message_new_method_call(OWNER_CHANGE,"/org/freedesktop/DBus",OWNER_CHANGE,method)
+    if m==null { return false }
+    defer dbus_message_unref(m)
+    let r = dbus_connection_send_with_reply_and_block(bus,m,150,null)
+    if r==null { return false }
+    defer dbus_message_unref(r)
+    var it:Iter
+    var sub:Iter
+    if dbus_message_has_signature(r,"as")==0 || dbus_message_iter_init(r,&it)==0 { return false }
+    dbus_message_iter_recurse(&it,&sub)
+    while dbus_message_iter_get_arg_type(&sub)=='s' {
+        var name:*const u8
+        dbus_message_iter_get_basic(&sub,&name as *void)
+        if str_equal(name,"org.freedesktop.secrets") { return false }
+        if dbus_message_iter_next(&sub)==0 { break }
+    }
+    return true
+}
+fn drop_channel(s:*State) {
+    if s.connected { os_close(s.fd as i64) }
+    s.connected = false
+    s.ready = false
+    s.pending = 0
+    s.applied = 0
+    s.deadline = 0
+    s.fd = -1
+    ch.begin_stop(&s.agent.child)
+}
+fn spawn(s:*State) {
+    let c = &s.child
+    c.attempts += 1
+    c.started_ns = os_clock_ns()
+    c.due = restart.due_after_spawn(c.started_ns,c.attempts)
+    var pair:[2]i32
+    if socketpair(1,0x80005,0,&pair[0])!=0 { return }
+    defer os_close(pair[1] as i64)
+    let argv = [PROVIDER as *const u8]
+    let opts = ProcOpts { stdin_mode:PROC_STDIO_FD,stdin_fd:pair[1] as i64,stdout_mode:PROC_STDIO_NULL,stderr_mode:PROC_STDIO_NULL }
+    c.process = proc_spawn(argv[..],&opts)
+    if c.process==null { os_close(pair[0] as i64); return }
+    s.fd = pair[0]
+    s.connected = true
+    s.deadline = c.started_ns+START_NS
+    s.pending = 'R'
+}
+fn open(s:*State,desktop:*const u8,bus:*void,begin:u32) {
+    if layout.safe_mode() || !saved.sibling_path(desktop,choice.FILE,&s.path) { return }
+    s.prefs = read(s)
+    s.begin = begin
+    if (s.prefs & choice.USE)==0 || begin==0 || !fs_exists(PROVIDER) ||
+       !free_name(bus,"ListNames") || !free_name(bus,"ListActivatableNames") { return }
+    s.enabled = true
+    s.agent.label = "Saved Wi-Fi passwords"
+    s.agent.enabled = fs_exists(AGENT)
+    s.agent.count = 1
+    s.agent.args[0] = AGENT
+    mem_copy_bytes(&s.agent.child.path,AGENT,str_len(AGENT)+1)
+    sleep.open(&s.sleeping)
+    s.watching = true
+    spawn(s)
+}
+fn policy(known:bool,ordinary:bool,must_lock:bool,prefs:i64) -> u8 {
+    if !known || must_lock { return 'L' }
+    if !ordinary { return 'A' }
+    if (prefs & choice.KEEP)!=0 { return 'S' }
+    return 'L'
+}
+fn abort_child(s:*State) {
+    if s.child.process!=null { proc_kill(s.child.process) }
+    drop_channel(s)
+}
+// A new restriction takes priority over allowing interaction. A relax
+// waits for the previous acknowledgement, so a lock cannot be skipped.
+fn request(s:*State,cmd:u8) {
+    if !s.ready { return }
+    if s.pending!=0 && (cmd==s.pending || s.pending=='L' || cmd=='A') { return }
+    if s.pending==0 && s.applied==cmd { return }
+    if send(s.fd,&cmd,1,0x4040)!=1 { abort_child(s); return }
+    s.pending = cmd
+    s.deadline = os_clock_ns()+ACK_NS
+}
+fn receive(s:*State) {
+    if !s.connected { return }
+    for i in 0..4 {
+        var b:u8
+        let n = recv(s.fd,&b,1,0x60)
+        if n<0 && *__errno_location()==11 { break }
+        if n!=1 { abort_child(s); return }
+        if b!=s.pending {
+            if (b=='A' || b=='S') && (s.pending=='L' || s.pending=='S') { continue }
+            abort_child(s)
+            return
+        }
+        if b=='R' { s.ready = true; s.applied = 'L' }
+        else { s.applied = b }
+        s.pending = 0
+        s.deadline = 0
+    }
+    if s.deadline!=0 && os_clock_ns()>=s.deadline { abort_child(s) }
+}
+// Bound the wait for the name and object tree. Interaction stays blocked
+// until the regular loop has verified both seat and screen state.
+fn settle(s:*State) {
+    if !s.connected || s.pending!='R' { return }
+    var w:wait.Wait
+    wait.begin(&w)
+    wait.add(&w,s.fd,wait.READ)
+    wait.before(&w,s.deadline)
+    wait.before(&w,os_clock_ns()+300000000)
+    if wait.block(&w) { receive(s) }
+}
+fn closing(s:*State) {
+    s.starting_lock = true
+    request(s,policy(true,true,false,s.prefs))
+}
+fn tend(s:*State,bus:*void) {
+    let c = &s.child
+    let now = os_clock_ns()
+    if c.process!=null {
+        var st:ProcStatus
+        if proc_try_wait(c.process,&st)==0 { return }
+        proc_close(c.process)
+        c.process = null
+        drop_channel(s)
+        if st.exited && st.exit_code==4 { s.enabled = false; return }
+        c.attempts = restart.attempts_after_exit(c.attempts,c.started_ns,now,restart.STABLE_NS)
+        c.due = restart.due_after_exit(now,c.attempts,c.started_ns,restart.STABLE_NS)
+    }
+    if restart.exhausted(c.attempts) {
+        s.enabled = false
+        notice.send(bus,"Lopix Keyring","The keyring is unavailable. Sign in again to retry.",1u8)
+    } else if now>=c.due {
+        // A different provider may have appeared during backoff.
+        if !free_name(bus,"ListNames") || !free_name(bus,"ListActivatableNames") { s.enabled = false; return }
+        spawn(s)
+    }
+}
+fn tick(s:*State,bus:*void,l:*const seat.Login,guard:bool,covered:bool,wish:bool) {
+    if !s.watching { return }
+    if s.enabled { tend(s,bus) }
+    if !s.enabled {
+        if ch.stopped(&s.agent.child) { sleep.close(&s.sleeping); s.watching = false }
+        return
+    }
+    for i in 0..4 {
+        let word = sleep.turn(&s.sleeping)
+        if word==sleep.Word.None { break }
+        if word==sleep.Word.Sleeping { s.force = true }
+    }
+    receive(s)
+    if covered { s.starting_lock = false }
+    let known = guard && l.client.owner[0]!=0 && l.path[0]!=0 && l.seat_known && l.seat[0]!=0 &&
+        !l.seat_changed && l.ask!=seat.Ask.Front && l.who[0]==0 && l.front==seat.Front.Ours &&
+        s.sleeping.client.owner[0]!=0
+    if s.applied=='L' && s.pending==0 { s.force = false }
+    let cmd = policy(known,covered || wish || s.starting_lock,s.force || s.sleeping.sleeping,s.prefs)
+    request(s,cmd)
+    if !s.connected || (s.applied=='L' && s.pending==0) {
+        s.force = false
+        if s.sleeping.sleeping { sleep.let_go(&s.sleeping) }
+    }
+    if cmd=='A' && s.applied=='A' && s.pending==0 { od.tick_slot(&s.agent,bus,"The keyring cannot reconnect Wi-Fi now.") }
+    else { ch.begin_stop(&s.agent.child); let _ = ch.stopped(&s.agent.child) }
+}
+fn watch(s:*State,w:*wait.Wait) {
+    if !s.watching { return }
+    sleep.watch(&s.sleeping,w)
+    if s.connected { wait.add(w,s.fd,wait.READ) }
+    if s.deadline!=0 { wait.before(w,s.deadline) }
+    if s.child.process==null && s.enabled { wait.before(w,s.child.due | 1) }
+    if s.applied=='A' && s.pending==0 { od.watch_slot(&s.agent,w) }
+    else { let _ = ch.watch_stop(&s.agent.child,w) }
+}
+fn close(s:*State) {
+    if s.connected { send(s.fd,"Q",1,0x4040) }
+    drop_channel(s)
+    if s.watching { sleep.close(&s.sleeping); s.watching = false }
+    s.enabled = false
+}

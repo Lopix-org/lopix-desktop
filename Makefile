@@ -4,7 +4,13 @@ SERVER ?= ../lopix-server/build/lopix-server
 FLAGS ?= -O2 --memory=fast
 include dependencies.lock
 LOPIX_LIBS_REPO ?= ../lopix-libs
-PINNED_LIBS := build/lopix-libs-$(LOPIX_LIBS_REV)
+CRYPTO_ABI ?= 3
+ifneq ($(CRYPTO_ABI),3)
+ifneq ($(CRYPTO_ABI),4)
+$(error Choose CRYPTO_ABI=3 or CRYPTO_ABI=4)
+endif
+endif
+PINNED_LIBS := build/lopix-libs-$(LOPIX_LIBS_REV)$(if $(filter 4,$(CRYPTO_ABI)),-crypto4)
 LOPIX_LIBS ?= $(PINNED_LIBS)
 # A desktop portal for tests, beside the client that it checks.
 PORTAL_FIXTURE = $(LOPIX_LIBS)/tests/portal_client/fixture.fsc
@@ -72,7 +78,17 @@ $(LIB_INPUTS): dependencies.lock | build
 	mkdir -p $(PINNED_LIBS)
 	git -C $(LOPIX_LIBS_REPO) archive --format=tar $(LOPIX_LIBS_REV) src LICENSE NOTICE tests/portal_client > $(PINNED_LIBS)/src.tar
 	tar -C $(PINNED_LIBS) -xf $(PINNED_LIBS)/src.tar
+ifeq ($(CRYPTO_ABI),4)
+	sed -i 's/^extern "libcrypto\.so\.3"/extern "libcrypto.so.4"/' $(PINNED_LIBS)/src/lopix/service/secret_*.fsc
+endif
 	touch $@
+# Desktop executables have stable names. Invalidate those consumers when
+# switching back to a previously extracted copy with older timestamps.
+ABI_STAMP := build/.keyring-crypto$(CRYPTO_ABI)
+$(ABI_STAMP): | build
+	rm -f build/.keyring-crypto3 build/.keyring-crypto4
+	touch $@
+LIB_INPUTS += $(ABI_STAMP)
 else
 LIB_INPUTS := $(wildcard $(LOPIX_LIBS)/src/lopix/*/*.fsc)
 endif
@@ -83,6 +99,8 @@ SHARED_INPUTS = $(wildcard src/shared/*.fsc) $(LIB_INPUTS) Makefile dependencies
 check: $(LIB_INPUTS)
 build/lopix-wm build/policy: $(SHARED_INPUTS)
 build/lopix-session: src/session/main.fsc $(wildcard src/session/*.fsc) $(SHARED_INPUTS) | build
+	$(COMPILE) $< -o $@
+build/lopix-keyring-prompt: src/session/keyring_prompt.fsc $(wildcard src/session/*.fsc) $(SHARED_INPUTS) | build
 	$(COMPILE) $< -o $@
 SETTINGS_ENTRY := src/settings/main.fsc
 SESSION_DRIVER := build/settings-session-test
@@ -141,3 +159,5 @@ session-integration session-recovery: build/lopix-session build/lopix-settings b
 -include shell.mk
 
 -include feature-suites.mk
+
+-include keyring-agent.mk

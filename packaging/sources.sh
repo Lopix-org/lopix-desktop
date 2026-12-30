@@ -45,20 +45,23 @@ take() {
     [ "$t" -le "$newest" ] || newest=$t
     printf '%s %s\n' "$part" "$rev" >>"$work/REVISIONS"
 }
-take server "$server" src VERSION docs/lopix-server.1 docs/lopix-display-check.1 \
+take server "$server" src LICENSE NOTICE docs/package.md VERSION docs/lopix-server.1 docs/lopix-display-check.1 \
     tests/display_check.fsc tests/display_hardware.fsc tests/dri3_live.fsc tests/present_live.fsc tests/vkms/timing.fsc
-take composite "$composite" src VERSION
-take desktop "$desktop" src VERSION docs/own-widgets.md dependencies.lock packaging samples session themes
-take apps "$apps" src data dependencies.lock
+take composite "$composite" src LICENSE NOTICE docs/package.md VERSION
+take desktop "$desktop" src LICENSE NOTICE tools/emoji-names.py docs/packaging.md package.mk VERSION docs/own-widgets.md dependencies.lock packaging samples session themes
+take apps "$apps" src LICENSE NOTICE data dependencies.lock
 for repo in desktop apps; do
     rev=$(sed -n 's/^LOPIX_LIBS_REV[[:space:]]*:= *//p' "$work/$repo/dependencies.lock")
     [ "${#rev}" = 40 ] || fail "$repo/dependencies.lock names no revision of lopix-libs"
-    [ -d "$work/libs/$rev" ] && continue
-    mkdir "$work/libs/$rev"
-    git -C "$libs" archive --format=tar --output="$out/.input.tar" "$rev" src VERSION
-    tar -xf "$out/.input.tar" -C "$work/libs/$rev"
-    rm "$out/.input.tar"
-    printf 'libs %s\n' "$rev" >>"$work/REVISIONS"
+    if [ ! -d "$work/libs/$rev" ]; then
+        mkdir "$work/libs/$rev"
+        git -C "$libs" archive --format=tar --output="$out/.input.tar" "$rev" src VERSION LICENSE NOTICE
+        tar -xf "$out/.input.tar" -C "$work/libs/$rev"
+        rm "$out/.input.tar"
+        printf 'libs %s\n' "$rev" >>"$work/REVISIONS"
+    fi
+    mkdir "$work/$repo/lopix-libs"
+    cp "$work/libs/$rev/LICENSE" "$work/libs/$rev/NOTICE" "$work/$repo/lopix-libs/"
 done
 
 # A development build is ordered by commit time. The digest covers all inputs.
@@ -138,6 +141,14 @@ mv "$out/debian/$name/$compiler" "$out/debian/$name/ficshscript"
 deb_needs() { names debian "$1" needs ' %s,\n'; }
 deb_wants() { names debian "$1" wants ' %s,\n'; }
 deb_about() { printf 'Description: %s\n' "$(describe "$1")"; }
+# Debian copyright paragraphs use a leading space and a dot for blank lines.
+deb_text() {
+    case $1 in
+        branding) sed -n '/^Lopix branding$/,$p' "$out/$name/apps/NOTICE" ;;
+        unicode) sed -n '/^UNICODE LICENSE V3$/,$p' "$out/$name/desktop/NOTICE" ;;
+        *) cat "$out/debian/$name/$1" ;;
+    esac | sed -e 's/^/ /' -e 's/^ $/ ./'
+}
 for f in control changelog rules copyright; do
     fill "$here/debian/$f.in" '+%a, %d %b %Y %H:%M:%S +0000' >"$out/debian/$name/debian/$f"
 done
@@ -158,6 +169,7 @@ rpm_files() {
             if (own) { if (!(d in seen)) print "%dir " d; seen[d] }
           }
           if ($1 == "config") print "%config(noreplace) " $2
+          else if ($2 ~ /^\/usr\/share\/licenses\//) print "%license " $2
           else if ($2 ~ /\/man\//) print $2 "*"
           else print $2 }'
 }

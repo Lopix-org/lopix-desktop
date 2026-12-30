@@ -33,6 +33,21 @@ if find "$work/arch" -xtype l | grep .; then fail "a link to nothing"; fi
 if find "$work/arch" ! -type l -perm /022 | grep .; then fail "others may write to it"; fi
 pass "stage and list agree for arch, debian and fedora"
 
+for system in arch debian fedora; do
+    for part in server composite desktop apps; do
+        dest=$work/$system/usr/share/licenses/lopix-$part
+        for file in LICENSE NOTICE; do
+            cmp "$src/$part/$file" "$dest/$file" || fail "$system: wrong $part $file"
+            case $part in
+                apps|desktop)
+                    rev=$(sed -n 's/^LOPIX_LIBS_REV[[:space:]]*:= *//p' "$src/$part/dependencies.lock")
+                    cmp "$src/libs/$rev/$file" "$dest/lopix-libs/$file" || fail "$system: wrong $part library $file" ;;
+            esac
+        done
+    done
+done
+pass "each package carries its own terms and those of its pinned libraries"
+
 if grep -rlaF -e "$HOME/" -e "$root" -e "$src" "$work/arch" ||
     grep -rlaE '@[A-Z]{3,}@' "$work/arch"; then
     fail "a builder path or an unexpanded installation variable remains"

@@ -1,6 +1,5 @@
 #!/bin/sh
-# One zip with everything, to try Lopix on another computer. Only for that: nothing
-# in it may be published before the licenses are decided.
+# Build a test ZIP with the installer, binaries and matching Lopix source.
 #   make.sh SOURCES OUT       SOURCES is built, see package.mk
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
@@ -10,7 +9,9 @@ out=$(cd "$2" && pwd)
 web=$(cd "${LOPIX_WEB_REPO:?}" && pwd)
 work=$out/work
 rm -rf "$work"
-mkdir -p "$work/lopix/depends" "$work/tree"
+mkdir -p "$work/lopix/depends" "$work/lopix/source" "$work/tree"
+cp "$src.tar.gz" "$work/lopix/source/"
+cp "$src/desktop/LICENSE" "$src/desktop/NOTICE" "$src/REVISIONS" "$work/lopix/"
 for system in arch debian fedora; do
     sh "$here/../tree.sh" stage "$src" "$system" "$work/$system"
     cp "$here/../$system/depends.tsv" "$work/lopix/depends/$system.tsv"
@@ -36,11 +37,20 @@ find "$work/arch" "$work/debian" "$work/fedora" -mindepth 1 -type d -empty -dele
 mkdir "$work/web"
 webrev=$(git -C "$web" rev-parse --verify HEAD)
 git -C "$web" archive --format=tar --output="$work/web.tar" "$webrev" -- \
-    Makefile dependencies.lock src data engine fetch helper
+    LICENSE NOTICE Makefile dependencies.lock src data engine fetch helper
 tar -xf "$work/web.tar" -C "$work/web"
+gzip -n <"$work/web.tar" >"$work/lopix/source/lopix-web.tar.gz"
 rm "$work/web.tar"
 engines=${ENGINES:-$(dirname "$(git -C "$web" rev-parse --path-format=absolute --git-common-dir)")/build/engine}
 libs=$(cd "${LOPIX_LIBS_REPO:?}" && pwd)
+# Web can pin a different library revision from Desktop and Apps.
+web_libs=$(sed -n 's/^LOPIX_LIBS_REV[[:space:]]*:= *//p' "$work/web/dependencies.lock")
+[ "${#web_libs}" = 40 ] || exit 1
+if ! grep -Fxq "libs $web_libs" "$src/REVISIONS"; then
+    git -C "$libs" archive --format=tar.gz --output="$work/lopix/source/lopix-libs-$web_libs.tar.gz" \
+        "$web_libs" -- src VERSION LICENSE NOTICE
+    printf 'libs %s\n' "$web_libs" >>"$work/lopix/REVISIONS"
+fi
 # Ficsh embeds standard library paths in diagnostics. Use a relative include path
 # here too, just as tree.sh does for the other programs.
 ln -s "$src/toolchain" "$work/toolchain"
@@ -56,7 +66,6 @@ install -m 755 "$here/lopix-uninstall" "$work/tree/usr/bin/lopix-uninstall"
 tar --sort=name --owner=0 --group=0 --numeric-owner -cf - -C "$work" tree arch debian fedora | gzip -n -6 >"$work/lopix/lopix.tar.gz"
 cp "$here/install.sh" "$work/lopix/"
 cp "$here/web.tsv" "$work/lopix/depends/"
-cp "$src/REVISIONS" "$work/lopix/"
 printf 'web %s\n' "$webrev" >>"$work/lopix/REVISIONS"
 printf '%s.web%s.g%.12s\n' "$(basename "$src" | sed 's/^lopix-//')" \
     "$(git -C "$web" show -s --format=%ct "$webrev")" "$webrev" >"$work/lopix/VERSION"

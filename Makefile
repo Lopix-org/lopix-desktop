@@ -70,7 +70,7 @@ ifeq ($(LOPIX_LIBS),$(PINNED_LIBS))
 LIB_INPUTS := $(PINNED_LIBS)/.ready
 $(LIB_INPUTS): dependencies.lock | build
 	mkdir -p $(PINNED_LIBS)
-	git -C $(LOPIX_LIBS_REPO) archive --format=tar $(LOPIX_LIBS_REV) src tests/portal_client > $(PINNED_LIBS)/src.tar
+	git -C $(LOPIX_LIBS_REPO) archive --format=tar $(LOPIX_LIBS_REV) src LICENSE NOTICE tests/portal_client > $(PINNED_LIBS)/src.tar
 	tar -C $(PINNED_LIBS) -xf $(PINNED_LIBS)/src.tar
 	touch $@
 else

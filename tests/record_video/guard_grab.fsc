@@ -1,22 +1,36 @@
-// guarded window preparation must hold GrabServer only for a constant-size
-// verification snapshot (no tree walk, drawing, shape work or repaint inside the grab),
-// while never leaking pixels of another window from a background=None window.
+//  & :
+// : guarded window preparation holds GrabServer only for a constant-size
+//   verification snapshot (no tree walk, drawing, shape work or repaint inside),
+//   while never leaking pixels of another window from a background=None window.
+// : window capture skips CompositeRedirectWindow when another client already
+//   redirects the window, detects detachment if that client unredirects, and
+//   releases its own redirect while inactive/locked.
 import record.guard as guards
 import record.pictures as pics
 import record_video.scenes as scenes
 import lopix.x11.core
+import lopix.x11.events
 import lopix.x11.windows as win
 import std.io
+import std.os
 import std.testing
+
+extern "libxcb-composite.so.0" fn xcb_composite_redirect_window_checked(c: *void, id: u32, update: u8) -> u32
+extern "libxcb-composite.so.0" fn xcb_composite_unredirect_window_checked(c: *void, id: u32, update: u8) -> u32
+
+fn drain(d: *const Display, p: *pics.Pictures) {
+    xcb_flush(d.conn)
+    var focus: win.Focus
+    let _ = win.input_focus(d, &focus)
+    var e: Event
+    while next(d, false, &e) > 0 { pics.event(p, &e) }
+}
 
 fn grab_is_small_and_private() {
     let d = &scenes.d
-    // Secret green backdrop behind the shared window.
     let secret = scenes.block(0, 0, 640, 480, 0x00ff00)
     defer destroy(d, secret)
 
-    // Create a top-level window with background=None (value 0 in CWBackPixmap = 1)
-    // and 50 child+grandchild pairs (101 nodes total).
     let top = window(d, d.screen.root, 40, 40, 160, 160, 0, 0, true)
     defer destroy(d, top)
     let none = 0u32
@@ -41,10 +55,8 @@ fn grab_is_small_and_private() {
     defer pics.stop(&p)
     test_expect(guards.prepare(&p) == guards.Turn.Ready, "prepare 101-node tree")
     io_print("grab_requests="); io_print_i64(p.guard.grab_requests); io_println("")
-    // O(1) verification snapshot inside GrabServer: must NOT scale with 101 nodes.
     test_expect(p.guard.grab_requests > 0 && p.guard.grab_requests <= 12, "GrabServer holds only constant-size verification batch")
 
-    // Privacy check: pixels read immediately from the blanked pixmap must contain zero secret green.
     p.guard.fresh = false
     p.guard.live = 0
     var shot: pics.Shot
@@ -59,5 +71,71 @@ fn grab_is_small_and_private() {
     }
 }
 
+fn avoid_unneeded_redirect() {
+    let d = &scenes.d
+    let target = scenes.block(40, 40, 200, 160, 0x3366cc)
+    defer destroy(d, target)
+
+    // Second client simulates a compositor that already redirects target.
+    var cm: Display
+    test_expect(connect(":91", &cm), "compositor connection")
+    if cm.conn == null { return }
+    defer disconnect(&cm)
+    var probe: pics.Pictures
+    let dummy = pics.Place { kind: pics.Kind.Whole }
+    test_expect(pics.start(&probe, &cm, &dummy, pics.How { rate: 30 }), "query composite on cm")
+    pics.stop(&probe)
+    test_expect(check(&cm, xcb_composite_redirect_window_checked(cm.conn, target, 0)) == 0, "cm redirects target")
+
+    var cap: Display
+    test_expect(connect(":91", &cap), "capture connection")
+    if cap.conn == null { return }
+    defer disconnect(&cap)
+
+    let place = pics.Place { kind: pics.Kind.Window, id: target }
+    var p: pics.Pictures
+    var shot: pics.Shot
+
+    // 1. Unguarded window capture skips RedirectWindow when already redirected.
+    test_expect(pics.start(&p, &cap, &place, pics.How { rate: 30 }), "start unguarded capture")
+    test_expect(!p.redirected && p.source != 0 && p.source_damage != 0, "unguarded capture borrows compositor redirect")
+    test_expect(pics.news(&p, &shot) == pics.News.Picture && shot.bytes != null, "initial picture through compositor backing")
+
+    // Compositor unredirects target (e.g. fullscreen game): next draw detects detachment and falls back cleanly.
+    test_expect(check(&cm, xcb_composite_unredirect_window_checked(cm.conn, target, 0)) == 0, "cm unredirects target")
+    scenes.color(target, 0xcc4422)
+    drain(&cap, &p)
+    p.due = 0
+    let r1 = pics.news(&p, &shot)
+    test_expect(r1 == pics.News.None && p.resized, "detachment detected instead of reading frozen backing")
+    test_expect(pics.follow(&p) == pics.News.Size && p.redirected && p.source != 0, "falls back to own redirect")
+    p.due = 0
+    test_expect(pics.news(&p, &shot) == pics.News.Picture && shot.bytes != null, "reads fresh pixels after fallback")
+    if shot.bytes != null {
+        let px = shot.bytes + (80 * shot.width + 100) * 4
+        test_expect(px[2] == 0xcc && px[1] == 0x44 && px[0] == 0x22, "fresh color after unredirect fallback")
+    }
+    // Becoming inactive (e.g. screen lock) releases our own redirect immediately.
+    pics.set_active(&p, false)
+    test_expect(!p.redirected && p.source == 0, "inactive releases own redirect")
+    pics.stop(&p)
+
+    // 2. Guarded window capture skips RedirectWindow when already redirected.
+    test_expect(check(&cm, xcb_composite_redirect_window_checked(cm.conn, target, 0)) == 0, "cm redirects target again")
+    test_expect(pics.start(&p, &cap, &place, pics.How { rate: 30, guarded: true }), "start guarded capture")
+    test_expect(guards.prepare(&p) == guards.Turn.Ready, "prepare guarded capture")
+    test_expect(!p.redirected && p.source != 0 && p.source_damage != 0, "guarded capture borrows compositor redirect")
+    pics.stop(&p)
+
+    // 3. Guarded capture while inactive does not redirect at all.
+    test_expect(check(&cm, xcb_composite_unredirect_window_checked(cm.conn, target, 0)) == 0, "cm unredirects again")
+    test_expect(pics.start(&p, &cap, &place, pics.How { rate: 30, guarded: true }), "start inactive guarded capture")
+    pics.set_active(&p, false)
+    p.guard.due = 0
+    let _ = pics.follow(&p)
+    test_expect(!p.redirected && p.source == 0, "inactive guarded capture never redirects")
+    pics.stop(&p)
+}
+
 fn nothing() {}
-fn main() -> i64 { return scenes.with_display(grab_is_small_and_private, nothing, nothing) }
+fn main() -> i64 { return scenes.with_display(grab_is_small_and_private, avoid_unneeded_redirect, nothing) }

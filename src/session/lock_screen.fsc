@@ -34,6 +34,7 @@ import session.clock_format as clock_format
 import session.date_words
 import session.desktop_look
 import session.idle_source as idle
+import session.lock_check
 import session.lock_covers
 import session.lock_decor
 import session.lock_wait
@@ -72,15 +73,12 @@ struct PollFd { fd: i32, events: i16, revents: i16 }
 enum LockEnd { Unlocked = 0, Bad = 1, NoScreen = 2, NoGrab = 3, Lost = 4, Replaced = 5, NoServer = 6, Open = 7 }
 
 // A check that hangs longer than any fingerprint reader waits.
-const CHECK_MS = 120000
 const POWER_MS = 10000
 const POWER_ACTIONS = 3
 const LOCK_SLOTS = 32
 const WRONG = "Wrong password. Try again."
 const UNCHECKED = "The password could not be checked. Try again."
 const CHECKING = "Checking…"
-// What PAM says is one line of at most this many bytes.
-const WORDS_MAX = 240
 // So long the words of PAM stay after a right password, unless a key or a click
 // ends them earlier.
 const READ_MS = 6000
@@ -105,8 +103,7 @@ struct LockScreen {
     keys: kb.Keyboard, down: [256]bool, up_key: u8, up_time: u32, input: InputState, nodes: [LOCK_CONTROLS]InputNode,
     secret: Secret, model: LockModel, view: LockLayout, dirty: bool, raise: bool,
     clock: [32]u8, clock_said: [32]u8, date: [DATE_MAX]u8, layout: [64]u8, minute: i64, words_of_day: DateWords,
-    check: *Process, check_due: i64, verdict: u8, open: bool,
-    heard: [WORDS_MAX+1]u8, heard_len: i64, words: [WORDS_MAX+1]u8,
+    checker: Verifier, open: bool,
     // The password was right, and the screen opens at this time.
     leaving: i64, grab_waited: bool,
     // What a sound or brightness key has set, until this time. 0 when nothing shows.
@@ -271,7 +268,7 @@ fn paint_screen(s: *LockScreen) {
     m.user = null
     if s.display_name[0] != 0 { m.user = &s.display_name[0] }
     m.marks = secret_marks(&s.secret)
-    m.busy = s.check != null
+    m.busy = check_busy(&s.checker)
     m.layout = null
     if s.layout[0] != 0 { m.layout = &s.layout[0] }
     m.power = s.can[0] || s.can[1] || s.can[2]
@@ -401,7 +398,7 @@ fn tell_message(s: *LockScreen, text: *const u8, wrong: bool) {
 // Hand the first submitted password to a new program and forget it here.
 fn start_check(s: *LockScreen) {
     let n = secret_ready(&s.secret)
-    if n < 0 || s.check != null { return }
+    if n < 0 || check_busy(&s.checker) { return }
     var argv: [6]*const u8
     var argc = 2
     argv[0] = "/proc/self/exe"
@@ -410,44 +407,18 @@ fn start_check(s: *LockScreen) {
     var who = s.r.user
     if who == null && s.login_user[0] != 0 { who = &s.login_user[0] }
     if who != null { argv[argc] = "--user"; argv[argc+1] = who; argc += 2 }
-    let how = ProcOpts { stdin_mode:PROC_STDIO_PIPE,stdout_mode:PROC_STDIO_PIPE,stderr_mode:PROC_STDIO_NULL }
-    s.verdict = 0
-    s.heard_len = 0
-    s.check = proc_spawn(argv[..argc],&how)
     // The end mark goes along: without it nothing is checked.
-    let sent = s.check != null && proc_write_stdin(s.check,&s.secret.bytes[0],n+1) == n+1
+    let ev_res = check_start(&s.checker,argv[..argc],&s.secret.bytes[0],n+1,lock_now(),CHECK_MS)
     secret_drop(&s.secret)
-    if s.check == null { tell_message(s,UNCHECKED,true); return }
-    proc_close_stdin(s.check)
-    fcntl(s.check.stdout_fd as i32,4,2048)
-    s.check_due = lock_now()+CHECK_MS
-    if !sent { proc_kill(s.check) }
+    if ev_res != CheckEvent.None { tell_message(s,UNCHECKED,true); return }
     tell_message(s,CHECKING,false)
-}
-
-// The verdict and then the words of PAM.
-fn hear_check(s: *LockScreen) {
-    while s.heard_len < WORDS_MAX+1 {
-        let n = proc_read_stdout(s.check,&s.heard[s.heard_len],WORDS_MAX+1-s.heard_len)
-        if n <= 0 { break }
-        s.heard_len += n
-        s.verdict = s.heard[0]
-    }
-}
-
-// Null when PAM has said nothing.
-fn told_by_pam(s: *LockScreen) -> *const u8 {
-    var text: [WORDS_MAX+1]u8
-    if s.heard_len > 1 { mem_copy_bytes(&text[0],&s.heard[1],s.heard_len-1) }
-    if !plain_words(&text[0],s.words[..]) { return null }
-    return &s.words[0]
 }
 
 // The password was right. What PAM says about the account, for example that it
 // ends soon, stays for a moment before the screen opens.
 fn leave(s: *LockScreen) {
     secret_wipe(&s.secret)
-    let words = told_by_pam(s)
+    let words = check_told_by_pam(&s.checker)
     if words == null { s.open = true; return }
     popup_menu_cancel(&s.menu)
     s.ask = 0
@@ -456,27 +427,16 @@ fn leave(s: *LockScreen) {
 }
 
 fn end_check(s: *LockScreen) {
-    if s.check == null { return }
-    hear_check(s)
-    var st = ProcStatus {}
-    let ended = proc_try_wait(s.check,&st)
-    if ended == 0 {
-        if lock_now() >= s.check_due { proc_kill(s.check) }
-        return
-    }
-    // It may have answered between the last read and its end.
-    hear_check(s)
-    proc_close(s.check)
-    s.check = null
-    let clean = ended > 0 && st.exited
-    if clean && st.exit_code == 0 && s.verdict == 'Y' {
+    let res = check_turn(&s.checker,lock_now())
+    if res == CheckEvent.None { return }
+    if res == CheckEvent.Allowed {
         leave(s)
         return
     }
     var text: *const u8 = UNCHECKED
-    if clean && s.verdict == 'N' { text = WRONG }
+    if res == CheckEvent.Wrong { text = WRONG }
     // The password was right, but the account may not be used.
-    if clean && s.verdict == 'E' && told_by_pam(s) != null { text = &s.words[0] }
+    if res == CheckEvent.Error && s.checker.pam_error && check_told_by_pam(&s.checker) != null { text = &s.checker.words[0] }
     tell_message(s,text,true)
     start_check(s)
 }
@@ -485,7 +445,7 @@ fn submit(s: *LockScreen) {
     focus_input(&s.input,lock_nodes(s),lock_key(LockPart.Password))
     s.dirty = true
     // A held Enter key must not use up the tries.
-    if s.check != null && secret_marks(&s.secret) == 0 { return }
+    if check_busy(&s.checker) && secret_marks(&s.secret) == 0 { return }
     if !secret_submit(&s.secret) { return }
     start_check(s)
 }
@@ -642,7 +602,7 @@ fn typed(s: *LockScreen, k: *const kb.Key, state: u16, again: bool) {
         // What is being checked goes on: giving up early would allow faster guessing.
         if again { return }
         for _ in secret_start(&s.secret)..s.secret.len { if !secret_back(&s.secret) { break } }
-        if s.check == null { tell_message(s,null,false) }
+        if !check_busy(&s.checker) { tell_message(s,null,false) }
         focus_input(&s.input,lock_nodes(s),lock_key(LockPart.Password))
         s.dirty = true
         return
@@ -656,7 +616,7 @@ fn typed(s: *LockScreen, k: *const kb.Key, state: u16, again: bool) {
     let space = k.sym == 0x20 && !at_field
     // Shortcuts are not text.
     if k.len > 0 && !space && (state & 0x4c) == 0 && secret_add(&s.secret,&k.text[0],k.len) {
-        if s.check == null && s.model.message != null { tell_message(s,null,false) }
+        if !check_busy(&s.checker) && s.model.message != null { tell_message(s,null,false) }
         focus_input(&s.input,lock_nodes(s),lock_key(LockPart.Password))
         s.dirty = true
         return
@@ -984,6 +944,7 @@ fn uncover(s: *LockScreen) -> bool {
     let d = &s.d
     popup_menu_cancel(&s.menu)
     stop_reading(s)
+    check_close(&s.checker)
     picture_end(&s.picture)
     if s.decor_open { decor_stop(&g_decor,false); s.decor_open = false }
     pa.close(&s.power)
@@ -1008,7 +969,7 @@ fn sooner_ms(now_us: u64, due: u64, limit: i64) -> i64 {
 }
 
 fn wait_turn(s: *LockScreen) {
-    var fds: [8]PollFd
+    var fds: [20]PollFd
     var n = 1
     fds[0] = PollFd { fd:xcb_get_file_descriptor(s.d.conn),events:1 }
     if s.decor_open && g_decor.wake_fd >= 0 {
@@ -1039,16 +1000,17 @@ fn wait_turn(s: *LockScreen) {
     let asks_due = login.interest(&s.login,&asks.fd,&asks.events)
     if asks.fd >= 0 { fds[n] = asks; n += 1 }
     if asks_due != 0 { limit = sooner_ms(us,(asks_due/1000) as u64,limit) }
-    if s.check != null {
-        fds[n] = PollFd { fd:s.check.stdout_fd as i32,events:1 }
-        n += 1
-        // Its end can come a moment after its answer.
-        if s.verdict != 0 { limit = min_i64(limit,2) }
-        limit = min_i64(limit,max_i64(0,s.check_due-lock_now()))
+    var cfds: [10]i32
+    var cn: i64 = 0
+    check_watch(&s.checker,lock_now(),cfds[..],&cn,&limit)
+    for i in 0..cn {
+        if n < fds[..].len { fds[n] = PollFd { fd:cfds[i],events:1 }; n += 1 }
     }
     if s.picture.child != null {
-        fds[n] = PollFd { fd:s.picture.child.stdout_fd as i32,events:1 }
-        n += 1
+        if n < fds[..].len {
+            fds[n] = PollFd { fd:s.picture.child.stdout_fd as i32,events:1 }
+            n += 1
+        }
         limit = min_i64(limit,picture_wait(&s.picture))
     }
     if s.look_due != 0 { limit = min_i64(limit,max_i64(0,s.look_due-lock_now())) }

@@ -1,5 +1,5 @@
 // Clean-room CUPS print service and background job controller boundary .
-// Argv-only (std.process, never a shell string). Backend paths
+// Argv-only (shared.process_gate, never a shell string). Backend paths
 // default to /usr/bin/lpstat and /usr/bin/cancel and are caller-injected via
 // Config. Handles unavailable scheduler, missing printers, active job listing,
 // safe job cancellation with refresh readback, denial, malformed output, and
@@ -15,7 +15,6 @@ import std.os
 import std.process
 
 extern "libc.so.6" fn poll(fds: *PollFd, n: u64, ms: i32) -> i32
-extern "libc.so.6" fn fcntl(fd: i32, cmd: i32, arg: i32) -> i32
 struct PollFd { fd: i32, events: i16, returned: i16 }
 
 enum Status { Closed, Unavailable, NoPrinters, Ready, Denied, Malformed, Failed, Checking }
@@ -80,7 +79,7 @@ struct Controller {
     generation: u64,
     async_active: bool,
     async_phase: i64,
-    async_proc: *Process,
+    async_proc: gate.Child,
     async_fd: i32,
     async_deadline: i64,
     async_buf: *u8,
@@ -433,7 +432,7 @@ fn publish_ready(c: *Controller, next: *Snapshot) -> Status {
     return Status.Ready
 }
 
-struct SpawnedProc { proc: *Process, fd: i32, err: i32 }
+struct SpawnedProc { proc: gate.Child, fd: i32, err: i32 }
 
 fn spawn_async(c: *const Controller, argv: []const *const u8, mode: *const u8, out: *SpawnedProc) -> bool {
     if c == null || argv.len == 0 || out == null { return false }
@@ -456,21 +455,16 @@ fn spawn_async(c: *const Controller, argv: []const *const u8, mode: *const u8, o
         envs[3] = ProcEnvPair { key: "PRINT_ARGS", val: &args_buf[0] }
         opts.env_overrides = envs[..]
     }
-    let p = gate.spawn(argv, &opts)
-    if p == null { return false }
-    let fd = p.stdout_fd as i32
-    let _ = fcntl(fd, 4, 0x800)
-    let err = p.stderr_fd as i32
-    let _ = fcntl(err, 4, 0x800)
-    *out = SpawnedProc { proc: p, fd: fd, err: err }
+    if !gate.start(argv,&opts,-1,false,&out.proc) { return false }
+    out.fd = out.proc.out
+    out.err = out.proc.err
     return true
 }
 
 fn async_abort(c: *Controller) {
     if c == null { return }
-    if c.async_proc != null {
-        gate.stop(c.async_proc)
-        c.async_proc = null
+    if c.async_proc.pid != 0 {
+        gate.finish_child(&c.async_proc,true)
     }
     c.async_fd = -1
     c.async_err = -1
@@ -565,7 +559,7 @@ fn drain_said(c: *Controller) {
         var fds = [PollFd { fd: c.async_err, events: 1, returned: 0 }]
         if c.async_err < 0 || poll(&fds[0], 1, 0) <= 0 { return }
         var chunk: [1024]u8
-        let r = proc_read_stderr(c.async_proc, &chunk[0], 1024)
+        let r = os_read(c.async_err as i64, &chunk[0], 1024)
         if r == 0 { c.async_err = -1 }
         if r <= 0 { return }
         let n = min_i64(r, MAX_SAID - c.async_said_len)
@@ -581,7 +575,7 @@ fn async_drain(c: *Controller, exited: bool) -> i64 {
         let pr = poll(&fds[0], 1, 0)
         if pr <= 0 { return 0 }
         var chunk: [2048]u8
-        let r = proc_read_stdout(c.async_proc, &chunk[0], 2048)
+        let r = os_read(c.async_fd as i64, &chunk[0], 2048)
         // At its end the pipe would stay readable until the program exits.
         if r == 0 { c.async_fd = -1 }
         if r <= 0 { return 0 }
@@ -594,7 +588,8 @@ fn async_drain(c: *Controller, exited: bool) -> i64 {
 }
 
 fn watch(c: *const Controller, w: *wait.Wait) {
-    if !c.async_active || c.async_proc == null { return }
+    if !c.async_active || c.async_proc.pid == 0 { return }
+    wait.add(w, c.async_proc.ended, wait.READ)
     wait.add(w, c.async_fd, wait.READ)
     wait.add(w, c.async_err, wait.READ)
     wait.before(w, c.async_deadline)
@@ -604,16 +599,15 @@ fn tick_async(c: *Controller) -> i64 { return tick_list(c,false) }
 
 // Only printer notices can omit queued jobs, and only outside cancel readback.
 fn tick_list(c: *Controller, notices_only: bool) -> i64 {
-    if c == null || !c.async_active || c.async_proc == null { return 0 }
+    if c == null || !c.async_active || c.async_proc.pid == 0 { return 0 }
     let now = os_clock_ns()
     var st = ProcStatus {}
-    var exited = proc_try_wait(c.async_proc, &st) == 1
+    var exited = gate.collect(&c.async_proc,&st)
     drain_said(c)
     let dr = async_drain(c, exited)
     if dr < 0 {
         let was_cancel = c.async_phase == 3
-        gate.stop(c.async_proc)
-        c.async_proc = null
+        gate.finish_child(&c.async_proc,true)
         c.async_fd = -1
         c.async_err = -1
         if was_cancel {
@@ -627,17 +621,16 @@ fn tick_list(c: *Controller, notices_only: bool) -> i64 {
         return 1
     }
     if !exited && now >= c.async_deadline {
-        gate.stop(c.async_proc)
-        c.async_proc = null
+        gate.finish_child(&c.async_proc,true)
         c.async_fd = -1
         c.async_err = -1
         c.async_meta.timed_out = true
         exited = true
     }
     if !exited { return 0 }
-    if c.async_proc != null {
-        gate.close(c.async_proc)
-        c.async_proc = null
+    if c.async_proc.pid != 0 {
+        c.async_meta.spawn_failed = c.async_proc.failure != 0
+        gate.finish_child(&c.async_proc,false)
         c.async_fd = -1
         c.async_err = -1
         if !c.async_meta.timed_out { c.async_meta.exit_code = st.exit_code }

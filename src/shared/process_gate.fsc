@@ -1,96 +1,301 @@
+// A reservation belongs to one caller from fork to close, then (only if
+// still alive) to the reaper. Never wait for "any" child. The locker, the
+// picture reader and programs started outside this module own their results.
 import std.os
 import std.process
 import std.sync
 
 extern "libc.so.6" fn fcntl(fd: i32, cmd: i32, arg: i32) -> i32
 extern "libc.so.6" fn waitpid(pid: i32, status: *i32, options: i32) -> i32
-
-// Starts and frees child processes in one order across threads. A Process
-// lives in its own mapped page. When one thread frees that page the kernel
-// can hand the same address to a process started by another thread, and
-// nothing in the program orders the two owners' writes to Process.pid.
-// Taking one mutex around every map and unmap supplies that order. Use
-// these calls instead of proc_spawn, proc_close and proc_wait in code that
-// can run beside a worker thread that also starts processes.
-//
-// Who needs it (checked for ): the audio worker in shell.quick_audio
-// starts programs. It runs in the Shell, beside shell.platform and
-// session.lock_ctl, and in Settings, beside settings.sound_test and
-// shared.print_jobs. They use the gate. shell.screenshot_overlay
-// calls std.process directly and is safe: a program of its own without threads.
-//
-// It is also the one place that collects results nobody asked for. The Shell
-// loop used to wait for any child, which took the results of the lock screen
-// and of the audio programs from their owners. Never do that here. A child
-// whose owner closed it while it still ran goes on the `left` list, and
-// clear_ended() asks for exactly those. A child started any other way is
-// unknown to clear_ended(), so its owner always gets the result.
-var gate: Mutex
-// With this many programs still open, a further one is not noted and stays a
-// zombie after its end, until this process ends. Nothing worse happens.
+extern "libc.so.6" fn __errno_location() -> *i32
+extern "libc.so.6" fn eventfd(start: u32, flags: i32) -> i32
+extern "libc.so.6" fn poll(fds: *Watch, n: u64, ms: i32) -> i32
+struct Watch { fd: i32, events: i16, returned: i16 }
+struct Left { pid: i32, fd: i32, stopped: bool }
 const LEFT_MAX = 1024
-var left: [LEFT_MAX]i32
+const CLOEXEC = 0x80000i32
+const NONBLOCK = 0x800i32
+var lock: Mutex
+var work: CondVar
+var token: i64
+var running: bool
+var wake: i32 = -1
+var left: [LEFT_MAX]Left
+var stopped_count: i64
+var drained: i32 = -1
 var left_count: i64
+var reserved: i64
 
-fn spawn(argv: []const *const u8, opts: *const ProcOpts) -> @acquire_res("process", fail=null) *Process {
-    mutex_lock(&gate)
-    let p = proc_spawn(argv, opts)
-    mutex_unlock(&gate)
-    return p
-}
-
-// Like spawn, but the child also inherits `fd`. The caller opens it
-// close-on-exec. It is inheritable only while the gate is held, so a child
-// another thread starts at the same moment never gets a copy.
-fn spawn_passing(argv: []const *const u8, opts: *const ProcOpts, fd: i32) -> @acquire_res("process", fail=null) *Process {
-    mutex_lock(&gate)
-    let _ = fcntl(fd, 2, 0)
-    let p = proc_spawn(argv, opts)
-    let _ = fcntl(fd, 2, 1)
-    mutex_unlock(&gate)
-    return p
-}
-
-// Free the handle. When the child still runs, nobody will ask for its result
-// any more, and clear_ended() collects it later.
-fn close(@release_res("process") p: *Process) {
-    if p == null { return }
-    mutex_lock(&gate)
-    if proc_try_wait(p, null) == 0 && left_count < LEFT_MAX {
-        left[left_count] = proc_pid(p) as i32
-        left_count += 1
+fn shut(fd: *i32) { if *fd >= 0 { let _ = os_close(*fd as i64); *fd = -1 } }
+fn pidfd(pid: i32) -> i32 { return @syscall(434,pid,0) as i32 }
+fn check(pid: i32, status: *i32) -> i32 {
+    loop {
+        let n = waitpid(pid,status,1)
+        if n >= 0 || *__errno_location() != 4 { return n }
     }
+}
+
+// Only this thread closes the watches. No lock is held across poll.
+// A stuck child occupies one slot. Even if the UI never runs again,
+// every other child still gets collected as soon as its pidfd is ready.
+fn reap(unused: *i64) {
+    var fds: [LEFT_MAX+1]Watch
+    mutex_lock(&lock)
+    loop {
+        var i = 0
+        while i < left_count {
+            if check(left[i].pid,null) == 0 { i += 1; continue }
+            if left[i].stopped { stopped_count -= 1 }
+            shut(&left[i].fd)
+            left_count -= 1
+            reserved -= 1
+            left[i] = left[left_count]
+        }
+        if left_count == 0 { shut(&wake) }
+        if stopped_count == 0 && drained >= 0 {
+            var one = 1u64
+            while os_write(drained as i64,&one as *const u8,8) == -4 {}
+        }
+        if left_count == 0 {
+            while left_count == 0 { cond_wait(&work,&lock) }
+        }
+        if wake < 0 { wake = eventfd(0,CLOEXEC|NONBLOCK) }
+        var ms = -1i32
+        fds[0] = Watch { fd:wake,events:1 }
+        if wake < 0 { ms = 50 }
+        let n = left_count
+        for j in 0..n {
+            fds[j+1] = Watch { fd:left[j].fd,events:1 }
+            if left[j].fd < 0 { ms = 50 } // No pidfd on older kernels or out of descriptors.
+        }
+        mutex_unlock(&lock)
+        let _ = poll(&fds[0],(n+1) as u64,ms)
+        mutex_lock(&lock)
+        if wake >= 0 {
+            var count: u64
+            let _ = os_read(wake as i64,&count as *u8,8)
+        }
+    }
+}
+
+fn reserve() -> bool {
+    mutex_lock(&lock)
+    defer mutex_unlock(&lock)
+    if reserved == LEFT_MAX { return false }
+    if !running {
+        var t = thread_spawn(reap,&token)
+        if !thread_valid(t) { return false }
+        thread_detach(&t)
+        running = true
+    }
+    reserved += 1
+    return true
+}
+
+// pid is positive only while the caller still owns an unreaped child.
+fn release(pid: i32, stopped: bool) {
+    mutex_lock(&lock)
+    defer mutex_unlock(&lock)
+    if pid <= 0 { reserved -= 1; return }
+    left[left_count] = Left { pid:pid,fd:pidfd(pid),stopped:stopped }
+    left_count += 1
+    if stopped { stopped_count += 1 }
+    if wake >= 0 {
+        var one = 1u64
+        while os_write(wake as i64,&one as *const u8,8) == -4 {}
+    } else { cond_notify_one(&work) }
+}
+
+fn has_left() -> bool {
+    mutex_lock(&lock)
+    defer mutex_unlock(&lock)
+    return left_count > 0
+}
+// Compatibility for existing loops. Reaping no longer needs a loop turn.
+fn clear_ended() {}
+
+// At program exit, allow the reaper to finish even if the last operation
+// was a stop. Never wait for the user's applications. A process stuck in
+// kernel I/O beyond the grace period passes to the system reaper on exit.
+fn finish_stops() {
+    mutex_lock(&lock)
+    if stopped_count == 0 { mutex_unlock(&lock); return }
+    drained = eventfd(0,CLOEXEC|NONBLOCK)
+    var watch = Watch { fd:drained,events:1 }
+    mutex_unlock(&lock)
+    let end = os_clock_ns()+1000000000
+    loop {
+        let left_ms = (end-os_clock_ns())/1000000
+        if left_ms <= 0 || poll(&watch,1,left_ms as i32) >= 0 || *__errno_location() != 4 { break }
+    }
+    mutex_lock(&lock)
+    shut(&drained)
+    mutex_unlock(&lock)
+}
+
+// Compatibility API. std.process maps one page per Process. Serialize
+// mapping/unmapping to order successive owners of the same page .
+// No UI launch or reaper operation below needs this mutex.
+var gate: Mutex
+fn spawn(argv: []const *const u8, opts: *const ProcOpts) -> @acquire_res("process", fail=null) *Process {
+    return spawn_passing(argv,opts,-1)
+}
+fn spawn_passing(argv: []const *const u8, opts: *const ProcOpts, fd: i32) -> @acquire_res("process", fail=null) *Process {
+    if !reserve() { return null }
+    mutex_lock(&gate)
+    if fd >= 0 { let _ = fcntl(fd,2,0) }
+    let p = proc_spawn(argv,opts)
+    if fd >= 0 { let _ = fcntl(fd,2,1) }
+    mutex_unlock(&gate)
+    if p == null { release(0,false) }
+    return p
+}
+fn dispose(@release_res("process") p: *Process, stop_it: bool) {
+    if p == null { return }
+    var pid: i32
+    if proc_try_wait(p,null) == 0 {
+        pid = proc_pid(p) as i32
+        if stop_it { let _ = proc_kill(p) }
+    }
+    mutex_lock(&gate)
     proc_close(p)
     mutex_unlock(&gate)
+    release(pid,stop_it)
 }
+fn close(@release_res("process") p: *Process) { dispose(p,false) }
+fn stop(@release_res("process") p: *Process) { dispose(p,true) }
 
-// The same for a child that was not started here and has been killed by its owner.
-fn leave(pid: i32) {
-    mutex_lock(&gate)
-    if left_count < LEFT_MAX { left[left_count] = pid; left_count += 1 }
-    mutex_unlock(&gate)
+// Asynchronous launches. The caller owns Child and all its pipes until
+// finish. Only absolute paths, inherited/null/piped streams and one
+// optional extra descriptor. All environment and argv work precedes fork.
+extern "libc.so.6" fn fork() -> i32
+extern "libc.so.6" fn _exit(code: i32)
+extern "libc.so.6" fn execve(path: *const u8, argv: **const u8, env: **const u8) -> i32
+extern "libc.so.6" fn dlsym(handle: *void, name: *const u8) -> *void
+extern "libc.so.6" fn setpgid(pid: i32, group: i32) -> i32
+extern "libc.so.6" fn prctl(op: i32, a: u64, b: u64, c: u64, d: u64) -> i32
+extern "libc.so.6" fn getppid() -> i32
+extern "libc.so.6" fn getpid() -> i32
+extern "libc.so.6" fn pipe2(ends: *i32, flags: i32) -> i32
+extern "libc.so.6" fn dup2(from: i32, to: i32) -> i32
+extern "libc.so.6" fn chdir(path: *const u8) -> i32
+extern "libc.so.6" fn kill(pid: i32, sig: i32) -> i32
+extern "libc.so.6" fn sigemptyset(set: *u8) -> i32
+extern "libc.so.6" fn sigprocmask(how: i32, set: *const u8, old: *u8) -> i32
+@link_name("signal")
+extern "libc.so.6" fn child_signal(number: i32, handler: i64) -> i64
+extern "libc.so.6" fn close_range(first: u32, last: u32, flags: i32) -> i32
+
+struct Child {
+    pid: i32, input: i32, out: i32, err: i32, exec: i32, ended: i32,
+    reaped: bool, failure: i32,
 }
-
-// Collect the ended children whose owners closed them. Never blocks on one.
-fn clear_ended() {
-    mutex_lock(&gate)
-    var i: i64 = 0
-    while i < left_count {
-        if waitpid(left[i], null, 1) == 0 { i += 1; continue }
-        left_count -= 1
-        left[i] = left[left_count]
+struct Plan {
+    argv: [65]*const u8, env: **const u8, folder: *const u8, parent: i32,
+    streams: [3]i32, pass: i32, exec: i32,
+}
+fn stream(mode: i32, input: bool, ours: *i32, theirs: *i32) -> bool {
+    if mode == PROC_STDIO_INHERIT { return true }
+    if mode == PROC_STDIO_NULL {
+        *theirs = os_open("/dev/null",(CLOEXEC|2) as i64,0) as i32
+        return *theirs >= 3
     }
-    mutex_unlock(&gate)
+    var ends: [2]i32
+    if mode != PROC_STDIO_PIPE || pipe2(&ends,CLOEXEC) < 0 { return false }
+    if input { *ours = ends[1]; *theirs = ends[0] } else { *ours = ends[0]; *theirs = ends[1] }
+    return ends[0] >= 3 && ends[1] >= 3 && fcntl(*ours,4,NONBLOCK) == 0
 }
 
-// Kill, reap, then free. The wait stays outside the mutex so a slow exit
-// never holds up another thread. Only a child that can still be waited for
-// is signalled: once its result is gone, the pid may belong to anyone.
-fn stop(@release_res("process") p: *Process) {
-    if p == null { return }
-    if proc_try_wait(p, null) == 0 {
-        proc_kill(p)
-        while proc_try_wait(p, null) == 0 { os_sleep_ms(1) }
+// Only async-signal-safe work in this copy. In particular the parent
+// never changes its inheritable descriptors to pass one to this child.
+fn child(p: *Plan) {
+    var none: [128]u8
+    if p.parent != 0 {
+        let _ = setpgid(0,0)
+        if prctl(1,9,0,0,0) != 0 || getppid() != p.parent { _exit(127) }
+        for n in 1..32 { if n != 9 && n != 19 { let _ = child_signal(n as i32,0) } }
+        let _ = sigemptyset(&none)
+        let _ = sigprocmask(2,&none,null)
     }
-    close(p)
+    var ok = close_range(3,0xffffffffu32,4) == 0
+    for i in 0..3 { if p.streams[i] >= 0 && dup2(p.streams[i],i as i32) < 0 { ok = false } }
+    if ok && p.pass >= 3 { ok = fcntl(p.pass,2,0) == 0 }
+    if ok && p.folder != null { ok = chdir(p.folder) == 0 }
+    if ok { let _ = execve(p.argv[0],&p.argv[0],p.env) }
+    let code = *__errno_location()
+    let _ = os_write(p.exec as i64,(&code) as *const u8,4)
+    _exit(127)
+}
+
+fn start(args: []const *const u8, opts: *const ProcOpts, pass: i32, group: bool, c: *Child) -> bool {
+    if c.pid != 0 || args.len < 1 || args.len > 64 || args[0] == null || args[0][0] != '/' || (pass >= 0 && pass < 3) { return false }
+    var how: ProcOpts
+    if opts != null { how = *opts }
+    var p = Plan { folder:how.cwd,pass:pass,streams:[-1i32,-1,-1],exec:-1 }
+    for i,a in args { p.argv[i] = a }
+    if group { p.parent = getpid() }
+    let symbol = dlsym(null,"environ") as ***const u8
+    if symbol == null { return false }
+    p.env = *symbol
+    var space: [65536]u8
+    if how.env_overrides.len > 0 || how.clear_env {
+        var scratch = _ProcScratch { base:&space,cap:65536 }
+        var n = 0
+        while p.env != null && p.env[n] != null { n += 1 }
+        var count: i64
+        p.env = _proc_posix_build_envp(&scratch,p.env,n,how.env_overrides,how.clear_env,&count)
+        if p.env == null { return false }
+    }
+    if !reserve() { return false }
+    var next = Child { input:-1,out:-1,err:-1,exec:-1,ended:-1 }
+    var ends = [-1i32,-1]
+    if stream(how.stdin_mode,true,&next.input,&p.streams[0]) &&
+       stream(how.stdout_mode,false,&next.out,&p.streams[1]) &&
+       stream(how.stderr_mode,false,&next.err,&p.streams[2]) && pipe2(&ends,CLOEXEC|NONBLOCK) == 0 {
+        next.exec = ends[0]; p.exec = ends[1]
+        if p.exec >= 3 && next.exec >= 3 {
+            next.pid = fork()
+            if next.pid == 0 { child(&p) }
+        }
+    }
+    for &fd in p.streams { shut(fd) }
+    shut(&p.exec)
+    if next.pid <= 0 {
+        shut(&next.input); shut(&next.out); shut(&next.err); shut(&next.exec)
+        release(0,false)
+        return false
+    }
+    if group { let _ = setpgid(next.pid,next.pid) }
+    next.ended = pidfd(next.pid)
+    *c = next
+    return true
+}
+
+fn collect(c: *Child, status: *ProcStatus) -> bool {
+    if c.pid <= 0 || c.reaped { return false }
+    var raw: i32
+    let n = check(c.pid,&raw)
+    if n == 0 { return false }
+    c.reaped = true
+    if n < 0 { c.failure = -1; *status = ProcStatus { exit_code:-1 }; return true }
+    _proc_posix_decode_status(raw,status)
+    while os_read(c.exec as i64,&c.failure as *u8,4) == -4 {}
+    return true
+}
+fn finish_child(c: *Child, stop_it: bool) {
+    if c.pid <= 0 { return }
+    var pid: i32
+    if !c.reaped && check(c.pid,null) == 0 {
+        pid = c.pid
+        if stop_it { let _ = kill(pid,9) }
+    }
+    shut(&c.input); shut(&c.out); shut(&c.err); shut(&c.exec); shut(&c.ended)
+    *c = Child {}
+    release(pid,stop_it)
+}
+fn launch(args: []const *const u8, opts: *const ProcOpts) -> bool {
+    var c: Child
+    if !start(args,opts,-1,false,&c) { return false }
+    finish_child(&c,false)
+    return true
 }

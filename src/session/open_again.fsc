@@ -9,6 +9,8 @@ import lopix.config.file as config
 import lopix.x11.core
 import lopix.x11.events
 import session.idle_preferences
+import session.service as service
+import session.notice as notice
 import session.log_files as logs
 import session.open_entries as entries
 import session.open_list as list
@@ -22,7 +24,7 @@ import shared.layout_file as layout
 import shared.open_again as api
 import shared.returning_windows as back
 import shared.row
-import shared.text_sink
+import shared.text_sink as text_sink
 import shared.window_title as title
 import lopix.x11.properties
 import std.io
@@ -70,6 +72,9 @@ var thaw_at: i64
 var connection: *void
 var caller: *void // an EndPrograms that waits for its answer
 var answer_at: i64
+var end_owner: [256]u8
+var orphan_at: i64
+var tell_at: i64
 // The logout may go on.
 var done: bool
 
@@ -266,6 +271,7 @@ fn log_out() {
     save(true)
     frozen = true
     leaving = Leaving.Logout
+    tell_at = os_clock_ns()+QUIET_NS
     protocol.ask_all()
 }
 fn answer(value: i64) {
@@ -281,8 +287,20 @@ fn answer(value: i64) {
 }
 extern "libdbus-1.so.3" fn dbus_message_ref(m: *void) -> *void
 fn end_programs(m: *void) {
-    // Whoever chooses it again does not want to wait any longer.
-    if caller != null { answer(api.Ending.Agreed) }
+    // The same caller renews a Waits reply. Two simultaneous requests
+    // are not consent to close anybody else's dialog.
+    let who = dbus_message_get_sender(m)
+    if who == null || str_len(who) >= 256 || caller != null ||
+       (end_owner[0] != 0 && !str_equal(who,&end_owner)) || (leaving != Leaving.No && leaving != Leaving.Power) {
+        let reply = dbus_message_new_method_return(m)
+        if reply != null {
+            if api.put_number(reply,api.Ending.Refused) { dbus_connection_send(connection,reply,null) }
+            dbus_message_unref(reply)
+        }
+        return
+    }
+    mem_copy_bytes(&end_owner,who,str_len(who)+1)
+    orphan_at = 0
     caller = dbus_message_ref(m)
     answer_at = os_clock_ns()+ANSWER_NS
     if leaving == Leaving.Power && thaw_at != 0 {
@@ -293,7 +311,6 @@ fn end_programs(m: *void) {
     }
     // While they are asked, follow_end answers.
     if leaving == Leaving.Power { return }
-    if leaving != Leaving.No { answer(api.Ending.Agreed); return }
     save(true)
     frozen = true
     leaving = Leaving.Power
@@ -303,10 +320,25 @@ fn thaw() {
     frozen = false
     leaving = Leaving.No
     thaw_at = 0
+    tell_at = 0
+    orphan_at = 0
+    end_owner[0] = 0
     later()
+}
+// Also called by supervision, before a replacement Shell starts.
+fn shell_ended() {
+    if leaving != Leaving.Power && leaving != Leaving.Logout { return }
+    protocol.cancel_end()
+    answer(api.Ending.Refused)
+    thaw()
 }
 fn follow_end(now: i64) {
     if leaving == Leaving.No { return }
+    if orphan_at != 0 && now >= orphan_at { shell_ended(); return }
+    if tell_at != 0 && now >= tell_at && protocol.ending == protocol.End.Asking {
+        tell_at = 0
+        notice.send(connection,"Waiting to log out","Some apps are saving or have a question. Choose Log out again to go on without them.",1)
+    }
     if protocol.ending == protocol.End.Refused {
         protocol.ending = protocol.End.None
         answer(api.Ending.Refused)
@@ -322,20 +354,20 @@ fn follow_end(now: i64) {
         else { answer(api.Ending.Agreed); thaw_at = now+THAW_NS }
     }
     if leaving == Leaving.Closing && protocol.dead() { done = true }
-    if answer_at != 0 && now >= answer_at { answer(api.Ending.Waits) }
+    if answer_at != 0 && now >= answer_at { answer(api.Ending.Waits); orphan_at = now+THAW_NS }
     // Nobody ended the session, so the programs may go on.
     if leaving == Leaving.Power && thaw_at != 0 && now >= thaw_at { protocol.cancel_end(); thaw() }
 }
 // The session is ending now, whatever the programs say.
 fn close_again() {
     if !on { return }
-    if leaving == Leaving.Power { protocol.die_all() }
+    if leaving == Leaving.Power && protocol.ending == protocol.End.Agreed { protocol.die_all() }
     if good_at != 0 && !frozen && kept.programs.len > 0 {
         // Somebody ended it in order, so the list is not to blame.
         kept.begun = 0
         let _ = write_list(&kept)
     }
-    answer(api.Ending.Agreed)
+    answer(api.Ending.Refused)
     protocol.close_server()
     entries.close_entries()
     list.close_list(&before)
@@ -366,7 +398,7 @@ fn tick() {
 fn watch(w: *wait.Wait) {
     if !on { return }
     protocol.watch(w)
-    for due in [save_due,good_at,coming_until,thaw_at,answer_at] { wait.before(w,due) }
+    for due in [save_due,good_at,coming_until,thaw_at,answer_at,orphan_at,tell_at] { wait.before(w,due) }
     // While the session may end nothing starts, see tick.
     if coming_until != 0 && leaving == Leaving.No && next_start < before.programs.len { wait.before(w,step_due) }
 }
@@ -378,7 +410,7 @@ fn say_question(out: *Sink) {
     for i in 0..before.programs.len {
         let p = &before.programs.data[i]
         if !p.waiting { continue }
-        if out.len > 0 { say(out,"\n") }
+        if out.len > 0 { text_sink.say(out,"\n") }
         let from = out.len
         if p.entry.len > 0 && entries.say_name(list.letters(&before,p.entry),out) { }
         else if p.command.count > 0 { let name = list.word(&before,p.command,0); put(out,rules.called(name[..str_len(name)])) }
@@ -418,7 +450,10 @@ fn set_choice(m: *void) -> bool {
 }
 // True when the message was for this.
 fn take_message(b: *void, m: *void) -> bool {
-    if !on || dbus_message_has_path(m,OBJECT) == 0 { return false }
+    if !on { return false }
+    let sender = dbus_message_get_sender(m)
+    if sender != null && service.disconnected(&end_owner,m,sender) { shell_ended() }
+    if dbus_message_has_path(m,OBJECT) == 0 { return false }
     connection = b
     if dbus_message_is_method_call(m,SERVICE,api.END_PROGRAMS) != 0 { end_programs(m); return true }
     let write = dbus_message_is_method_call(m,SERVICE,api.SET_CHOICE) != 0

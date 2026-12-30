@@ -1,0 +1,239 @@
+// One session-owned agent. The system bus carries NetworkManager's calls.
+// The session bus carries a readiness name and standard Secret Service calls.
+import network_agent.wire as nw
+import shared.network_storage as storage
+import shared.network_candidate as candidate
+import session.secret_input as protected
+import lopix.service.bus as sd
+import lopix.service.client as svc
+import lopix.service.secrets as sec
+import lopix.service.secret_wire as w
+import std.os
+import std.mem
+
+extern "libsystemd.so.0" fn sd_bus_add_filter(b: *void, slot: **void, callback: sd.Handler, data: *void) -> i32
+extern "libsystemd.so.0" fn sd_bus_request_name(b: *void,name: *const u8,flags: u64) -> i32
+extern "libsystemd.so.0" fn sd_bus_flush(b: *void) -> i32
+extern "libc.so.6" fn signal(sig: i32, handler: fn(i32)) -> *void
+extern "libc.so.6" fn poll(fds: *Poll, count: u64, timeout: i32) -> i32
+struct Poll { fd: i32, events: i16, revents: i16 }
+enum Request { None, Read, Save, Delete }
+struct Agent {
+    nm: svc.Client, generation: u64, filter: *void, presence: *void,
+    registering: bool, registered: bool, checking: bool,
+    request: Request, call: *void, path: [256]u8, sae: bool,
+    candidate: candidate.Candidate,
+}
+var exiting: i32
+fn stop(sig: i32) { @atomic_store(&exiting,1,relaxed) }
+fn drop(a: *Agent) {
+    candidate.clear(&a.candidate)
+    a.call = sd.sd_bus_message_unref(a.call)
+    a.request = Request.None
+    a.checking = false
+    a.path[0] = 0
+}
+fn fail(a: *Agent, reason: *const u8) {
+    if a.call!=null { let _ = nw.error(a.call,reason) }
+    drop(a)
+}
+fn ack(a: *Agent) {
+    if a.call!=null { let _ = nw.ack(a.call) }
+    drop(a)
+}
+fn unsaved(m: *void, data: *void) -> bool {
+    return w.basic(m,'s',nw.SETTINGS) && w.basic(m,'s',"Unsaved")
+}
+fn handle(m: *void, data: *void, err: *void) -> i32 {
+    if nw.sd_bus_message_is_method_call(m,nw.IFACE,null)<=0 { return 0 }
+    let a = data as *Agent
+    let path = w.sd_bus_message_get_path(m)
+    let sender = sd.sd_bus_message_get_sender(m)
+    if w.sd_bus_message_sensitive(m)<0 || !a.registered || !svc.available(&a.nm) ||
+       a.generation!=a.nm.generation || sender==null || !str_equal(sender,&a.nm.owner[0]) ||
+       path==null || !str_equal(path,nw.OBJECT) { return nw.error(m,nw.DENIED) }
+    if nw.sd_bus_message_is_method_call(m,nw.IFACE,"CancelGetSecrets")>0 {
+        if sd.sd_bus_message_has_signature(m,"os")<=0 { return nw.error(m,nw.INVALID) }
+        if a.request==Request.Read && w.expect(m,'o',&a.path[0]) && w.expect(m,'s',storage.SETTING) {
+            fail(a,nw.CANCELED)
+        }
+        return nw.ack(m)
+    }
+    var request: Request
+    var signature: *const u8 = "a{sa{sv}}o"
+    if nw.sd_bus_message_is_method_call(m,nw.IFACE,"GetSecrets")>0 {
+        request = Request.Read
+        signature = "a{sa{sv}}osasu"
+    } else if nw.sd_bus_message_is_method_call(m,nw.IFACE,"SaveSecrets")>0 { request = Request.Save }
+    else if nw.sd_bus_message_is_method_call(m,nw.IFACE,"DeleteSecrets")>0 { request = Request.Delete }
+    else { return nw.error(m,"org.freedesktop.DBus.Error.UnknownMethod") }
+    if a.call!=null { return nw.error(m,nw.FAILED) }
+    var profile: nw.Profile
+    if sd.sd_bus_message_has_signature(m,signature)<=0 || !nw.profile(m,&profile) { return nw.error(m,nw.INVALID) }
+    // After deleting a profile, NM 1.52 sends the Settings manager path.
+    // It still supplies a typed UUID and the original ownership flags.
+    if !nw.valid_path(&profile.path[0]) && !(request==Request.Delete &&
+       str_equal(&profile.path[0],"/org/freedesktop/NetworkManager/Settings")) { return nw.error(m,nw.INVALID) }
+    if !profile.wifi || !profile.supported || profile.ownership!=nw.AGENT_OWNED {
+        if request==Request.Read { return nw.error(m,nw.NO_SECRETS) }
+        return nw.ack(m)
+    }
+    if request==Request.Read && (!nw.request(m,&profile) || (profile.flags & nw.REQUEST_NEW)!=0) {
+        // The original foreground caller owns new-password entry. Never retry
+        // with a stored credential NetworkManager has already rejected.
+        return nw.error(m,nw.NO_SECRETS)
+    }
+    if request==Request.Save {
+        if profile.psk==null { return nw.ack(m) }
+        let bytes = profile.psk[0..str_len(profile.psk)]
+        if !nw.valid_psk(profile.sae,bytes) || !candidate.hold(&a.candidate,bytes) { return nw.error(m,nw.FAILED) }
+    }
+    a.call = sd.sd_bus_message_ref(m)
+    a.request = request
+    a.sae = profile.sae
+    a.path = profile.path
+    a.candidate.uuid = profile.uuid
+    let fields = candidate.fields(&profile.uuid[0])
+    var ok: bool
+    if request==Request.Read {
+        var policy = sec.Policy.Silent
+        if (profile.flags & nw.INTERACT)!=0 { policy = sec.Policy.Interactive }
+        ok = sec.lookup(&a.candidate.client,fields[..],policy)
+    } else if request==Request.Save {
+        // An unsaved or in-memory profile can still be a failed trial.
+        // The editor commits the held candidate only after its Keep step.
+        let method = svc.Method { path:&a.path[0],interface:w.PROPS,member:"Get",signature:"v",encode:unsaved }
+        ok = svc.request(&a.nm,method,2000)==svc.Error.None
+        a.checking = ok
+    } else { ok = sec.remove(&a.candidate.client,fields[..],sec.Policy.Silent) }
+    if !ok { fail(a,nw.FAILED) }
+    return 1
+}
+fn lookup_done(a: *Agent) {
+    let c = &a.candidate.client
+    if c.result==sec.Result.Dismissed { fail(a,nw.DISMISSED); return }
+    if c.result!=sec.Result.Ok { fail(a,nw.NO_SECRETS); return }
+    let bytes = sec.value(c)
+    if !nw.valid_psk(a.sae,bytes) { fail(a,nw.NO_SECRETS); return }
+    if !nw.response(a.call,bytes) { fail(a,nw.FAILED); return }
+    drop(a)
+}
+fn secret_step(a: *Agent) -> i32 {
+    if a.call==null || a.checking { return 0 }
+    let c = &a.candidate.client
+    if a.request==Request.Save {
+        match candidate.dispatch(&a.candidate) {
+            candidate.State.Confirmed => { ack(a) }
+            candidate.State.Failed => { fail(a,nw.FAILED) }
+            candidate.State.Pending => { return 0 }
+            candidate.State.Progress => { return 1 }
+        }
+        return 1
+    }
+    let rc = sec.dispatch(c)
+    if c.result==sec.Result.Pending { return rc }
+    if a.request==Request.Read { lookup_done(a) }
+    else if c.result==sec.Result.Ok || c.result==sec.Result.Missing { ack(a) }
+    else { fail(a,nw.FAILED) }
+    return 1
+}
+fn identify(m: *void,data: *void) -> bool { return w.basic(m,'s',storage.SERVICE) }
+fn offline(a: *Agent) {
+    a.presence = sd.sd_bus_close_unref(a.presence)
+    a.registered = false
+    a.registering = false
+    drop(a)
+}
+fn service_step(a: *Agent) -> i32 {
+    let rc = svc.dispatch(&a.nm)
+    if rc<0 { return -1 }
+    if a.generation!=a.nm.generation {
+        offline(a)
+        a.generation = a.nm.generation
+        if svc.available(&a.nm) {
+            let reg = svc.Method { path:nw.MANAGER,interface:nw.MANAGER_IFACE,member:"Register",signature:"",encode:identify }
+            if svc.request(&a.nm,reg,3000)!=svc.Error.None { return -1 }
+            a.registering = true
+        }
+    }
+    if a.nm.state==svc.State.Complete && a.registering {
+        a.registering = false
+        if a.nm.error!=svc.Error.None || sd.sd_bus_open_user(&a.presence)<0 ||
+           sd.sd_bus_set_method_call_timeout(a.presence,2000000)<0 ||
+           sd_bus_request_name(a.presence,storage.SERVICE,0)<=0 { return -1 }
+        a.registered = true
+        svc.discard(&a.nm)
+        a.nm.state = svc.State.Ready
+    } else if a.nm.state==svc.State.Complete && a.checking {
+        var pending: i32
+        let r = a.nm.reply
+        let ok = a.nm.error==svc.Error.None && r!=null && w.enter(r,'v',"b") &&
+                 sd.sd_bus_message_read_basic(r,'b',&pending)>0 && w.leave(r)
+        svc.discard(&a.nm)
+        a.nm.state = svc.State.Ready
+        a.checking = false
+        if !ok { fail(a,nw.FAILED) }
+        else if pending!=0 { ack(a) }
+        else {
+            let id = a.candidate.uuid
+            if !candidate.begin(&a.candidate,&id[0],sec.Policy.Silent) { fail(a,nw.FAILED) }
+        }
+    }
+    return rc
+}
+fn shutdown(a: *Agent) {
+    if a.registered && a.generation==a.nm.generation {
+        let unreg = svc.Method { path:nw.MANAGER,interface:nw.MANAGER_IFACE,member:"Unregister" }
+        let _ = svc.tell(&a.nm,unreg)
+    }
+    offline(a)
+    sd.sd_bus_slot_unref(a.filter)
+    svc.close(&a.nm)
+}
+fn run(a: *Agent) -> i64 {
+    if svc.open(&a.nm,nw.NM,true)!=svc.Error.None { return 2 }
+    defer shutdown(a)
+    if sd_bus_add_filter(a.nm.bus,&a.filter,handle,a)<0 { return 3 }
+    while @atomic_load(&exiting,relaxed)==0 {
+        let system = service_step(a)
+        if system<0 { return 4 }
+        // Process owner changes and CancelGetSecrets before any late result.
+        if system>0 { continue }
+        if a.presence!=null {
+            let user = sd.sd_bus_process(a.presence,null)
+            if user<0 { return 5 }
+            if user>0 { continue }
+        }
+        if secret_step(a)>0 { continue }
+        var fds: [3]Poll
+        var watch: svc.Interest
+        if !svc.interest(&a.nm,&watch) { return 4 }
+        fds[0] = Poll { fd:watch.fd,events:watch.events }
+        var deadline = watch.deadline_us
+        var n = 1
+        if a.presence!=null {
+            fds[n] = Poll { fd:sd.sd_bus_get_fd(a.presence),events:sd.sd_bus_get_events(a.presence) as i16 }
+            n += 1
+        }
+        if a.call!=null && !a.checking {
+            var other: sec.Interest
+            if !sec.interest(&a.candidate.client,&other) { fail(a,nw.FAILED); continue }
+            fds[n] = Poll { fd:other.fd,events:other.events }
+            n += 1
+            if other.deadline_us<deadline { deadline = other.deadline_us }
+        }
+        let now = sec.now()
+        var ms = -1i32
+        if deadline<=now { ms = 0 }
+        else if deadline!=~0u64 { ms = ((deadline-now+999)/1000) as i32 }
+        let _ = poll(&fds[0],n as u64,ms)
+    }
+    return 0
+}
+fn main() -> i64 {
+    if storage.getuid()==0 || !protected.protect_process() { return 1 }
+    let _ = signal(15,stop)
+    let _ = signal(2,stop)
+    var a: Agent
+    return run(&a)
+}

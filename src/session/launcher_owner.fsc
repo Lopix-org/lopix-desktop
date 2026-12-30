@@ -1,0 +1,86 @@
+// One private, nonblocking connection for the runner's readiness check.
+// Install the match before asking, so acquiring the name between the
+// snapshot and sleep cannot go unnoticed. All callbacks run in process().
+import lopix.service.bus as sd
+import session.launcher_wait as helpers
+import shared.event_wait as wait
+import std.env
+import std.mem
+import std.os
+import std.process
+
+const DAEMON = "org.freedesktop.DBus"
+const RULE = "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',path='/org/freedesktop/DBus',member='NameOwnerChanged'"
+const NEVER = 0xffffffffffffffffu64
+struct Owner { name: *const u8, owned: bool, failed: bool }
+
+fn broker(m: *void) -> bool {
+    let from = sd.sd_bus_message_get_sender(m)
+    return from != null && str_equal(from,DAEMON) && sd.sd_bus_message_get_error(m) == null
+}
+fn subscribed(m: *void,data: *void,err: *void) -> i32 {
+    let o = data as *Owner
+    if !broker(m) { o.failed = true }
+    return 1
+}
+fn changed(m: *void,data: *void,err: *void) -> i32 {
+    let o = data as *Owner
+    var fields: [3]*const u8
+    if !broker(m) || sd.sd_bus_message_has_signature(m,"sss") <= 0 { return 0 }
+    for &word in fields { if sd.sd_bus_message_read_basic(m,'s',word) <= 0 { return 0 } }
+    if str_equal(o.name,fields[0]) { o.owned = fields[2][0] != 0 }
+    return 1
+}
+fn snapshot(m: *void,data: *void,err: *void) -> i32 {
+    let o = data as *Owner
+    var owned: i32
+    if !broker(m) || sd.sd_bus_message_read_basic(m,'b',&owned) <= 0 { o.failed = true }
+    else { o.owned = owned != 0 }
+    return 1
+}
+fn ask(bus: *void,o: *Owner) -> bool {
+    if sd.sd_bus_set_method_call_timeout(bus,NEVER) < 0 ||
+       sd.sd_bus_add_match_async(bus,null,RULE,changed,subscribed,o) < 0 { return false }
+    var m: *void
+    if sd.sd_bus_message_new_method_call(bus,&m,DAEMON,"/org/freedesktop/DBus",DAEMON,"NameHasOwner") < 0 { return false }
+    defer sd.sd_bus_message_unref(m)
+    return sd.sd_bus_message_append_basic(m,'s',o.name) >= 0 &&
+        sd.sd_bus_call_async(bus,null,m,snapshot,o,NEVER) >= 0
+}
+
+// 0 owned, 1 Session exited, 2 cancelled, 3 bus failure or deadline.
+// Floating slots die with the bus before this stack frame goes away.
+fn ready(session: *Process,name: *const u8,deadline: i64,stopping: *i32,on_tick: fn()) -> i64 {
+    if @atomic_load(stopping,relaxed) != 0 { return 2 }
+    if os_clock_ns() >= deadline || !env_has("DBUS_SESSION_BUS_ADDRESS") { return 3 }
+    var bus: *void
+    var o = Owner { name:name }
+    if sd.sd_bus_open_user(&bus) < 0 { return 3 }
+    defer sd.sd_bus_close_unref(bus)
+    if !ask(bus,&o) { return 3 }
+    let pidfd = helpers.open_pidfd(session)
+    defer { if pidfd >= 0 { os_close(pidfd as i64) } }
+    loop {
+        on_tick()
+        if @atomic_load(stopping,relaxed) != 0 { return 2 }
+        if proc_try_wait(session,null) != 0 { return 1 }
+        if os_clock_ns() >= deadline || o.failed { return 3 }
+        let rc = sd.sd_bus_process(bus,null)
+        if rc < 0 { return 3 }
+        if rc > 0 { continue }
+        if o.owned { return 0 }
+        let events = sd.sd_bus_get_events(bus)
+        let fd = sd.sd_bus_get_fd(bus)
+        var due: u64
+        if fd < 0 || events < 0 || sd.sd_bus_get_timeout(bus,&due) < 0 { return 3 }
+        var w: wait.Wait
+        wait.begin(&w)
+        wait.add(&w,fd,events as i16)
+        wait.add(&w,pidfd,wait.READ)
+        wait.before(&w,deadline)
+        if due != NEVER { wait.before(&w,(due*1000) as i64 | 1) }
+        if pidfd < 0 || wait.signal_fd == 0 { wait.before(&w,os_clock_ns()+helpers.FALLBACK_POLL_MS*1000000) }
+        if !wait.block(&w) { return 3 }
+    }
+    return 3
+}

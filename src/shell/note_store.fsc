@@ -1,7 +1,7 @@
 // The texts of Notes and To-do lists while a widget shows them: reading, saving and
 // changes from outside. A text is on the disk about a second after the last letter
-// and three seconds after the first one that is not saved yet. A thread waits for the
-// disk. Nothing runs while everything is saved.
+// and three seconds after the first one that is not saved yet. One worker reads,
+// another saves. Both sleep between jobs.
 import lopix.config.file as config
 import lopix.ui.text_edit
 import lopix.ui.text_store
@@ -12,7 +12,7 @@ import std.fs
 import std.math
 import std.mem
 import std.os
-import std.sync
+import shell.widget_storage as disk
 
 extern "libc.so.6" fn inotify_init1(flags: i32) -> i32
 extern "libc.so.6" fn inotify_add_watch(fd: i32, path: *const u8, mask: u32) -> i32
@@ -28,6 +28,7 @@ struct Stamp { size: i64, time: i64, ino: u64 }
 struct Note {
     kind: i64, number: i64, path: [files.PATH]u8,
     state: TextState, stamp: Stamp,
+    generation: i64, scan: bool, loading: bool,
     first: i64, last: i64,  // When it changed without being saved, 0 for never.
     reason: *const u8,      // Why nobody can write in it.
     failed: bool, tried: i64, // The last save did not work, and when that was.
@@ -55,33 +56,78 @@ fn same(a: Stamp, b: Stamp) -> bool { return a.size == b.size && a.time == b.tim
 
 // ---- Reading ----------------------------------------------------------------
 
-fn load(n: *Note) {
-    let is = stamp_of(&n.path)
-    let first = n.state.revision == 0
-    if is.time == 0 {
-        // Somebody took the file away. The text here is all there is, so it stays.
-        n.stamp = is
-        n.reason = null
-        if first { let _ = text_load(&n.state,""[..]) }
-        return
+// A scan never borrows a Note. One buffer for all reads, one pending
+// bit per note, round robin even if the directory changes continuously.
+// A hung read therefore cannot grow the queue or hold up another save.
+struct Scan {
+    path: [files.PATH]u8, generation: i64, revision: i64, before: Stamp,
+    first: bool, listen: bool, fd: i32, after: Stamp, size: i64,
+    reason: *const u8, unchanged: bool, retry: bool,
+}
+var reader: disk.Serial
+var scan: Scan
+var data: [files.MOST+1]u8
+var cursor: i64
+var generation: i64
+
+fn inspect() {
+    let j = &scan
+    if j.listen { j.fd = listen() }
+    j.after = stamp_of(&j.path)
+    if !j.first && same(j.after,j.before) { j.unchanged = true; return }
+    if j.after.time == 0 { return }
+    j.reason = "This file is too long to be shown here."
+    if j.after.size < 0 || j.after.size > files.MOST { return }
+    let e = config.read_file_checked(&j.path,data[..j.after.size+1],&j.size)
+    if !same(j.after,stamp_of(&j.path)) { j.retry = true; return }
+    if e == config.FileError.None { j.reason = null }
+    else if e != config.FileError.TooLarge { j.reason = "This file cannot be read." }
+}
+fn start_scan() {
+    if reader.busy { return }
+    for step in 0..count {
+        let i = (cursor+step)%count
+        let n = notes[i]
+        if !n.scan || n.first != 0 || n == job.note { continue }
+        n.scan = false
+        cursor = i+1
+        scan = Scan { path:n.path,generation:n.generation,revision:n.state.revision,
+            before:n.stamp,first:n.state.revision == 0,listen:watch < 0,fd:-1 }
+        if disk.submit(&reader,inspect) { return }
+        if n.loading { n.reason = "This file cannot be read."; n.loading = false }
     }
-    // Until it is read the stamp stays, so that a save puts this file aside.
-    n.reason = "This file is too long to be shown here."
-    if is.size < 0 || is.size > files.MOST { return }
-    let data = store_memory(is.size+1)
-    if data == null { return }
-    defer heap_free(data)
-    var size: i64
-    let e = config.read_file_checked(&n.path,data[..is.size+1],&size)
-    if e != config.FileError.None { if e != config.FileError.TooLarge { n.reason = "This file cannot be read." } return }
-    n.stamp = is
-    n.reason = null
-    if first { let _ = text_load(&n.state,data[..size]); return }
-    let caret = n.state.caret
-    var ok = false
-    if reload != null { ok = reload(n,data[..size]) } else { ok = text_put_back(&n.state,data[..size]) }
-    if !ok { return }
-    text_select(&n.state,min_i64(caret,n.state.store.len),min_i64(caret,n.state.store.len))
+}
+fn collect(drain: bool) -> bool {
+    if !disk.take(&reader,drain) { return false }
+    if scan.fd >= 0 {
+        watch = scan.fd
+        source = platform.g_unix_fd_add(watch,1,platform.x_ready,null)
+    }
+    for n in notes[..count] {
+        if n.generation != scan.generation { continue }
+        if n.first != 0 || n == job.note || n.state.revision != scan.revision || !same(n.stamp,scan.before) { return false }
+        if scan.retry { n.scan = true; return false }
+        if scan.unchanged { return false }
+        n.loading = false
+        n.reason = scan.reason
+        // Keep the old stamp on failure so a save preserves both copies.
+        if n.reason != null { return true }
+        if scan.after.time == 0 && !scan.first {
+            // Somebody took the file away. The text here is all there is.
+            n.stamp = scan.after
+            return true
+        }
+        let caret = n.state.caret
+        var ok = false
+        if scan.first { ok = text_load(&n.state,data[..scan.size]) }
+        else if reload != null { ok = reload(n,data[..scan.size]) }
+        else { ok = text_put_back(&n.state,data[..scan.size]) }
+        if !ok { n.reason = "This file cannot be read."; return true }
+        n.stamp = scan.after
+        if !scan.first { text_select(&n.state,min_i64(caret,n.state.store.len),min_i64(caret,n.state.store.len)) }
+        return true
+    }
+    return false
 }
 // The text of this item, read when it is asked for the first time. Null without a
 // place for files, or for another kind.
@@ -95,10 +141,14 @@ fn of(item: *const w.Instance) -> *Note {
     n.kind = item.kind
     n.number = number
     if !files.path(item.kind,number,n.path[..]) { heap_free(n as *u8); return null }
-    listen()
-    load(n)
+    generation += 1
+    n.generation = generation
+    n.reason = "Reading…"
+    n.loading = true
+    n.scan = true
     notes[count] = n
     count += 1
+    start_scan()
     return n
 }
 fn drop(i: i64) {
@@ -112,13 +162,12 @@ fn drop(i: i64) {
 
 // ---- Changes from outside ---------------------------------------------------
 
-fn listen() {
-    if watch >= 0 { return }
+fn listen() -> i32 {
     var path: [files.PATH]u8
-    if files.folder(path[..]) < 0 || fs_mkdir_p(&path,0x1c0) != 0 { return }
-    watch = inotify_init1(0x80800)
-    if watch >= 0 && inotify_add_watch(watch,&path,NEWS) < 0 { let _ = os_close(watch as i64); watch = -1 }
-    if watch >= 0 { source = platform.g_unix_fd_add(watch,1,platform.x_ready,null) }
+    if files.folder(path[..]) < 0 || fs_mkdir_p(&path,0x1c0) != 0 { return -1 }
+    let fd = inotify_init1(0x80800)
+    if fd >= 0 && inotify_add_watch(fd,&path,NEWS) < 0 { let _ = os_close(fd as i64); return -1 }
+    return fd
 }
 var source: u32
 fn heard() -> bool {
@@ -131,9 +180,9 @@ fn heard() -> bool {
 
 // ---- Saving -----------------------------------------------------------------
 
-struct Job { note: *Note, data: *u8, size: i64, revision: i64, before: Stamp, after: Stamp, ok: bool, done: i32 }
+struct Job { note: *Note, path: [files.PATH]u8, data: *u8, size: i64, before: Stamp, after: Stamp, ok: bool }
 var job: Job
-var thread: Thread
+var writer: disk.Serial
 
 // Another program changed the file while there was something new here. Both stay.
 fn put_aside(path: *const u8) -> bool {
@@ -150,14 +199,17 @@ fn put_aside(path: *const u8) -> bool {
     }
     return false
 }
-fn write(j: *Job) {
-    let path = &j.note.path
+// job.note is the UI's pin, never followed by the worker.
+fn write() {
+    let j = &job
+    var folder: [files.PATH]u8
+    if files.folder(folder[..]) > 0 { let _ = fs_mkdir_p(&folder,0x1c0) }
+    let path = &j.path
     let is = stamp_of(path)
     var ready = true
     if is.time != 0 && !same(is,j.before) { ready = put_aside(path) }
     j.ok = ready && config.atomic_write(path,j.data[..j.size])
     j.after = stamp_of(path)
-    @atomic_store(&j.done,1,release)
 }
 // The text as it goes into the file.
 fn text_of(n: *Note, size: *i64) -> *u8 {
@@ -179,9 +231,7 @@ fn begin(n: *Note) -> bool {
     var size: i64
     let data = text_of(n,&size)
     if data == null { return false }
-    var path: [files.PATH]u8
-    if files.folder(path[..]) > 0 { let _ = fs_mkdir_p(&path,0x1c0) }
-    job = Job { note:n,data:data,size:size,revision:n.state.revision,before:n.stamp }
+    job = Job { note:n,path:n.path,data:data,size:size,before:n.stamp }
     // What comes from now on is not in this copy.
     n.first = 0
     return true
@@ -190,8 +240,7 @@ fn written() {
     let n = job.note
     if n == null { return }
     heap_free(job.data)
-    n.stamp = job.after
-    if job.ok { n.failed = false; n.reason = null }
+    if job.ok { n.stamp = job.after; n.failed = false; n.reason = null }
     else {
         if n.first == 0 { n.first = now(); n.last = n.first }
         if !n.failed && complain != null { complain() }
@@ -201,16 +250,9 @@ fn written() {
     job = Job {}
 }
 fn busy() -> bool { return job.note != null }
-// Waits for the thread.
-fn join() {
-    if !busy() { return }
-    if thread_valid(thread) { let _ = thread_join(&thread) }
-    written()
-}
 fn start(n: *Note) {
     if !begin(n) { return }
-    thread = thread_spawn(write,&job)
-    if !thread_valid(thread) { write(&job); written() }
+    if !disk.submit(&writer,write) { written() }
 }
 
 // Something was typed here.
@@ -243,20 +285,10 @@ fn look() -> i64 {
 }
 // Once per turn of the loop. V has the items of now. True when a text is another one.
 fn turn(v: *const w.Snapshot) -> bool {
-    if count == 0 && watch < 0 { return false }
-    var fresh = false
-    if busy() && @atomic_load(&job.done,acquire) != 0 { join() }
-    if heard() { news = true }
-    // While the thread writes, the file is on its way to be ours.
-    if news && !busy() {
-        news = false
-        for n in notes[..count] {
-            let is = stamp_of(&n.path)
-            if n.first != 0 || same(is,n.stamp) { continue }
-            load(n)
-            fresh = true
-        }
-    }
+    if count == 0 && watch < 0 && !reader.busy { return false }
+    if disk.take(&writer,false) { written() }
+    let fresh = collect(false)
+    if heard() { for n in notes[..count] { n.scan = true } }
     let at = now()
     var next = -1
     var i: i64
@@ -269,17 +301,21 @@ fn turn(v: *const w.Snapshot) -> bool {
         i += 1
     }
     if timer != 0 { let _ = platform.g_source_remove(timer); timer = 0 }
-    // The thread cannot wake the loop, so look after it soon.
-    if busy() { next = at+20 }
+    start_scan()
+    // Both workers wake this loop on completion. While writing, no
+    // other snapshot can start, even when its deadline has passed.
+    if busy() { next = -1 }
     if next >= 0 { timer = platform.g_timeout_add(max_i64(1,next-at) as u32,wake,null) }
     return fresh
 }
-var news: bool
 
 // Everything is in its file afterwards.
 fn stop() {
-    join()
-    for n in notes[..count] { if n.first != 0 && begin(n) { write(&job); written() } }
+    if disk.take(&writer,true) { written() }
+    disk.close(&writer)
+    for n in notes[..count] { if n.first != 0 && begin(n) { write(); written() } }
+    if disk.take(&reader,true) && scan.fd >= 0 { let _ = os_close(scan.fd as i64) }
+    disk.close(&reader)
     while count > 0 { drop(count-1) }
     if timer != 0 { let _ = platform.g_source_remove(timer); timer = 0 }
     if source != 0 { let _ = platform.g_source_remove(source); source = 0 }

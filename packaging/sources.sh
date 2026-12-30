@@ -2,7 +2,7 @@
 # Lays out one source for all packages and makes the recipes for it.
 #   sources.sh OUT
 # Uses the commits that the repositories are on, never their working files.
-#   OUT/lopix-VERSION/            server, composite, desktop, apps, libs/REVISION
+#   OUT/lopix-VERSION/            server, composite, desktop, apps, keyring, libs/REVISION
 #   OUT/lopix-VERSION.tar.gz      the same
 #   OUT/ficshscript-VERSION.tar.gz  the compiler that builds it
 #   OUT/arch, OUT/debian, OUT/fedora   recipe and archives, ready to build
@@ -15,6 +15,7 @@ desktop=$(cd "${DESKTOP_REPO:-$root}" && pwd)
 server=$(cd "${LOPIX_SERVER_REPO:-$near/lopix-server}" && pwd)
 composite=$(cd "${COMPOSITE_REPO:-$near/lopix-composite}" && pwd)
 apps=$(cd "${LOPIX_APPS_REPO:-$near/lopix-apps}" && pwd)
+keyring=$(cd "${LOPIX_KEYRING_REPO:-$near/lopix-keyring}" && pwd)
 ficsh=$(cd "${FICSH_ROOT:?}" && pwd)
 fail() { printf 'sources: %s\n' "$1" >&2; exit 1; }
 git -C "$root" diff --quiet HEAD -- package.mk packaging/ ||
@@ -48,11 +49,16 @@ take() {
 take server "$server" src LICENSE NOTICE docs/package.md VERSION docs/lopix-server.1 docs/lopix-display-check.1 \
     tests/display_check.fsc tests/display_hardware.fsc tests/dri3_live.fsc tests/present_live.fsc tests/vkms/timing.fsc
 take composite "$composite" src LICENSE NOTICE docs/package.md VERSION
-take desktop "$desktop" src LICENSE NOTICE tools/emoji-names.py docs/packaging.md package.mk VERSION docs/own-widgets.md dependencies.lock packaging samples session themes
+take desktop "$desktop" src LICENSE NOTICE tools/emoji-names.py docs/packaging.md package.mk keyring-agent.mk VERSION docs/own-widgets.md dependencies.lock packaging samples session themes
 take apps "$apps" src LICENSE NOTICE data dependencies.lock
-for repo in desktop apps; do
+take keyring "$keyring" src/daemon.fsc src/keyring dependencies.lock LICENSE NOTICE VERSION manifest.toml docs/provider.md docs/vault-v1.md
+for repo in desktop apps keyring; do
     rev=$(sed -n 's/^LOPIX_LIBS_REV[[:space:]]*:= *//p' "$work/$repo/dependencies.lock")
     [ "${#rev}" = 40 ] || fail "$repo/dependencies.lock names no revision of lopix-libs"
+    case $repo in
+        desktop) desktop_rev=$rev ;;
+        keyring) [ "$rev" = "$desktop_rev" ] || fail "desktop and keyring pin different transfer code" ;;
+    esac
     if [ ! -d "$work/libs/$rev" ]; then
         mkdir "$work/libs/$rev"
         git -C "$libs" archive --format=tar --output="$out/.input.tar" "$rev" src VERSION LICENSE NOTICE
@@ -97,6 +103,12 @@ names() { # DISTRIBUTION PACKAGE needs|wants FORMAT; %1$s is the name, %2$s what
     awk -F '\t' -v distro="$1" -v p="$2" -v k="$3" -v f="$4" '
         $1 == p && $2 == k {
             name = $3
+            # Keep bare package names in depends.tsv for the index and installer.
+            if (name == "openssl") name = name ">=4"
+            if (name == "openssl-libs") name = name " >= %{lopix_openssl_min}"
+            if (name == "libssl3t64") name = name " (>= 3.2)"
+            if (name == "libsystemd0") name = name " (>= 245)"
+            if (name == "systemd-libs") name = name (distro == "arch" ? ">=245" : " >= 245")
             if (index(name, " | ") && distro == "arch") {
                 # optdepends takes one package name per entry.
                 if (k != "wants") exit 1

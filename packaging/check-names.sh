@@ -38,8 +38,15 @@ index() {
             /<file>\/usr\/s?bin\// { gsub(/<[^>]*>|^ */, ""); n = split($0, p, "/"); print p[n], name }' ;;
     esac | sort -u
 }
+file_for() {
+    case $1 in
+        fedora) echo "fedora-$FEDORA.index" ;;
+        *) echo "$1.index" ;;
+    esac
+}
 for d; do
-    [ -s "$d.index" ] || { index "$d" >"$d.new" && mv "$d.new" "$d.index"; } &
+    file=$(file_for "$d")
+    [ -s "$file" ] || { index "$d" >"$file.new" && mv "$file.new" "$file"; } &
 done
 wait
 bad=0
@@ -47,13 +54,14 @@ for d; do
     table=$here/$d/depends.tsv
     [ "$d" != ubuntu ] || table=$here/debian/depends.tsv
     [ -f "$table" ] || continue
-    awk -F '\t' -v d="$d" '
+    awk -F '\t' -v d="$d" -v fedora="$FEDORA" '
         NR == FNR { split($0, a, " "); has[a[1], a[2]] = 1; next }
         /^#/ || !NF { next }
         { n = split($3, name, / *\| */); m = split($4, item, " ")
           for (i = 1; i <= m; i++) { if (item[i] == "-") item[i] = "="
+            if (d == "fedora" && fedora == 45 && item[i] == "libcrypto.so.3") item[i] = "libcrypto.so.4"
             ok = 0; for (k = 1; k <= n; k++) if ((item[i], name[k]) in has) ok = 1
             if (!ok) { print d ": " (item[i] == "=" ? "there is no " : item[i] " is not in ") $3; bad = 1 } else good++ } }
-        END { print d ": " good + 0 " names, libraries and programs found"; exit bad }' "$d.index" "$table" || bad=1
+        END { print d ": " good + 0 " names, libraries and programs found"; exit bad }' "$(file_for "$d")" "$table" || bad=1
 done
 exit $bad

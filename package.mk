@@ -7,8 +7,12 @@ LOPIX_LIBS_REPO ?= ../lopix-libs
 COMPOSITE_REPO ?= $(dir $(abspath $(LOPIX_LIBS_REPO)))lopix-composite
 LOPIX_SERVER_REPO ?= $(dir $(abspath $(LOPIX_LIBS_REPO)))lopix-server
 LOPIX_APPS_REPO ?= $(dir $(abspath $(LOPIX_LIBS_REPO)))lopix-apps
+LOPIX_KEYRING_REPO ?= $(dir $(abspath $(LOPIX_LIBS_REPO)))lopix-keyring
 OUT ?= build/pkg
 DISTRO ?= arch
+# Mandatory when staging Fedora (44 or 45).
+FEDORA_RELEASE ?=
+export FEDORA_RELEASE LOPIX_KEYRING_REPO
 # Only these packages, or all.
 PACKAGES ?=
 FLAGS ?= -O2 --memory=fast

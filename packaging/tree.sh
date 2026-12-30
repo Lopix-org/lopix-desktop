@@ -1,9 +1,9 @@
 #!/bin/sh
 # The files of the packages, from packaging/tree.tsv. See docs/packaging.md.
-#   tree.sh build SOURCES                           compile every program once
+#   tree.sh build SOURCES [DISTRIBUTION]            default builds both crypto ABIs
 #   tree.sh stage SOURCES DISTRIBUTION DESTDIR [PACKAGE...]
 #   tree.sh list DISTRIBUTION PACKAGE               one line per file: kind path
-# SOURCES holds server, composite, desktop, apps and libs/REVISION, as
+# SOURCES holds server, composite, desktop, apps, keyring and libs/REVISION, as
 # packaging/sources.sh lays them out. build needs FICSH_ROOT, the folder with
 # build/ficshc and std. FLAGS and JOBS are optional.
 set -eu
@@ -19,19 +19,33 @@ places() {
 }
 filled() { printf '%s\n' "$1" | sed "$replace"; }
 
+# Select before compiling. Fedora changed ABI between supported releases.
+abi_for() {
+    case $1 in
+        arch) echo 4 ;;
+        debian) echo 3 ;;
+        fedora) case ${FEDORA_RELEASE:-} in
+            44) echo 3 ;;
+            45) echo 4 ;;
+            *) fail "choose FEDORA_RELEASE=44 or 45" ;;
+        esac ;;
+        *) fail "no such distribution: $1" ;;
+    esac
+}
+
 # One program: PROGRAM is repository:path. Only relative paths are given to the
 # compiler, so that the same source gives the same program in any folder.
 compile() {
-    repo=${2%%:*} path=${2#*:}
+    abi=$2 repo=${3%%:*} path=${3#*:}
     cd "$1/$repo"
     set -- -I src
     if [ -f dependencies.lock ]; then
         rev=$(sed -n 's/^LOPIX_LIBS_REV[[:space:]]*:= *//p' dependencies.lock)
-        [ -d "../libs/$rev/src" ] || fail "libs/$rev is not there"
-        set -- "$@" -I "../libs/$rev/src"
+        [ -d "../out/$abi/libs/$rev/src" ] || fail "libs/$rev is not there"
+        set -- "$@" -I "../out/$abi/libs/$rev/src"
     fi
     case $path in tests/*) set -- "$@" -I tests ;; esac
-    out=../out/$repo/${path%.fsc}
+    out=../out/$abi/$repo/${path%.fsc}
     mkdir -p "$(dirname "$out")"
     # shellcheck disable=SC2086 # FLAGS are words
     ../toolchain/build/ficshc "$@" -I ../toolchain ${FLAGS:--O2 --memory=fast} \
@@ -39,17 +53,32 @@ compile() {
 }
 
 case ${1-} in
-compile) compile "$2" "$3" ;;
+compile) compile "$2" "$3" "$4" ;;
 build)
     src=$(cd "$2" && pwd)
     [ -x "${FICSH_ROOT:?}/build/ficshc" ] || fail "no build/ficshc in $FICSH_ROOT"
     ln -sfn "$(cd "$FICSH_ROOT" && pwd)" "$src/toolchain"
+    abis='3 4'
+    if [ $# -gt 2 ]; then abis=$(abi_for "$3"); fi
     rm -rf "$src/out"
-    rows | awk -F '\t' '$2 == "program" { print $3 }' |
-        xargs -P "${JOBS:-$(nproc)}" -n 1 sh "$here/tree.sh" compile "$src" ;;
+    for abi in $abis; do
+        out=$src/out/$abi
+        mkdir -p "$out"
+        cp -R "$src/libs" "$out/libs"
+        # Change only the reviewed extern declarations in a private build copy.
+        if [ "$abi" = 4 ]; then
+            find "$out/libs" -path '*/src/lopix/service/secret_*.fsc' -exec \
+                sed -i 's/^extern "libcrypto\.so\.3"/extern "libcrypto.so.4"/' {} +
+        fi
+        rows | awk -F '\t' '$2 == "program" { print $3 }' |
+            xargs -P "${JOBS:-$(nproc)}" -n 1 sh "$here/tree.sh" compile "$src" "$abi"
+        rm -rf "$out/libs"
+    done ;;
 stage)
     [ $# -ge 4 ] || fail "usage: tree.sh stage SOURCES DISTRIBUTION DESTDIR [PACKAGE...]"
     src=$2 to=$4
+    abi=$(abi_for "$3")
+    [ -d "$src/out/$abi" ] || fail "build for $3 (libcrypto.so.$abi) before staging"
     places "$3"
     case $to in /?*) ;; *) fail "DESTDIR must be a full path below /" ;; esac
     shift 4
@@ -65,7 +94,7 @@ stage)
             mkdir -p "$(dirname "$target")"
             path=$src/$(printf '%s' "$from" | sed 's,:,/,')
             case $kind in
-            program) install -m 755 "$src/out/${from%%:*}/$(printf '%s' "${from#*:}" | sed 's,\.fsc$,,')" "$target" ;;
+            program) install -m 755 "$src/out/$abi/${from%%:*}/$(printf '%s' "${from#*:}" | sed 's,\.fsc$,,')" "$target" ;;
             file) install -m 644 "$path" "$target" ;;
             text | config) sed "$replace" "$path" >"$target"; chmod 644 "$target" ;;
             link) ln -sr "$to$from" "$target" ;;

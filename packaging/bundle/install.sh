@@ -1,6 +1,6 @@
 #!/bin/bash
 # Installs Lopix with all its apps and Lopix Web from this folder, for trying it out.
-#   sudo bash install.sh
+#   sudo bash install.sh [--keyring]
 # Your present desktop stays as it is: Lopix is one more choice at the login screen.
 # Nothing is copied before everything that it needs is there.
 #   sudo lopix-uninstall      takes all of it away again
@@ -30,6 +30,19 @@ for id in ${ID:-} ${ID_LIKE:-}; do
     break
 done
 [ -n "$system" ] || stop "${PRETTY_NAME:-this system} is not based on Arch, Debian or Fedora"
+overlay=$system
+if [ "$system" = fedora ]; then
+    case ${VERSION_ID:-} in
+        44|45) overlay=fedora$VERSION_ID ;;
+        *) stop "this bundle supports Fedora 44 and 45" ;;
+    esac
+fi
+keyring=no
+case $# in
+    0) if grep -Fxq /usr/lib/lopix/lopix-keyring "$state/files" 2>/dev/null; then keyring=yes; fi ;;
+    1) [ "$1" = --keyring ] || stop "usage: install.sh [--keyring]"; keyring=yes ;;
+    *) stop "usage: install.sh [--keyring]" ;;
+esac
 say "Lopix $(cat "$here/VERSION") on ${PRETTY_NAME:-$system}"
 
 work=$(mktemp -d /var/tmp/lopix-install.XXXXXX)
@@ -37,7 +50,8 @@ trap 'rm -rf "$work"' EXIT
 (cd "$here" && sha256sum --check --quiet SHA256SUMS) || stop "a file in this folder is damaged. Copy the zip again"
 tar -xzf "$here/lopix.tar.gz" -C "$work"
 tree=$work/tree
-cp -a "$work/$system/." "$tree/"
+cp -a "$work/$overlay/." "$tree/"
+if [ "$keyring" = yes ]; then cp -a "$work/optional/$overlay/." "$tree/"; fi
 
 # ---- Nothing of others is in the way -------------------------------------------
 (cd "$tree" && find . \( -type f -o -type l \) | sed 's/^\.//' | sort) >"$work/files"
@@ -54,7 +68,7 @@ done <"$work/files")
 $strange"
 
 # ---- What Lopix needs from the system ----------------------------------------
-list() { awk -F '\t' -v k="$1" '!/^#/ && $2 == k { print $3 }' "$here/depends/$system.tsv" | sort -u; }
+list() { awk -F '\t' -v k="$1" -v opt="$keyring" '!/^#/ && $2 == k && (opt == "yes" || $1 !~ /^lopix-keyring/) { print $3 }' "$here/depends/$system.tsv" | sort -u; }
 mapfile -t needs < <(list needs; sed -n "s/^$system\t//p" "$here/depends/web.tsv" | tr ' ' '\n')
 mapfile -t wants < <(list wants)
 [ -z "$root" ] || needs=() wants=() system=test

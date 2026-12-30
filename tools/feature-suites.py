@@ -3,7 +3,7 @@
 
 A suite is one makefile. Its public *-test targets run without being listed.
 feature-suites.tsv lists all others: more targets to run, known failures with
-their board task, and targets that are left out with a reason. A makefile
+their cause, and targets that are left out with a reason. A makefile
 that is neither found nor listed stops the run.
 """
 import argparse
@@ -21,7 +21,6 @@ from pathlib import Path
 RULE_RE = re.compile(r'^([a-z0-9][a-z0-9 -]*):(?![=:])', re.M)
 INCLUDE_RE = re.compile(r'^include\s', re.M)
 NESTED_RE = re.compile(r'\$\(MAKE\)')
-TASK_RE = re.compile(r'^[A-Z]+-[0-9]+\b')
 TABLE = 'feature-suites.tsv'
 MARKS = ('<!-- suites: feature-suites.py --table writes this -->', '<!-- end of suites -->')
 # Programs a suite takes from the caller. The value is the default, if any.
@@ -33,7 +32,7 @@ TOOLS = {
 }
 # Other folders the makefiles find beside this one.
 BESIDE = {'LOPIX_LIBS_REPO': '../lopix-libs', 'COMPOSITE_REPO': '../lopix-composite',
-          'LOPIX_CONCEPT': 'build/references'}
+          'LOPIX_CONCEPT': None}
 COMMON = ['all', 'build/lopix-shell']
 Suite = namedtuple('Suite', 'mk targets known files nested')
 Result = namedtuple('Result', 'suite rc seconds log again')
@@ -60,8 +59,8 @@ def load(root):
         mk, action, targets, note = parts
         if not (root / mk).is_file():
             errors.append(f'{TABLE}:{number}: {mk} does not exist')
-        elif action == 'known' and not TASK_RE.match(note):
-            errors.append(f'{TABLE}:{number}: a known failure needs a board task')
+        elif action == 'known' and len(note.strip()) < 10:
+            errors.append(f'{TABLE}:{number}: describe the expected failure')
         elif action == 'skip' and len(note) < 10:
             errors.append(f'{TABLE}:{number}: a suite is left out without a reason')
         else:
@@ -96,7 +95,7 @@ def write_table(root, suites, left):
         return textwrap.fill(', '.join(items), 78, break_long_words=False, break_on_hyphens=False) + '\n'
     quick = [line.split()[0] for line in (root / 'tests/quick.tsv').read_text().splitlines() if re.match('[a-z]', line)]
     deep = sorted({name_of(s) for s in suites} - {'quick'})
-    parts = [f'### Quick: {len(quick)} tests, every merge\n', names(quick), f'### Deep: {len(deep)} suites, once a day\n',
+    parts = [f'### Quick: {len(quick)} tests\n', names(quick), f'### Deep: {len(deep)} suites\n',
              names(deep), '### Left out\n', '| Suite | Targets | Why |\n| --- | --- | --- |']
     parts += [f'| {mk.removesuffix(".mk")} | {" ".join(t).replace("(none)", "")} | {note} |' for mk, t, note in left]
     doc = root / 'docs/daily-run.md'

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-""": End-to-end application family qualification inside Bubblewrap.
+"""End-to-end application family qualification inside Bubblewrap.
 
 run_suite.py FAMILY tests one of 8 application families against its own
 headless lopix-server :91, lopix-wm, and lopix-composite -n. It fails when the
@@ -225,10 +225,10 @@ def main():
     os.makedirs("/tmp/home/qa07", exist_ok=True)
     html = "/tmp/home/qa07/page.html"
     with open(html, "w") as f:
-        f.write("<html><body style='background:#2b5b84;color:#fff'><h1>Lopix </h1><p>Test</p></body></html>\n")
+        f.write("<html><body style='background:#2b5b84;color:#fff'><h1>Lopix application test</h1><p>Test</p></body></html>\n")
     txt = "/tmp/home/qa07/doc.txt"
     with open(txt, "w") as f:
-        f.write("Lopix  initial text\n")
+        f.write("Lopix application test initial text\n")
 
     srv = subprocess.Popen(["/server", ":91", "--headless", "--software",
                             "--width", "1280", "--height", "720", "--auth-out", "/tmp/auth"])
@@ -256,7 +256,7 @@ def main():
 import gi, sys, time
 gi.require_version('Gtk', '3.0')
 from gi.repository import Gtk, GLib
-w = Gtk.Window(title='QA07-GTK3')
+w = Gtk.Window(title='Lopix-GTK3')
 w.set_default_size(400, 300)
 tv = Gtk.TextView()
 tv.get_buffer().set_text('edited-gtk3')
@@ -286,7 +286,7 @@ from PySide6.QtWidgets import QApplication, QTextEdit
 from PySide6.QtCore import QTimer
 app = QApplication(sys.argv)
 ed = QTextEdit()
-ed.setWindowTitle('QA07-Qt6')
+ed.setWindowTitle('Lopix-Qt6')
 ed.resize(400, 300)
 ed.setPlainText('edited-qt6')
 ed.show()
@@ -314,7 +314,7 @@ sdl.SDL_SetRenderDrawColor.argtypes = [ctypes.c_void_p, ctypes.c_ubyte, ctypes.c
 sdl.SDL_RenderClear.argtypes = [ctypes.c_void_p]
 sdl.SDL_RenderPresent.argtypes = [ctypes.c_void_p]
 sdl.SDL_Init(0x20)
-w = sdl.SDL_CreateWindow(b'QA07-SDL2', 100, 100, 320, 240, 4)
+w = sdl.SDL_CreateWindow(b'Lopix-SDL2', 100, 100, 320, 240, 4)
 r = sdl.SDL_CreateRenderer(w, -1, 1)
 sdl.SDL_SetRenderDrawColor(r, 40, 160, 220, 255)
 sdl.SDL_RenderClear(r)

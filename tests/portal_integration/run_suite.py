@@ -241,7 +241,7 @@ def main():
         stop_proc(sess_p)
         stop_proc(srv)
 
-    print(f"APP03 passed={passed} failed={failed}")
+    print(f"Portal integration passed={passed} failed={failed}")
     sys.exit(0 if failed == 0 else 1)
 
 

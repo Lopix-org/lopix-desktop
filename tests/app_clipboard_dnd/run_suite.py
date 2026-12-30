@@ -272,7 +272,7 @@ def main():
         stop_proc(cm)
         stop_proc(srv)
 
-    print(f"APP02 passed={passed} failed={failed}")
+    print(f"Clipboard and drag-and-drop passed={passed} failed={failed}")
     sys.exit(0 if failed == 0 else 1)
 
 

@@ -33,7 +33,7 @@ session-launcher-test: PRIVATE_EXTRA = --ro-bind "$(CURDIR)/session" /session
 session-launcher-test: session-launcher-check build/lopix-session-launcher build/sl-fake-session build/sl-fake-server build/sl-auto-helper build/session-launcher-test build/lopix-session build/lopix-wm build/lopix-shell
 	$(PRIVATE) timeout 180 /build/session-launcher-test
 
-# Crash cleanup : kills the launcher around a real desktop.
+# Crash cleanup: kills the launcher around a real desktop.
 build/sl-crash-app: tests/session_launcher/crash_app.fsc tests/session_launcher/procs.fsc | build
 	$(COMPILE) -I tests $< -o $@
 
@@ -43,8 +43,8 @@ build/session-launcher-crash-test: tests/session_launcher/crash.fsc tests/sessio
 build/sl-open-app: tests/session_launcher/open_app.fsc | build
 	$(COMPILE) $< -o $@
 
-# Also what is left of a crash , with a stand-in for coredumpctl, and
-# the programs that come back after login : CRASH_CASE=programs.
+# Also what is left of a crash, with a stand-in for coredumpctl, and
+# the programs that come back after login: CRASH_CASE=programs.
 .PHONY: session-launcher-crash-test
 session-launcher-crash-test: private PRIVATE_EXTRA = --ro-bind "$(abspath $(COMPOSITE))" /composite \
 	--overlay-src /usr/bin --tmp-overlay /usr/bin --ro-bind "$(CURDIR)/build/sl-crash-app" /usr/bin/coredumpctl \
@@ -52,7 +52,7 @@ session-launcher-crash-test: private PRIVATE_EXTRA = --ro-bind "$(abspath $(COMP
 session-launcher-crash-test: session-launcher-check build/lopix-session-launcher build/sl-crash-app build/sl-open-app build/session-launcher-crash-test build/lopix-session build/lopix-wm build/lopix-shell build/lopix-notifications build/lopix-settings build/lopix-safe
 	$(PRIVATE) timeout 400 /build/session-launcher-crash-test $(CRASH_CASE)
 
-# Services of the user's systemd , with a stand-in for systemctl.
+# Services of the user's systemd, with a stand-in for systemctl.
 build/sl-fake-systemctl: tests/session_launcher/fake_systemctl.fsc tests/session_launcher/procs.fsc | build
 	$(COMPILE) -I tests $< -o $@
 

@@ -5,7 +5,8 @@ THEME ?= graphite
 SCALE ?= 100
 # off, balanced or full, for a picture with other effects than a new account has.
 EFFECTS ?=
-LOPIX_CONCEPT ?= build/references
+# Optionally compare captures with a directory of reference images.
+LOPIX_CONCEPT ?=
 UX_OUT := build/ux
 UX_BIN := build/ux-bin
 UX_SCENES := $(patsubst tests/ux/%.fsc,%,$(filter-out tests/ux/app.fsc tests/ux/blue.fsc tests/ux/cards.fsc tests/ux/clock.fsc tests/ux/folders.fsc tests/ux/hardware.fsc tests/ux/hardware_check.fsc tests/ux/level.fsc tests/ux/moment.fsc tests/ux/named.fsc tests/ux/no_clock.fsc tests/ux/note_files.fsc tests/ux/notes.fsc tests/ux/own_files.fsc tests/ux/setup_files.fsc tests/ux/sounds.fsc tests/ux/stage.fsc tests/ux/stopped.fsc tests/ux/stress.fsc tests/ux/timers.fsc tests/ux/weather_items.fsc tests/ux/within.fsc tests/ux/zones_file.fsc,$(wildcard tests/ux/*.fsc)))
@@ -173,16 +174,17 @@ ux-shot: $(if $(filter $(SCENE),$(UX_SCENES)),$(UX_DESKTOP) $(UX_BIN)/$(SCENE)) 
 	@test -f "tests/ux/$(SCENE).fsc" && test -n "$(filter $(SCENE),$(UX_SCENES))" || { echo "ux-shot: scene '$(SCENE)' cannot be reached yet: there is no tests/ux/$(SCENE).fsc (scenes: $(UX_SCENES))"; exit 1; }
 	@test "$(THEME)" = graphite || test "$(THEME)" = silver || { echo "ux-shot: THEME is graphite or silver"; exit 1; }
 	@test "$(SCALE)" = 100 || test "$(SCALE)" = 200 || { echo "ux-shot: SCALE is 100 or 200"; exit 1; }
-	@test -d "$(LOPIX_CONCEPT)" || { echo "ux-shot: no concept pictures at $(LOPIX_CONCEPT); set LOPIX_CONCEPT"; exit 1; }
+	@test -z "$(LOPIX_CONCEPT)" || test -d "$(LOPIX_CONCEPT)" || { echo "ux-shot: no concept pictures at $(LOPIX_CONCEPT); set LOPIX_CONCEPT"; exit 1; }
 	rm -rf "$(UX_OUT)/.run-$(SCENE)$(UX_SUFFIX)" "$(UX_OUT)/$(SCENE)$(UX_SUFFIX)-real.png" "$(UX_OUT)/$(SCENE)$(UX_SUFFIX)-compare.png"
 	mkdir "$(UX_OUT)/.run-$(SCENE)$(UX_SUFFIX)"
 	out="$(CURDIR)/$(UX_OUT)/.run-$(SCENE)$(UX_SUFFIX)"; $(PRIVATE) timeout 90 dbus-run-session -- $(call UX_RUN,$(SCENE)) || { echo "ux-shot: $(SCENE) failed; the screen at that moment, if there was one, is $$out/failed.png"; exit 1; }
 	mv "$(UX_OUT)/.run-$(SCENE)$(UX_SUFFIX)/$(SCENE)-real.png" "$(UX_OUT)/$(SCENE)$(UX_SUFFIX)-real.png"
-	@concept="$(LOPIX_CONCEPT)/$(SCENE).png"; \
+	@if [ -z "$(LOPIX_CONCEPT)" ]; then echo "ux-shot: $(UX_OUT)/$(SCENE)$(UX_SUFFIX)-real.png"; exit 0; fi; \
+	concept="$(LOPIX_CONCEPT)/$(SCENE).png"; \
 	if [ "$(THEME)" = silver ]; then \
 		if [ -f "$(LOPIX_CONCEPT)/silver-$(SCENE).png" ]; then concept="$(LOPIX_CONCEPT)/silver-$(SCENE).png"; \
 		else echo "ux-shot: no Silver concept picture for $(SCENE); comparing with the Graphite one"; fi; fi; \
-	test -f "$$concept" || { concept="$(LOPIX_CONCEPT)/settings-confirm.png"; echo "ux-shot: no concept picture for $(SCENE); comparing with the dialog of settings-confirm"; }; \
+	test -f "$$concept" || { echo "ux-shot: missing reference image $$concept"; exit 1; }; \
 	magick "$(UX_OUT)/$(SCENE)$(UX_SUFFIX)-real.png" "$$concept" -background '#ff00ff' +smush 8 -strip "$(UX_OUT)/$(SCENE)$(UX_SUFFIX)-compare.png" && \
 	echo "ux-shot: $(UX_OUT)/$(SCENE)$(UX_SUFFIX)-compare.png (real left, concept right)"
 	@why="$(UX_OUT)/.run-$(SCENE)$(UX_SUFFIX)/unreachable"; \

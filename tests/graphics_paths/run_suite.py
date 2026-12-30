@@ -142,7 +142,7 @@ def run_mode(mode):
     if mode == "software":
         env["LIBGL_ALWAYS_SOFTWARE"] = "1"
 
-    print(f"===  MODE: {mode} ===")
+    print(f"=== Graphics mode: {mode} ===")
     srv = subprocess.Popen(sargs, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     passed = 0
     failed = 0

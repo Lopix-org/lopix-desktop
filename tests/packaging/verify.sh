@@ -73,7 +73,7 @@ for system in arch debian fedora44 fedora45; do
         libs=$(readelf -d "$exe" 2>/dev/null | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p')
         crypto=$(printf '%s\n' "$libs" | grep -E '^lib(crypto|ssl|sodium)\.' || :)
         case ${exe##*/} in
-            lopix-keyring|lopix-settings|lopix-secret-agent) [ -n "$crypto" ] || fail "missing crypto in $exe" ;;
+            lopix-keyring|lopix-settings|lopix-shell|lopix-secret-agent) [ -n "$crypto" ] || fail "missing crypto in $exe" ;;
             lopix-keyring-prompt|lopix-locker) [ -z "$crypto" ] || fail "unexpected crypto in $exe" ;;
         esac
         [ -z "$crypto" ] || [ "$crypto" = "libcrypto.so.$abi" ] || fail "wrong ABI in $exe"

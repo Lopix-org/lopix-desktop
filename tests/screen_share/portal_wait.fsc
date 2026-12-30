@@ -8,10 +8,13 @@ import std.process
 import std.testing
 
 extern "libc.so.6" fn pipe2(ends: *i32, flags: i32) -> i32
+extern "libc.so.6" fn kill(pid: i32, sig: i32) -> i32
+extern "libc.so.6" fn signal(sig: i32, handler: extern fn(i32)) -> *void
 extern "libdbus-1.so.3" fn dbus_message_iter_open_container(it: *Iter, kind: i32, sig: *const u8, sub: *Iter) -> i32
 extern "libdbus-1.so.3" fn dbus_message_iter_close_container(it: *Iter, sub: *Iter) -> i32
 extern "libdbus-1.so.3" fn dbus_message_set_sender(m: *void, sender: *const u8) -> i32
 extern "libdbus-1.so.3" fn dbus_message_set_serial(m: *void, serial: u32)
+extern "libdbus-1.so.3" fn dbus_message_ref(m: *void) -> *void
 
 var next_serial: u32 = 1
 fn make_create(path: *const u8) -> *void {
@@ -52,11 +55,13 @@ fn count_sessions() -> i64 {
 fn poll_capacity() {
     test_expect(wait.open_signals(), "signal pipe")
     defer wait.close_signals()
+    let _ = signal(17, portal.child_ended)
     portal.link = open_bus()
     test_expect(portal.link != null, "private bus")
     if portal.link == null { return }
     defer {
         while portal.first != null { portal.drop(portal.first) }
+        portal.drain_retiring()
         close_bus(portal.link)
         portal.link = null
     }
@@ -128,7 +133,123 @@ fn poll_capacity() {
     test_expect(total >= 16, "at least 16 concurrent sessions are still admitted")
 }
 
+fn wait_ready_line(p: *Process) -> bool {
+    var buf: [32]u8
+    var n = 0
+    while n < 31 {
+        let r = proc_read_stdout(p, &buf[n], 1)
+        if r <= 0 { return false }
+        if buf[n] == '\n' { return true }
+        n += 1
+    }
+    return false
+}
+
+fn async_teardown() {
+    test_expect(wait.open_signals(), "signal pipe for teardown")
+    defer wait.close_signals()
+    let _ = signal(17, portal.child_ended)
+    portal.link = open_bus()
+    test_expect(portal.link != null, "private bus for teardown")
+    if portal.link == null { return }
+    defer {
+        while portal.first != null { portal.drop(portal.first) }
+        portal.drain_retiring()
+        close_bus(portal.link)
+        portal.link = null
+    }
+
+    // Spawn two children that ignore SIGTERM and wait on stdin.
+    let how = ProcOpts { stdin_mode: PROC_STDIO_PIPE, stdout_mode: PROC_STDIO_PIPE, stderr_mode: PROC_STDIO_NULL }
+    var pids: [2]i32
+    var stdins: [2]i64 = [-1, -1]
+    for i in 0..2 {
+        var p: [64]u8
+        path_for(40 + i, &p[0])
+        let m = make_create(&p[0])
+        if m == null { return }
+        portal.create(m)
+        dbus_message_unref(m)
+        let s = portal.find(&p[0])
+        if s == null { return }
+        s.child = proc_spawn(["/bin/sh", "-c", "trap '' TERM; echo READY; exec cat"][..], &how)
+        test_expect(s.child != null && wait_ready_line(s.child), "stubborn child armed")
+        if s.child == null { return }
+        pids[i] = proc_pid(s.child) as i32
+        stdins[i] = s.child.stdin_fd
+        s.child.stdin_fd = -1
+    }
+    defer {
+        for fd in stdins { if fd >= 0 { os_close(fd) } }
+        for pid in pids { if pid > 0 { let _ = kill(pid, 9) } }
+    }
+
+    // Dropping both sessions must return immediately without blocking until SIGKILL.
+    while portal.first != null { portal.drop(portal.first) }
+    test_expect(kill(pids[0], 0) == 0 && kill(pids[1], 0) == 0, "drop does not block waiting for stubborn children to die")
+    test_eq_i64(portal.retired, 2, "both stubborn children moved to retiring table")
+
+    // Advancing past GRACE_NS escalates both together to SIGKILL and SIGCHLD wakes reaping.
+    let due_before = portal.advance_retiring(0)
+    test_expect(due_before > 0 && portal.retired == 2, "grace deadline reported before escalation")
+    let _ = portal.advance_retiring(due_before + portal.GRACE_NS)
+    let limit = os_clock_ns() + 2000000000
+    while portal.retired > 0 && os_clock_ns() < limit {
+        let _ = portal.advance_retiring(due_before + portal.GRACE_NS)
+        if portal.retired == 0 { break }
+        var w: wait.Wait
+        wait.begin(&w)
+        wait.before(&w, limit)
+        let _ = wait.block(&w)
+    }
+    test_eq_i64(portal.retired, 0, "both escalated children reaped cleanly")
+
+    // Pending-start EOF while child is still alive must not block in proc_wait.
+    var ep: [64]u8
+    path_for(50, &ep[0])
+    let cm = make_create(&ep[0])
+    if cm == null { return }
+    portal.create(cm)
+    dbus_message_unref(cm)
+    let es = portal.find(&ep[0])
+    test_expect(es != null, "exiting session")
+    if es == null { return }
+    es.child = proc_spawn(["/bin/sh", "-c", "exec 1>&-; cat; exit 2"][..], &how)
+    test_expect(es.child != null, "eof-before-exit child")
+    if es.child == null { return }
+    let e_stdin = es.child.stdin_fd
+    es.child.stdin_fd = -1
+    let call_msg = make_create(&ep[0])
+    es.call = dbus_message_ref(call_msg)
+    dbus_message_unref(call_msg)
+    var w: wait.Wait
+    var eof_ready = false
+    let eof_limit = os_clock_ns() + 2000000000
+    while !eof_ready && os_clock_ns() < eof_limit {
+        wait.begin(&w)
+        let slot = wait.add(&w, es.child.stdout_fd as i32, wait.READ)
+        wait.before(&w, eof_limit)
+        if !wait.block(&w) { break }
+        if wait.ready(&w, slot) { eof_ready = true }
+    }
+    test_expect(eof_ready, "child closed stdout")
+    test_expect(portal.listen(es), "listen returns immediately on pending-start EOF")
+    test_expect(es.exiting && es.call != null && es.child != null && es.child.stdout_fd < 0, "session tracks async exit without polling closed stdout")
+    // Now let the child exit with code 2; advance_exiting reaps and answers the pending call.
+    os_close(e_stdin)
+    let end = os_clock_ns() + 2000000000
+    while es.exiting && os_clock_ns() < end {
+        let _ = portal.advance_exiting(0)
+        if !es.exiting { break }
+        wait.begin(&w)
+        wait.before(&w, end)
+        let _ = wait.block(&w)
+    }
+    test_expect(!es.exiting && es.call == null && es.child == null, "pending call answered asynchronously once child exits")
+}
+
 fn main() -> i64 {
     poll_capacity()
+    async_teardown()
     return test_finish()
 }

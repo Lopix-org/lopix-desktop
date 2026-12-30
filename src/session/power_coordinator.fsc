@@ -27,9 +27,10 @@ import lopix.service.client as svc
 import std.math
 import std.os
 
-extern "libc.so.6" fn poll(fds: *Poll, n: u64, ms: i32) -> i32
-struct Poll { fd: i32, events: i16, returned: i16 }
-
+// A pending decision owns no permission to act. It only asks the normal
+// event loop to check the same activity, policy and service generation again.
+struct Pending { until: i64, activity: u64, policy: u64, owner: u64 }
+enum Due { No, Waiting, Ready }
 // A refused or failed request is not repeated sooner than this.
 const RETRY_MS = 1000
 
@@ -53,7 +54,7 @@ struct Coordinator {
     more: bool,
     refresh_after: i64,
     // Nothing goes off by itself for now, see session.power_hold and session.game_mode.
-    held: bool,
+    held: bool, alarms: [2]Pending, after_lock: Pending,
     // Time of the last tick, and when it wants another look, or 0.
     looked_ms: u64, look_ms: u64,
 }
@@ -151,31 +152,33 @@ fn dispatch_services(c: *Coordinator) -> bool {
         if rc < 0 { ok = false }
         if rc > 0 { c.more = true }
     }
+    for kind in [idle.Kind.DisplaySleep,idle.Kind.SystemSleep] {
+        let p = &c.alarms[kind]
+        if p.until == 0 { continue }
+        let state = current(c,p)
+        if state == Due.Ready && possible(c,kind) { attempt(c,kind) }
+    }
     if c.brightness_open && br.dispatch(&c.brightness) > 0 { c.more = true }
     return ok
 }
 
-fn wait_current(c: *Coordinator, snap: *pi.Snapshot, ms: i64) -> bool {
-    let end = os_clock_ns() + ms * 1000000
-    loop {
-        let rc = step_inhibitors(c)
-        if rc < 0 { return false }
-        if pi.current(&c.inhibitors, &c.inhibitors.snapshot) { *snap = c.inhibitors.snapshot; return true }
-        let now = os_clock_ns()
-        if now > end { return false }
-        if rc > 0 { continue }
-        var w: svc.Interest
-        if !pi.interest(&c.inhibitors, &w) { return false }
-        var until = end
-        if w.deadline_us < (until / 1000) as u64 { until = w.deadline_us as i64 * 1000 }
-        let again = refresh_at(c)
-        if again != 0 && again < until { until = again }
-        var ms: i64
-        if until > now { ms = (until - now + 999999) / 1000000 }
-        var fds = [Poll { fd: w.fd, events: w.events, returned: 0 }]
-        // A signal ends the wait, so that powerd can stop at once.
-        if poll(&fds, 1, ms as i32) < 0 { return false }
+fn defer_check(c: *Coordinator, p: *Pending) -> bool {
+    if !pi.pending(&c.inhibitors) || !pi.available(&c.inhibitors) { return false }
+    *p = Pending { until:os_clock_ns()+2000000000,activity:c.tracker.activity_generation,
+        policy:c.tracker.policy_generation,owner:c.inhibitors.client.generation }
+    return true
+}
+fn current(c: *Coordinator, p: *Pending) -> Due {
+    if p.until == 0 { return Due.Ready }
+    let a = &c.inhibitors
+    if !c.held && os_clock_ns() < p.until && c.tracker.activity_generation == p.activity &&
+       c.tracker.policy_generation == p.policy && a.client.generation == p.owner &&
+       pi.available(a) && a.error == pi.Err.None {
+        if pi.pending(a) { return Due.Waiting }
+        if pi.current(a,&a.snapshot) { p.until = 0; return Due.Ready }
     }
+    p.until = 0
+    return Due.No
 }
 
 // The server's idle time and logind's inhibitors as they are now. False when
@@ -186,15 +189,17 @@ fn idle_for(c: *Coordinator, threshold: i64, fresh: *i64, snap: *pi.Snapshot) ->
     if sync.query_counter(c.display, c.source.counter, fresh) != 0 || *fresh < 0 { *fresh = -1; return false }
     if *fresh < threshold || !c.inhibitors_open { return false }
     if pi.current(&c.inhibitors, &c.inhibitors.snapshot) { *snap = c.inhibitors.snapshot; return true }
-    if !wait_current(c, snap, 2000) { return false }
-    if sync.query_counter(c.display, c.source.counter, fresh) != 0 || *fresh < 0 { *fresh = -1; return false }
-    return *fresh >= threshold
+    let a = &c.inhibitors
+    if !pi.pending(a) && pi.available(a) && os_clock_ns() >= c.refresh_after {
+        if !pi.refresh(a) { c.refresh_after = os_clock_ns()+RETRY_MS*1000000 }
+    }
+    return false
 }
 
 // What came of an accepted sleep is known, or the computer has woken up: as if
 // somebody had been there now, but only for the screen and sleep. The lock
 // (session.idle_lock) counts from the last input.
-fn resume(c: *Coordinator) { idle.resume(&c.tracker, now_ms()) }
+fn resume(c: *Coordinator) { c.after_lock = Pending {}; idle.resume(&c.tracker, now_ms()) }
 
 // The server knows nothing of a resume.
 fn counted(c: *const Coordinator, server_ms: i64) -> i64 {
@@ -214,16 +219,25 @@ fn look(c: *Coordinator, kind: idle.Kind, fresh: *i64, snap: *pi.Snapshot) -> bo
 
 // Whether an action that the sink has accepted is still wanted. For a sink
 // that needs a while before it can act.
-fn still_due(c: *Coordinator, kind: idle.Kind) -> bool {
-    var fresh: i64
+fn still_due(c: *Coordinator, kind: idle.Kind) -> Due {
+    let state = current(c,&c.after_lock)
+    if state != Due.Ready { return state }
+    var fresh: i64 = -1
     var snap: pi.Snapshot
-    return look(c, kind, &fresh, &snap) && idle.allowed(kind, &snap)
+    if look(c,kind,&fresh,&snap) {
+        if idle.allowed(kind,&snap) { return Due.Ready }
+    } else if fresh >= threshold_ms(c,kind) as i64 && defer_check(c,&c.after_lock) { return Due.Waiting }
+    return Due.No
 }
 
 fn attempt(c: *Coordinator, kind: idle.Kind) -> bool {
-    var fresh: i64
+    var fresh: i64 = -1
     var snap: pi.Snapshot
-    if !c.has_sink || !look(c, kind, &fresh, &snap) { return false }
+    if !c.has_sink || !possible(c,kind) { return false }
+    if !look(c,kind,&fresh,&snap) {
+        if fresh >= threshold_ms(c,kind) as i64 { defer_check(c,&c.alarms[kind]) }
+        return false
+    }
     let now = now_ms()
     // The alarm and the check above use the server's count, so propose must too.
     if c.woken { idle.confirm_idle(&c.tracker, now, fresh as u64) }
@@ -312,6 +326,8 @@ fn add_service(w: *wait.Wait, i: *const svc.Interest) {
 
 // What to wait for after dispatch_services and tick.
 fn watch(c: *Coordinator, w: *wait.Wait) {
+    wait.before(w,c.after_lock.until)
+    for &p in c.alarms { wait.before(w,p.until) }
     var blocked = false
     if c.source.available && c.tracker.has_activity {
         for kind in [idle.Kind.DisplaySleep, idle.Kind.SystemSleep] {

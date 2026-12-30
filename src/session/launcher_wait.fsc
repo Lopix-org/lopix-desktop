@@ -1,0 +1,197 @@
+// Bounded, event-driven waits for login startup helpers .
+// Both private dbus-daemon address discovery and dbus-update-activation-environment
+// use nonblocking descriptors, pidfd exit notification, cancellation checks,
+// and bounded termination so neither can hang login or poll every 5 ms.
+import session.children as ch
+import shared.event_wait as wait
+import std.fs
+import std.mem
+import std.os
+import std.process
+
+@link_name("fcntl")
+extern "libc.so.6" fn lw_fcntl(fd: i32, cmd: i32, arg: i32) -> i32
+@link_name("poll")
+extern "libc.so.6" fn lw_poll(fds: *LwPoll, n: u64, timeout: i32) -> i32
+
+struct LwPoll { fd: i32, events: i16, revents: i16 }
+
+const HELPER_TIMEOUT_MS = 5000
+const STOP_GRACE_MS = 200
+const FALLBACK_POLL_MS = 25
+
+enum HelperStatus { Ok, Missing, SpawnFailed, TimedOut, Cancelled, BadOutput, Exited }
+
+fn open_pidfd(p: *Process) -> i32 {
+    if p == null { return -1 }
+    let pid = proc_pid(p) as i32
+    if pid <= 0 { return -1 }
+    let fd = @syscall(434, pid, 0) as i32 // pidfd_open (O_CLOEXEC by default)
+    if fd < 0 { return -1 }
+    return fd
+}
+
+fn poll_step(fd0: i32, fd1: i32, sig_fd: i32, limit_ms: i64, polls: *i64) -> i32 {
+    var fds: [3]LwPoll
+    var n: u64 = 0
+    if fd0 >= 0 { fds[n] = LwPoll { fd: fd0, events: 1 }; n += 1 }
+    if fd1 >= 0 { fds[n] = LwPoll { fd: fd1, events: 1 }; n += 1 }
+    if sig_fd >= 0 { fds[n] = LwPoll { fd: sig_fd, events: 1 }; n += 1 }
+    if polls != null { *polls += 1 }
+    var ms = limit_ms
+    if ms < 0 { ms = 0 }
+    if ms > 60000 { ms = 60000 }
+    if n == 0 { os_sleep_ms(ms); return 0 }
+    return lw_poll(&fds[0], n, ms as i32)
+}
+
+fn wait_exit_brief(p: *Process, pidfd: i32, grace_ms: i64) -> bool {
+    let deadline = os_clock_ns() + grace_ms * 1000000
+    loop {
+        if proc_try_wait(p, null) != 0 { return true }
+        let left_ns = deadline - os_clock_ns()
+        if left_ns <= 0 { return proc_try_wait(p, null) != 0 }
+        var ms = (left_ns + 999999) / 1000000
+        if pidfd < 0 && ms > 10 { ms = 10 }
+        let _ = poll_step(pidfd, -1, -1, ms, null)
+    }
+    return false
+}
+
+// Terminate a helper with bounded waits so even a child stuck in kernel I/O
+// cannot stall login; the runner subreaper reaps any straggler later.
+fn stop_bounded(p: *Process, grace_ms: i64) {
+    if p == null { return }
+    let pidfd = open_pidfd(p)
+    defer { if pidfd >= 0 { let _ = os_close(pidfd as i64) } }
+    if proc_try_wait(p, null) == 0 {
+        let _ = ch.kill(proc_pid(p) as i32, 15)
+        if !wait_exit_brief(p, pidfd, grace_ms) {
+            let _ = proc_kill(p)
+            let _ = wait_exit_brief(p, pidfd, grace_ms)
+        }
+    }
+    proc_close(p)
+}
+
+fn valid_bus_addr(buf: *const u8, len: i64) -> bool {
+    return len >= 6 && buf[0] == 'u' && buf[1] == 'n' && buf[2] == 'i' && buf[3] == 'x' && buf[4] == ':'
+}
+
+fn drain_bus_line(p: *Process, addr_out: *u8, cap: i64, pos: *i64,
+                  done: *bool, eof: *bool, too_long: *bool) {
+    var chunk: [128]u8
+    loop {
+        let nr = proc_read_stdout(p, &chunk[0], 128)
+        if nr == -4 { continue } // EINTR
+        if nr == -11 { return }  // EAGAIN
+        if nr <= 0 { *eof = true; return }
+        for i in 0..nr {
+            let b = chunk[i]
+            if b == '\n' { *done = true; return }
+            if b == '\r' { continue }
+            if *pos >= cap - 1 { *too_long = true; return }
+            addr_out[*pos] = b
+            *pos += 1
+        }
+    }
+}
+
+fn read_bus_address(p: *Process, addr_out: *u8, cap: i64, limit_ms: i64,
+                    stopping: *i32, on_tick: fn(), polls_out: *i64) -> HelperStatus {
+    if p == null || addr_out == null || cap < 8 { return HelperStatus.BadOutput }
+    addr_out[0] = 0
+    if polls_out != null { *polls_out = 0 }
+    let _ = lw_fcntl(p.stdout_fd as i32, 4, 2048) // O_NONBLOCK
+    let pidfd = open_pidfd(p)
+    defer { if pidfd >= 0 { let _ = os_close(pidfd as i64) } }
+    let deadline = os_clock_ns() + limit_ms * 1000000
+    var pos: i64 = 0
+    var done = false
+    var eof = false
+    var too_long = false
+    loop {
+        if on_tick != null { on_tick() }
+        if stopping != null && @atomic_load(stopping, relaxed) != 0 {
+            addr_out[0] = 0
+            return HelperStatus.Cancelled
+        }
+        drain_bus_line(p, addr_out, cap, &pos, &done, &eof, &too_long)
+        if too_long { addr_out[0] = 0; return HelperStatus.BadOutput }
+        if done {
+            addr_out[pos] = 0
+            if valid_bus_addr(addr_out, pos) { return HelperStatus.Ok }
+            return HelperStatus.BadOutput
+        }
+        if eof {
+            addr_out[pos] = 0
+            if valid_bus_addr(addr_out, pos) { return HelperStatus.Ok }
+            if proc_try_wait(p, null) != 0 { return HelperStatus.Exited }
+            return HelperStatus.BadOutput
+        }
+        if proc_try_wait(p, null) != 0 {
+            drain_bus_line(p, addr_out, cap, &pos, &done, &eof, &too_long)
+            addr_out[pos] = 0
+            if !too_long && (done || eof) && valid_bus_addr(addr_out, pos) { return HelperStatus.Ok }
+            addr_out[0] = 0
+            return HelperStatus.Exited
+        }
+        let left_ns = deadline - os_clock_ns()
+        if left_ns <= 0 { addr_out[0] = 0; return HelperStatus.TimedOut }
+        var wait_ms = (left_ns + 999999) / 1000000
+        if pidfd < 0 && wait_ms > FALLBACK_POLL_MS { wait_ms = FALLBACK_POLL_MS }
+        let sig_fd = @atomic_load(&wait.signal_fd, relaxed) - 1
+        let _ = poll_step(p.stdout_fd as i32, pidfd, sig_fd, wait_ms, polls_out)
+    }
+    return HelperStatus.TimedOut
+}
+
+fn start_dbus_daemon(bin: *const u8, argv: []const *const u8, slot: *ch.Child,
+                     addr_out: *u8, cap: i64, limit_ms: i64,
+                     stopping: *i32, on_tick: fn(), polls_out: *i64) -> HelperStatus {
+    if !fs_exists(bin) { return HelperStatus.Missing }
+    var opts = ProcOpts { stdout_mode: PROC_STDIO_PIPE, stderr_mode: PROC_STDIO_NULL }
+    let dp = proc_spawn(argv, &opts)
+    if dp == null { return HelperStatus.SpawnFailed }
+    let st = read_bus_address(dp, addr_out, cap, limit_ms, stopping, on_tick, polls_out)
+    if st != HelperStatus.Ok {
+        stop_bounded(dp, STOP_GRACE_MS)
+        return st
+    }
+    *slot = ch.Child { process: dp }
+    return HelperStatus.Ok
+}
+
+fn wait_helper_exit(p: *Process, limit_ms: i64, stopping: *i32, on_tick: fn(), polls_out: *i64) -> HelperStatus {
+    if p == null { return HelperStatus.SpawnFailed }
+    if polls_out != null { *polls_out = 0 }
+    let pidfd = open_pidfd(p)
+    defer { if pidfd >= 0 { let _ = os_close(pidfd as i64) } }
+    let deadline = os_clock_ns() + limit_ms * 1000000
+    loop {
+        if proc_try_wait(p, null) != 0 { return HelperStatus.Ok }
+        if on_tick != null { on_tick() }
+        if stopping != null && @atomic_load(stopping, relaxed) != 0 { return HelperStatus.Cancelled }
+        let left_ns = deadline - os_clock_ns()
+        if left_ns <= 0 { return HelperStatus.TimedOut }
+        var wait_ms = (left_ns + 999999) / 1000000
+        if pidfd < 0 && wait_ms > FALLBACK_POLL_MS { wait_ms = FALLBACK_POLL_MS }
+        let sig_fd = @atomic_load(&wait.signal_fd, relaxed) - 1
+        let _ = poll_step(pidfd, -1, sig_fd, wait_ms, polls_out)
+    }
+    return HelperStatus.TimedOut
+}
+
+fn run_activation_env(bin: *const u8, argv: []const *const u8, limit_ms: i64,
+                      stopping: *i32, on_tick: fn(), polls_out: *i64) -> HelperStatus {
+    if !fs_exists(bin) { return HelperStatus.Missing }
+    let p = proc_spawn(argv, null)
+    if p == null { return HelperStatus.SpawnFailed }
+    let st = wait_helper_exit(p, limit_ms, stopping, on_tick, polls_out)
+    if st == HelperStatus.Ok {
+        proc_close(p)
+        return HelperStatus.Ok
+    }
+    stop_bounded(p, STOP_GRACE_MS)
+    return st
+}

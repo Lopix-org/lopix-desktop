@@ -15,14 +15,33 @@ const BATCH = 64
 struct Keys { conn: *void, root: u32, cover: u32 }
 fn lock_atoms(d: *const Display, saved: *Keys) -> Keys {
     if saved.conn != d.conn { *saved = Keys { conn:d.conn } }
-    if saved.root == 0 { saved.root = atom(d,LOCK_PROPERTY[..]) }
-    if saved.cover == 0 { saved.cover = atom(d,COVER_MARK[..]) }
+    if saved.root == 0 || saved.cover == 0 {
+        var r: u32 = saved.root
+        var c: u32 = saved.cover
+        let batch = [ask_atom(d,LOCK_PROPERTY[..],&r),ask_atom(d,COVER_MARK[..],&c)]
+        let _ = take_atoms(d,batch[..])
+        saved.root = r
+        saved.cover = c
+    }
     return *saved
 }
 
 // Which lock it is, the window that had the focus before, and the process that
 // keeps the lock screen alive.
 struct LockMark { stamp: u32, focus: u32, keeper: u32 }
+
+fn same_lock(m: *const LockMark, stamp: u32, keeper: u32) -> bool {
+    return m.stamp == stamp && m.keeper == keeper
+}
+
+extern "libxcb.so.1" fn xcb_configure_window(c: *void, id: u32, mask: u16, values: *const u32) -> u32
+
+// A cover can be gone by the time the request arrives. Neither the guard
+// nor the locker needs a round trip per window. Errors go to the event loop.
+fn raise_cover(d: *const Display, id: u32) {
+    let above = 0u32
+    xcb_configure_window(d.conn,id,64,&above)
+}
 
 fn read_lock_mark(d: *const Display, key: u32, out: *LockMark) -> bool {
     var words: [3]u32
@@ -40,8 +59,10 @@ fn write_lock_mark(d: *const Display, key: u32, m: LockMark) -> bool {
 // Whether a lock counts: covers of the last moment, and a mark that some program
 // has written without them, do not.
 fn screen_is_locked(d: *const Display) -> bool {
+    var keys: Keys
+    let k = lock_atoms(d,&keys)
     var m: LockMark
-    return read_lock_mark(d,atom(d,LOCK_PROPERTY[..]),&m) && covers_there(d,atom(d,COVER_MARK[..]))
+    return read_lock_mark(d,k.root,&m) && covers_there(d,k.cover)
 }
 
 // Whether a window is a cover of any lock screen, dead or alive.
@@ -51,38 +72,123 @@ fn cover_mark(d: *const Display, id: u32, mark: u32) -> bool {
     return get32(d,id,mark,LOCK_KIND,words[..]) == 1 && win.attributes(d,id,&a) == 0 && a.override_redirect
 }
 
-// A lock screen covers the screen, or is about to.
-fn covers_there(d: *const Display, mark: u32) -> bool {
-    var ids: [TREE_MAX]u32
-    var tree: win.Tree
-    if win.query_tree(d,d.screen.root,ids[..],&tree) != 0 { return false }
-    return scan(d,ids[..tree.count],mark,ask_cover,take_cover)
+// Only a --resume without _LOPIX_LOCK needs to walk root children before locking.
+fn need_left_scan(resume: bool, known: bool) -> bool {
+    return resume && !known
+}
+
+// Keep one representative window per distinct X client (resource_id_base).
+fn unique_clients(ids: []const u32, mask: u32, out: []u32) -> i64 {
+    var n = 0
+    for id in ids {
+        let base = id & ~mask
+        var dup = false
+        for j in 0..n {
+            if (out[j] & ~mask) == base { dup = true; break }
+        }
+        if !dup && n < out.len {
+            out[n] = id
+            n += 1
+        }
+    }
+    return n
+}
+
+fn take_attr(d: *const Display, cookie: u32, out: *win.Attributes) -> bool {
+    var err: *u8
+    let r = win.xcb_get_window_attributes_reply(d.conn,cookie,&err)
+    if r == null {
+        if err != null { d.release(err as *void) }
+        return false
+    }
+    defer d.release(r as *void)
+    if r.words[1] < 3 { return false }
+    *out = win.Attributes { visual: r.words[2], class_id: r.shorts[6], map_state: r.bytes[26],
+        override_redirect: r.bytes[27] != 0, colormap: r.words[7], all_events: r.words[8], your_events: r.words[9] }
+    return true
+}
+
+// Whether any window in ids is currently mapped, checking in batches of BATCH.
+fn any_mapped(d: *const Display, ids: []const u32) -> bool {
+    var start = 0
+    var cookies: [BATCH]u32
+    while start < ids.len {
+        var end = start+BATCH
+        if end > ids.len { end = ids.len }
+        for i in start..end { cookies[i-start] = win.xcb_get_window_attributes(d.conn,ids[i]) }
+        var found = false
+        for i in start..end {
+            var a: win.Attributes
+            if take_attr(d,cookies[i-start],&a) && a.map_state != 0 { found = true }
+        }
+        if found { return true }
+        start = end
+    }
+    return false
+}
+
+// Confirm override_redirect in one batch for windows that carried COVER_MARK.
+fn confirm_covers(d: *const Display, cand: []const u32, out: []u32, found: *i64) -> bool {
+    if cand.len == 0 { return false }
+    var cookies: [BATCH]u32
+    for i in 0..cand.len { cookies[i] = win.xcb_get_window_attributes(d.conn,cand[i]) }
+    var any = false
+    for i in 0..cand.len {
+        var a: win.Attributes
+        if take_attr(d,cookies[i],&a) && a.override_redirect {
+            any = true
+            if *found < out.len { out[*found] = cand[i]; *found += 1 }
+        }
+    }
+    return any
 }
 
 fn ask_cover(d: *const Display, id: u32, mark: u32) -> u32 {
     return ask32(d,id,mark,LOCK_KIND,1)
 }
 
-fn take_cover(d: *const Display, id: u32, cookie: u32) -> bool {
+fn take_mark(d: *const Display, id: u32, cookie: u32) -> bool {
     var words: [1]u32
-    var a: win.Attributes
-    return take32(d,cookie,LOCK_KIND,words[..]) == 1 &&
-           win.attributes(d,id,&a) == 0 && a.override_redirect
+    return take32(d,cookie,LOCK_KIND,words[..]) == 1
 }
 
-fn scan(d: *const Display, ids: []const u32, mark: u32,
-        ask: fn(*const Display,u32,u32) -> u32, take: fn(*const Display,u32,u32) -> bool) -> bool {
+// A positive property read alone does not make a cover. Drain every reply
+// in the batch, then check the attributes of just the candidates together.
+// Keep QueryTree order, including across batches.
+fn scan(d: *const Display, ids: []const u32, mark: u32, out: []u32, first: bool,
+        ask: fn(*const Display,u32,u32) -> u32, take: fn(*const Display,u32,u32) -> bool,
+        confirm: fn(*const Display,[]const u32,[]u32,*i64) -> bool) -> i64 {
     var start = 0
+    var found = 0
     var cookies: [BATCH]u32
+    var cand: [BATCH]u32
     while start < ids.len {
         var end = start+BATCH
         if end > ids.len { end = ids.len }
         for i in start..end { cookies[i-start] = ask(d,ids[i],mark) }
-        // A match or a window going away must not strand any XCB reply.
-        var found = false
-        for i in start..end { if take(d,ids[i],cookies[i-start]) { found = true } }
-        if found { return true }
+        var n = 0
+        for i in start..end {
+            if take(d,ids[i],cookies[i-start]) { cand[n] = ids[i]; n += 1 }
+        }
+        if confirm(d,cand[..n],out,&found) && first { break }
         start = end
     }
-    return false
+    return found
+}
+
+fn covers_any(d: *const Display, ids: []const u32, mark: u32) -> bool {
+    var one: [1]u32
+    return scan(d,ids,mark,one[..],true,ask_cover,take_mark,confirm_covers) > 0
+}
+
+fn covers_in(d: *const Display, ids: []const u32, mark: u32, out: []u32) -> i64 {
+    return scan(d,ids,mark,out,false,ask_cover,take_mark,confirm_covers)
+}
+
+// A lock screen covers the screen, or is about to.
+fn covers_there(d: *const Display, mark: u32) -> bool {
+    var ids: [TREE_MAX]u32
+    var tree: win.Tree
+    if win.query_tree(d,d.screen.root,ids[..],&tree) != 0 { return false }
+    return covers_any(d,ids[..tree.count],mark)
 }

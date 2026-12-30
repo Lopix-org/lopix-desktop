@@ -20,9 +20,11 @@ import shell.status_parts as parts
 import shell.window_icon as window_icon
 import std.math
 import std.mem
+import std.sync
 
 extern "libglib-2.0.so.0" fn g_filename_from_uri(uri: *const u8, host: **u8, error: **void) -> *u8
 extern "libglib-2.0.so.0" fn g_free(p: *void)
+extern "libglib-2.0.so.0" fn g_idle_add(cb: fn(*void) -> i32, data: *void) -> u32
 extern "libcairo.so.2" fn cairo_surface_destroy(s: *void)
 extern "libcairo.so.2" fn cairo_mask_surface(cr: *void, surface: *void, x: f64, y: f64)
 extern "libcairo.so.2" fn cairo_translate(cr: *void, x: f64, y: f64)
@@ -35,17 +37,73 @@ extern "libc.so.6" fn fclose(f: *void) -> i32
 const FILE_LIMIT = 1048576
 const SIDE_LIMIT = 1024
 const PICTURES = 16
-// What a name or a path led to. No surface: nothing that can be shown.
-struct Picture { name: [257]u8, surface: *void, symbolic: bool }
+const QUEUE = 16
+
+enum SlotState { Empty, Pending, Ready, Failed }
+// What a name or a path led to. Pending paints fallback until worker completes.
+struct Picture { name: [257]u8, state: i64, gen: i64, surface: *void, symbolic: bool }
 var pictures: [PICTURES]Picture
 var next_slot: i64
+var generation: i64 = 1
 
-// A file or icon theme can have changed until the panel opens again.
-fn forget() {
+// Single reusable worker for notification file paths (/ and file://).
+// 1. Ownership: static FileWorker guarded by lock; fixed path copies, worker owns
+//    decoded Cairo surfaces until take_ready() transfers them to pictures[].
+// 2. Asker gone: forget() bumps generation and drops stale queued/completed items;
+//    in-flight decodes with stale gen destroy their surface immediately.
+// 3. Worker never comes back: bounded QUEUE drops excess without blocking UI;
+//    UI paints fallback immediately and shutdown() detaches if worker is busy.
+// 4. Order: single worker drains FIFO, skips stale generations, and take_ready()
+//    adopts only results matching the current generation.
+struct FileJob { name: [257]u8, gen: i64 }
+struct FileResult { name: [257]u8, gen: i64, surface: *void, symbolic: bool }
+struct FileWorker {
+    lock: Mutex, bell: CondVar, thread: Thread,
+    started: bool, busy: bool, stopping: bool,
+    cur_gen: i64,
+    q: [QUEUE]FileJob, q_head: i64, q_count: i64,
+    res: [QUEUE]FileResult, r_count: i64,
+    decode: fn(*const u8, *bool) -> *void,
+}
+var worker: FileWorker
+
+fn wake_icons(data: *void) -> i32 { return 0 }
+
+fn clear_pictures() {
     for &p in pictures {
         if p.surface != null { cairo_surface_destroy(p.surface) }
         *p = Picture {}
     }
+    next_slot = 0
+}
+
+// A file or icon theme can have changed until the panel opens again.
+fn forget() {
+    clear_pictures()
+    generation += 1
+    mutex_lock(&worker.lock)
+    worker.cur_gen = generation
+    worker.q_head = 0
+    worker.q_count = 0
+    for i in 0..worker.r_count {
+        if worker.res[i].surface != null { cairo_surface_destroy(worker.res[i].surface) }
+        worker.res[i] = FileResult {}
+    }
+    worker.r_count = 0
+    mutex_unlock(&worker.lock)
+}
+
+fn shutdown() {
+    forget()
+    mutex_lock(&worker.lock)
+    if !worker.started || worker.stopping { mutex_unlock(&worker.lock); return }
+    // A detached decoder still owns its static state. Leave the stop
+    // request set so a late return will dispose of the image and exit.
+    worker.stopping = true
+    let busy = worker.busy
+    cond_notify_one(&worker.bell)
+    mutex_unlock(&worker.lock)
+    if busy { thread_detach(&worker.thread) } else { let _ = thread_join(&worker.thread) }
 }
 
 fn whole(bytes: []const u8) -> i64 {
@@ -84,8 +142,10 @@ fn str_starts(text: *const u8, start: *const u8) -> bool {
     for i in 0..str_len(start) { if text[i] != start[i] { return false } }
     return true
 }
-
-fn load(name: *const u8, symbolic: *bool) -> *void {
+fn is_file_ref(name: *const u8) -> bool {
+    return name[0] == '/' || str_starts(name,"file://")
+}
+fn decode_file_ref(name: *const u8, symbolic: *bool) -> *void {
     *symbolic = false
     if name[0] == '/' { return load_file(name,symbolic) }
     if str_starts(name,"file://") {
@@ -94,25 +154,154 @@ fn load(name: *const u8, symbolic: *bool) -> *void {
         defer g_free(path)
         return load_file(path,symbolic)
     }
-    for i in 0..str_len(name) { if name[i] == '/' || name[i] == ':' { return null } }
-    let store = icache.default_store()
-    if store == null { return null }
-    let one: [1]*const u8 = [name]
-    let mask = idec.SymbolicColors { ink: 0xffffffu32, ok: 0x33d17au32, warning: 0xf6d32du32, error: 0xe01b24u32 }
-    return icache.store_acquire_sync_ex(store,one[..],null,64,100,ilook.ICON_FLAG_DESKTOP_NAME,mask,symbolic)
+    return null
+}
+
+fn file_worker_loop(w: *FileWorker) {
+    while true {
+        mutex_lock(&w.lock)
+        while !w.stopping && w.q_count == 0 { cond_wait(&w.bell,&w.lock) }
+        if w.stopping { mutex_unlock(&w.lock); return }
+        let job = w.q[w.q_head]
+        w.q[w.q_head] = FileJob {}
+        w.q_head = (w.q_head+1)%QUEUE
+        w.q_count -= 1
+        if job.gen != w.cur_gen { mutex_unlock(&w.lock); continue }
+        var dec = w.decode
+        if dec == null { dec = decode_file_ref }
+        w.busy = true
+        mutex_unlock(&w.lock)
+
+        var sym = false
+        let surf = dec(&job.name[0],&sym)
+
+        mutex_lock(&w.lock)
+        w.busy = false
+        var notify = false
+        if !w.stopping && job.gen == w.cur_gen && w.r_count < QUEUE {
+            w.res[w.r_count] = FileResult { name:job.name,gen:job.gen,surface:surf,symbolic:sym }
+            w.r_count += 1
+            notify = true
+        } else if surf != null {
+            cairo_surface_destroy(surf)
+        }
+        mutex_unlock(&w.lock)
+        if notify { let _ = g_idle_add(wake_icons,null) }
+    }
+}
+
+fn enqueue_file(name: *const u8, gen: i64) -> bool {
+    mutex_lock(&worker.lock)
+    if worker.cur_gen == 0 { worker.cur_gen = gen }
+    // Reserve a completion slot as well. A full result array must never
+    // strand a pending picture after its request has been accepted.
+    var outstanding = worker.q_count+worker.r_count
+    if worker.busy { outstanding += 1 }
+    if worker.stopping || outstanding >= QUEUE { mutex_unlock(&worker.lock); return false }
+    for k in 0..worker.q_count {
+        let idx = (worker.q_head+k)%QUEUE
+        if worker.q[idx].gen == gen && str_equal(&worker.q[idx].name,name) {
+            mutex_unlock(&worker.lock)
+            return true
+        }
+    }
+    if !worker.started {
+        mem_enable_mt()
+        worker.stopping = false
+        worker.thread = thread_spawn(file_worker_loop,&worker)
+        if !thread_valid(worker.thread) { mutex_unlock(&worker.lock); return false }
+        worker.started = true
+    }
+    let tail = (worker.q_head+worker.q_count)%QUEUE
+    worker.q[tail] = FileJob { gen:gen }
+    bounded(worker.q[tail].name[..],name)
+    worker.q_count += 1
+    cond_notify_one(&worker.bell)
+    mutex_unlock(&worker.lock)
+    return true
+}
+
+fn find_slot(name: *const u8) -> *Picture {
+    for &p in pictures {
+        if p.state != SlotState.Empty && p.gen == generation && str_equal(&p.name,name) { return p }
+    }
+    return null
+}
+fn alloc_slot(name: *const u8) -> *Picture {
+    let existing = find_slot(name)
+    if existing != null { return existing }
+    let p = &pictures[next_slot]
+    next_slot = (next_slot+1)%PICTURES
+    if p.surface != null { cairo_surface_destroy(p.surface) }
+    *p = Picture { gen:generation }
+    bounded(p.name[..],name)
+    return p
+}
+
+// Adopts completed background file decodes on the UI thread. Returns true when
+// at least one newly decoded surface is ready to repaint.
+fn take_ready() -> bool {
+    var ready: [QUEUE]FileResult
+    var count = 0
+    mutex_lock(&worker.lock)
+    count = worker.r_count
+    for i in 0..count {
+        ready[i] = worker.res[i]
+        worker.res[i] = FileResult {}
+    }
+    worker.r_count = 0
+    mutex_unlock(&worker.lock)
+    var painted = false
+    for i in 0..count {
+        let r = &ready[i]
+        if r.gen != generation {
+            if r.surface != null { cairo_surface_destroy(r.surface) }
+            continue
+        }
+        let p = alloc_slot(&r.name[0])
+        if p.surface != null { cairo_surface_destroy(p.surface) }
+        p.surface = r.surface
+        p.symbolic = r.symbolic
+        p.gen = generation
+        if r.surface != null { p.state = SlotState.Ready; painted = true }
+        else { p.state = SlotState.Failed }
+    }
+    return painted
+}
+
+fn slot_state(name: *const u8) -> i64 {
+    let p = find_slot(name)
+    if p == null { return SlotState.Empty }
+    return p.state
 }
 
 fn picture(name: *const u8, symbolic: *bool) -> *void {
     *symbolic = false
     if name[0] == 0 { return null }
-    for &p in pictures { if str_equal(&p.name,name) { *symbolic = p.symbolic; return p.surface } }
-    let p = &pictures[next_slot]
-    next_slot = (next_slot+1)%PICTURES
-    if p.surface != null { cairo_surface_destroy(p.surface) }
+    let hit = find_slot(name)
+    if hit != null {
+        if hit.state == SlotState.Ready { *symbolic = hit.symbolic; return hit.surface }
+        return null
+    }
+    if is_file_ref(name) {
+        if str_len(name) >= 257 { return null }
+        if !enqueue_file(name,generation) { return null }
+        let p = alloc_slot(name)
+        p.state = SlotState.Pending
+        return null
+    }
+    for i in 0..str_len(name) { if name[i] == '/' || name[i] == ':' { return null } }
+    let store = icache.default_store()
+    if store == null { return null }
+    let one: [1]*const u8 = [name]
+    let mask = idec.SymbolicColors { ink: 0xffffffu32, ok: 0x33d17au32, warning: 0xf6d32du32, error: 0xe01b24u32 }
     var sym = false
-    let surf = load(name,&sym)
-    *p = Picture { surface:surf,symbolic:sym }
-    bounded(p.name[..],name)
+    let surf = icache.store_acquire_cached_ex(store,one[..],null,64,100,ilook.ICON_FLAG_DESKTOP_NAME,mask,true,&sym)
+    if surf == null { return null }
+    let p = alloc_slot(name)
+    p.surface = surf
+    p.symbolic = sym
+    p.state = SlotState.Ready
     *symbolic = sym
     return p.surface
 }
@@ -126,7 +315,7 @@ fn app_of(n: *const Notice) -> i64 {
         let found = catalog.task_app(&id)
         if found >= 0 { return found }
     }
-    return catalog.named(&n.app)
+    return catalog.named_cached(&n.app)
 }
 
 // For what the Shell itself has to say, see own_notices.

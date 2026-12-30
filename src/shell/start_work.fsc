@@ -1,0 +1,297 @@
+// One lane for Start's filesystem work. The UI owns the request counters
+// and pending target. Each kind has only its newest unanswered request.
+// The worker owns the single Job from dispatch to completion. No borrowed
+// strings cross that boundary and no lock is held across a filesystem call.
+import shared.effects as fx
+import shared.layout_file as files
+import shell.catalog as catalog
+import shell.start_places as spots
+import shell.start_picture as face
+import shell.start_recent as recent
+import shell.start_host as host
+import shell.start_menu as menu
+import shell.start_app_menu as app_menu
+import shell.run_command as command
+import shell.shell_state as st
+import shell.platform as platform
+import shell.task_menu as task_menu
+import lopix.draw.text as text_api
+import std.mem
+import std.sync
+import std.fs
+
+extern "libgobject-2.0.so.0" fn g_object_ref(p: *void) -> *void
+extern "libglib-2.0.so.0" fn g_path_get_dirname(path: *const u8) -> *u8
+
+enum Kind { Check, Effects, Catalog, Portrait, Places, Count }
+enum Action { File, Place, Parent, With, Terminal, Home }
+struct Target {
+    path: [4097]u8, action: i64, row: i64, ino: u64, generation: u64,
+    catalog_id: i64, place: i64, spot: i64, consent: i64,
+}
+struct Job {
+    kind: i64, seq: i64, initial: bool, settings: bool, apps: catalog.Snapshot,
+    places: spots.Snapshot, photo: face.Portrait, handler: *void,
+    target: Target, commit: bool, ok: bool, folder: bool, blur: bool,
+}
+struct Worker {
+    lock: Mutex, bell: CondVar, thread: Thread, stopping: bool,
+    sent: bool, done: bool, job: Job,
+}
+var w: Worker
+var want: [5]i64
+var sent: [5]i64
+var effect_seq: i64
+var blur_enabled: bool
+var pending: Target
+var consent: i64
+var busy: bool
+var places_timer: u32
+var first: bool = true
+
+fn wake(data: *void) -> i32 { return 0 }
+
+fn valid(t: *const Target,folder: *bool) -> bool {
+    if t.row >= 0 { return recent.check_file(&t.path,t.ino) == recent.Status.Ok }
+    if t.action == Action.Parent { return true }
+    if t.action != Action.File { *folder = true; return spots.there(&t.path) }
+    var s: FsStat
+    if fs_stat(&t.path,&s) != 0 { return false }
+    *folder = s.kind == FS_KIND_DIR
+    return *folder || s.kind == FS_KIND_FILE
+}
+
+// An approved invocation can itself touch the filesystem (including GIO's
+// handler discovery). Run it here too. No drawing, menu or X state is used.
+fn launch(j: *Job) -> bool {
+    let t = &j.target
+    let path = &t.path
+    if t.row >= 0 && (recent.check_file(path,t.ino) != recent.Status.Ok ||
+        t.consent != @atomic_load(&consent,acquire)) { return false }
+    match t.action {
+        Action.Terminal => { return command.run_terminal_in(path) }
+        Action.With => { return platform.sibling("lopix-open-with",true,"--file",path) }
+        Action.Parent => {
+            let parent = g_path_get_dirname(path)
+            if parent == null { return false }
+            defer spots.g_free(parent as *void)
+            return spots.there(parent) && spots.launch(j.handler,parent)
+        }
+    }
+    if j.folder { return spots.launch(j.handler,path) }
+    return host.launch_file(path)
+}
+
+fn clean(j: *Job) {
+    if j.handler != null { text_api.g_object_unref(j.handler); j.handler = null }
+    if j.kind == Kind.Catalog { catalog.discard(&j.apps) }
+    j.target = Target {}
+}
+fn read_blur() -> bool {
+    var e = fx.default_effects()
+    var path: [4096]u8
+    let n = files.desktop_directory(path[..])
+    if n > 0 && n+14 <= 4096 {
+        mem_copy_bytes(&path[n],"/effects.conf",14)
+        let _ = fx.read_effects(&path,&e)
+    }
+    return e.blur_enabled
+}
+
+fn run(worker: *Worker) {
+    loop {
+        mutex_lock(&worker.lock)
+        while !worker.sent && !worker.stopping { cond_wait(&worker.bell,&worker.lock) }
+        let stop = worker.stopping
+        worker.sent = false
+        mutex_unlock(&worker.lock)
+        let j = &worker.job
+        if stop { clean(j); return }
+        match j.kind {
+            Kind.Catalog => {
+                catalog.discover(&j.apps,j.initial)
+                j.settings = platform.settings(false)
+            }
+            Kind.Effects => { j.blur = read_blur() }
+            Kind.Portrait => { face.probe(&j.photo) }
+            Kind.Places => { spots.discover(&j.places,j.handler) }
+            Kind.Check => {
+                if j.commit { j.ok = launch(j) }
+                else { j.ok = valid(&j.target,&j.folder) }
+            }
+        }
+        mutex_lock(&worker.lock)
+        worker.done = true
+        mutex_unlock(&worker.lock)
+        platform.g_idle_add(wake,null)
+    }
+}
+
+fn request(kind: i64) -> bool {
+    if w.stopping { return false }
+    if !thread_valid(w.thread) {
+        mem_enable_mt()
+        w.thread = thread_spawn(run,&w)
+        if !thread_valid(w.thread) { return false }
+    }
+    want[kind] += 1
+    return true
+}
+
+// In one burst of typing only the last edit asks for another snapshot.
+fn refresh_places(data: *void) -> i32 {
+    places_timer = 0
+    if host.is_open() { request(Kind.Places) }
+    return 0
+}
+fn search_changed(typing: bool) {
+    cancel()
+    if places_timer != 0 { platform.g_source_remove(places_timer); places_timer = 0 }
+    if typing { places_timer = platform.g_timeout_add(180,refresh_places,null) }
+}
+
+// Closing Start or replacing the request withdraws an uncommitted check.
+// A new consent epoch also invalidates a recent file during final revalidation.
+fn cancel() {
+    if pending.action == Action.Home { return }
+    pending = Target {}
+    want[Kind.Check] += 1
+    sent[Kind.Check] = want[Kind.Check]
+}
+fn forget_recent() {
+    @atomic_store(&consent,@atomic_load(&consent,relaxed)+1,release)
+    if pending.generation != 0 { cancel() }
+}
+fn current(t: *const Target) -> bool {
+    if t.action != Action.Home && !host.is_open() { return false }
+    if t.row >= 0 {
+        let m = &host.h.model.recent_model
+        return m.enabled && m.loaded && t.generation == m.generation && t.row < m.count &&
+            m.entries[t.row].ino == t.ino && str_equal(&m.entries[t.row].identity,&t.path)
+    }
+    if t.place >= 0 {
+        return t.catalog_id == catalog.generation && t.place < catalog.locations &&
+            catalog.places[t.place].spot == t.spot && str_equal(catalog.places[t.place].path,&t.path)
+    }
+    return true
+}
+fn ask(action: i64,path: *const u8,row: i64,place: i64) -> bool {
+    if path == null || path[0] == 0 || str_len(path) > recent.MAX_PATH { return false }
+    var t = Target { action:action,row:row,place:place,catalog_id:catalog.generation }
+    mem_copy_bytes(&t.path,path,str_len(path)+1)
+    if row >= 0 {
+        let m = &host.h.model.recent_model
+        if row >= m.count { return false }
+        t.ino = m.entries[row].ino; t.generation = m.generation
+        t.consent = @atomic_load(&consent,acquire)
+    }
+    if place >= 0 {
+        if place >= catalog.locations { return false }
+        t.spot = catalog.places[place].spot
+    }
+    if !current(&t) || !request(Kind.Check) { return false }
+    pending = t
+    return true
+}
+
+fn send() {
+    mutex_lock(&w.lock)
+    busy = true; w.sent = true; w.done = false
+    mutex_unlock(&w.lock)
+    cond_notify_one(&w.bell)
+}
+fn dispatch() {
+    if busy || !thread_valid(w.thread) { return }
+    for k in 0..Kind.Count {
+        if sent[k] == want[k] { continue }
+        sent[k] = want[k]
+        let j = &w.job
+        j.kind = k; j.seq = want[k]; j.initial = first
+        if k == Kind.Check {
+            if !current(&pending) { pending = Target {}; continue }
+            j.target = pending
+            j.commit = false; j.folder = false
+        }
+        if k == Kind.Portrait { j.photo = face.Portrait {} }
+        if k == Kind.Places { j.places = spots.Snapshot {} }
+        if (k == Kind.Places || k == Kind.Check) && catalog.folders != null {
+            j.handler = g_object_ref(catalog.folders)
+        }
+        send()
+        return
+    }
+}
+fn answered() -> bool {
+    if !busy { return false }
+    mutex_lock(&w.lock)
+    let done = w.done
+    mutex_unlock(&w.lock)
+    return done
+}
+
+// At most one completion per turn. Check the request generation before
+// touching any live model. Escape, a new click or opt-out wins over a late stat.
+fn service() -> bool {
+    if !answered() { dispatch(); return false }
+    busy = false
+    let j = &w.job
+    if j.kind == Kind.Check && j.commit {
+        if !j.ok && j.target.action != Action.Home && !host.is_open() &&
+            (j.target.row < 0 || j.target.consent == @atomic_load(&consent,acquire)) {
+            if j.target.action == Action.Terminal { app_menu.say("There is no terminal app to open.","",null) }
+            else { app_menu.say("This could not be opened.","",null) }
+        }
+    } else if j.seq == want[j.kind] {
+        match j.kind {
+            Kind.Catalog => {
+                menu.update_catalog(&j.apps,first,j.settings)
+                first = false
+                task_menu.note()
+                request(Kind.Places)
+            }
+            Kind.Effects => { effect_seq = j.seq; blur_enabled = j.blur }
+            Kind.Places => { if spots.adopt(&j.places) { menu.places_changed() } }
+            Kind.Portrait => {
+                let old = face.picture()
+                face.adopt(&j.photo)
+                if old != face.picture() { st.dirty = true }
+            }
+            Kind.Check => {
+                pending = Target {}
+                if current(&j.target) {
+                    let needs_handler = j.target.action == Action.Parent ||
+                        (j.folder && j.target.action != Action.Terminal && j.target.action != Action.With)
+                    if j.ok && (!needs_handler || j.handler != null) {
+                        if j.target.action != Action.Home { menu.dismiss() }
+                        j.commit = true
+                        send()
+                        return true
+                    }
+                    if j.target.action != Action.Home {
+                        var why = "This could not be opened."
+                        if needs_handler && j.handler == null { why = "There is no file manager." }
+                        else if j.target.place >= 0 { why = "This folder is gone."; request(Kind.Places) }
+                        host.set_notice(why)
+                        st.dirty = true
+                    }
+                }
+            }
+        }
+    }
+    clean(j)
+    dispatch()
+    return true
+}
+
+fn stop() {
+    search_changed(false)
+    forget_recent()
+    if !thread_valid(w.thread) { return }
+    mutex_lock(&w.lock)
+    w.stopping = true
+    let waiting = busy && !w.done
+    mutex_unlock(&w.lock)
+    cond_notify_one(&w.bell)
+    // All storage is process-lifetime. Never join a blocked mount.
+    if waiting { thread_detach(&w.thread) } else { let _ = thread_join(&w.thread) }
+}

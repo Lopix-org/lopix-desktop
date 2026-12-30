@@ -1,10 +1,14 @@
 // A single private snapshot. Only the worker touches it from spawn until
 // completion. The main thread owns the generation and the last adopted stat.
 import shell.start_recent as recent
+import shell.platform as platform
+import shell.start_watch as watch
+import std.os as os
 import std.fs
 import std.mem
 import std.sync
 
+extern "libglib-2.0.so.0" fn g_get_monotonic_time() -> i64
 extern "libglib-2.0.so.0" fn g_idle_add(cb: fn(*void) -> i32, data: *void) -> u32
 
 var worker: Thread
@@ -15,11 +19,87 @@ var base: u64
 var snapshot: recent.Model
 var scan: recent.Scan
 var status: recent.Status
+// From begin through join only the loader owns the watch. It installs it
+// before opening the file, closing the read/adoption race even across rename.
+// The UI only drains a nonblocking descriptor, never resolves a pathname.
+var new_files: i32 = -1
+var files: i32 = -1
+var source: u32
+var notified: bool
+var retry_at: i64
+var changed: bool
+var leaf: i64
 var accepted: FsStat
+var accepted_generation: u64
+var retry: bool
+var unchanged: bool
+
+fn unwatch() {
+    notified = false
+    if source != 0 { platform.g_source_remove(source); source = 0 }
+    if files >= 0 { os.os_close(files as i64); files = -1 }
+}
+fn follow() -> i32 {
+    var parent = snapshot.source
+    leaf = snapshot.source_len
+    while leaf > 0 && parent[leaf-1] != '/' { leaf -= 1 }
+    if leaf == 0 { return -1 }
+    if leaf == 1 { parent[1] = 0 } else { parent[leaf-1] = 0 }
+    let fd = watch.inotify_init1(0x80800)
+    if fd >= 0 && watch.inotify_add_watch(fd,&parent,watch.MASK as u32) < 0 {
+        os.os_close(fd as i64)
+        return -1
+    }
+    return fd
+}
+fn events(path: *const u8) -> bool {
+    if files < 0 { return false }
+    var data: [4096]u8
+    // Overflow, watch loss or more than a bounded batch warrants a rescan.
+    for i in 0..4 {
+        let n = os.os_read(files as i64,&data,4096)
+        if n == -11 { return false }
+        if n <= 0 { return true }
+        var at = 0
+        while at+16 <= n {
+            var head: [4]u32
+            mem_copy_bytes(&head as *u8,&data[at],16)
+            if head[3] == 0 || str_equal(&data[at+16],path+leaf) { return true }
+            at += 16+head[3] as i64
+        }
+    }
+    return true
+}
+fn readable(fd: i32, flags: i32, data: *void) -> i32 { notified = true; return 1 }
+fn dirty(m: *const recent.Model,now: i64) -> bool {
+    if running() { return false }
+    if notified { notified = false; changed = events(&m.source) }
+    if !changed && (retry_at == 0 || now < retry_at) { return false }
+    unwatch()
+    changed = false; retry_at = 0
+    return true
+}
 
 fn wake(data: *void) -> i32 { return 0 }
 fn read(ctx: *i64) {
-    status = recent.read_snapshot(&snapshot,&scan,&cancelled)
+    new_files = -1
+    if !recent.cancelled(&cancelled) { new_files = follow() }
+    unchanged = false
+    if retry && !recent.cancelled(&cancelled) {
+        let _ = fs_lstat(&snapshot.source,&scan.signature)
+        unchanged = recent.same_source(&accepted,&scan.signature)
+    }
+    if unchanged { status = recent.Status.Ok }
+    else { status = recent.read_snapshot(&snapshot,&scan,&cancelled) }
+    var end: FsStat
+    if !recent.cancelled(&cancelled) {
+        let _ = fs_lstat(&snapshot.source,&end)
+        if !recent.same_source(&end,&scan.signature) { status = recent.Status.Changed }
+    }
+    if recent.cancelled(&cancelled) {
+        if new_files >= 0 { os.os_close(new_files as i64); new_files = -1 }
+        recent.forget(&snapshot)
+    }
     @atomic_store(&finished,1,release)
     g_idle_add(wake,null)
 }
@@ -27,21 +107,27 @@ fn read(ctx: *i64) {
 fn running() -> bool { return thread_valid(worker) }
 fn ready() -> bool { return running() && @atomic_load(&finished,acquire) != 0 }
 fn cancel() {
+    changed = false; retry_at = 0; accepted_generation = 0
     if running() { @atomic_store(&cancelled,1,release) }
+    else { unwatch() }
 }
 
 fn stop() {
-    if running() {
-        cancel()
-        let _ = thread_join(&worker)
-    }
+    cancel()
+    // The worker owns static storage until it finishes, even if the home
+    // directory never answers. A later poll reaps it if the host restarts.
+    if running() && !ready() { return }
+    if running() { let _ = thread_join(&worker); files = new_files }
+    unwatch()
     recent.forget(&snapshot)
-    accepted = FsStat {}
 }
 
 fn begin(m: *const recent.Model) -> bool {
     if running() || !m.enabled { return false }
+    unwatch()
+    changed = false; retry_at = 0
     base = m.generation
+    retry = base != 0 && base == accepted_generation
     scan = recent.Scan {}
     snapshot.generation = base
     snapshot.enabled = true
@@ -50,28 +136,35 @@ fn begin(m: *const recent.Model) -> bool {
     snapshot.source_len = m.source_len
     @atomic_store(&finished,0,relaxed)
     @atomic_store(&cancelled,0,relaxed)
+    mem_enable_mt()
     worker = thread_spawn(read,&token)
     if running() { return true }
     recent.forget(&snapshot)
+    retry_at = g_get_monotonic_time()+10000000
     return false
-}
-
-fn matches(path: *const u8, expected: *const FsStat) -> bool {
-    var st: FsStat
-    let _ = fs_lstat(path,&st)
-    return recent.same_source(&st,expected)
 }
 
 fn take(m: *recent.Model) -> bool {
     if !ready() { return false }
     let _ = thread_join(&worker)
+    files = new_files
     defer recent.forget(&snapshot)
     if recent.cancelled(&cancelled) || !m.enabled || m.generation != base ||
        m.cutoff != snapshot.cutoff || !str_equal(&m.source,&snapshot.source) ||
-       status == recent.Status.Changed || !matches(&m.source,&scan.signature) { return false }
-    accepted = scan.signature
+       status == recent.Status.Changed || events(&m.source) {
+        unwatch()
+        changed = m.enabled
+        return false
+    }
+    if files >= 0 { source = platform.g_unix_fd_add(files,1,readable,null) }
+    // No watch (for example, a missing data directory): retry on the
+    // worker, infrequently. No UI-thread stat even on this path.
+    if source == 0 { retry_at = g_get_monotonic_time()+10000000 }
+    if unchanged { return false }
     recent.invalidate_selection(m)
     m.generation += 1
+    accepted_generation = m.generation
+    accepted = scan.signature
     m.entries = snapshot.entries
     m.count = snapshot.count
     m.loaded = snapshot.loaded

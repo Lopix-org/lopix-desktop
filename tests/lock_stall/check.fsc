@@ -1,0 +1,185 @@
+//  quick test: stuck verifier retirement, single SIGKILL, no 0 ms poll spin
+// after timeout or stdout EOF, immediate retry, and rejection of obsolete verdicts.
+import session.lock_check as chk
+import std.mem
+import std.os
+import std.process
+import std.testing
+
+extern "libc.so.6" fn kill(pid: i32, sig: i32) -> i32
+
+var g_fake_kills: i64
+// Simulates uninterruptible kernel I/O (D-state) where SIGKILL does not end
+// the child until the kernel wait finishes.
+fn dstate_kill(p: *Process) -> i64 {
+    g_fake_kills += 1
+    return 0
+}
+
+fn run_until_done(v: *chk.Verifier, start_ms: i64, limit_turns: i64) -> chk.CheckEvent {
+    var now = start_ms
+    for _ in 0..limit_turns {
+        let ev = chk.check_turn(v, now)
+        if ev != chk.CheckEvent.None { return ev }
+        os_sleep_ms(5)
+        now += 5
+    }
+    return chk.CheckEvent.None
+}
+
+fn test_normal_verdicts() {
+    var v: chk.Verifier
+    let ok_argv: [3]*const u8 = ["/bin/sh", "-c", "read line; printf 'YAccount notice'"]
+    let payload = "right\n"
+    test_expect(chk.check_start(&v, ok_argv[..], payload, 6, 1000, 5000) == chk.CheckEvent.None, "start ok verifier")
+    test_expect(chk.check_busy(&v), "verifier busy while running")
+    let res = run_until_done(&v, 1000, 400)
+    test_expect(res == chk.CheckEvent.Allowed && !chk.check_busy(&v), "valid Y + exit 0 unlocks")
+    let words = chk.check_told_by_pam(&v)
+    test_expect(words != null && str_equal(words, "Account notice"), "PAM account words preserved")
+
+    let wrong_argv: [3]*const u8 = ["/bin/sh", "-c", "read line; printf 'N'; exit 1"]
+    test_expect(chk.check_start(&v, wrong_argv[..], payload, 6, 2000, 5000) == chk.CheckEvent.None, "start wrong verifier")
+    test_expect(run_until_done(&v, 2000, 400) == chk.CheckEvent.Wrong, "N verdict reported as Wrong")
+    // The UI may have been busy when the child exited. An already readable
+    // success first observed at the deadline still belongs to the old try.
+    test_expect(chk.check_start(&v, ok_argv[..], payload, 6, 3000, 100) == chk.CheckEvent.None, "start late success")
+    var st: ProcStatus
+    for _ in 0..400 { if proc_try_wait(v.active,&st) != 0 { break }; os_sleep_ms(5) }
+    test_expect(st.exited && st.exit_code == 0, "success already queued")
+    test_expect(chk.check_turn(&v,3100) == chk.CheckEvent.TimedOut && !chk.check_busy(&v), "deadline precedes a queued success")
+    chk.check_close(&v)
+}
+
+fn test_timeout_retires_once_no_spin_and_allows_retry() {
+    var v: chk.Verifier
+    // Child ignores SIGTERM/sits sleeping without writing: simulates a hung verifier.
+    let hang_argv: [3]*const u8 = ["/bin/sh", "-c", "exec /usr/bin/sleep 60"]
+    let payload = "pass\n"
+    test_expect(chk.check_start(&v, hang_argv[..], payload, 5, 1000, 500) == chk.CheckEvent.None, "start hung verifier")
+    let hung_pid = proc_pid(v.active) as i32
+    // Wait until exec completes so sleep is alive, then trigger deadline deterministically via synthetic clock.
+    os_sleep_ms(30)
+    // Before deadline: running, finite poll timeout.
+    var fds: [10]i32
+    var n: i64 = 0
+    var lim: i64 = 60000
+    chk.check_watch(&v, 1200, fds[..], &n, &lim)
+    test_expect(lim == 300 && n >= 1, "active check polls stdout/pidfd with remaining deadline")
+
+    // Cross deadline: killed ONCE, retired, active cleared so user can retry immediately.
+    let ev = chk.check_turn(&v, 1500)
+    test_expect(ev == chk.CheckEvent.TimedOut, "deadline returns TimedOut")
+    test_expect(!chk.check_busy(&v), "active slot freed immediately after timeout")
+    test_expect(v.kills_sent == 1, "timed-out verifier killed exactly once")
+
+    // Subsequent turns must NOT send repeated kills or produce a 0 ms poll timeout.
+    for t in 0..5 {
+        test_expect(chk.check_turn(&v, 1600 + t * 100) == chk.CheckEvent.None, "no spurious event on retired turns")
+    }
+    test_expect(v.kills_sent == 1, "no repeated SIGKILL on subsequent turns")
+    n = 0; lim = 60000
+    chk.check_watch(&v, 2200, fds[..], &n, &lim)
+    test_expect(lim > 0, "poll timeout stays non-zero after timeout (no 0 ms CPU spin)")
+
+    // Immediate retry succeeds while retired slot is reaped.
+    let retry_argv: [3]*const u8 = ["/bin/sh", "-c", "read line; printf 'Y'"]
+    test_expect(chk.check_start(&v, retry_argv[..], payload, 5, 2200, 5000) == chk.CheckEvent.None, "retry starts immediately")
+    test_expect(run_until_done(&v, 2200, 400) == chk.CheckEvent.Allowed, "retry succeeds cleanly")
+    for _ in 0..200 {
+        let _ = chk.check_turn(&v, 3000)
+        if v.retired_count == 0 { break }
+        os_sleep_ms(5)
+    }
+    test_expect(v.retired_count == 0 && kill(hung_pid, 0) != 0, "retired child reaped cleanly")
+    chk.check_close(&v)
+}
+
+fn test_obsolete_retired_verdict_never_unlocks() {
+    var v: chk.Verifier
+    v.kill_fn = dstate_kill
+    g_fake_kills = 0
+    // Simulates a D-state verifier that later wakes up, writes 'Y', and exits 0.
+    // Even though it outputs 'Y' and exits 0, retirement closed its stdout pipe
+    // and invalidated the attempt so it MUST NEVER unlock the screen.
+    let argv: [3]*const u8 = ["/bin/sh", "-c", "read line; sleep 0.15; printf 'Y'; exit 0"]
+    test_expect(chk.check_start(&v, argv[..], "pass\n", 5, 1000, 100) == chk.CheckEvent.None, "start verifier to retire")
+    let ev = chk.check_turn(&v, 1100)
+    test_expect(ev == chk.CheckEvent.TimedOut && v.retired_count == 1 && v.kills_sent == 1 && g_fake_kills == 1, "D-state child moves to retired table with 1 kill")
+    // Verify poll set does NOT spin at 0 ms while retired child is still alive.
+    var fds: [10]i32
+    var n: i64 = 0
+    var lim: i64 = 60000
+    chk.check_watch(&v, 5000, fds[..], &n, &lim)
+    test_expect(lim > 0, "no 0 ms spin with live retired child")
+    if v.retired[0].pidfd >= 0 {
+        test_expect(n == 1 && fds[0] == v.retired[0].pidfd && lim == 60000, "retired child watched via pidfd with zero wakeups")
+    }
+    // Subsequent turns while still alive must NOT re-send kill.
+    test_expect(chk.check_turn(&v, 5100) == chk.CheckEvent.None && g_fake_kills == 1, "no repeated kill on retired D-state child")
+    // Wait until the child wakes up, prints 'Y', and exits 0: MUST NOT return Allowed!
+    for _ in 0..200 {
+        test_expect(chk.check_turn(&v, 5200) == chk.CheckEvent.None, "retired Y + exit 0 never unlocks")
+        if v.retired_count == 0 { break }
+        os_sleep_ms(5)
+    }
+    test_expect(v.retired_count == 0, "retired child reaped cleanly after exiting")
+    chk.check_close(&v)
+}
+
+fn test_eof_before_exit_stops_polling_stdout() {
+    var v: chk.Verifier
+    // Child closes stdout immediately, then stays alive briefly before exiting.
+    let argv: [3]*const u8 = ["/bin/sh", "-c", "exec 1>&-; sleep 0.15; exit 1"]
+    test_expect(chk.check_start(&v, argv[..], "pass\n", 5, 1000, 5000) == chk.CheckEvent.None, "start early-EOF child")
+    var saw_eof = false
+    for _ in 0..100 {
+        let _ = chk.check_turn(&v, 1020)
+        if v.active != null && v.stdout_eof {
+            var fds: [10]i32
+            var n: i64 = 0
+            var lim: i64 = 60000
+            chk.check_watch(&v, 1020, fds[..], &n, &lim)
+            var has_stdout = false
+            for i in 0..n { if fds[i] == v.active.stdout_fd as i32 { has_stdout = true } }
+            test_expect(!has_stdout && lim > 0, "stdout fd dropped from poll after EOF to avoid POLLHUP spin")
+            saw_eof = true
+            break
+        }
+        os_sleep_ms(5)
+    }
+    test_expect(saw_eof, "observed stdout EOF while child still alive")
+    test_expect(run_until_done(&v, 1050, 400) == chk.CheckEvent.Error, "child finishes cleanly")
+    chk.check_close(&v)
+}
+
+fn test_bounded_retired_capacity() {
+    var v: chk.Verifier
+    v.kill_fn = dstate_kill
+    var pids: [chk.RETIRED_MAX]i32
+    let argv: [2]*const u8 = ["/usr/bin/sleep", "60"]
+    for i in 0..chk.RETIRED_MAX {
+        test_expect(chk.check_start(&v, argv[..], "x\n", 2, 1000 + i * 1000, 100) == chk.CheckEvent.None, "fill retired slot")
+        pids[i] = proc_pid(v.active) as i32
+        test_expect(chk.check_turn(&v, 1200 + i * 1000) == chk.CheckEvent.TimedOut, "retire stuck child")
+    }
+    test_expect(v.retired_count == chk.RETIRED_MAX, "retired table at capacity")
+    test_expect(chk.check_start(&v, argv[..], "x\n", 2, 20000, 100) == chk.CheckEvent.Saturated, "refuses unbounded spawn when saturated")
+    for i in 0..chk.RETIRED_MAX { let _ = kill(pids[i], 9) }
+    for _ in 0..200 {
+        let _ = chk.check_turn(&v, 21000)
+        if v.retired_count == 0 { break }
+        os_sleep_ms(5)
+    }
+    test_expect(v.retired_count == 0, "all retired children reaped")
+    chk.check_close(&v)
+}
+
+fn main() -> i64 {
+    test_normal_verdicts()
+    test_timeout_retires_once_no_spin_and_allows_retry()
+    test_obsolete_retired_verdict_never_unlocks()
+    test_eof_before_exit_stops_polling_stdout()
+    test_bounded_retired_capacity()
+    return test_finish()
+}

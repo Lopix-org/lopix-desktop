@@ -34,7 +34,10 @@ import session.clock_format as clock_format
 import session.date_words
 import session.desktop_look
 import session.idle_source as idle
+import session.lock_check
 import session.lock_covers
+import session.lock_decor
+import session.lock_wait
 import shared.lock_mark
 import shared.login_session as login
 import session.lock_view
@@ -69,22 +72,13 @@ struct PollFd { fd: i32, events: i16, revents: i16 }
 // What the program ends with. The one that started it decides what is next.
 enum LockEnd { Unlocked = 0, Bad = 1, NoScreen = 2, NoGrab = 3, Lost = 4, Replaced = 5, NoServer = 6, Open = 7 }
 
-const GRAB_MS = 3000
-const GRAB_STEP_MS = 25
-// While nobody is there: how often the grabs are tried, and how much later than
-// the start of the wait input has to be to count.
-const WAIT_STEP_MS = 250
-const TOUCH_MS = 100
 // A check that hangs longer than any fingerprint reader waits.
-const CHECK_MS = 120000
 const POWER_MS = 10000
 const POWER_ACTIONS = 3
 const LOCK_SLOTS = 32
 const WRONG = "Wrong password. Try again."
 const UNCHECKED = "The password could not be checked. Try again."
 const CHECKING = "Checking…"
-// What PAM says is one line of at most this many bytes.
-const WORDS_MAX = 240
 // So long the words of PAM stay after a right password, unless a key or a click
 // ends them earlier.
 const READ_MS = 6000
@@ -94,7 +88,7 @@ const LOOK_MS = 50
 const LEVEL_MS = 6000
 
 struct LockRequest {
-    service: *const u8, user: *const u8, name: *const u8, ready_fd: i32,
+    service: *const u8, user: *const u8, ready_fd: i32,
     // Keep the covers while another program holds the input and nobody is there.
     wait: bool,
     again: bool, resume: bool, stamp: u32, keeper: u32,
@@ -109,20 +103,22 @@ struct LockScreen {
     keys: kb.Keyboard, down: [256]bool, up_key: u8, up_time: u32, input: InputState, nodes: [LOCK_CONTROLS]InputNode,
     secret: Secret, model: LockModel, view: LockLayout, dirty: bool, raise: bool,
     clock: [32]u8, clock_said: [32]u8, date: [DATE_MAX]u8, layout: [64]u8, minute: i64, words_of_day: DateWords,
-    check: *Process, check_due: i64, verdict: u8, open: bool,
-    heard: [WORDS_MAX+1]u8, heard_len: i64, words: [WORDS_MAX+1]u8,
+    checker: Verifier, open: bool,
     // The password was right, and the screen opens at this time.
-    leaving: i64,
+    leaving: i64, grab_waited: bool,
     // What a sound or brightness key has set, until this time. 0 when nothing shows.
     clock_key: u32, level_key: u32, level: [LEVEL_TEXT]u8, level_due: i64, say_level: bool,
-    picture: UserPicture,
-    login: login.Login,
+    picture: UserPicture, picture_started: bool,
+    display_name: [256]u8,
+    decor_open: bool, wall_gen: u64,
+    login: login.Login, login_open: bool,
     power: pa.Adapter, can: [POWER_ACTIONS]bool, asked: i64, asking: bool, ask_again: bool,
     menu: PopupMenu, menu_notice: bool, ask: i64, asked_input: InputState, dialog: DialogView, dialog_at: Box,
     bridge: at.Bridge, slots: [LOCK_SLOTS]at.Node, reading: bool, say: bool,
 }
 
 var g_lock: LockScreen
+var g_decor: Decor
 
 fn lock_now() -> i64 { return os_clock_ns()/1000000 }
 
@@ -269,9 +265,10 @@ fn paint_screen(s: *LockScreen) {
     let m = &s.model
     m.clock = &s.clock[0]
     m.date = &s.date[0]
-    m.user = s.r.name
+    m.user = null
+    if s.display_name[0] != 0 { m.user = &s.display_name[0] }
     m.marks = secret_marks(&s.secret)
-    m.busy = s.check != null
+    m.busy = check_busy(&s.checker)
     m.layout = null
     if s.layout[0] != 0 { m.layout = &s.layout[0] }
     m.power = s.can[0] || s.can[1] || s.can[2]
@@ -401,46 +398,27 @@ fn tell_message(s: *LockScreen, text: *const u8, wrong: bool) {
 // Hand the first submitted password to a new program and forget it here.
 fn start_check(s: *LockScreen) {
     let n = secret_ready(&s.secret)
-    if n < 0 || s.check != null { return }
-    let argv = ["/proc/self/exe" as *const u8,"--verify" as *const u8,"--pam-service" as *const u8,s.r.service,"--user" as *const u8,s.r.user]
-    let how = ProcOpts { stdin_mode:PROC_STDIO_PIPE,stdout_mode:PROC_STDIO_PIPE,stderr_mode:PROC_STDIO_NULL }
-    s.verdict = 0
-    s.heard_len = 0
-    s.check = proc_spawn(argv[..],&how)
+    if n < 0 || check_busy(&s.checker) { return }
+    var argv: [6]*const u8
+    var argc = 2
+    argv[0] = "/proc/self/exe"
+    argv[1] = "--verify"
+    if s.r.service != null { argv[argc] = "--pam-service"; argv[argc+1] = s.r.service; argc += 2 }
+    // Decoration is never an authentication input. Without an explicit
+    // account, the verifier resolves its own real UID on every attempt.
+    if s.r.user != null { argv[argc] = "--user"; argv[argc+1] = s.r.user; argc += 2 }
     // The end mark goes along: without it nothing is checked.
-    let sent = s.check != null && proc_write_stdin(s.check,&s.secret.bytes[0],n+1) == n+1
+    let ev_res = check_start(&s.checker,argv[..argc],&s.secret.bytes[0],n+1,lock_now(),CHECK_MS)
     secret_drop(&s.secret)
-    if s.check == null { tell_message(s,UNCHECKED,true); return }
-    proc_close_stdin(s.check)
-    fcntl(s.check.stdout_fd as i32,4,2048)
-    s.check_due = lock_now()+CHECK_MS
-    if !sent { proc_kill(s.check) }
+    if ev_res != CheckEvent.None { tell_message(s,UNCHECKED,true); return }
     tell_message(s,CHECKING,false)
-}
-
-// The verdict and then the words of PAM.
-fn hear_check(s: *LockScreen) {
-    while s.heard_len < WORDS_MAX+1 {
-        let n = proc_read_stdout(s.check,&s.heard[s.heard_len],WORDS_MAX+1-s.heard_len)
-        if n <= 0 { break }
-        s.heard_len += n
-        s.verdict = s.heard[0]
-    }
-}
-
-// Null when PAM has said nothing.
-fn told_by_pam(s: *LockScreen) -> *const u8 {
-    var text: [WORDS_MAX+1]u8
-    if s.heard_len > 1 { mem_copy_bytes(&text[0],&s.heard[1],s.heard_len-1) }
-    if !plain_words(&text[0],s.words[..]) { return null }
-    return &s.words[0]
 }
 
 // The password was right. What PAM says about the account, for example that it
 // ends soon, stays for a moment before the screen opens.
 fn leave(s: *LockScreen) {
     secret_wipe(&s.secret)
-    let words = told_by_pam(s)
+    let words = check_told_by_pam(&s.checker)
     if words == null { s.open = true; return }
     popup_menu_cancel(&s.menu)
     s.ask = 0
@@ -449,27 +427,16 @@ fn leave(s: *LockScreen) {
 }
 
 fn end_check(s: *LockScreen) {
-    if s.check == null { return }
-    hear_check(s)
-    var st = ProcStatus {}
-    let ended = proc_try_wait(s.check,&st)
-    if ended == 0 {
-        if lock_now() >= s.check_due { proc_kill(s.check) }
-        return
-    }
-    // It may have answered between the last read and its end.
-    hear_check(s)
-    proc_close(s.check)
-    s.check = null
-    let clean = ended > 0 && st.exited
-    if clean && st.exit_code == 0 && s.verdict == 'Y' {
+    let res = check_turn(&s.checker,lock_now())
+    if res == CheckEvent.None { return }
+    if res == CheckEvent.Allowed {
         leave(s)
         return
     }
     var text: *const u8 = UNCHECKED
-    if clean && s.verdict == 'N' { text = WRONG }
+    if res == CheckEvent.Wrong { text = WRONG }
     // The password was right, but the account may not be used.
-    if clean && s.verdict == 'E' && told_by_pam(s) != null { text = &s.words[0] }
+    if res == CheckEvent.Error && s.checker.pam_error && check_told_by_pam(&s.checker) != null { text = &s.checker.words[0] }
     tell_message(s,text,true)
     start_check(s)
 }
@@ -478,7 +445,7 @@ fn submit(s: *LockScreen) {
     focus_input(&s.input,lock_nodes(s),lock_key(LockPart.Password))
     s.dirty = true
     // A held Enter key must not use up the tries.
-    if s.check != null && secret_marks(&s.secret) == 0 { return }
+    if check_busy(&s.checker) && secret_marks(&s.secret) == 0 { return }
     if !secret_submit(&s.secret) { return }
     start_check(s)
 }
@@ -486,17 +453,20 @@ fn submit(s: *LockScreen) {
 // logind says that this session is to open, for example because the user has given
 // the password to the login screen. Who may ask logind for that is its decision.
 fn system_opens(s: *LockScreen) -> bool {
+    var open = false
     loop {
         match login.turn(&s.login) {
-            login.Word.None => { return false }
-            login.Word.Unlock => { secret_wipe(&s.secret); return true }
+            login.Word.None => { break }
+            login.Word.Lock => { open = false }
+            login.Word.Unlock => { open = true }
             // logind allows less while another session is in front, as after a
             // switch of the user that has locked the screen.
             login.Word.Front => { if s.login.front == login.Front.Ours { s.ask_again = true } }
             _ => {}
         }
     }
-    return false
+    if open { secret_wipe(&s.secret) }
+    return open
 }
 
 // --- power
@@ -635,7 +605,7 @@ fn typed(s: *LockScreen, k: *const kb.Key, state: u16, again: bool) {
         // What is being checked goes on: giving up early would allow faster guessing.
         if again { return }
         for _ in secret_start(&s.secret)..s.secret.len { if !secret_back(&s.secret) { break } }
-        if s.check == null { tell_message(s,null,false) }
+        if !check_busy(&s.checker) { tell_message(s,null,false) }
         focus_input(&s.input,lock_nodes(s),lock_key(LockPart.Password))
         s.dirty = true
         return
@@ -649,12 +619,46 @@ fn typed(s: *LockScreen, k: *const kb.Key, state: u16, again: bool) {
     let space = k.sym == 0x20 && !at_field
     // Shortcuts are not text.
     if k.len > 0 && !space && (state & 0x4c) == 0 && secret_add(&s.secret,&k.text[0],k.len) {
-        if s.check == null && s.model.message != null { tell_message(s,null,false) }
+        if !check_busy(&s.checker) && s.model.message != null { tell_message(s,null,false) }
         focus_input(&s.input,lock_nodes(s),lock_key(LockPart.Password))
         s.dirty = true
         return
     }
     screen_event(s,InputEvent { kind:InputKind.KeyDown,sym:k.sym,repeat:again,backwards:(state & 1) != 0 })
+}
+
+fn request_wall(s: *LockScreen) {
+    s.wall_gen += 1
+    if !s.decor_open { return }
+    if !decor_needs_wall(&s.t,&s.watch.current,&s.wall.plan) {
+        decor_cancel_wall(&g_decor,s.wall_gen)
+        return
+    }
+    decor_ask_wall(&g_decor,s.wall_gen,s.wall.light,&s.watch.current,&s.wall.plan)
+}
+
+fn decor_turn(s: *LockScreen) {
+    if !s.decor_open { return }
+    decor_drain(&g_decor)
+    if decor_take_clock(&g_decor,&s.words_of_day.style.use_24h) { s.minute = 0 }
+    var login: [128]u8
+    var display: [256]u8
+    if decor_take_identity(&g_decor,login[..],display[..]) {
+        if display[0] != 0 && !str_equal(&display[0],&s.display_name[0]) {
+            s.display_name = display
+            s.dirty = true
+        }
+        if !s.picture_started && login[0] != 0 {
+            s.picture_started = true
+            picture_ask(&s.picture,&login[0])
+        }
+    }
+    var wall: WallResult
+    if decor_take_wall(&g_decor,s.wall_gen,&wall) {
+        covers_apply_wall(&s.d,&s.covers,&s.t,&s.watch.current,&s.wall.plan,wall.pics[..wall.count],wall.which[..])
+        decor_free_pics(wall.pics[..],wall.count)
+        s.dirty = true
+    }
 }
 
 fn cover_again(s: *LockScreen) -> bool {
@@ -667,6 +671,7 @@ fn cover_again(s: *LockScreen) -> bool {
     if !covers_show(&s.d,&s.covers) { return false }
     win.set_input_focus(&s.d,s.covers.items[s.covers.main].window,1,0)
     covers_remove(&s.d,&old,false)
+    request_wall(s)
     s.dirty = true
     return true
 }
@@ -677,8 +682,7 @@ fn screen_changed(s: *LockScreen, e: *const ev.Event) {
         for key in s.look_keys { if key == e.atom { s.look_due = lock_now()+LOOK_MS } }
     }
     if e.kind == 28 && e.window == root && e.atom == s.level_key { hear_level(s) }
-    // The next turn reads the clock again.
-    if e.kind == 28 && e.window == root && e.atom == s.clock_key && clock_format.follow(&s.words_of_day) { s.minute = 0 }
+    if e.kind == 28 && e.window == root && e.atom == s.clock_key && s.decor_open { decor_ask_clock(&g_decor) }
     if (e.kind == 19 || e.kind == 22) && e.window != root && !own_window(&s.d,e.window) { s.raise = true }
     // A refused request keeps the old layout, and the next event asks again.
     if mon.update_monitors(&s.d,&s.watch,e) == 1 { cover_again(s) }
@@ -747,52 +751,95 @@ fn lock_event(s: *LockScreen, raw: *const ev.Event) {
 
 // --- start and end
 
-fn hold_input(s: *LockScreen, locked: bool) -> i64 {
-    let until = lock_now()+GRAB_MS
-    loop {
-        if acquire_grabs(&s.d,&s.grabs,s.d.screen.root,0) { return LockEnd.Unlocked }
-        // Another locker has taken over and ended this connection.
-        if x.xcb_connection_has_error(s.d.conn) != 0 { return LockEnd.Lost }
-        // An open menu closes when it sees the covers. One that has covered
-        // the screen before never gives it back.
-        if !locked && lock_now() >= until {
-            if s.r.wait { return wait_for_input(s) }
-            return LockEnd.NoGrab
-        }
-        os_sleep_ms(GRAB_STEP_MS as i64)
+// Service covers, hotplug, look/clock changes, and (during recovery) logind
+// Unlock while waiting for another client to release keyboard/pointer grabs.
+fn wait_for_grab_poll(s: *LockScreen, limit_ms: i64) {
+    var fds: [4]PollFd
+    var n = 1
+    fds[0] = PollFd { fd:xcb_get_file_descriptor(s.d.conn),events:1 }
+    var limit = limit_ms
+    let us = (os_clock_ns()/1000) as u64
+    if s.login_open {
+        var asks = PollFd {}
+        let asks_due = login.interest(&s.login,&asks.fd,&asks.events)
+        if asks.fd >= 0 { fds[n] = asks; n += 1 }
+        if asks_due != 0 { limit = sooner_ms(us,(asks_due/1000) as u64,limit) }
     }
-    return LockEnd.NoGrab
+    let now = lock_now()
+    if s.look_due != 0 { limit = min_i64(limit,max_i64(0,s.look_due-now)) }
+    if s.level_due != 0 { limit = min_i64(limit,max_i64(0,s.level_due-now)) }
+    poll(&fds[0],n as u64,limit as i32)
 }
 
-// Another program holds the mouse or the keyboard, and nobody may be there to end
-// that. The covers stay, and the lock is complete as soon as it lets go. When
-// somebody is there and it still does not, give up: nobody could type a password.
-fn wait_for_input(s: *LockScreen) -> i64 {
+// Service a bounded batch even when events keep arriving. A positive
+// result means more work is queued, so check deadlines before polling.
+fn service_covers(s: *LockScreen) -> i64 {
     let d = &s.d
+    var e: ev.Event
+    for _ in 0..64 {
+        let got = ev.next(d,false,&e)
+        if got < 0 { return -1 }
+        if got == 0 { break }
+        kb.observe(&s.keys,&e)
+        screen_changed(s,&e)
+    }
+    if s.raise { s.raise = false; if covers_buried(d,&s.covers) { covers_raise(d,&s.covers) } }
+    let after = lock_now()
+    if s.look_due != 0 && after >= s.look_due { follow_look(s) }
+    level_turn(s)
+    read_clock(s)
+    if s.dirty { s.dirty = false; paint_screen(s) }
+    // Requests above may have queued events before sleeping.
+    let more = ev.next(d,false,&e)
+    if more < 0 { return -1 }
+    if more > 0 { kb.observe(&s.keys,&e); screen_changed(s,&e) }
+    return more
+}
+
+fn hold_input(s: *LockScreen, locked: bool) -> i64 {
+    let d = &s.d
+    var gw: GrabWait
+    grab_begin(&gw,locked,s.r.wait,lock_now())
     var info: sync.SyncInfo
     var counter: u32
-    if !sync.initialize(d,&info) || !idle.list_idle(d,&counter) { return LockEnd.NoGrab }
-    if s.r.ready_fd >= 0 { write(s.r.ready_fd,"W",1) }
-    let since = lock_now()
-    var touched: i64
+    var have_sync = false
     loop {
-        if acquire_grabs(d,&s.grabs,d.screen.root,0) { read_keys(s); return LockEnd.Unlocked }
-        if x.xcb_connection_has_error(d.conn) != 0 { return LockEnd.Lost }
         let now = lock_now()
-        if touched == 0 {
+        if locked && s.login_open && system_opens(s) {
+            s.open = true
+            s.grab_waited = gw.waited
+            return LockEnd.Unlocked
+        }
+        if grab_due(&gw,now) {
+            let got = acquire_grabs(d,&s.grabs,d.screen.root,0)
+            let err = !got && x.xcb_connection_has_error(d.conn) != 0
+            var has_idle = false
             var quiet: i64
-            if sync.query_counter(d,counter,&quiet) != 0 { return LockEnd.NoGrab }
-            if now-quiet > since+TOUCH_MS { touched = now }
-        } else if now >= touched+GRAB_MS { return LockEnd.NoGrab }
-        // What is typed goes to the other program. Here only the screen counts.
-        var e: ev.Event
-        while ev.next(d,false,&e) > 0 { kb.observe(&s.keys,&e); screen_changed(s,&e) }
-        if s.raise { s.raise = false; if covers_buried(d,&s.covers) { covers_raise(d,&s.covers) } }
-        if s.look_due != 0 && now >= s.look_due { follow_look(s) }
-        level_turn(s)
-        read_clock(s)
-        if s.dirty { s.dirty = false; paint_screen(s) }
-        if touched == 0 { os_sleep_ms(WAIT_STEP_MS as i64) } else { os_sleep_ms(GRAB_STEP_MS as i64) }
+            if !got && !err && grab_entering_patient(&gw,now) {
+                have_sync = sync.initialize(d,&info) && idle.list_idle(d,&counter)
+            }
+            if !got && !err && have_sync && grab_need_idle(&gw,now) {
+                has_idle = sync.query_counter(d,counter,&quiet) == 0
+            }
+            var say_wait = false
+            let act = grab_step(&gw,now,got,err,false,has_idle,quiet,&say_wait)
+            if say_wait && s.r.ready_fd >= 0 { write(s.r.ready_fd,"W",1) }
+            match act {
+                GrabAction.Acquired => {
+                    s.grab_waited = gw.waited
+                    if gw.waited { read_keys(s) }
+                    return LockEnd.Unlocked
+                }
+                GrabAction.Lost => { return LockEnd.Lost }
+                GrabAction.Unlocked => { s.open = true; s.grab_waited = gw.waited; return LockEnd.Unlocked }
+                GrabAction.GiveUp => { return LockEnd.NoGrab }
+                GrabAction.KeepWaiting => {}
+            }
+        }
+        let more = service_covers(s)
+        if more < 0 { return LockEnd.Lost }
+        if more > 0 { continue }
+        wait_for_grab_poll(s,grab_timeout_ms(&gw,lock_now()))
     }
     return LockEnd.NoGrab
 }
@@ -815,6 +862,26 @@ fn write_lock(s: *LockScreen) -> bool {
     return false
 }
 
+// Each lock starts a new connection, so a word from before this request
+// cannot be waiting on it. GetNameOwner follows both match requests on this
+// connection. Once discovery completes, Unlock is heard even while the
+// asynchronous GetSessionByPID is outstanding (login.Login.early).
+// Do not hold GrabServer here or depend on a reply from logind. A missing
+// or unresponsive bus must still allow a local password lock.
+fn listen_before_mark(s: *LockScreen) {
+    login.open(&s.login,true)
+    s.login_open = true
+    let until = lock_now()+300
+    while s.login.client.state == svc.State.Discovering {
+        if system_opens(s) { s.open = true; return }
+        if s.login.client.state != svc.State.Discovering { break }
+        let more = service_covers(s)
+        let limit = until-lock_now()
+        if more < 0 || limit <= 0 { break }
+        if more == 0 { wait_for_grab_poll(s,limit) }
+    }
+}
+
 // Make a lock that is already there ours. Its lock screen is dead or is ended
 // here. The covers of this one are above everything by now. In one step for
 // the server, so that a password that is right at this moment either opens the
@@ -825,31 +892,39 @@ fn take_over(s: *LockScreen, known: bool) -> i64 {
     var end = LockEnd.Unlocked as i64
     xcb_grab_server(d.conn)
     let still = read_lock_mark(d,s.lock,&now)
-    if still && s.r.again && now.stamp != s.r.stamp { end = LockEnd.Replaced }
+    if still && s.r.again && !same_lock(&now,s.r.stamp,s.r.keeper) { end = LockEnd.Replaced }
     else if known && !still && s.r.resume { end = LockEnd.Open }
     else if !write_lock(s) { end = LockEnd.NoScreen }
-    x.check(d,xcb_ungrab_server(d.conn))
-    if end == LockEnd.Unlocked { covers_clean(d,s.mark) }
+    xcb_ungrab_server(d.conn)
+    xcb_flush(d.conn)
+    if end == LockEnd.Unlocked && !covers_clean(d,s.mark,s.lock,s.r.stamp,s.r.keeper) { return LockEnd.Replaced }
     return end
 }
 
 fn cover_all(s: *LockScreen) -> i64 {
     let d = &s.d
-    s.mark = atom(d,COVER_MARK[..])
-    s.lock = atom(d,LOCK_PROPERTY[..])
+    let atoms = [
+        ask_atom(d,COVER_MARK[..],&s.mark),
+        ask_atom(d,LOCK_PROPERTY[..],&s.lock),
+        ask_atom(d,LEVEL_PROPERTY[..],&s.level_key),
+        ask_atom(d,clock_format.NOTICE[..],&s.clock_key),
+        ask_atom(d,app.APPEARANCE_KEY[..],&s.look_keys[0]),
+        ask_atom(d,th.THEME_KEY[..],&s.look_keys[1]),
+        ask_atom(d,wp.LIVE_KEY[..],&s.look_keys[2]),
+        ask_atom(d,wp.LIVE_PATH_KEY[..],&s.look_keys[3]),
+        ask_atom(d,walls.SPREAD_KEY[..],&s.look_keys[4]),
+    ]
+    if !take_atoms(d,atoms[..]) { return LockEnd.NoScreen }
     var before: LockMark
     let known = read_lock_mark(d,s.lock,&before)
     // Somebody else has locked the screen since, and hides it already.
-    if s.r.again && known && before.stamp != s.r.stamp { return LockEnd.Replaced }
-    let left = covers_left(d,s.mark)
+    if s.r.again && known && !same_lock(&before,s.r.stamp,s.r.keeper) { return LockEnd.Replaced }
+    let left = need_left_scan(s.r.resume,known) && covers_left(d,s.mark)
     if s.r.resume && !known && !left { return LockEnd.Open }
     // Somebody has to type a password already, so never give up from here on.
     // Without a lock, one that died before it was ready starts from the beginning.
-    let locked = known || (s.r.resume && left)
+    let locked = known || left
     s.r.again = s.r.again && known
-    s.level_key = atom(d,LEVEL_PROPERTY[..])
-    s.clock_key = atom(d,clock_format.NOTICE[..])
-    s.look_keys = [atom(d,app.APPEARANCE_KEY[..]),atom(d,th.THEME_KEY[..]),atom(d,wp.LIVE_KEY[..]),atom(d,wp.LIVE_PATH_KEY[..]),atom(d,walls.SPREAD_KEY[..])]
     if !mon.watch_monitors(d,&s.watch) { return LockEnd.NoScreen }
     var a: win.Attributes
     if win.attributes(d,d.screen.root,&a) != 0 ||
@@ -858,7 +933,10 @@ fn cover_all(s: *LockScreen) -> i64 {
     if !read_look(s,&s.look) { return LockEnd.NoScreen }
     use_look(s,&s.look)
     kb.open(d,null,&s.keys)
-    read_date_words(&s.words_of_day)
+    // Use the login locale until the worker reads the saved clock format.
+    var tag: [64]u8
+    login_tag(tag[..])
+    words_for(&tag[0],&s.words_of_day)
     read_clock(s)
     read_keys(s)
     s.input = InputState { scope:1 }
@@ -871,8 +949,10 @@ fn cover_all(s: *LockScreen) -> i64 {
     s.focus = focus.window
     if known { s.focus = before.focus }
     if locked {
+        listen_before_mark(s)
         let end = take_over(s,known)
         if end != LockEnd.Unlocked { return end }
+        if s.open { return LockEnd.Unlocked }
     }
     win.set_input_focus(d,s.covers.items[s.covers.main].window,1,0)
     let held = hold_input(s,locked)
@@ -880,8 +960,12 @@ fn cover_all(s: *LockScreen) -> i64 {
         win.set_input_focus(d,s.focus,1,0)
         return held
     }
-    if !locked && !write_lock(s) { return LockEnd.NoScreen }
-    covers_clean(d,s.mark)
+    if s.open { return LockEnd.Unlocked }
+    if !locked {
+        listen_before_mark(s)
+        if !write_lock(s) { return LockEnd.NoScreen }
+    }
+    if (!locked || s.grab_waited) && !covers_clean(d,s.mark,s.lock,s.r.stamp,s.r.keeper) { return LockEnd.Replaced }
     return LockEnd.Unlocked
 }
 
@@ -891,15 +975,18 @@ fn uncover(s: *LockScreen) -> bool {
     let d = &s.d
     popup_menu_cancel(&s.menu)
     stop_reading(s)
+    check_close(&s.checker)
     picture_end(&s.picture)
+    if s.decor_open { decor_stop(&g_decor,false); s.decor_open = false }
     pa.close(&s.power)
-    login.close(&s.login)
+    if s.login_open { login.close(&s.login); s.login_open = false }
     xcb_grab_server(d.conn)
     var now: LockMark
-    let ours = !read_lock_mark(d,s.lock,&now) || now.stamp == s.r.stamp
+    let ours = !read_lock_mark(d,s.lock,&now) || same_lock(&now,s.r.stamp,s.r.keeper)
     covers_keep(d,false)
     if ours { xcb_delete_property(d.conn,d.screen.root,s.lock) }
-    x.check(d,xcb_ungrab_server(d.conn))
+    xcb_ungrab_server(d.conn)
+    xcb_flush(d.conn)
     if !ours { return false }
     covers_remove(d,&s.covers,true)
     release_grabs(d,&s.grabs)
@@ -914,9 +1001,13 @@ fn sooner_ms(now_us: u64, due: u64, limit: i64) -> i64 {
 }
 
 fn wait_turn(s: *LockScreen) {
-    var fds: [6]PollFd
+    var fds: [20]PollFd
     var n = 1
     fds[0] = PollFd { fd:xcb_get_file_descriptor(s.d.conn),events:1 }
+    if s.decor_open && g_decor.wake_fd >= 0 {
+        fds[n] = PollFd { fd:g_decor.wake_fd,events:1 }
+        n += 1
+    }
     var now: i64
     time(&now)
     var limit = (60-now%60)*1000
@@ -941,16 +1032,17 @@ fn wait_turn(s: *LockScreen) {
     let asks_due = login.interest(&s.login,&asks.fd,&asks.events)
     if asks.fd >= 0 { fds[n] = asks; n += 1 }
     if asks_due != 0 { limit = sooner_ms(us,(asks_due/1000) as u64,limit) }
-    if s.check != null {
-        fds[n] = PollFd { fd:s.check.stdout_fd as i32,events:1 }
-        n += 1
-        // Its end can come a moment after its answer.
-        if s.verdict != 0 { limit = min_i64(limit,2) }
-        limit = min_i64(limit,max_i64(0,s.check_due-lock_now()))
+    var cfds: [10]i32
+    var cn: i64 = 0
+    check_watch(&s.checker,lock_now(),cfds[..],&cn,&limit)
+    for i in 0..cn {
+        if n < fds[..].len { fds[n] = PollFd { fd:cfds[i],events:1 }; n += 1 }
     }
     if s.picture.child != null {
-        fds[n] = PollFd { fd:s.picture.child.stdout_fd as i32,events:1 }
-        n += 1
+        if n < fds[..].len {
+            fds[n] = PollFd { fd:s.picture.child.stdout_fd as i32,events:1 }
+            n += 1
+        }
         limit = min_i64(limit,picture_wait(&s.picture))
     }
     if s.look_due != 0 { limit = min_i64(limit,max_i64(0,s.look_due-lock_now())) }
@@ -964,6 +1056,12 @@ fn wait_turn(s: *LockScreen) {
 fn run_lock(r: LockRequest) -> i64 {
     let s = &g_lock
     s.r = r
+    if r.user != null && r.user[0] != 0 {
+        let n = str_len(r.user)
+        if n > 0 && n < s.display_name[..].len {
+            mem_copy_bytes(&s.display_name[0],r.user,n+1)
+        }
+    }
     secret_open(&s.secret)
     defer secret_wipe(&s.secret)
     if !x.connect(null,&s.d) {
@@ -972,14 +1070,31 @@ fn run_lock(r: LockRequest) -> i64 {
     }
     let covered = cover_all(s)
     // The server removes the windows with the connection, unless they stay on purpose.
-    if covered != LockEnd.Unlocked { x.disconnect(&s.d); return covered }
+    if covered != LockEnd.Unlocked {
+        if s.login_open { login.close(&s.login); s.login_open = false }
+        x.disconnect(&s.d)
+        return covered
+    }
+    if s.open {
+        if !uncover(s) { return LockEnd.Replaced }
+        if r.ready_fd >= 0 { write(r.ready_fd,"U",1) }
+        x.disconnect(&s.d)
+        return LockEnd.Unlocked
+    }
     if r.ready_fd >= 0 { write(r.ready_fd,"R",1) }
+    // Covers are up and input is held: now start asynchronous decoration .
+    decor_open(&g_decor)
+    s.decor_open = true
+    defer { if s.decor_open { decor_stop(&g_decor,false); s.decor_open = false } }
+    decor_ask_identity(&g_decor,r.user)
+    request_wall(s)
     open_reader(s)
-    // At once, so that no Unlock is missed.
-    login.open(&s.login,true)
     pa.open(&s.power,true)
     // The screen is locked already, whatever happens with the picture.
-    picture_ask(&s.picture,r.user)
+    if r.user != null && r.user[0] != 0 {
+        s.picture_started = true
+        picture_ask(&s.picture,r.user)
+    }
     s.dirty = true
     loop {
         var e: ev.Event
@@ -989,6 +1104,7 @@ fn run_lock(r: LockRequest) -> i64 {
             if got == 0 { break }
             lock_event(s,&e)
         }
+        decor_turn(s)
         if s.raise {
             s.raise = false
             if covers_buried(&s.d,&s.covers) { popup_menu_cancel(&s.menu); covers_raise(&s.d,&s.covers) }

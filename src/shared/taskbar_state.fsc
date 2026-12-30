@@ -5,6 +5,10 @@ import shared.task_preferences as tp
 import shared.widget_bus as api
 import shared.widget_layout as codec
 import shared.widgets as w
+import lopix.service.bus as sd
+import lopix.service.client as svc
+import std.mem as mem
+import std.os
 
 // Everything that taskbar editing changes: panels with all items and their
 // options, hiding and floating, and the preferences of each open-apps item.
@@ -118,6 +122,9 @@ fn read(it: *bus.Iter, out: *State) -> bool {
     var tasks: []const u8
     if !text(it,codec.LIMIT,&layout) || !text(it,pb.MAX_DOCUMENT,&behavior) ||
        !text(it,tp.MAX_DOCUMENT,&tasks) { return false }
+    return decode_parts(layout,behavior,tasks,out)
+}
+fn decode_parts(layout: []const u8,behavior: []const u8,tasks: []const u8,out: *State) -> bool {
     if codec.version(layout) != codec.VERSION || !codec.decode(layout,&out.layout) ||
        !read_behavior(behavior,&out.behavior,&out.behavior_usable) { return false }
     out.tasks_usable = tasks.len > 0
@@ -159,4 +166,107 @@ fn request(c: *void, base: *const State, draft: *const State, out: *State) -> i6
        !read(&it,&saved) { return api.Result.Uncertain }
     *out = saved
     return api.Result.Ok
+}
+
+// Shell and Settings both edit a fresh snapshot. Only one operation can
+// compute a draft at a time. Its owner keeps the input until completion.
+
+enum Phase { Reading, Writing, Checking }
+struct Transaction {
+    action: bus.SessionAction, phase: i64, retry: bool, status: i64, known: bool,
+    saved: State, wanted: State, owner: [256]u8, edit: fn(*State) -> bool,
+}
+fn write_args(m: *void, data: *void) -> bool {
+    let t = data as *Transaction
+    let s = &t.wanted
+    var doc: codec.Document
+    var before: BehaviorText
+    var behavior: BehaviorText
+    var tasks: tp.WireDocument
+    return valid(s) && codec.encode(&s.layout,&doc) && behavior_text(&s.behavior,s.behavior_usable,&behavior) &&
+        tasks_text(&s.tasks,s.tasks_usable,&tasks) && behavior_text(&t.saved.behavior,t.saved.behavior_usable,&before) &&
+        sd.sd_bus_message_append_basic(m,'s',&doc.data) >= 0 && sd.sd_bus_message_append_basic(m,'s',&behavior.data) >= 0 &&
+        sd.sd_bus_message_append_basic(m,'s',&tasks.data) >= 0 && sd.sd_bus_message_append_basic(m,'s',&before.data) >= 0
+}
+fn part(m: *void,limit: i64,out: *[]const u8) -> bool {
+    var p: *const u8
+    if sd.sd_bus_message_read_basic(m,'s',&p) <= 0 { return false }
+    var n: i64
+    while n <= limit && p[n] != 0 { n += 1 }
+    if n > limit { return false }
+    *out = p[..n]
+    return true
+}
+fn receive(c: *svc.Client,out: *State) -> i64 {
+    if c.error == svc.Error.Remote {
+        let err = sd.sd_bus_message_get_error(c.reply)
+        if err != null {
+            if mem.str_equal(err.name,api.STALE) { return api.Result.Stale }
+            if mem.str_equal(err.name,api.WRITE_FAILED) { return api.Result.WriteFailed }
+            if mem.str_equal(err.name,api.UNREADABLE) { return api.Result.Unreadable }
+            if mem.str_equal(err.name,api.EXHAUSTED) { return api.Result.Exhausted }
+            if mem.str_equal(err.name,api.INVALID) { return api.Result.Invalid }
+        }
+    }
+    if c.error != svc.Error.None { return api.Result.Uncertain }
+    var layout: []const u8
+    var behavior: []const u8
+    var tasks: []const u8
+    var next: State
+    if !part(c.reply,codec.LIMIT,&layout) || !part(c.reply,pb.MAX_DOCUMENT,&behavior) ||
+       !part(c.reply,tp.MAX_DOCUMENT,&tasks) || !decode_parts(layout,behavior,tasks,&next) { return api.Result.Uncertain }
+    *out = next
+    return api.Result.Ok
+}
+fn begin_edit(t: *Transaction, owner: *const u8, edit: fn(*State) -> bool) -> bool {
+    if !bus.begin_action(&t.action,6000,owner) { return false }
+    t.edit = edit
+    t.phase = Phase.Reading
+    t.retry = false; t.known = false; t.status = api.Result.Uncertain
+    return true
+}
+fn cancel_edit(t: *Transaction) { bus.end_action(&t.action) }
+fn complete(t: *Transaction,status: i64) -> bool {
+    t.owner = t.action.client.owner
+    cancel_edit(t)
+    t.status = status
+    return true
+}
+// A failure also returns the most recent authoritative state. Reserve
+// half the budget for a read behind a write whose reply went missing.
+fn pump_edit(t: *Transaction) -> bool {
+    loop {
+        let step = bus.progress(&t.action)
+        if step == bus.Progress.Waiting { return false }
+        if step == bus.Progress.Failed { return complete(t,t.status) }
+        if step == bus.Progress.Ready {
+            if !bus.send_action(&t.action,GET,"sss",null,null) { return complete(t,t.status) }
+            continue
+        }
+        let got = receive(&t.action.client,&t.saved)
+        if got == api.Result.Ok { t.known = true }
+        if t.phase == Phase.Writing {
+            if got == api.Result.Ok { return complete(t,got) }
+            t.status = got
+            t.phase = Phase.Checking
+            if !bus.send_action(&t.action,GET,"sss",null,null) { return complete(t,got) }
+            continue
+        }
+        if got != api.Result.Ok { return complete(t,got) }
+        if t.edit == null { return complete(t,api.Result.Ok) }
+        if t.phase == Phase.Checking {
+            if (t.status == api.Result.Stale || t.status == api.Result.Uncertain) &&
+               same(&t.saved,&t.wanted) { return complete(t,api.Result.Ok) }
+            if t.retry || t.status != api.Result.Stale { return complete(t,t.status) }
+            t.retry = true
+        }
+        t.wanted = t.saved
+        if !t.edit(&t.wanted) { return complete(t,api.Result.Invalid) }
+        if same(&t.wanted,&t.saved) { return complete(t,api.Result.Ok) }
+        t.phase = Phase.Writing
+        let method = svc.Method { path:bus.OBJECT,interface:bus.SERVICE,member:APPLY,signature:"sss",encode:write_args,data:t }
+        var ms = (t.action.until-os_clock_ns()/1000)/1000
+        if ms > 3000 { ms = 3000 }
+        if svc.request(&t.action.client,method,ms) != svc.Error.None { return complete(t,api.Result.Uncertain) }
+    }
 }

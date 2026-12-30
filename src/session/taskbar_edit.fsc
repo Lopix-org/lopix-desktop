@@ -9,6 +9,11 @@ import shared.widget_layout as codec
 import session.layout as files
 import session.taskbar_journal as journal
 import lopix.config.file as config
+import shared.event_wait as wait
+import session.setup as setup
+import std.mem
+import std.os
+import std.sync
 
 // Session's side of taskbar editing: one read and one write for all files
 // that shared.taskbar_state describes. The writes are single steps, so the
@@ -122,7 +127,8 @@ fn run(c: *Commit) -> bool {
         var path: [4096]u8
         var now: codec.State
         return files.layout_path(c.desktop,&path) && saved.current_widgets(&path,&now) &&
-            now.view.source.revision == c.next.layout.view.source.revision
+            now.view.source.revision == c.next.layout.view.source.revision &&
+            config.fsync_parent_dir(&path) == config.FileError.None
     }
     return true
 }
@@ -158,29 +164,157 @@ fn operation(m: *void) -> i64 {
     return Op.None
 }
 
-// Prepare the complete answer before the first write, as layout_reply does.
-fn reply(desktop: *const u8, m: *void, write: bool) -> *void {
-    var c: Commit
+// One Session owns the desktop writer lock for its lifetime. The bus
+// thread owns every message and the FIFO. The worker borrows just the
+// front slot and the plan, with a handoff before and after each disk step.
+// Even after the sender goes away, a started commit finishes in order.
+// No new disk work can overtake an unresponsive writer.
+
+extern "libdbus-1.so.3" fn dbus_message_ref(m: *void) -> *void
+const SLOTS = 8
+struct Input { draft: ts.State, before: pb.Document, usable: bool, write: bool }
+struct Slot { input: Input, message: *void }
+enum Work { Idle, Prepare, Save, Ready, Done }
+var queue: [SLOTS]Slot
+var head: i64
+var count: i64
+var answer: *void
+var desktop_path: [4096]u8
+var writer: Thread
+var lock: Mutex
+var changed: CondVar
+var wake: i32 = -1
+var phase: i64
+var result: i64
+var commit: Commit
+var stopping: bool
+var token: i64
+
+fn worker(unused: *i64) {
+    loop {
+        mutex_lock(&lock)
+        while phase != Work.Prepare && phase != Work.Save && !stopping { cond_wait(&changed,&lock) }
+        let action = phase
+        let job = &queue[head].input
+        let stop = stopping
+        mutex_unlock(&lock)
+        if stop && action != Work.Save { return }
+        var status = api.Result.Ok as i64
+        if action == Work.Save {
+            if !run(&commit) { status = api.Result.WriteFailed }
+        } else if job.write {
+            status = plan(&desktop_path,&job.draft,&job.before,job.usable,&commit)
+        } else if !stored(&desktop_path,&commit.next,&commit.old) { status = api.Result.Unreadable }
+        mutex_lock(&lock)
+        result = status
+        phase = Work.Done
+        if action == Work.Prepare && status == api.Result.Ok && job.write { phase = Work.Ready }
+        var one = 1u64
+        while os_write(wake as i64,&one as *const u8,8) == -4 {}
+        mutex_unlock(&lock)
+    }
+}
+fn start_writer(desktop: *const u8) -> bool {
+    if thread_valid(writer) { return true }
+    let n = str_len(desktop)
+    if n >= 4096 { return false }
+    mem_copy_bytes(&desktop_path,desktop,n+1)
+    wake = wait.eventfd(0,0x80800)
+    if wake < 0 { return false }
+    stopping = false
+    writer = thread_spawn(worker,&token)
+    if thread_valid(writer) { return true }
+    let _ = os_close(wake as i64)
+    wake = -1
+    return false
+}
+
+fn enqueue(desktop: *const u8,m: *void,write: bool) -> i64 {
+    if count == SLOTS { return api.Result.WriteFailed }
+    let slot = &queue[(head+count)%SLOTS]
+    let input = &slot.input
+    input.write = write
     if write {
-        var draft: ts.State
-        var before: pb.Document
-        var usable: bool
-        if !read_request(m,&draft,&before,&usable) { return refuse(m,api.Result.Invalid) }
-        let status = plan(desktop,&draft,&before,usable,&c)
-        if status != api.Result.Ok { return refuse(m,status) }
-    } else {
-        if bus.dbus_message_has_signature(m,"") == 0 { return refuse(m,api.Result.Invalid) }
-        if !stored(desktop,&c.next,&c.old) { return refuse(m,api.Result.Unreadable) }
+        if !read_request(m,&input.draft,&input.before,&input.usable) { return api.Result.Invalid }
+    } else if bus.dbus_message_has_signature(m,"") == 0 { return api.Result.Invalid }
+    if !start_writer(desktop) { return api.Result.WriteFailed }
+    slot.message = dbus_message_ref(m)
+    count += 1
+    if count == 1 {
+        mutex_lock(&lock)
+        phase = Work.Prepare
+        cond_notify_one(&changed)
+        mutex_unlock(&lock)
     }
-    let answer = bus.dbus_message_new_method_return(m)
-    if answer == null { return null }
-    if !ts.append(answer,&c.next) {
+    return api.Result.Ok
+}
+
+// These older APIs share the same files. Never let them enter journal
+// recovery while the worker is between two synced replacements.
+fn conflicts(m: *void) -> bool {
+    if count == 0 || bus.dbus_message_has_path(m,bus.OBJECT) == 0 { return false }
+    if setup.operation(m) != setup.Op.None { return true }
+    for name in [api.GET,api.APPLY,"GetTaskPreferences","SetTaskPreferences"] {
+        if bus.dbus_message_is_method_call(m,bus.SERVICE,name) != 0 { return true }
+    }
+    return false
+}
+fn watch_writer(w: *wait.Wait) {
+    if count > 0 && wait.add(w,wake,wait.READ) < 0 { wait.before(w,os_clock_ns()+50000000) }
+}
+
+// Allocate and encode the success reply before touching the journal.
+fn pump_writer(c: *void) {
+    if count == 0 { return }
+    var n: u64
+    if os_read(wake as i64,&n as *u8,8) != 8 { return }
+    mutex_lock(&lock)
+    let prepared = phase == Work.Ready
+    let status = result
+    mutex_unlock(&lock)
+    let m = queue[head].message
+    if status != api.Result.Ok {
+        if answer != null { bus.dbus_message_unref(answer) }
+        answer = refuse(m,status)
+    } else if answer == null {
+        answer = bus.dbus_message_new_method_return(m)
+        if answer == null || !ts.append(answer,&commit.next) {
+            if answer != null { bus.dbus_message_unref(answer) }
+            answer = refuse(m,api.Result.WriteFailed)
+        } else if prepared {
+            mutex_lock(&lock)
+            phase = Work.Save
+            cond_notify_one(&changed)
+            mutex_unlock(&lock)
+            return
+        }
+    }
+    if answer != null {
+        let _ = bus.dbus_connection_send(c,answer,null)
         bus.dbus_message_unref(answer)
-        return null
+        answer = null
     }
-    if write && !run(&c) {
-        bus.dbus_message_unref(answer)
-        return refuse(m,api.Result.WriteFailed)
-    }
-    return answer
+    bus.dbus_message_unref(m)
+    mutex_lock(&lock)
+    head = (head+1)%SLOTS
+    count -= 1
+    phase = Work.Idle
+    if count > 0 { phase = Work.Prepare; cond_notify_one(&changed) }
+    mutex_unlock(&lock)
+}
+
+fn stop_writer() {
+    if !thread_valid(writer) { return }
+    mutex_lock(&lock)
+    stopping = true
+    cond_notify_one(&changed)
+    mutex_unlock(&lock)
+    // Shutdown retains the desktop lock until an accepted replacement
+    // finishes. A forced exit is recovered by the journal on next start.
+    let _ = thread_join(&writer)
+    if answer != null { bus.dbus_message_unref(answer); answer = null }
+    for i in 0..count { bus.dbus_message_unref(queue[(head+i)%SLOTS].message) }
+    count = 0; head = 0; phase = Work.Idle
+    let _ = os_close(wake as i64)
+    wake = -1
 }

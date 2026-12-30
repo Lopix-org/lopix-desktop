@@ -10,7 +10,8 @@ import lopix.ui.state
 import lopix.x11.events
 import std.mem
 import shared.script_files as files
-import shared.bus as bus
+import shell.loop_wait as wait
+import shell.live_edit as live_edit
 import shared.layout as lay
 import shared.panel_behavior as pb
 import lopix.platform.popup_menu as pm
@@ -54,7 +55,7 @@ struct Setup {
 // The last change, for Undo: an added item, or an edge or a way to hide and
 // what it was before. For a status icon that is hidden, to is its kind.
 enum Step { Add, Move, Hide, Icon }
-struct Change { step: i64, panel: i64, item: i64, from: i64, to: i64 }
+struct Change { step: i64, panel: i64, item: i64, from: i64, to: i64, adding: w.Instance, undoing: bool }
 var setup: Setup
 var last: Change
 var session: es.Session
@@ -174,46 +175,112 @@ fn room() -> Box {
 
 fn tell(message: *const u8) { menus.say(message,null,room(),setup.theme,null,null) }
 
-// Every change is an own editing session: read, one step, save.
-fn begin(c: *void) -> bool {
-    if c != null && ts.request(c,null,null,&stored) == api.Result.Ok && es.begin(&session,&stored) { return true }
-    tell("The taskbar could not be changed. Try again.")
-    return false
+// One queue for all taskbars. Only values cross turns, including the
+// exact script item selected before a directory change could reassign
+// its menu index. Each operation is replayed against fresh Session data.
+const CAPACITY = 12
+var queue: [CAPACITY]Change
+var queued: i64
+var transaction: ts.Transaction
+var source: wait.Wait
+var preview: ts.State
+
+fn step(c: *Change,state: *ts.State) -> bool {
+    if !es.begin(&session,state) { return false }
+    var ok = false
+    match c.step {
+        Step.Add => {
+            if c.undoing { ok = es.remove_item(&session,c.item) }
+            else {
+                let id = insert(c.panel,c.adding)
+                ok = id != 0 && (c.item == 0 || c.item == id)
+                if ok { c.item = id }
+            }
+        }
+        Step.Move => { ok = edge_of(&state.layout,c.panel) == c.from && set_edge(c.panel,c.to) }
+        Step.Hide => { ok = hiding(c.panel) == c.from && set_hiding(c.panel,c.to) }
+        Step.Icon => { ok = set_icon(c.panel,c.to,!c.undoing) }
+    }
+    if ok { *state = *es.draft(&session) }
+    return ok
+}
+fn proposal(state: *ts.State) -> bool { return step(&queue[0],state) }
+fn begin_save() -> bool {
+    var owner: *const u8
+    if queued != 0 { owner = &transaction.owner }
+    if !ts.begin_edit(&transaction,owner,proposal) { return false }
+    wait.until(&source,-1,0,0)
+    return true
+}
+fn submit(c: Change) -> bool {
+    if queued == CAPACITY || live_edit.editing() { tell("The taskbar could not be changed. Try again."); return false }
+    if queued == 0 {
+        stored = ts.State { layout:*setup.layout,behavior:modes.doc,behavior_usable:true }
+        preview = stored
+    }
+    queue[queued] = c
+    if !step(&queue[queued],&preview) { tell("The taskbar could not be changed. Try again."); return false }
+    if queued == 0 && !begin_save() { tell(es.reason(es.Problem.Unreachable)); return false }
+    last = queue[queued]
+    queued += 1
+    modes.preview(&preview.behavior)
+    setup.adopt(&preview.layout)
+    return true
+}
+fn stop_edits() {
+    wait.end(&source)
+    ts.cancel_edit(&transaction)
+    queued = 0
+}
+fn turn_edits() {
+    if queued == 0 { return }
+    if !ts.pump_edit(&transaction) {
+        let want = &transaction.action.interest
+        wait.until(&source,want.fd,want.events as i32,wait.from_us(want.deadline_us))
+        return
+    }
+    wait.end(&source)
+    if transaction.known { stored = transaction.saved }
+    var status = transaction.status
+    if status == api.Result.Ok {
+        queued -= 1
+        for i in 0..queued { queue[i] = queue[i+1] }
+        if queued > 0 {
+            if begin_save() { return }
+            status = api.Result.Uncertain
+        }
+    }
+    // On failure none of the dependent edits can become a later write.
+    // A separately entered edit mode owns its own preview and observes
+    // the disk via the normal journal notifications.
+    queued = 0
+    if !live_edit.editing() {
+        if stored.behavior_usable { modes.settle(&stored.behavior) } else { modes.drafting = false }
+        if setup.layout.view.source.revision == preview.layout.view.source.revision ||
+           setup.layout.view.source.revision <= stored.layout.view.source.revision { setup.adopt(&stored.layout) }
+    }
+    if status != api.Result.Ok { tell(es.reason(es.problem_of(status))) }
 }
 
-fn save(c: *void) -> bool {
-    let problem = es.save(&session,c,&stored)
-    if problem == es.Problem.None { setup.adopt(&stored.layout); return true }
-    es.discard(&session,&stored)
-    tell(es.reason(problem))
-    return false
-}
-
-fn insert(kind: i64) -> i64 {
+fn insert(panel: i64, adding: w.Instance) -> i64 {
     var next = *es.draft(&session)
-    let place = w.Placement { surface:w.Surface.Panel,panel:setup.panel }
-    var item = files.fresh(kind)
-    item.place = place
+    var item = adding
+    let kind = item.kind
+    item.place = w.Placement { surface:w.Surface.Panel,panel:panel }
     let id = codec.add(&next.layout,item)
     if id == 0 { return 0 }
     let view = &next.layout.view
     for i in 0..view.count-1 {
-        if view.items[i].place.panel != setup.panel || table.row(view.items[i].kind).rank <= table.row(kind).rank { continue }
+        if view.items[i].place.panel != panel || table.row(view.items[i].kind).rank <= table.row(kind).rank { continue }
         if !codec.update(&next.layout,view.items[view.count-1],i) { return 0 }
         break
     }
-    if !es.change(&session,&next,setup.panel,id,0) { return 0 }
+    if !es.change(&session,&next,panel,id,0) { return 0 }
     return id
 }
 
 fn add(kind: i64) {
-    let c = bus.open_bus()
-    defer { if c != null { bus.close_bus(c) } }
-    if !begin(c) { return }
-    let id = insert(kind)
-    if id == 0 { tell("There is no room for another widget."); return }
-    if !save(c) { return }
-    last = Change { step:Step.Add,panel:setup.panel,item:id }
+    if !submit(Change { step:Step.Add,panel:setup.panel,adding:files.fresh(kind) }) { return }
     var n: i64
     for part in [w.name(kind)," added"] { let k = str_len(part); mem_copy_bytes(&text[n],part,k); n += k }
     text[n] = 0
@@ -232,12 +299,7 @@ fn set_edge(id: i64, edge: i64) -> bool {
 fn move(edge: i64) {
     let from = edge_of(setup.layout,setup.panel)
     if edge == from { return }
-    let c = bus.open_bus()
-    defer { if c != null { bus.close_bus(c) } }
-    if !begin(c) { return }
-    if !set_edge(setup.panel,edge) { tell("The taskbar cannot be moved there."); return }
-    if !save(c) { return }
-    last = Change { step:Step.Move,panel:setup.panel,from:from,to:edge }
+    if !submit(Change { step:Step.Move,panel:setup.panel,from:from,to:edge }) { return }
     let words = ["Taskbar moved to the bottom","Taskbar moved to the top","Taskbar moved to the left","Taskbar moved to the right"]
     menus.say(words[edge-1],"Undo",room(),setup.theme,undo,null)
 }
@@ -260,16 +322,11 @@ fn set_hiding(id: i64, mode: i64) -> bool {
 
 // The delays, the gap and all else about the taskbar stay as they are.
 fn hide(on: bool) {
-    let c = bus.open_bus()
-    defer { if c != null { bus.close_bus(c) } }
-    if !begin(c) { return }
-    let from = hiding(setup.panel)
+    let from = modes.behavior(setup.panel).visibility
     var to = pb.VisibilityMode.AlwaysVisible as i64
     if on { to = pb.VisibilityMode.AutoHide }
     if from == to { return }
-    if !set_hiding(setup.panel,to) { tell("The taskbar could not be changed. Try again."); return }
-    if !save(c) { return }
-    last = Change { step:Step.Hide,panel:setup.panel,from:from,to:to }
+    if !submit(Change { step:Step.Hide,panel:setup.panel,from:from,to:to }) { return }
     var words = "Taskbar always shown"
     if on { words = "Taskbar hides automatically" }
     menus.say(words,"Undo",room(),setup.theme,undo,null)
@@ -288,27 +345,16 @@ fn set_icon(panel: i64, icon: i64, off: bool) -> bool {
 }
 
 fn hide_icon(icon: i64) {
-    let c = bus.open_bus()
-    defer { if c != null { bus.close_bus(c) } }
-    if !begin(c) { return }
-    if !set_icon(setup.panel,icon,true) { tell("This icon cannot be hidden."); return }
-    if !save(c) { return }
-    last = Change { step:Step.Icon,panel:setup.panel,to:icon }
+    if !submit(Change { step:Step.Icon,panel:setup.panel,to:icon }) { return }
     menus.say(signs.row(icon).gone,"Undo",room(),setup.theme,undo,null)
 }
 
 // Takes back this one change and keeps whatever else was changed since.
 fn undo(data: *void, token: i64) {
-    let c = bus.open_bus()
-    defer { if c != null { bus.close_bus(c) } }
-    if !begin(c) { return }
-    match last.step {
-        Step.Add => { es.remove_item(&session,last.item) }
-        Step.Move => { if edge_of(&es.draft(&session).layout,last.panel) == last.to { set_edge(last.panel,last.from) } }
-        Step.Icon => { set_icon(last.panel,last.to,false) }
-        Step.Hide => { if hiding(last.panel) == last.to { set_hiding(last.panel,last.from) } }
-    }
-    save(c)
+    var c = last
+    c.undoing = true
+    if c.step == Step.Move || c.step == Step.Hide { c.from = last.to; c.to = last.from }
+    submit(c)
 }
 
 // The menu opens beside the taskbar, at the pointer or, by keyboard, at the

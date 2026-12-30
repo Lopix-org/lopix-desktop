@@ -11,6 +11,9 @@ import shared.widget_layout as codec
 import shared.widgets as w
 import lopix.x11.core as x
 import lopix.x11.monitors as screens
+import shared.bus as session
+import shell.loop_wait as wait
+import std.mem
 
 enum Option { Titles, Group, Previews, Desktops, Monitor, Middle, Scroll, Count }
 // A side taskbar has no room for titles. Tasks is false without open apps.
@@ -24,8 +27,35 @@ struct Draft {
     bars: [l.MAX_PANELS]Bar, count: i64, shown: i64,
     monitors: i64,
 }
-var state: wire.State
-var next: wire.State
+
+// The host moves a Draft between the current page and the parked pages.
+// Keep values here, never a pointer to either page or its borrowed bus.
+const LIMIT = 8
+const FAILED = "The taskbar could not be saved. Check the settings and try again."
+var transaction: wire.Transaction
+var source: wait.Wait
+var pending: [LIMIT]Draft
+var queued: i64
+var confirmed: Draft
+var generation: u64
+var owner: [256]u8
+var reading: bool
+var changed: bool
+var failed: bool
+
+fn saving() -> bool { return queued != 0 }
+fn retire() {
+    wait.end(&source)
+    wire.cancel_edit(&transaction)
+    reading = false
+    queued = 0
+}
+fn remember(bus: *void) -> bool {
+    let name = session.destination(bus)
+    if name == null || str_len(name) >= 256 { return false }
+    mem_copy_bytes(&owner,name,str_len(name)+1)
+    return true
+}
 
 fn flag(on: bool) -> i64 { if on { return 1 }; return 0 }
 fn read_option(item: *const w.Instance,p: *const tp.Policy,option: i64) -> i64 {
@@ -99,7 +129,7 @@ fn read_bar(s: *const wire.State,panel: *const l.Panel,b: *Bar) -> bool {
 // What the user has changed stays. The rest follows what is saved now.
 fn adopt(d: *Draft,s: *const wire.State) {
     let old = *d
-    *d = Draft { reason:"These options cannot be read" }
+    *d = Draft { reason:"These options cannot be read",monitors:old.monitors }
     if !s.tasks_usable { return }
     let from = &s.layout.view.source
     for i in 0..from.count {
@@ -117,12 +147,20 @@ fn adopt(d: *Draft,s: *const wire.State) {
     d.reason = null
     d.loaded = true
 }
-fn read(d: *Draft,bus: *void,display: *const x.Display) {
-    if bus != null && wire.request(bus,null,null,&state) == api.Result.Ok { adopt(d,&state) }
-    else { d.reason = "These options cannot be read" }
+fn read(d: *Draft,bus: *void,display: *const x.Display,epoch: u64) {
     var seen: screens.Layout
     d.monitors = 1
     if display != null && screens.screen_layout(display,&seen) { d.monitors = seen.count }
+    if saving() || (reading && generation == epoch) { return }
+    if reading { retire() }
+    generation = epoch
+    if bus == null || !remember(bus) || !wire.begin_edit(&transaction,&owner,null) {
+        d.reason = "These options cannot be read"
+        return
+    }
+    reading = true
+    if !d.loaded { d.reason = "Please wait…" }
+    wait.until(&source,-1,0,0)
 }
 fn choose(d: *Draft,option: i64,value: i64) -> bool {
     if shown(d) == null || d.reason != null || value < 0 { return false }
@@ -175,22 +213,88 @@ fn merge(d: *const Draft,s: *wire.State) -> bool {
     }
     return true
 }
+fn merge_front(s: *wire.State) -> bool {
+    let d = &pending[0]
+    // A removed task list cannot be silently counted as saved.
+    for &b in d.bars[..d.count] {
+        var edited = false
+        for k,v in b.current { if v != b.saved[k] { edited = true } }
+        if !edited { continue }
+        var found = false
+        for i in 0..s.layout.view.count { if on_bar(s,i,b.id) { found = true; break } }
+        if !found { return false }
+    }
+    return merge(d,s)
+}
+fn rollback(d: *Draft) {
+    if d != null {
+        if confirmed.loaded { *d = confirmed } else { discard(d) }
+    }
+    retire()
+    failed = true
+}
 fn apply(d: *Draft,bus: *void,display: *const x.Display) -> bool {
-    // Another program can write in between. Then read again once.
-    for attempt in 0..2 {
-        if bus == null || wire.request(bus,null,null,&state) != api.Result.Ok { return false }
-        next = state
-        if !merge(d,&next) { return false }
-        let result = wire.request(bus,&state,&next,&next)
-        if result == api.Result.Stale { continue }
-        if result != api.Result.Ok { return false }
-        discard(d)
-        adopt(d,&next)
-        // The files count. Without this Shell shows them after its next start.
-        if display != null { let _ = bell.saved(display) }
+    if queued == LIMIT { return false }
+    if !saving() {
+        if reading { retire() }
+        confirmed = *d
+        discard(&confirmed)
+        if bus == null || !remember(bus) || !wire.begin_edit(&transaction,&owner,merge_front) {
+            rollback(d)
+            return false
+        }
+        wait.until(&source,-1,0,0)
+    }
+    pending[queued] = *d
+    queued += 1
+    // Further edits compare against the queued proposal. This is not
+    // evidence of persistence. Only the reply below advances confirmed.
+    for &b in d.bars[..d.count] { b.saved = b.current }
+    return true
+}
+
+// Called after dispatching owner changes, including while another page
+// is mounted. Failure discards the entire dependent tail in one step.
+fn pump(d: *Draft,epoch: u64,display: *const x.Display) -> bool {
+    if !reading && !saving() { return false }
+    failed = false
+    changed = false
+    if generation != epoch {
+        if saving() { rollback(d) } else { retire() }
         return true
     }
-    return false
+    if !wire.pump_edit(&transaction) {
+        let want = &transaction.action.interest
+        wait.until(&source,want.fd,want.events as i32,wait.from_us(want.deadline_us))
+        return false
+    }
+    wait.end(&source)
+    if reading {
+        reading = false
+        if d == null { return false }
+        if transaction.known { adopt(d,&transaction.saved) }
+        else { d.reason = "These options cannot be read" }
+        return true
+    }
+    if transaction.known {
+        discard(&confirmed)
+        adopt(&confirmed,&transaction.saved)
+    }
+    if transaction.status != api.Result.Ok {
+        rollback(d)
+        return true
+    }
+    if display != null { let _ = bell.saved(display) }
+    queued -= 1
+    for i in 0..queued { pending[i] = pending[i+1] }
+    if saving() {
+        if !wire.begin_edit(&transaction,&owner,merge_front) { rollback(d); return true }
+        wait.until(&source,-1,0,0)
+        return false
+    }
+    if d != null { adopt(d,&transaction.saved) }
+    changed = true
+    return true
 }
 // What a new taskbar has.
 fn initial(option: i64) -> i64 {

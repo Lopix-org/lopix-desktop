@@ -3,9 +3,10 @@
 // A window gets new memory when it opens or changes its size, and the server fills
 // that with what was on the screen there: other windows. A window without a
 // background shows them until it paints. Nobody tells which pixels are painted, and
-// DAMAGE reports more than that. So the new memory is never read as it is. With the
-// server held, everything in it is painted over, it gets the name that all later
-// reads use, and the window is asked to paint again. The name stays with this
+// DAMAGE reports more than that. So the new memory is never read as it is: it gets
+// the name that all later reads use, everything in it is painted over outside any grab,
+// a single pipelined server grab checks that ownership, size and shape did not change
+// underneath, and the window is asked to paint again. The name stays with this
 // memory: after the next change it still shows only this window, so it can be read
 // also while the window is minimized.
 import record.cover as paint
@@ -58,6 +59,7 @@ struct Guard {
     began: i64, missing: i64,
     // Older events are in what was read at that moment.
     turned: i64, sequence: u32,
+    grab_requests: i64,
 }
 enum Turn { Ready, Hidden, Failed, Ended }
 var ids: [paint.LIMIT]u32
@@ -143,12 +145,24 @@ fn enter_top(p: *pics.Pictures,top: u32) -> bool {
     p.damage = id
     return true
 }
-fn read_shape(p: *pics.Pictures,w: i32,h: i32) -> bool {
-    let d = p.d
+// Walk from client up to its top-level child of root, recording each ancestor.
+fn ancestor_chain(d: *const Display,client: u32,chain: []u32) -> i64 {
+    var id = client
+    var hops = 0
+    for depth in 0..chain.len {
+        var tree: win.Tree
+        var none: [1]u32
+        let rc = win.query_tree(d,id,none[..0],&tree)
+        if (rc != 0 && rc != -2) || tree.root == 0 || tree.parent == 0 { return 0 }
+        chain[hops] = id
+        hops += 1
+        if tree.parent == tree.root { return hops }
+        id = tree.parent
+    }
+    return 0
+}
+fn apply_shape(p: *pics.Pictures,r: *u8,w: i32,h: i32) -> bool {
     let g = &p.guard
-    let r = xcb_shape_get_rectangles_reply(d.conn,xcb_shape_get_rectangles(d.conn,p.place.id,0),null)
-    if r == null { return false }
-    defer d.release(r as *void)
     let all = Area { w:w,h:h }
     let outside = cairo_region_create_rectangle(&all)
     let rects = xcb_shape_get_rectangles_rectangles(r)
@@ -178,6 +192,8 @@ fn black_out(p: *const pics.Pictures,bytes: *u8,from: i64,to: i64) {
 }
 
 // The window as it is now, with memory that holds nothing else.
+// Discovery, naming, blanking, shape masking and repaint all happen outside
+// GrabServer; only a constant-size pipelined verification batch runs under it.
 fn prepare(p: *pics.Pictures) -> Turn {
     let d = p.d
     let g = &p.guard
@@ -185,11 +201,10 @@ fn prepare(p: *pics.Pictures) -> Turn {
     // Without holding the server for a window that is only minimized.
     if win.attributes(d,g.client,&a) != 0 { return Turn.Ended }
     if a.map_state != 2 { return Turn.Hidden }
-    if check(d,win.xcb_grab_server_checked(d.conn)) != 0 { return Turn.Failed }
-    defer { let _ = check(d,win.xcb_ungrab_server_checked(d.conn)); xcb_flush(d.conn) }
-    if win.attributes(d,g.client,&a) != 0 { return Turn.Ended }
-    if a.map_state != 2 { return Turn.Hidden }
-    let top = screen.frame_of(d,g.client)
+    var chain: [8]u32
+    let hops = ancestor_chain(d,g.client,chain[..])
+    if hops <= 0 { return Turn.Failed }
+    let top = chain[hops-1]
     let n = paint.family(d,top,ids[..])
     if n < 0 { return Turn.Failed }
     // A window that moved into the window of another app is not the one that was chosen.
@@ -201,18 +216,62 @@ fn prepare(p: *pics.Pictures) -> Turn {
     }
     var size: win.Geometry
     if win.geometry(d,top,&size) != 0 || (size.depth != 24 && size.depth != 32) { return Turn.Failed }
-    // Also when something fails: the window is never left painted over.
-    defer paint.repaint(d,ids[..n])
-    if !paint.cover(d,ids[..n]) { return Turn.Failed }
     let id = xcb_generate_id(d.conn)
     let named = probes.xcb_composite_name_window_pixmap_checked(d.conn,top,id)
     if check(d,named) != 0 { return Turn.Failed }
-    // Keep the old pixmap and its mask together on failure.
-    if !read_shape(p,size.width as i32,size.height as i32) {
-        let _ = check(d,pix.xcb_free_pixmap_checked(d.conn,id))
+    var keep_id = false
+    defer { if !keep_id { let _ = check(d,pix.xcb_free_pixmap_checked(d.conn,id)) } }
+    // Also when something fails: the window is never left painted over.
+    defer paint.repaint(d,ids[..n])
+    if !paint.cover_pixmap(d,id) || !paint.cover(d,ids[..n]) { return Turn.Failed }
+
+    // Atomic verification snapshot in one flush: no drawing, no tree walk and no
+    // reply wait while the server is grabbed.
+    let grab = win.xcb_grab_server_checked(d.conn)
+    let q_attr = win.xcb_get_window_attributes(d.conn,g.client)
+    let q_geom = win.xcb_get_geometry(d.conn,top)
+    let q_list = ask32(d,d.screen.root,g.clients_key,33,known[..].len)
+    let q_shape = xcb_shape_get_rectangles(d.conn,top,0)
+    var q_tree: [8]u32
+    for k in 0..hops { q_tree[k] = win.xcb_query_tree(d.conn,chain[k]) }
+    let ungrab = win.xcb_ungrab_server_checked(d.conn)
+    xcb_flush(d.conn)
+    g.grab_requests = (ungrab - grab - 1) as i64
+
+    // Drain every reply now that the server is already ungrabbed.
+    let grab_err = check(d,grab)
+    let r_attr = win.xcb_get_window_attributes_reply(d.conn,q_attr,null)
+    let r_geom = win.xcb_get_geometry_reply(d.conn,q_geom,null)
+    let listed_now = take32(d,q_list,33,known[..])
+    let r_shape = xcb_shape_get_rectangles_reply(d.conn,q_shape,null)
+    var r_tree: [8]*win.Reply
+    for k in 0..hops { r_tree[k] = win.xcb_query_tree_reply(d.conn,q_tree[k],null) }
+    let ungrab_err = check(d,ungrab)
+    defer {
+        if r_attr != null { d.release(r_attr as *void) }
+        if r_geom != null { d.release(r_geom as *void) }
+        if r_shape != null { d.release(r_shape as *void) }
+        for k in 0..hops { if r_tree[k] != null { d.release(r_tree[k] as *void) } }
+    }
+    if grab_err != 0 || ungrab_err != 0 || xcb_connection_has_error(d.conn) != 0 { return Turn.Failed }
+    if r_attr == null { return Turn.Ended }
+    if r_attr.words[1] < 3 { return Turn.Failed }
+    if r_attr.bytes[26] != 2 { return Turn.Hidden }
+    if r_geom == null || r_shape == null { return Turn.Failed }
+    if r_geom.bytes[1] != size.depth || r_geom.shorts[8] != size.width || r_geom.shorts[9] != size.height || r_geom.shorts[10] != size.border {
         return Turn.Failed
     }
+    for k in 0..hops {
+        if r_tree[k] == null { return Turn.Failed }
+        var want_parent = d.screen.root
+        if k + 1 < hops { want_parent = chain[k+1] }
+        if r_tree[k].words[3] != want_parent { return Turn.Failed }
+    }
+    for i in 0..listed_now { for wid in ids[..n] { if wid == known[i] && wid != g.client { return Turn.Ended } } }
+    // Keep the old pixmap and its mask together on failure.
+    if !apply_shape(p,r_shape,size.width as i32,size.height as i32) { return Turn.Failed }
     pics.drop_source(p)
+    keep_id = true
     p.source = id
     g.sequence = named
     g.turned = os_clock_ns()

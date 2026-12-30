@@ -1,7 +1,7 @@
 #!/bin/sh
 # The files of the packages, from packaging/tree.tsv. See docs/packaging.md.
 #   tree.sh build SOURCES [DISTRIBUTION]            default builds both crypto ABIs
-#   tree.sh build-login SOURCES debian              separate Debian 13 greetd profile
+#   tree.sh build-login SOURCES arch|debian         native login package
 #   tree.sh stage SOURCES DISTRIBUTION DESTDIR [PACKAGE...]
 #   tree.sh list DISTRIBUTION PACKAGE               one line per file: kind path
 # SOURCES holds server, composite, desktop, apps, keyring and libs/REVISION, as
@@ -11,10 +11,20 @@ set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 tab=$(printf '\t')
 fail() { printf 'tree: %s\n' "$1" >&2; exit 1; }
-# The login profile is never part of an implicit selection, even on Debian.
+# Keep login integration out of the portable tree. Native recipes select it explicitly.
 login=0
+system=
 rows() {
-    awk -F '\t' -v login="$login" '!/^#/ && NF && ($1 == "lopix-keyring-login") == login' "$here/tree.tsv"
+    awk -F '\t' -v login="$login" -v distro="$system" '
+        !/^#/ && NF && ($1 == "lopix-keyring-login") == login && (!$5 || $5 == distro) {
+            print $1 FS $2 FS $3 FS $4
+        }' "$here/tree.tsv"
+}
+select_login() {
+    case $system in
+        arch|debian) login=1 ;;
+        *) fail "login integration only supports Arch and Debian 13" ;;
+    esac
 }
 
 # Sets the places of one distribution and `replace`, which fills them in.
@@ -67,8 +77,8 @@ build|build-login)
     abis='3 4'
     if [ $# -gt 2 ]; then abis=$(abi_for "$3"); fi
     if [ "$1" = build-login ]; then
-        [ "${3:-}" = debian ] || fail "the login profile only supports Debian 13"
-        login=1
+        system=${3:-}
+        select_login
     else
         rm -rf "$src/out"
     fi
@@ -98,10 +108,7 @@ stage)
     umask 022
     for package; do
         login=0
-        if [ "$package" = lopix-keyring-login ]; then
-            [ "$system" = debian ] || fail "the login profile only supports Debian 13"
-            login=1
-        fi
+        if [ "$package" = lopix-keyring-login ]; then select_login; fi
         rows | grep -q "^$package$tab" || fail "tree.tsv has no package $package"
         rows | while IFS=$tab read -r name kind from target; do
             [ "$name" = "$package" ] || continue
@@ -116,6 +123,7 @@ stage)
                 source=${from#*:}
                 install -m "$mode" "$src/out/$abi/${from%%:*}/${source%.fsc}" "$target" ;;
             file) install -m 644 "$path" "$target" ;;
+            script) install -m 755 "$path" "$target" ;;
             text | config) sed "$replace" "$path" >"$target"; chmod 644 "$target" ;;
             link) ln -sr "$to$from" "$target" ;;
             *) fail "unknown kind: $kind" ;;
@@ -124,7 +132,8 @@ stage)
     done ;;
 list)
     places "$2"
-    if [ "$2" = debian ] && [ "$3" = lopix-keyring-login ]; then login=1; fi
+    system=$2
+    if [ "$3" = lopix-keyring-login ]; then select_login; fi
     rows | while IFS=$tab read -r name kind _ target; do
         if [ "$name" = "$3" ]; then printf '%s %s\n' "$kind" "$(filled "$target")"; fi
     done ;;

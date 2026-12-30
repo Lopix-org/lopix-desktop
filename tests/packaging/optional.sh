@@ -34,6 +34,11 @@ timeout 45 bwrap --die-with-parent --new-session --unshare-all --clearenv \
         printf "fixture\n" >root/home/test/.local/share/lopix/keyring/vault.v1
         private=root/usr/lib/lopix
         bash /suite/install.sh >/dev/null
+        test -x "$private/lopix-keyring"
+        test ! -e "$private/lopix-keyring-login"
+        bash /suite/install.sh --no-keyring >/dev/null
+        test ! -e "$private/lopix-keyring"
+        bash /suite/install.sh >/dev/null
         test ! -e "$private/lopix-keyring"
         bash /suite/install.sh --keyring >/dev/null
         test -x "$private/lopix-keyring"

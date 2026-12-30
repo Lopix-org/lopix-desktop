@@ -21,10 +21,18 @@ extern "libc.so.6" fn socketpair(domain:i32,kind:i32,protocol:i32,fds:*i32) -> i
 extern "libc.so.6" fn send(fd:i32,data:*const u8,n:u64,flags:i32) -> i64
 extern "libc.so.6" fn recv(fd:i32,data:*u8,n:u64,flags:i32) -> i64
 extern "libc.so.6" fn __errno_location() -> *i32
+extern "libc.so.6" fn getuid() -> u32
+extern "libc.so.6" fn access(path:*const u8,mode:i32) -> i32
+extern "libc.so.6" fn statx(dir:i32,path:*const u8,flags:i32,mask:u32,out:*PreferenceInfo) -> i32
+struct PreferenceInfo {
+    mask:u32, block:u32, attributes:u64, links:u32, uid:u32, gid:u32,
+    mode:u16, pad:u16, ino:u64, size:u64, rest:[26]u64
+}
 extern "libdbus-1.so.3" fn dbus_message_iter_recurse(it: *Iter, sub: *Iter)
 extern "libdbus-1.so.3" fn dbus_message_iter_get_arg_type(it: *Iter) -> i32
 
 const PROVIDER = "/usr/lib/lopix/lopix-keyring"
+const PROMPT = "/usr/lib/lopix/lopix-keyring-prompt"
 const AGENT = "/usr/lib/lopix/lopix-secret-agent"
 const START_NS = 3000000000
 const ACK_NS = 350000000
@@ -32,11 +40,23 @@ struct State {
     path:[4096]u8, prefs:i64, enabled:bool, child:ch.Child, agent:od.DaemonSlot,
     fd:i32, connected:bool, ready:bool, pending:u8, applied:u8, deadline:i64,
     begin:u32, starting_lock:bool, sleeping:sleep.Hold, watching:bool, force:bool,
-    skip_login:bool,
+    skip_login:bool, seen_front:bool,
 }
 fn read(s:*State) -> i64 {
-    var data:[4]u8
-    if read_file(&s.path,data[..])!=2 || data[0]<'0' || data[0]>'3' || data[1]!='\n' { return 0 }
+    if s.path[0]==0 { return 0 }
+    // Only ENOENT selects the defaults. Check the same descriptor and
+    // owner, links, mode and length as the login reader. No symlinks or FIFOs.
+    let fd = os_open(&s.path,0xa0800,0) // O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC
+    if fd<0 {
+        if fd == -2 { return choice.USE }
+        return 0
+    }
+    defer os_close(fd)
+    var info:PreferenceInfo
+    var data:[3]u8
+    if statx(fd as i32,"",0x1000,0x20f,&info)!=0 || (info.mask & 0x20f)!=0x20f ||
+       info.uid!=getuid() || info.links!=1 || (info.mode & 0xffdb)!=0x8180 || info.size!=2 ||
+       os_read(fd,&data[0],3)!=2 || data[0]<'0' || data[0]>'7' || data[1]!='\n' { return 0 }
     return data[0] as i64-48
 }
 fn handle(s:*State,bus:*void,m:*void) -> bool {
@@ -47,12 +67,15 @@ fn handle(s:*State,bus:*void,m:*void) -> bool {
     var it:Iter
     if set {
         ok = ok && dbus_message_has_signature(m,"u")!=0 && dbus_message_iter_init(m,&it)!=0
-        if ok { dbus_message_iter_get_basic(&it,&n as *void); ok = n<=3 }
+        if ok { dbus_message_iter_get_basic(&it,&n as *void); ok = n<=choice.MASK }
         if ok {
             let line = [(48u32+n) as u8,10u8]
             ok = atomic_write(&s.path,line[..])
             // Selection changes only on next login. Lock policy changes now.
-            if ok { s.prefs = n as i64 }
+            if ok {
+                s.prefs = n as i64
+                if !choice.automatic(s.prefs) { s.skip_login = true }
+            }
         }
     } else {
         ok = ok && dbus_message_has_signature(m,"")!=0
@@ -89,6 +112,16 @@ fn free_name(bus:*void,method:*const u8) -> bool {
     }
     return true
 }
+fn executable(path:*const u8) -> bool {
+    var st:FsStat
+    return fs_stat(path,&st)==0 && st.kind==FS_KIND_FILE && access(path,1)==0
+}
+// A partial install cannot set up a vault or unlock it manually. Keep
+// the name available until both sides of the prompt are installed.
+fn can_start(bus:*void,provider:*const u8,prompt:*const u8) -> bool {
+    return executable(provider) && executable(prompt) &&
+        free_name(bus,"ListNames") && free_name(bus,"ListActivatableNames")
+}
 fn drop_channel(s:*State) {
     if s.connected { os_close(s.fd as i64) }
     s.connected = false
@@ -119,9 +152,9 @@ fn spawn(s:*State) {
 fn open(s:*State,desktop:*const u8,bus:*void,begin:u32) {
     if layout.safe_mode() || !saved.sibling_path(desktop,choice.FILE,&s.path) { return }
     s.prefs = read(s)
+    s.skip_login = !choice.automatic(s.prefs)
     s.begin = begin
-    if (s.prefs & choice.USE)==0 || begin==0 || !fs_exists(PROVIDER) ||
-       !free_name(bus,"ListNames") || !free_name(bus,"ListActivatableNames") { return }
+    if (s.prefs & choice.USE)==0 || begin==0 || !can_start(bus,PROVIDER,PROMPT) { return }
     s.enabled = true
     s.agent.label = "Saved Wi-Fi passwords"
     s.agent.enabled = fs_exists(AGENT)
@@ -211,7 +244,7 @@ fn tend(s:*State,bus:*void) {
         notice.send(bus,"Lopix Keyring","The keyring is unavailable. Sign in again to retry.",1u8)
     } else if now>=c.due {
         // A different provider may have appeared during backoff.
-        if !free_name(bus,"ListNames") || !free_name(bus,"ListActivatableNames") { s.enabled = false; return }
+        if !can_start(bus,PROVIDER,PROMPT) { s.enabled = false; return }
         s.skip_login = true
         spawn(s)
     }
@@ -230,11 +263,15 @@ fn tick(s:*State,bus:*void,l:*const seat.Login,guard:bool,covered:bool,wish:bool
     }
     receive(s)
     if covered { s.starting_lock = false }
-    let known = guard && l.client.owner[0]!=0 && l.path[0]!=0 && l.seat_known && l.seat[0]!=0 &&
-        !l.seat_changed && l.ask!=seat.Ask.Front && l.who[0]==0 && l.front==seat.Front.Ours &&
-        s.sleeping.client.owner[0]!=0
+    let foreground = l.client.owner[0]!=0 && l.path[0]!=0 && l.seat_known && l.seat[0]!=0 &&
+        !l.seat_changed && l.ask!=seat.Ask.Front && l.who[0]==0 && l.front==seat.Front.Ours
+    let known = guard && foreground && s.sleeping.client.owner[0]!=0
+    // SDDM can still be showing its greeter, or switching VTs, when the
+    // provider starts. Keep it suppressed until our first foreground.
+    // Losing the seat after that cancels even an unacknowledged activation.
+    if foreground { s.seen_front = true }
     if s.applied==0 && (!guard || covered || wish || s.force || s.sleeping.sleeping ||
-       (l.front!=seat.Front.Unknown && l.front!=seat.Front.Ours)) { s.skip_login = true }
+       l.front==seat.Front.Console || (s.seen_front && !foreground)) { s.skip_login = true }
     if s.applied=='L' && s.pending==0 { s.force = false }
     let cmd = policy(known,covered || wish || s.starting_lock,s.force || s.sleeping.sleeping,s.prefs)
     // While the two logind clients resolve their initial owners and seat,

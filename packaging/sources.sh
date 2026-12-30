@@ -109,7 +109,8 @@ names() { # DISTRIBUTION PACKAGE needs|wants FORMAT; %1$s is the name, %2$s what
             if (name == "libc6" && p == "lopix-keyring-login") name = name " (>= 2.39)"
             if (name == "libssl3t64") name = name " (>= 3.2)"
             if (name == "libsystemd0") name = name (p == "lopix-keyring-login" ? " (>= 254)" : " (>= 245)")
-            if (name == "systemd-libs") name = name (distro == "arch" ? ">=245" : " >= 245")
+            if (name == "glibc" && p == "lopix-keyring-login") name = name ">=2.39"
+            if (name == "systemd-libs") name = name (p == "lopix-keyring-login" ? ">=254" : distro == "arch" ? ">=245" : " >= 245")
             if (index(name, " | ") && distro == "arch") {
                 # optdepends takes one package name per entry.
                 if (k != "wants") exit 1
@@ -144,7 +145,7 @@ arch_wants() { names arch "$1" wants "    '%s: %s'\n"; }
 arch_config() { sh "$here/tree.sh" list arch "$1" | sed -n "s|^config /\(.*\)|    '\1'|p"; }
 arch_about() { printf "    pkgdesc='%s'\n" "$(describe "$1")"; }
 fill "$here/arch/PKGBUILD.in" +%F >"$out/arch/PKGBUILD"
-cp "$out/$name.tar.gz" "$out/$compiler.tar.gz" "$here/arch/lopix-desktop.install" "$out/arch/"
+cp "$out/$name.tar.gz" "$out/$compiler.tar.gz" "$here"/arch/*.install "$out/arch/"
 
 # The folder debian/ of a source tree; the compiler lies beside the sources.
 mkdir -p "$out/debian/$name/debian/source"
@@ -166,7 +167,7 @@ for f in control changelog rules copyright; do
     fill "$here/debian/$f.in" '+%a, %d %b %Y %H:%M:%S +0000' >"$out/debian/$name/debian/$f"
 done
 chmod 755 "$out/debian/$name/debian/rules"
-cp "$here"/debian/lopix-desktop.p* "$out/debian/$name/debian/"
+cp "$here"/debian/lopix-desktop.p* "$here"/debian/lopix-keyring-login.p* "$out/debian/$name/debian/"
 printf '3.0 (native)\n' >"$out/debian/$name/debian/source/format"
 
 mkdir -p "$out/fedora"

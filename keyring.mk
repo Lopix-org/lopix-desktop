@@ -7,7 +7,8 @@ build/keyring-catalog: tests/settings_catalog/run.fsc tests/arch_routes/settings
 	$(COMPILE) $< -o $@
 
 .PHONY: keyring-test
-keyring-test: PRIVATE_EXTRA = --tmpfs /usr/share/dbus-1/services --bind "$(CURDIR)/build/keyring-shots" /out
+keyring-test: PRIVATE_EXTRA = --tmpfs /usr/share/dbus-1/services --setenv XDG_DATA_HOME /tmp/home/.local/share \
+	--bind "$(CURDIR)/build/keyring-shots" /out
 keyring-test: build/lopix-session build/lopix-keyring-prompt build/lopix-settings build/keyring-catalog build/keyring-test
 	mkdir -p build/keyring-shots
 	$(PRIVATE) timeout 15 /build/keyring-catalog

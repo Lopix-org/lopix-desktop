@@ -35,7 +35,7 @@ done
 for system in debian fedora44 fedora45; do
     (cd "$work/$system" && find . -type f -o -type l | sort) | cmp -s "$work/files" - || fail "$system has other files than arch"
 done
-[ "$(wc -l <"$work/files")" = "$(for p in $(cut -f 1 "$src/desktop/packaging/tree.tsv" | grep '^lopix' | sort -u); do sh "$tree" list arch "$p"; done | wc -l)" ] ||
+[ "$(wc -l <"$work/files")" = "$(for p in $(cut -f 1 "$src/desktop/packaging/tree.tsv" | grep '^lopix' | grep -vx lopix-keyring-login | sort -u); do sh "$tree" list arch "$p"; done | wc -l)" ] ||
     fail "the folder and the list differ"
 if find "$work/arch" -xtype l | grep .; then fail "a link to nothing"; fi
 if find "$work/arch" ! -type l -perm /022 | grep .; then fail "others may write to it"; fi
@@ -60,11 +60,11 @@ pass "each package carries its own terms and those of its pinned libraries"
 
 grep -Eq '^keyring [0-9a-f]{40}$' "$src/REVISIONS" || fail "missing keyring revision"
 [ -f "$src/keyring/src/login/pam.fsc" ] && [ -f "$src/keyring/src/login/relay.fsc" ] ||
-    fail "missing login profile sources"
+    fail "missing login integration sources"
 [ ! -e "$src/keyring/src/main.fsc" ] &&
     [ ! -e "$src/keyring/tests" ] || fail "export includes test-only code"
 if grep -E '(/pam_lopix_keyring|/lopix-keyring-login|/org.freedesktop.secrets.service|/lopix-keyring.service)' "$work/files"; then
-    fail "default packages must not change login or activate a provider"
+    fail "the portable tree must not change login or activate a provider"
 fi
 for system in arch debian fedora44 fedora45; do
     case $system in arch|fedora45) abi=4 ;; *) abi=3 ;; esac
@@ -93,9 +93,9 @@ for system in arch debian fedora44 fedora45; do
         done
     done
 done
-pass "target crypto ABI, secret service dependencies and optional package boundaries"
+pass "target crypto ABI, secret service dependencies and package boundaries"
 sh "$root/tests/packaging/optional.sh" "$src" "$work/bundle" || fail "optional bundle installation"
-pass "opt-in bundle install, upgrade, removal and vault preservation"
+pass "bundle defaults, opt-out, upgrade, removal and vault preservation"
 
 if grep -rlaF -e "$HOME/" -e "$root" -e "$src" "$work/arch" ||
     grep -rlaE '@[A-Z]{3,}@' "$work/arch"; then
@@ -111,8 +111,8 @@ for part in server composite desktop apps keyring libs; do cp -R "$src/$part" "$
 FICSH_ROOT=$ficsh sh "$tree" build "$work/again"
 diff -r "$src/out" "$work/again/out" || fail "another folder gives other programs"
 pass "the same source gives the same programs"
-sh "$root/tests/packaging/login.sh" "$work/again" "$work/login" || fail "greetd package boundary"
-pass "Debian 13 login profile, exports, dependencies and manual enrollment"
+sh "$root/tests/packaging/login.sh" "$work/again" "$work/login" || fail "login package boundary"
+pass "Arch and Debian login packages, service scope, exports and dependencies"
 
 compile "$root/tests/packaging/smoke.fsc" "$work/tests/smoke"
 timeout 150 bwrap --unshare-all --die-with-parent --new-session --clearenv \

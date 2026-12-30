@@ -1,6 +1,6 @@
 #!/bin/bash
 # Installs Lopix with all its apps and Lopix Web from this folder, for trying it out.
-#   sudo bash install.sh [--keyring]
+#   sudo bash install.sh [--keyring|--no-keyring]
 # Your present desktop stays as it is: Lopix is one more choice at the login screen.
 # Nothing is copied before everything that it needs is there.
 #   sudo lopix-uninstall      takes all of it away again
@@ -37,11 +37,13 @@ if [ "$system" = fedora ]; then
         *) stop "this bundle supports Fedora 44 and 45" ;;
     esac
 fi
-keyring=no
-case $# in
-    0) if grep -Fxq /usr/lib/lopix/lopix-keyring "$state/files" 2>/dev/null; then keyring=yes; fi ;;
-    1) [ "$1" = --keyring ] || stop "usage: install.sh [--keyring]"; keyring=yes ;;
-    *) stop "usage: install.sh [--keyring]" ;;
+# Include the provider on fresh installs. Keep the previous selection on upgrades.
+keyring=yes
+case "$#:${1:-}" in
+    0:) if [ -f "$state/files" ] && ! grep -Fxq /usr/lib/lopix/lopix-keyring "$state/files"; then keyring=no; fi ;;
+    1:--keyring) ;;
+    1:--no-keyring) keyring=no ;;
+    *) stop "usage: install.sh [--keyring|--no-keyring]" ;;
 esac
 say "Lopix $(cat "$here/VERSION") on ${PRETTY_NAME:-$system}"
 

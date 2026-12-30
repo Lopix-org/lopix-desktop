@@ -10,6 +10,9 @@ import session.open_rules as rules
 import settings.keyring_options as options
 import shared.bus as bus
 import shared.keyring_choice as choice
+import shared.login_session as seat
+import lopix.config.file as config
+import std.fs
 import lopix.draw.canvas as canvas
 import lopix.theme.index as theme
 import lopix.ui.state
@@ -27,7 +30,7 @@ fn expect(ok:bool,why:*const u8) {
     failed += 1
 }
 fn lifecycle() {
-    for bits in 0..4 {
+    for bits in 0..8 {
         expect(ring.policy(false,false,false,bits)=='L',"unknown seat")
         expect(ring.policy(true,false,false,bits)=='A',"foreground")
         expect(ring.policy(true,true,true,bits)=='L',"sleep overrides screen policy")
@@ -68,6 +71,51 @@ fn lifecycle() {
     s.deadline = 1
     ring.receive(&s)
     expect(!s.connected && !s.ready,"mandatory acknowledgement")
+}
+enum Handover { Pending, Acknowledged, BeforeReady, Guard, Covered, Lock, Sleep, Manual, Console }
+fn handover(case:Handover) {
+    var pair:[2]i32
+    if ring.socketpair(1,0x80005,0,&pair[0])!=0 { expect(false,"handover socket"); return }
+    defer os_close(pair[1] as i64)
+    var s = ring.State { connected:true,ready:true,enabled:true,watching:true,fd:pair[0],prefs:choice.USE }
+    defer ring.close(&s)
+    // Stand in for a running child and the two logind clients. No bus or
+    // process is opened during a tick.
+    s.child.due = os_clock_ns()+10000000000
+    s.sleeping.retry_ns = s.child.due
+    s.sleeping.client.owner[0] = ':'
+    var l = seat.Login { seat_known:true }
+    l.path[0] = '/'
+    l.seat[0] = '/'
+    l.client.owner[0] = ':'
+    var b:u8
+    for front in [seat.Front.Unknown,seat.Front.Other,seat.Front.Nobody] {
+        l.front = front
+        ring.tick(&s,null,&l,true,false,false)
+        expect(!s.skip_login && s.pending==0 && ring.recv(pair[1],&b,1,0x60)<0,"greeter handover keeps provider suppressed")
+    }
+    if case==Handover.Pending || case==Handover.Acknowledged || case==Handover.BeforeReady {
+        l.front = seat.Front.Ours
+        s.ready = case!=Handover.BeforeReady
+        ring.tick(&s,null,&l,true,false,false)
+        if s.ready {
+            expect(ring.recv(pair[1],&b,1,0x60)==1 && b=='A',"first confirmed foreground accepts login offer")
+            if case==Handover.Acknowledged { ring.send(pair[1],"A",1,0x4040) }
+        }
+        l.front = seat.Front.Other
+        ring.tick(&s,null,&l,true,false,false)
+        if !s.ready {
+            s.ready = true
+            l.front = seat.Front.Ours
+            ring.tick(&s,null,&l,true,false,false)
+        }
+    } else {
+        s.sleeping.sleeping = case==Handover.Sleep
+        s.skip_login = case==Handover.Manual
+        if case==Handover.Console { l.front = seat.Front.Console }
+        ring.tick(&s,null,&l,case!=Handover.Guard,case==Handover.Covered,case==Handover.Lock)
+    }
+    expect(ring.recv(pair[1],&b,1,0x60)==1 && b=='L',"startup cancellation or seat loss forces lock")
 }
 var p:prompt.Prompt
 var q:dialog.Question
@@ -171,12 +219,48 @@ fn prompts() {
     expect(!dialog.prepare(&p,&q,request[..],6) && !dialog.prepare(&p,&q,request[..],257),"bad label")
 }
 const PREFS = "/tmp/home/keyring.conf"
+const DESKTOP = "/tmp/home/desktop.conf"
+extern "libc.so.6" fn symlink(target:*const u8,name:*const u8) -> i32
+extern "libc.so.6" fn chmod(path:*const u8,mode:u32) -> i32
+fn preferences() {
+    var s:ring.State
+    ring.open(&s,DESKTOP,null,0)
+    expect(s.prefs==choice.USE && !s.skip_login && !fs_exists(PREFS),"missing config uses defaults without writing")
+    for bits in 0..8 {
+        let data = [(48+bits) as u8,10u8]
+        expect(config.atomic_write(PREFS,data[..]),"write preference")
+        ring.open(&s,DESKTOP,null,0)
+        expect(s.prefs==bits && s.skip_login==(bits!=1 && bits!=3),"preserve provider and lock choices on upgrade")
+    }
+    for bad in ["8\n","1","1\n\n","1 ","x\n"] {
+        expect(config.atomic_write(PREFS,bad[..str_len(bad)]) && ring.read(&s)==0,"invalid document stays disabled")
+    }
+    expect(config.atomic_write(PREFS,"1\n"[..2]) && chmod(PREFS,0x1b6)==0 && ring.read(&s)==0,"unsafe document stays disabled")
+    expect(fs_unlink(PREFS)==0 && symlink("/tmp/missing",PREFS)==0 && ring.read(&s)==0,"dangling link is not an absent document")
+    expect(config.atomic_write(PREFS,"5\n"[..2]),"manual selection")
+    ring.open(&s,DESKTOP,null,0)
+    expect(fs_unlink(PREFS)==0,"clear private fixture")
+    var pair:[2]i32
+    if ring.socketpair(1,0x80005,0,&pair[0])!=0 { expect(false,"socket"); return }
+    defer os_close(pair[1] as i64)
+    s.connected = true
+    s.ready = true
+    s.fd = pair[0]
+    defer ring.close(&s)
+    var b:u8
+    ring.request(&s,'A')
+    expect(ring.recv(pair[1],&b,1,0x60)==1 && b=='L',"manual-only provider declines the login offer")
+    ring.send(pair[1],"L",1,0x4040)
+    ring.receive(&s)
+    ring.request(&s,'A')
+    expect(ring.recv(pair[1],&b,1,0x60)==1 && b=='A',"manual unlock is still available")
+}
 fn responder() -> i64 {
     let c = bus.open_bus()
     if c==null { return 1 }
     defer bus.close_bus(c)
     var s:ring.State
-    mem_copy_bytes(&s.path,PREFS,str_len(PREFS)+1)
+    ring.open(&s,DESKTOP,c,0)
     if bus.dbus_bus_request_name(c,bus.SERVICE,4,null)!=1 { return 2 }
     var requests:i64
     while requests<4 && bus.dbus_connection_read_write(c,500)!=0 {
@@ -186,14 +270,39 @@ fn responder() -> i64 {
         bus.dbus_message_unref(m)
         bus.dbus_connection_flush(c)
     }
-    if s.enabled || s.prefs!=3 || ring.read(&s)!=3 { return 3 }
+    if s.enabled || !s.skip_login || s.prefs!=7 || ring.read(&s)!=7 { return 3 }
     return 0
+}
+// Publish an activation record in this test's private HOME. Listing names
+// must leave the service dormant, including when Session retries startup.
+fn activatable(c:*void) {
+    let service = "[D-BUS Service]\nName=org.freedesktop.secrets\nExec=/usr/bin/false\n"
+    expect(fs_mkdir_p("/tmp/home/.local/share/dbus-1/services",448)==0 &&
+        config.atomic_write("/tmp/home/.local/share/dbus-1/services/org.freedesktop.secrets.service",service[..str_len(service)]),
+        "private activation record")
+    let m = bus.dbus_message_new_method_call(bus.OWNER_CHANGE,"/org/freedesktop/DBus",bus.OWNER_CHANGE,"ReloadConfig")
+    if m==null { expect(false,"reload message"); return }
+    defer bus.dbus_message_unref(m)
+    let r = bus.dbus_connection_send_with_reply_and_block(c,m,500,null)
+    if r==null { expect(false,"reload activation records"); return }
+    defer bus.dbus_message_unref(r)
+    let reserved = !ring.free_name(c,"ListActivatableNames") && ring.free_name(c,"ListNames")
+    expect(reserved && !ring.can_start(c,"/build/keyring-test","/build/lopix-keyring-prompt"),"respect inactive provider")
+    if !reserved { return }
+    var retry = ring.State { enabled:true }
+    ring.tend(&retry,c)
+    expect(!retry.enabled && retry.child.attempts==0,"defer to an activatable provider during backoff")
 }
 fn settings() {
     let c = bus.open_bus()
     if c==null { expect(false,"user bus"); return }
     defer bus.close_bus(c)
     expect(ring.free_name(c,"ListNames") && ring.free_name(c,"ListActivatableNames"),"no provider")
+    expect(ring.can_start(c,"/build/keyring-test","/build/lopix-keyring-prompt"),"complete installation")
+    expect(!ring.can_start(c,"/build/keyring-test","/tmp/home/missing-prompt"),"absent prompt prevents startup")
+    expect(!ring.can_start(c,"/build/keyring-test","/tmp/home"),"prompt must be a regular file")
+    expect(config.atomic_write("/tmp/home/not-executable","x"[..1]) &&
+        !ring.can_start(c,"/build/keyring-test","/tmp/home/not-executable"),"prompt must be executable")
     for i in 0..500 {
         options.pump(true,os_clock_ns()/1000)
         if !options.busy { break }
@@ -215,20 +324,31 @@ fn settings() {
     expect(success!=null && !str_equal(success,options.outcome(sec.Result.Uncertain)) &&
         !str_equal(success,options.outcome(sec.Result.Failed)) && !str_equal(success,options.outcome(sec.Result.Cancelled)),"verified archive success only")
     options.close()
-    expect(bus.dbus_bus_request_name(c,"org.freedesktop.secrets",4,null)==1 && !ring.free_name(c,"ListNames"),"respect existing provider")
+    expect(bus.dbus_bus_request_name(c,"org.freedesktop.secrets",4,null)==1 &&
+        !ring.can_start(c,"/build/keyring-test","/build/lopix-keyring-prompt"),"respect existing provider")
+    var retry = ring.State { enabled:true }
+    ring.tend(&retry,c)
+    expect(!retry.enabled && retry.child.attempts==0,"defer to a provider that appeared during backoff")
     let args = ["/build/keyring-test","preferences"]
     let child = proc_spawn(args[..],null)
     if child==null { expect(false,"preference responder"); return }
     for i in 0..100 { options.read(c); if options.known { break }; os_sleep_ms(5) }
-    expect(options.known && options.saved==0 && options.now==0,"opt-in default")
-    expect(options.choose(options.Step.Use,1) && options.choose(options.Step.LockScreen,0) && options.count()==2,"draft")
+    expect(options.known && options.saved==1 && options.now==1 && options.at_defaults(),"provider and automatic login on by default")
+    expect(!options.choose(options.Step.Login,2) && choice.exchange(c,true,8)==-1,"reject unknown choices")
+    expect(options.choose(options.Step.Login,0) && options.now==5 && options.count()==1,"disable automatic login only")
+    expect(options.choose(options.Step.LockScreen,0) && options.now==7 && options.count()==2,"draft")
+    expect(options.choose(options.Step.Use,0) && options.now==6 && options.count()==3,"disabling provider retains both other choices")
+    expect(options.choose(options.Step.Use,1) && options.now==7 && !options.at_defaults(),"re-enable without overriding manual mode")
     options.read(c)
-    expect(options.now==3 && options.saved==0,"retain draft on refresh")
-    expect(options.apply(c) && options.saved==3 && options.count()==0,"apply")
+    expect(options.now==7 && options.saved==1,"retain draft on refresh")
+    expect(options.apply(c) && options.saved==7 && options.count()==0,"apply")
     options.read(c)
-    expect(options.known && options.now==3,"read saved")
+    expect(options.known && options.now==7,"read saved")
+    expect(options.choose(options.Step.Use,0) && options.restore() && options.now==0 && options.at_defaults(),"restore keeps provider disabled")
     var st:ProcStatus
     expect(proc_wait(child,&st)==0 && st.exit_code==0,"persistence and no live provider switch")
+    expect(dbus_bus_release_name(c,"org.freedesktop.secrets",null)==1,"release test provider")
+    activatable(c)
 }
 // Drive the same asynchronous clients used before grabbing in both dialogs.
 fn turn(c:*void,owner:*owners.Owner,client:*slots.Slot) -> slots.State {
@@ -294,6 +414,9 @@ fn slots_test() {
 fn main(argc:i64,argv:**u8) -> i64 {
     if argc==2 && str_equal(argv[1],"preferences") { return responder() }
     lifecycle()
+    for case in [Handover.Pending,Handover.Acknowledged,Handover.BeforeReady,Handover.Guard,
+                 Handover.Covered,Handover.Lock,Handover.Sleep,Handover.Manual,Handover.Console] { handover(case) }
+    preferences()
     prompts()
     slots_test()
     settings()

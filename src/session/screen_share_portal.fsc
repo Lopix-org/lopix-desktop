@@ -45,6 +45,11 @@ const POINTERS = 7u32 // Not there, in the picture, beside it
 const DONE = 0u32
 const CANCELLED = 1u32
 const FAILED = 2u32
+// Always fits inside wait.SLOTS alongside the signal, bus and X descriptors.
+const MAX_SESSIONS = 32
+const MAX_RETIRING = 64
+const GRACE_NS = 1000000000
+const DRAIN_KILL_NS = 200000000
 
 type Text = [256]u8
 struct Session {
@@ -52,9 +57,15 @@ struct Session {
     types: u32, pointer: u32, keep: u32, restore: ss.Keep,
     // The process, what it has said, and the call that waits for it.
     child: *Process, said: [1024]u8, n: i64, call: *void, request: Text,
+    exiting: bool, exit_at: i64,
 }
+struct Retiring { child: *Process, kill_at: i64, killed: bool }
 var link: *void
 var first: *Session
+var retiring: [MAX_RETIRING]Retiring
+var retired: i64
+
+fn child_ended(sig: i32) { wait.wake() }
 
 fn add[T](it: *Iter,kind: i32,v: T) { let _ = dbus_message_iter_append_basic(it,kind,&v as *const void) }
 fn put(to: *u8,from: *const u8) -> bool {
@@ -122,15 +133,105 @@ fn find(path: *const u8) -> *Session {
     while s != null { if str_equal(&s.path,path) { return s }; s = s.next }
     return null
 }
-fn end_child(s: *Session) {
-    if s.child == null { return }
-    let _ = kill(proc_pid(s.child) as i32,15)
-    // It takes away its sign and is gone in a moment.
+fn session_count() -> i64 {
+    var n = 0
+    var s = first
+    while s != null { n += 1; s = s.next }
+    return n
+}
+// Request.Close leaves the session open. Reserve one slot on every Start,
+// including retries, so even a mass disconnect can retire every child.
+fn can_start() -> bool {
+    var n = retired
+    var s = first
+    while s != null { if s.child != null { n += 1 }; s = s.next }
+    return n < MAX_RETIRING
+}
+fn close_stdout(p: *Process) {
+    if p != null && p.stdout_fd >= 0 {
+        os_close(p.stdout_fd)
+        p.stdout_fd = -1
+    }
+}
+fn retire_child(child: *Process,now: i64) {
+    if child == null { return }
+    close_stdout(child)
     var st: ProcStatus
-    for i in 0..100 { if proc_try_wait(s.child,&st) != 0 { proc_close(s.child); s.child = null; return }; os_sleep_ms(10) }
-    proc_kill(s.child)
-    let _ = proc_wait(s.child,null)
+    if proc_try_wait(child,&st) != 0 { proc_close(child); return }
+    let _ = kill(proc_pid(child) as i32,15)
+    if proc_try_wait(child,&st) != 0 { proc_close(child); return }
+    retiring[retired] = Retiring { child:child,kill_at:now+GRACE_NS }
+    retired += 1
+}
+fn advance_retiring(now: i64) -> i64 {
+    var next_due = 0
+    var i = 0
+    while i < retired {
+        var st: ProcStatus
+        if proc_try_wait(retiring[i].child,&st) != 0 {
+            proc_close(retiring[i].child)
+            retired -= 1
+            retiring[i] = retiring[retired]
+            retiring[retired] = Retiring {}
+            continue
+        }
+        if !retiring[i].killed {
+            if now >= retiring[i].kill_at {
+                let _ = proc_kill(retiring[i].child)
+                retiring[i].killed = true
+                if proc_try_wait(retiring[i].child,&st) != 0 {
+                    proc_close(retiring[i].child)
+                    retired -= 1
+                    retiring[i] = retiring[retired]
+                    retiring[retired] = Retiring {}
+                    continue
+                }
+            } else if next_due == 0 || retiring[i].kill_at < next_due {
+                next_due = retiring[i].kill_at
+            }
+        }
+        i += 1
+    }
+    return next_due
+}
+fn drain_retiring() {
+    let kill_by = os_clock_ns()+GRACE_NS
+    while retired > 0 {
+        let now = os_clock_ns()
+        let due = advance_retiring(now)
+        if retired == 0 { return }
+        if due == 0 { break }
+        var w: wait.Wait
+        wait.begin(&w)
+        wait.before(&w,due)
+        if !wait.block(&w) { break }
+        if os_clock_ns() >= kill_by { let _ = advance_retiring(os_clock_ns()+GRACE_NS); break }
+    }
+    // Bounded reap after SIGKILL; never hang on uninterruptible kernel waits.
+    let end = os_clock_ns()+DRAIN_KILL_NS
+    while retired > 0 && os_clock_ns() < end {
+        let _ = advance_retiring(end+GRACE_NS)
+        if retired == 0 { return }
+        var w: wait.Wait
+        wait.begin(&w)
+        wait.before(&w,end)
+        if !wait.block(&w) { break }
+    }
+    while retired > 0 {
+        retired -= 1
+        var st: ProcStatus
+        let _ = proc_try_wait(retiring[retired].child,&st)
+        proc_close(retiring[retired].child)
+        retiring[retired] = Retiring {}
+    }
+}
+fn end_child(s: *Session) {
+    s.exiting = false
+    s.exit_at = 0
+    if s.child == null { return }
+    let child = s.child
     s.child = null
+    retire_child(child,os_clock_ns())
 }
 fn answer_call(s: *Session,response: u32) {
     if s.call == null { return }
@@ -168,7 +269,7 @@ fn read_call(m: *void,sig: *const u8,texts: []*const u8,options: *Iter) -> bool 
 fn create(m: *void) {
     var t: [3]*const u8
     var options: Iter
-    if !read_call(m,"oosa{sv}",t[..],&options) || find(t[1]) != null { plain(m,FAILED); return }
+    if !read_call(m,"oosa{sv}",t[..],&options) || find(t[1]) != null || session_count() >= MAX_SESSIONS { plain(m,FAILED); return }
     let s = heap_alloc_zeroed(sizeof(Session)) as *Session
     if s == null { plain(m,FAILED); return }
     if !put(&s.path,t[1]) || !put(&s.owner,dbus_message_get_sender(m)) || !put(&s.app,t[2]) { heap_free(s as *u8); plain(m,FAILED); return }
@@ -259,7 +360,7 @@ fn start(d: *const x.Display,m: *void) {
     var options: Iter
     if !read_call(m,"oossa{sv}",t[..],&options) { plain(m,FAILED); return }
     let s = find(t[1])
-    if s == null || s.child != null || !put(&s.request,t[0]) { plain(m,FAILED); return }
+    if s == null || s.child != null || !can_start() || !put(&s.request,t[0]) { plain(m,FAILED); return }
     var tool: [512]u8
     let n = fs_exe_path(tool[..])
     var app: Text
@@ -333,15 +434,38 @@ fn started(s: *Session,stream: *const u8,keep: *const u8) {
     dbus_message_unref(s.call)
     s.call = null
 }
+fn finish_pending(s: *Session,st: *const ProcStatus) {
+    proc_close(s.child)
+    s.child = null
+    s.exiting = false
+    s.exit_at = 0
+    if st.exited && st.exit_code == 2 { answer_call(s,CANCELLED) } else { answer_call(s,FAILED) }
+}
+fn advance_exiting(now: i64) -> i64 {
+    var next_due = 0
+    var s = first
+    while s != null {
+        if s.exiting && s.child != null {
+            var st: ProcStatus
+            if proc_try_wait(s.child,&st) != 0 { finish_pending(s,&st) }
+            else if now >= s.exit_at { end_child(s); answer_call(s,FAILED) }
+            else if next_due == 0 || s.exit_at < next_due { next_due = s.exit_at }
+        }
+        s = s.next
+    }
+    return next_due
+}
 // Its process has said something, or has ended. False when the session is gone.
 fn listen(s: *Session) -> bool {
     let r = proc_read_stdout(s.child,&s.said[s.n],1023-s.n)
     if r <= 0 {
         if s.call == null { close_session(s); return false }
         var st: ProcStatus
-        let _ = proc_wait(s.child,&st)
-        s.child = null
-        if st.exited && st.exit_code == 2 { answer_call(s,CANCELLED) } else { answer_call(s,FAILED) }
+        if proc_try_wait(s.child,&st) != 0 { finish_pending(s,&st); return true }
+        close_stdout(s.child)
+        if s.n >= 2 && mem_cmp_bytes(&s.said,"NO",2) == 0 { end_child(s); answer_call(s,CANCELLED); return true }
+        s.exiting = true
+        s.exit_at = os_clock_ns()+GRACE_NS
         return true
     }
     s.n += r
@@ -435,9 +559,23 @@ fn handle(d: *const x.Display,m: *void) {
     send(dbus_message_new_error(m,"org.freedesktop.DBus.Error.UnknownMethod","There is no such thing here"))
 }
 
+fn watch_children(w: *wait.Wait,children: []*Session) -> bool {
+    var fit = true
+    var s = first
+    while s != null {
+        if s.child != null && s.child.stdout_fd >= 0 {
+            let at = wait.add(w,s.child.stdout_fd as i32,wait.READ)
+            if at >= 0 && at < children.len { children[at] = s } else { fit = false }
+        }
+        s = s.next
+    }
+    return fit
+}
+
 fn serve() -> i64 {
     let _ = signal(15,running.stop_now)
     let _ = signal(2,running.stop_now)
+    let _ = signal(17,child_ended)
     var d: x.Display
     if !x.connect(null,&d) { io_println("cannot open display"); return 1 }
     defer x.disconnect(&d)
@@ -448,7 +586,7 @@ fn serve() -> i64 {
     var fd: i32
     // The first one stays.
     if dbus_connection_get_unix_fd(link,&fd) == 0 || dbus_bus_request_name(link,NAME,4,null) != 1 { return 1 }
-    defer { while first != null { drop(first) } }
+    defer { while first != null { drop(first) }; drain_retiring() }
     loop {
         if @atomic_load(&running.stopped,relaxed) != 0 || dbus_connection_read_write(link,0) == 0 { return 0 }
         loop {
@@ -457,6 +595,9 @@ fn serve() -> i64 {
             handle(&d,m)
             dbus_message_unref(m)
         }
+        let now = os_clock_ns()
+        let exit_due = advance_exiting(now)
+        let retire_due = advance_retiring(now)
         dbus_connection_flush(link)
         // The next login has another display, and needs another one of these.
         var e: Event
@@ -466,15 +607,10 @@ fn serve() -> i64 {
         wait.add(&w,fd,wait.READ)
         wait.add(&w,x.xcb_get_file_descriptor(d.conn),wait.READ)
         var children: [wait.SLOTS]*Session
-        var s = first
-        var more = false
-        while s != null {
-            if s.child != null { let at = wait.add(&w,s.child.stdout_fd as i32,wait.READ); if at >= 0 { children[at] = s } else { more = true } }
-            s = s.next
-        }
-        // More than fit are looked at in turn.
-        if more { wait.before(&w,os_clock_ns()+100000000) }
+        if !watch_children(&w,children[..]) { return 1 }
+        wait.before(&w,exit_due)
+        wait.before(&w,retire_due)
         if !wait.block(&w) { return 1 }
-        for i, q in children { if q != null && wait.ready(&w,i) { let _ = listen(q); break } }
+        for i, q in children { if q != null && wait.ready(&w,i) { let _ = listen(q) } }
     }
 }

@@ -3,6 +3,9 @@
 // A new service has its own file, a field here and a line in the steps it
 // needs. The order of the lines counts. In message() the first service that
 // knows a message keeps it, and close() goes backwards through open().
+import session.storage as storage
+import session.background as jobs
+import shared.process_gate as gate_jobs
 import session.accessibility as access
 import session.app_appearance
 import session.app_theme
@@ -33,9 +36,10 @@ import session.optional_daemons as od
 import session.pointer_screen as pointer
 import session.programs as programs
 import session.safe_service as safe
-import session.service
+import session.service as svc
 import session.setup_service as setups
 import session.shortcuts as shortcuts
+import session.service_keys as keys
 import session.store
 import session.theme
 import session.unread_notice as lost
@@ -55,6 +59,7 @@ import std.mem
 import std.os
 
 extern "libdbus-1.so.3" fn dbus_connection_get_unix_fd(c: *void, fd: *i32) -> i32
+extern "libdbus-1.so.3" fn dbus_connection_get_outgoing_size(c: *void) -> i64
 extern "libdbus-1.so.3" fn dbus_connection_has_messages_to_send(c: *void) -> i32
 
 // What open() returns when the session can run. Anything else is the exit code.
@@ -72,13 +77,14 @@ struct Services {
     path: [4096]u8, lock: i64,
     gate: setups.Gate, notice: taskbar.LayoutNotice,
     wm: Child, shell: Child, optional: notices.Notifications, daemons: od.OptionalDaemons, finder: finds.Finder, keeping: lasts.Keeping,
-    core: Service, scheme: scheme.Scheme, ease: access.Access, app: AppAppearance, fm: file_manager.FileManager, pointer: pointer.Screen, look: AppTheme, custom: custom.CustomState,
+    core: svc.Service, scheme: scheme.Scheme, ease: access.Access, app: AppAppearance, fm: file_manager.FileManager, pointer: pointer.Screen, look: AppTheme, custom: custom.CustomState,
     clip: cb.Manager, clip_active: bool, drop: xdnd.Target, drop_active: bool,
     guard: LockGuard, login: login.LoginLock, crashes: crashes.News, lost: lost.Unread, good: good.Keeper, refresh: adaptive.Keeper,
 }
 
 // s is all zero. Call close() afterwards, whatever this returns.
 fn open(s: *Services, only: bool, timeout_ns: i64, notifications: bool) -> i64 {
+    storage.start()
     s.only = only
     s.notifications = notifications
     var status = open_ground(s)
@@ -157,7 +163,7 @@ fn open_programs(s: *Services, timeout_ns: i64) -> i64 {
         if status != 0 { tell.send(s.bus, "The desktop could not start", "Log in again. If it happens again, restart the computer.", 2u8); return status }
         od.tick_optional(&s.daemons,d,s.bus)
     }
-    s.core = Service { display: d, bus: s.bus, path: &s.path, applied: defaults(),
+    s.core = svc.Service { display: d, bus: s.bus, path: &s.path, applied: defaults(),
         timeout_ns:timeout_ns, key: atom(d,APPEARANCE_KEY[..]) }
     s.core.preview.auto.enabled = auto_display
     return OPENED
@@ -215,7 +221,7 @@ fn tend(s: *Services) -> bool {
             tell.send(s.bus, "The desktop has to close", "An important part of it kept stopping. Log in again.", 2u8)
             return false
         }
-        if up && (s.shell.process == null || s.shell.started_ns != shown) { displays.shell_ended(&s.core.preview,&s.display) }
+        if up && (s.shell.process == null || s.shell.started_ns != shown) { again.shell_ended(); displays.shell_ended(&s.core.preview,&s.display) }
         notices.tick(&s.optional,&s.shell,s.bus)
         comp.follow(&s.daemons.compositor,&s.core.current)
         od.tick_optional(&s.daemons,&s.display,s.bus)
@@ -243,6 +249,8 @@ fn event(s: *Services, e: *const Event) {
 
 // Once in every round, after the X events.
 fn tick(s: *Services) {
+    jobs.collect(&storage.worker)
+    gate_jobs.clear_ended()
     shortcuts.tick()
     adaptive.tick_refresh(&s.refresh,&s.display)
     guard_tick(&s.guard)
@@ -289,6 +297,7 @@ fn expire(s: *Services) -> bool {
 // Offers a bus message to one after the other until somebody takes it. False
 // when the session cannot go on.
 fn message(s: *Services, m: *void) -> bool {
+    if notices.registration_message(&s.optional,&s.shell,s.bus,m) { return true }
     taskbar.follow_layout_notice(&s.notice,m)
     if comp.hear(&s.daemons.compositor,m) || crashes.hear(&s.crashes,m) || lost.hear(&s.lost,m) || safe.take(s.bus,m) || again.take_message(s.bus,m) { return true }
     if s.notifications && dbus_message_has_path(m,OBJECT) != 0 && dbus_message_is_method_call(m,SERVICE,REGISTER) != 0 {
@@ -324,7 +333,7 @@ fn message(s: *Services, m: *void) -> bool {
         if !logout_reply(s.bus,m) {
             io_println("lopix-session: LogOut reply failed; stopping cleanly anyway")
         }
-        if s.only { @atomic_store(&programs.stopping,1,relaxed) } else { again.log_out() }
+        if s.only { @atomic_store(&programs.stopping,1,relaxed) } else { again.connection = s.bus; again.log_out() }
         return true
     }
     if !dispatch(&s.core,m) { return false }
@@ -332,12 +341,17 @@ fn message(s: *Services, m: *void) -> bool {
     return true
 }
 
+// Pause dispatch when the broker stops consuming replies. Child supervision,
+// X events and service deadlines still run.
+fn full(bus: *void) -> bool { return dbus_connection_get_outgoing_size(bus) >= 1048576 }
+
 // What can end the sleep. False when there is more to do already.
 fn watch(s: *Services, w: *wait.Wait) -> bool {
     if watch_app_appearance(&s.app,w) || custom.watch(&s.custom,w) { return false }
     wait.add(w,xcb_get_file_descriptor(s.display.conn),wait.READ)
     var bus_events = wait.READ
-    if dbus_connection_has_messages_to_send(s.bus) != 0 { bus_events |= wait.WRITE }
+    if full(s.bus) { bus_events = wait.WRITE }
+    else if dbus_connection_has_messages_to_send(s.bus) != 0 { bus_events |= wait.WRITE }
     wait.add(w,s.bus_fd,bus_events)
     if !s.only {
         programs.watch_child(&s.wm,w)
@@ -355,6 +369,7 @@ fn watch(s: *Services, w: *wait.Wait) -> bool {
     lost.watch(&s.lost,s.guard.locked,w)
     if s.good.due != 0 { wait.before(w,s.good.due) }
     again.watch(w)
+    jobs.watch(&storage.worker,w)
     if s.clip_active { cb.watch(&s.clip,w) }
     if s.drop_active { wait.before(w,xdnd.target_deadline(&s.drop)*1000000) }
     displays.watch(&s.core.preview,w)
@@ -371,6 +386,8 @@ fn watch(s: *Services, w: *wait.Wait) -> bool {
 // Backwards through open(), from the stage it reached.
 fn close(s: *Services) {
     again.close_again()
+    displays.abandon(&s.core.preview)
+    jobs.close(&storage.worker)
     if s.stage >= Stage.All {
         crashes.close(&s.crashes)
         guard_close(&s.guard)
@@ -396,14 +413,23 @@ fn close(s: *Services) {
         // Leave the bus before waiting for the components. A component that is
         // waiting for an answer from here then gets an error at once. Otherwise
         // both sides would wait for each other.
-        dbus_connection_flush(s.bus)
+        notices.drop_binding(&s.optional,null)
+        let until = os_clock_ns()+100000000
+        while dbus_connection_has_messages_to_send(s.bus) != 0 && os_clock_ns() < until {
+            if dbus_connection_read_write(s.bus,0) == 0 || dbus_connection_has_messages_to_send(s.bus) == 0 { break }
+            var w: wait.Wait
+            wait.add(&w,s.bus_fd,wait.WRITE)
+            wait.before(&w,until)
+            if !wait.block(&w) { break }
+        }
         close_bus(s.bus)
         s.on_bus = false
-        shutdown(&s.shell)
-        lasts.close(&s.keeping)
-        finds.close(&s.finder)
-        od.shutdown_optional(&s.daemons)
-        shutdown(&s.optional.child)
+        let group = [&s.shell,&s.keeping.slot.child,&s.finder.slot.child,&s.optional.child,
+            &s.daemons.polkit.child,&s.daemons.powerd.child,&s.daemons.compositor.child,
+            &s.ease.reader,&s.ease.keyboard.child,&keys.service.child]
+        shutdown_all(group[..])
+        comp.close(&s.daemons.compositor)
+        // The Shell leaves before its window manager.
         shutdown(&s.wm)
         shortcuts.finish()
     }
@@ -429,7 +455,6 @@ fn logout_reply(bus: *void, m: *void) -> bool {
     if reply == null { return false }
     defer dbus_message_unref(reply)
     if dbus_connection_send(bus,reply,null) == 0 { return false }
-    dbus_connection_flush(bus)
     return true
 }
 

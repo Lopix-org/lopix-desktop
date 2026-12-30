@@ -1,0 +1,267 @@
+// older portal sessions must not overflow the poll set or starve behind newer ones.
+import session.screen_share_portal as portal
+import shared.bus
+import shared.event_wait as wait
+import std.mem
+import std.os
+import std.process
+import std.testing
+
+extern "libc.so.6" fn pipe2(ends: *i32, flags: i32) -> i32
+extern "libc.so.6" fn kill(pid: i32, sig: i32) -> i32
+extern "libc.so.6" fn signal(sig: i32, handler: extern fn(i32)) -> *void
+extern "libdbus-1.so.3" fn dbus_message_iter_open_container(it: *Iter, kind: i32, sig: *const u8, sub: *Iter) -> i32
+extern "libdbus-1.so.3" fn dbus_message_iter_close_container(it: *Iter, sub: *Iter) -> i32
+extern "libdbus-1.so.3" fn dbus_message_set_sender(m: *void, sender: *const u8) -> i32
+extern "libdbus-1.so.3" fn dbus_message_set_serial(m: *void, serial: u32)
+extern "libdbus-1.so.3" fn dbus_message_ref(m: *void) -> *void
+
+var next_serial: u32 = 1
+fn make_create(path: *const u8) -> *void { return make_call(path,false) }
+fn make_call(path: *const u8,start: bool) -> *void {
+    var method: *const u8 = "CreateSession"
+    if start { method = "Start" }
+    let m = dbus_message_new_method_call(portal.NAME, portal.ROOT, portal.CAST, method)
+    if m == null { return null }
+    dbus_message_set_serial(m, next_serial)
+    next_serial += 1
+    let _ = dbus_message_set_sender(m, ":1.99")
+    var it: Iter
+    var list: Iter
+    dbus_message_iter_init_append(m, &it)
+    var req: *const u8 = "/req/1"
+    var app: *const u8 = "app.test"
+    let _ = dbus_message_iter_append_basic(&it, 'o', &req as *const void)
+    let _ = dbus_message_iter_append_basic(&it, 'o', &path as *const void)
+    let _ = dbus_message_iter_append_basic(&it, 's', &app as *const void)
+    if start {
+        var parent: *const u8 = ""
+        let _ = dbus_message_iter_append_basic(&it, 's', &parent as *const void)
+    }
+    let _ = dbus_message_iter_open_container(&it, 'a', "{sv}", &list)
+    let _ = dbus_message_iter_close_container(&it, &list)
+    return m
+}
+
+fn path_for(i: i64, out: *u8) {
+    let base = "/org/freedesktop/portal/desktop/session/s"
+    let n = str_len(base)
+    mem_copy_bytes(out, base, n)
+    out[n] = ('0' + (i / 10) as u8)
+    out[n + 1] = ('0' + (i % 10) as u8)
+    out[n + 2] = 0
+}
+
+fn count_sessions() -> i64 {
+    var n = 0
+    var s = portal.first
+    while s != null { n += 1; s = s.next }
+    return n
+}
+
+fn poll_capacity() {
+    test_expect(wait.open_signals(), "signal pipe")
+    defer wait.close_signals()
+    let _ = signal(17, portal.child_ended)
+    portal.link = open_bus()
+    test_expect(portal.link != null, "private bus")
+    if portal.link == null { return }
+    defer {
+        while portal.first != null { portal.drop(portal.first) }
+        portal.drain_retiring()
+        close_bus(portal.link)
+        portal.link = null
+    }
+
+    // Create 16 concurrent sessions (> old 13 child slots) with live cat children.
+    let how = ProcOpts { stdin_mode: PROC_STDIO_PIPE, stdout_mode: PROC_STDIO_PIPE, stderr_mode: PROC_STDIO_NULL }
+    var oldest: *portal.Session = null
+    for i in 0..16 {
+        var p: [64]u8
+        path_for(i, &p[0])
+        let m = make_create(&p[0])
+        test_expect(m != null, "create message")
+        if m == null { return }
+        portal.create(m)
+        dbus_message_unref(m)
+        let s = portal.find(&p[0])
+        test_expect(s != null, "session created")
+        if s == null { return }
+        if i == 0 { oldest = s }
+        s.child = proc_spawn(["/bin/cat"][..], &how)
+        test_expect(s.child != null, "cat child")
+        if s.child == null { return }
+    }
+
+    // Signal (slot 0) + bus + X = 3 fixed slots, then all 16 children must fit.
+    var dummy_bus: [2]i32
+    var dummy_x: [2]i32
+    test_expect(pipe2(&dummy_bus[0], 0x80800) == 0 && pipe2(&dummy_x[0], 0x80800) == 0, "dummy fds")
+    defer {
+        os_close(dummy_bus[0] as i64); os_close(dummy_bus[1] as i64)
+        os_close(dummy_x[0] as i64); os_close(dummy_x[1] as i64)
+    }
+
+    var w: wait.Wait
+    wait.begin(&w)
+    let _ = wait.add(&w, dummy_bus[0], wait.READ)
+    let _ = wait.add(&w, dummy_x[0], wait.READ)
+    var oldest_slot = -1
+    var children: [wait.SLOTS]*portal.Session
+    let fit = portal.watch_children(&w, children[..])
+    for i, child in children { if child == oldest { oldest_slot = i } }
+    test_expect(fit, "all 16 active children fit in Wait alongside fixed fds")
+    test_expect(oldest_slot >= 0, "oldest session at tail of list has a poll slot")
+
+    // Signal the oldest child; block() must wake immediately with its slot ready.
+    if oldest != null && oldest.child != null && oldest_slot >= 0 {
+        let msg = "NO\n"
+        let _ = os_write(oldest.child.stdin_fd, msg, 3)
+        wait.before(&w, os_clock_ns() + 1000000000)
+        test_expect(wait.block(&w) && wait.ready(&w, oldest_slot), "oldest child wakes immediately")
+    }
+
+    // Flood beyond capacity: portal must cap admission cleanly so the poll set never overflows.
+    for i in 16..70 {
+        var p: [64]u8
+        path_for(i, &p[0])
+        let m = make_create(&p[0])
+        if m != null { portal.create(m); dbus_message_unref(m) }
+    }
+    let total = count_sessions()
+    test_expect(total <= wait.SLOTS - 3, "session admission stays within Wait slot capacity")
+    test_eq_i64(total, portal.MAX_SESSIONS, "admit exactly the session limit")
+
+    // Cancelling Start leaves the session open for another Start. Model the
+    // previous requests still exiting, with the last 16 slots held by live cats.
+    let idle = portal.first
+    let retry = make_call(&idle.path,true)
+    test_expect(retry != null && idle.child == null, "idle session ready to retry")
+    if retry == null { return }
+    portal.retired = portal.MAX_RETIRING - 16
+    portal.start(null,retry)
+    portal.retired = 0
+    dbus_message_unref(retry)
+    test_expect(idle.child == null && idle.call == null, "retry reserves room to reap every running child")
+}
+
+fn wait_ready_line(p: *Process) -> bool {
+    var buf: [32]u8
+    var n = 0
+    while n < 31 {
+        let r = proc_read_stdout(p, &buf[n], 1)
+        if r <= 0 { return false }
+        if buf[n] == '\n' { return true }
+        n += 1
+    }
+    return false
+}
+
+fn async_teardown() {
+    test_expect(wait.open_signals(), "signal pipe for teardown")
+    defer wait.close_signals()
+    let _ = signal(17, portal.child_ended)
+    portal.link = open_bus()
+    test_expect(portal.link != null, "private bus for teardown")
+    if portal.link == null { return }
+    defer {
+        while portal.first != null { portal.drop(portal.first) }
+        portal.drain_retiring()
+        close_bus(portal.link)
+        portal.link = null
+    }
+
+    // Spawn two children that ignore SIGTERM and wait on stdin.
+    let how = ProcOpts { stdin_mode: PROC_STDIO_PIPE, stdout_mode: PROC_STDIO_PIPE, stderr_mode: PROC_STDIO_NULL }
+    var pids: [2]i32
+    var stdins: [2]i64 = [-1, -1]
+    for i in 0..2 {
+        var p: [64]u8
+        path_for(40 + i, &p[0])
+        let m = make_create(&p[0])
+        if m == null { return }
+        portal.create(m)
+        dbus_message_unref(m)
+        let s = portal.find(&p[0])
+        if s == null { return }
+        s.child = proc_spawn(["/bin/sh", "-c", "trap '' TERM; echo READY; exec cat"][..], &how)
+        test_expect(s.child != null && wait_ready_line(s.child), "stubborn child armed")
+        if s.child == null { return }
+        pids[i] = proc_pid(s.child) as i32
+        stdins[i] = s.child.stdin_fd
+        s.child.stdin_fd = -1
+    }
+    defer {
+        for fd in stdins { if fd >= 0 { os_close(fd) } }
+    }
+
+    // Dropping both sessions must return immediately without blocking until SIGKILL.
+    while portal.first != null { portal.drop(portal.first) }
+    test_expect(kill(pids[0], 0) == 0 && kill(pids[1], 0) == 0, "drop does not block waiting for stubborn children to die")
+    test_eq_i64(portal.retired, 2, "both stubborn children moved to retiring table")
+
+    // Advancing past GRACE_NS escalates both together to SIGKILL and SIGCHLD wakes reaping.
+    let due_before = portal.advance_retiring(0)
+    test_expect(due_before > 0 && portal.retired == 2, "grace deadline reported before escalation")
+    let _ = portal.advance_retiring(due_before + portal.GRACE_NS)
+    let limit = os_clock_ns() + 2000000000
+    while portal.retired > 0 && os_clock_ns() < limit {
+        let _ = portal.advance_retiring(due_before + portal.GRACE_NS)
+        if portal.retired == 0 { break }
+        var w: wait.Wait
+        wait.begin(&w)
+        wait.before(&w, limit)
+        let _ = wait.block(&w)
+    }
+    test_eq_i64(portal.retired, 0, "both escalated children reaped cleanly")
+
+    // Pending-start EOF while child is still alive must not block in proc_wait.
+    var ep: [64]u8
+    path_for(50, &ep[0])
+    let cm = make_create(&ep[0])
+    if cm == null { return }
+    portal.create(cm)
+    dbus_message_unref(cm)
+    let es = portal.find(&ep[0])
+    test_expect(es != null, "exiting session")
+    if es == null { return }
+    es.child = proc_spawn(["/bin/sh", "-c", "exec 1>&-; cat; exit 2"][..], &how)
+    test_expect(es.child != null, "eof-before-exit child")
+    if es.child == null { return }
+    let e_stdin = es.child.stdin_fd
+    es.child.stdin_fd = -1
+    let call_msg = make_create(&ep[0])
+    es.call = dbus_message_ref(call_msg)
+    dbus_message_unref(call_msg)
+    var w: wait.Wait
+    var eof_ready = false
+    let eof_limit = os_clock_ns() + 2000000000
+    while !eof_ready && os_clock_ns() < eof_limit {
+        wait.begin(&w)
+        let slot = wait.add(&w, es.child.stdout_fd as i32, wait.READ)
+        wait.before(&w, eof_limit)
+        if !wait.block(&w) { break }
+        if wait.ready(&w, slot) { eof_ready = true }
+    }
+    test_expect(eof_ready, "child closed stdout")
+    test_expect(portal.listen(es), "listen returns immediately on pending-start EOF")
+    test_expect(es.exiting && es.call != null && es.child != null && es.child.stdout_fd < 0, "session tracks async exit without polling closed stdout")
+    // Now let the child exit with code 2; advance_exiting reaps and answers the pending call.
+    os_close(e_stdin)
+    let end = os_clock_ns() + 2000000000
+    while es.exiting && os_clock_ns() < end {
+        let _ = portal.advance_exiting(0)
+        if !es.exiting { break }
+        wait.begin(&w)
+        wait.before(&w, end)
+        let _ = wait.block(&w)
+    }
+    test_expect(!es.exiting && es.call == null && es.child == null, "pending call answered asynchronously once child exits")
+}
+
+fn main(argc: i64, argv: **u8) -> i64 {
+    if argc > 1 { return 2 } // Stand-in for a cast child on a wrongly accepted retry.
+    poll_capacity()
+    async_teardown()
+    return test_finish()
+}

@@ -1,0 +1,148 @@
+// Encodes one processor picture off the recorder's control thread.
+//
+// Ownership: one persistent thread, queue depth 1. While `busy` is true the worker
+// owns `encoder`, reads `shot.bytes` (the caller must not refill, resize or free
+// Pictures memory), and writes only its own `data`, `file`, `sps` and `pps`.
+// Ownership returns to the caller when `take` returns true or `join` finishes.
+//
+// Shutdown: `join` sets `ending`, wakes the worker and joins it before the caller
+// closes the encoder or picture memory.
+//
+// Bounds: only the CPU encoder (`own_encoder`) runs here — bounded in-memory work
+// with no driver or I/O wait. `--card` keeps its separate path.
+//
+// Order: depth 1 is strictly FIFO. Each job carries the caller's generation `gen`
+// so a picture completed after a lock transition is discarded and forces a fresh key.
+import record.bytes
+import record.encoder as enc
+import record.h264 as h264
+import record.pictures as pics
+import shared.event_wait as wait
+import std.sync
+
+struct Task {
+    see: bool, shot: pics.Shot, key: bool, moment: i64, gen: u64,
+}
+struct Result {
+    ok: bool, key: bool, moment: i64, gen: u64,
+    file: []const u8, sps: *const Bytes, pps: *const Bytes,
+}
+struct Worker {
+    lock: Mutex, change: CondVar, thread: Thread, running: bool,
+    // Control-thread view: true from submit() until take() or join() collects it.
+    busy: bool,
+    // Shared under `lock`.
+    pending: bool, done: bool, ending: bool,
+    encoder: *enc.Encoder,
+    task: Task,
+    ok: bool,
+    // Overridable in headless tests to hold the worker mid-frame without timers.
+    step: fn(*enc.Encoder,*const Task,*Bytes) -> bool,
+    // Owned by worker while pending, by caller after take()/join() until next submit().
+    data: Bytes, file: Bytes, sps: Bytes, pps: Bytes,
+}
+
+fn default_step(e: *enc.Encoder,t: *const Task,out: *Bytes) -> bool {
+    if t.see && !enc.see(e,&t.shot) { return false }
+    return enc.encode(e,t.key,t.moment,out)
+}
+
+fn work(w: *Worker) {
+    loop {
+        mutex_lock(&w.lock)
+        while !w.pending && !w.ending { cond_wait(&w.change,&w.lock) }
+        if !w.pending { mutex_unlock(&w.lock); return }
+        let t = w.task
+        let run = w.step
+        let e = w.encoder
+        mutex_unlock(&w.lock)
+
+        var ok = run(e,&t,&w.data)
+        w.file.len = 0
+        if ok {
+            var raw: []const u8
+            if w.data.data != null && w.data.len > 0 { raw = w.data.data[0..w.data.len] }
+            h264.to_file(raw,&w.file,&w.sps,&w.pps)
+            ok = !w.file.failed && w.file.len > 0 && !w.sps.failed && !w.pps.failed && w.sps.len >= 4 && w.pps.len > 0
+        }
+
+        mutex_lock(&w.lock)
+        w.ok = ok
+        w.pending = false
+        w.done = true
+        cond_notify_all(&w.change)
+        mutex_unlock(&w.lock)
+        wait.wake()
+    }
+}
+
+fn start(w: *Worker,e: *enc.Encoder) -> bool {
+    *w = Worker { encoder:e,step:default_step }
+    w.thread = thread_spawn(work,w)
+    w.running = thread_valid(w.thread)
+    return w.running
+}
+
+fn submit(w: *Worker,t: Task) -> bool {
+    if !w.running || w.busy { return false }
+    mutex_lock(&w.lock)
+    w.task = t
+    w.pending = true
+    w.done = false
+    w.ok = false
+    cond_notify_all(&w.change)
+    mutex_unlock(&w.lock)
+    w.busy = true
+    return true
+}
+
+fn ready(w: *Worker) -> bool {
+    if !w.busy { return false }
+    mutex_lock(&w.lock)
+    let r = w.done
+    mutex_unlock(&w.lock)
+    return r
+}
+
+fn fill_result(w: *const Worker,t: *const Task,ok: bool,out: *Result) {
+    var slice: []const u8
+    if w.file.data != null && w.file.len > 0 { slice = w.file.data[0..w.file.len] }
+    *out = Result { ok:ok,key:t.key,moment:t.moment,gen:t.gen,file:slice,sps:&w.sps,pps:&w.pps }
+}
+
+fn take(w: *Worker,out: *Result) -> bool {
+    if !w.busy { return false }
+    mutex_lock(&w.lock)
+    if !w.done { mutex_unlock(&w.lock); return false }
+    w.done = false
+    let ok = w.ok
+    let t = w.task
+    mutex_unlock(&w.lock)
+    w.busy = false
+    fill_result(w,&t,ok,out)
+    return true
+}
+
+// Stops the worker and joins it. If an in-flight picture finished and was not
+// yet collected, writes it to `out` (when non-null) and returns true.
+fn join(w: *Worker,out: *Result) -> bool {
+    if w.running {
+        mutex_lock(&w.lock)
+        w.ending = true
+        cond_notify_all(&w.change)
+        mutex_unlock(&w.lock)
+        let _ = thread_join(&w.thread)
+        w.running = false
+    }
+    let had = w.busy && w.done
+    w.busy = false
+    w.done = false
+    if had && out != null { fill_result(w,&w.task,w.ok,out) }
+    return had
+}
+
+fn close_worker(w: *Worker) {
+    let _ = join(w,null)
+    close_bytes(&w.data); close_bytes(&w.file); close_bytes(&w.sps); close_bytes(&w.pps)
+    *w = Worker {}
+}

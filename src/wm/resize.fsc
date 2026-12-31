@@ -4,7 +4,9 @@ import lopix.x11.events
 import lopix.x11.properties
 import lopix.x11.refresh as refresh
 import lopix.x11.sync as sync
+import lopix.x11.windows as win
 import lopix.x11.windows
+import std.math
 import wm.x11
 import wm.protocol
 import wm.policy
@@ -14,10 +16,13 @@ import wm.registry
 
 // One step of a drag: the new size is sent, and the program has not drawn it yet.
 // With a SYNC counter the program says when it has. Of any other the server tells
-// the first thing it draws after that. Until then the window carries a mark, and
-// a compositor keeps its last picture, see _LOPIX_RESIZING_V1 there.
+// what it draws. Meanwhile a compositor shows the last whole picture in the place
+// where the pointer wants the window, see tell.
 // Never retain a pointer into the compacting registry.
-struct Flight { on: bool, target: i64, latest: Event, marked: u32, painted: bool, since: u32, client: u32, begun: bool }
+struct Flight { on: bool, target: i64, latest: Event, painted: bool, since: u32, client: u32, stage: i64, part: bool, area: Rect }
+// What has been seen of a step without a counter. The window inside gets its size
+// from the program, that empties it, and only then it is drawn.
+enum Stage { Sized, Emptied, Drawn }
 var flight: Flight
 var alarm: u32
 var bypass: bool
@@ -28,14 +33,13 @@ var next_frame: i64
 
 // How long a program may take for one size, and how often in a row it may take
 // longer. After that its answers do not count until the end of the drag. In the
-// drags after that it gets one chance each, until it answers again.
+// drags after that it gets one chance each, until it answers again. A large window
+// may take its time, when it is known to answer.
 const PATIENCE_NS = 250000000i64
+const LONG_NS = 600000000i64
 const MOST_MISSES = 3
-// A program with windows inside its window, like Steam, gives them their new sizes
-// first. That empties them, which looks like drawing, and the drawing follows. So
-// the first news counts only for a program that never sent more than that.
-const FOLLOWS_NS = 120000000i64
-const SURE = 2
+// One that draws in small parts is ready when no more of them come.
+const CALM_NS = 30000000i64
 
 extern "libxcb-damage.so.0" fn xcb_damage_query_version(c: *void, major: u32, minor: u32) -> u32
 extern "libxcb-damage.so.0" fn xcb_damage_query_version_reply(c: *void, seq: u32, err: **u8) -> *Reply
@@ -69,12 +73,53 @@ fn watch_drawing(id: u32) -> bool {
     stop_watching()
     drawn = xcb_generate_id(display.conn)
     drawn_on = id
-    xcb_damage_create(display.conn,drawn,id,3) // NonEmpty
+    xcb_damage_create(display.conn,drawn,id,0) // Every part as it is drawn.
+    find_leaf(id)
     return true
 }
 fn stop_watching() {
     if drawn != 0 { xcb_damage_destroy(display.conn,drawn) }
     drawn = 0; drawn_on = 0
+    if heard != 0 { listen(heard,0) }
+    leaf = 0; nest = 0; heard = 0; margin_w = 0; margin_h = 0
+}
+
+// The innermost window that fills the one of the program, zero for none. Chromium
+// and what is made with it draw there, and give it its size later than we give ours.
+// Steam even makes a new one for each size. So the window around it is listened to,
+// or the window itself when it is right inside the one of the program.
+var leaf: u32
+var nest: u32
+var heard: u32
+var margin_w: i32
+var margin_h: i32
+const DEEPEST = 6
+fn listen(id: u32, events: u32) { let v = events; xcb_change_window_attributes(display.conn,id,0x800,&v) }
+fn find_leaf(id: u32) {
+    var g: win.Geometry
+    if win.geometry(&display,id,&g) != 0 { return }
+    let w = g.width as i32; let h = g.height as i32
+    var at = id
+    for level in 0..DEEPEST {
+        var ids: [64]u32
+        var tree: win.Tree
+        if win.query_tree(&display,at,ids[..],&tree) != 0 { break }
+        var next: u32
+        for i in 0..min_i64(tree.count,64) rev {
+            var a: win.Attributes
+            if win.attributes(&display,ids[i],&a) != 0 || a.map_state != 2 || a.class_id != 1 ||
+               win.geometry(&display,ids[i],&g) != 0 { continue }
+            if g.width as i32*10 >= w*9 && g.height as i32*10 >= h*9 { next = ids[i]; break }
+        }
+        if next == 0 { break }
+        nest = at
+        at = next
+        margin_w = w-g.width as i32; margin_h = h-g.height as i32
+    }
+    if at == id { return }
+    leaf = at
+    heard = nest
+    if nest == id { heard = leaf; listen(heard,STRUCTURE) } else { listen(heard,SUBSTRUCTURE) }
 }
 
 // RandR can change the rate without moving any monitor. Never query
@@ -112,13 +157,41 @@ fn discover_counter(c: *Client, offered: bool) {
     if id != 0 && sync.set_counter(&display,id,0) == 0 { c.counter = id }
 }
 
+// To the compositor: where a window is wanted, and 2 before a new size, 1 when that is
+// drawn and 0 at the end. It goes to the owner of the selection, so no program gets it.
+var told: u32
+var told_place: Rect
+fn tell(id: u32, place: Rect, say: u32) {
+    let m = Message { window:id, atom:resizing_key,
+        data:[place.x as u32,place.y as u32,place.w as u32,place.h as u32,say] }
+    queue_client(painter,0,&m)
+    told = id
+    told_place = place
+}
+fn tell_end() {
+    if told != 0 && able { tell(told,told_place,0) }
+    told = 0
+}
+fn place_of(c: *const Client, r: Rect) -> Rect {
+    let b = frame_box(c,r)
+    return Rect { x:b.x,y:b.y,w:b.w,h:b.h }
+}
+// The pointer went on, and the program is not ready for another size.
+fn follow(c: *const Client, r: Rect) {
+    if told == 0 || !able || told != outer(c) { return }
+    var say: u32 = 1
+    if flight.on { say = 2 }
+    tell(told,place_of(c,r),say)
+}
+
 fn done() {
-    if flight.marked != 0 { remove_property(flight.marked,resizing_key) }
+    if flight.on && told != 0 && able { tell(told,told_place,1) }
     flight = Flight {}
     resize_deadline = 0
 }
 fn retire() {
     done()
+    tell_end()
     next_frame = 0
     stop_watching()
     if alarm != 0 { sync.destroy_alarm(&display,alarm); alarm = 0 }
@@ -132,30 +205,29 @@ fn leave() {
     next_frame = 0
 }
 
-// Before the new size goes out, so that the mark is there first.
-fn begin(c: *const Client, time: u32) {
-    // Without a break in the mark: the picture before is not complete either.
-    var marked = flight.marked
+// Before the new size goes out, so that the compositor knows of it first.
+fn begin(c: *const Client, place: Rect, time: u32) {
     let id = outer(c)
-    if marked != 0 && (marked != id || bypass) { done(); marked = 0 }
+    if told != 0 && told != id { tell_end() }
     flight = Flight {}
     resize_deadline = 0
     if bypass || (c.counter == 0 && !watch_drawing(c.id)) {
-        if marked != 0 { remove_property(marked,resizing_key) }
+        if able { tell(id,place_of(c,place),1) }
         return
     }
-    if marked == 0 { one(id,resizing_key,CARDINAL,1) }
-    flight.marked = id
     flight.client = c.id
     if c.counter == 0 {
         flight.painted = true
+        if leaf == 0 { flight.stage = Stage.Drawn }
     } else if !ask(c,time) {
         retire()
         bypass = true
         return
     }
+    if able { tell(id,place_of(c,place),2) }
     flight.on = true
     resize_deadline = os_clock_ns()+PATIENCE_NS
+    if c.answers { resize_deadline = os_clock_ns()+LONG_NS }
 }
 fn ask(c: *const Client, time: u32) -> bool {
     // Monotonic across replacement too. A late write from an earlier WM
@@ -186,42 +258,75 @@ fn complete(e: *const Event) -> bool {
 }
 fn complete_at(e: *const Event, now: i64) -> bool {
     if now >= resize_deadline {
-        if flight.begun {
-            let c = find(flight.client)
-            if c != null { c.single += 1 }
-            misses = 0
-        } else if flight.on {
+        if flight.on && !flight.part {
             // One slow picture is no reason to stop asking.
             misses += 1
             let c = find(flight.client)
             if misses >= MOST_MISSES || (c != null && c.silent) {
                 bypass = true
-                if c != null { c.silent = true }
+                if c != null { c.silent = true; c.answers = false }
             }
-        }
+            // It may draw in another window now.
+            if flight.painted { stop_watching() }
+        } else if flight.on { answered() }
         return true
     }
     if !flight.on { return false }
-    if flight.painted {
-        if damage_event == 0 || e.synthetic || e.kind != damage_event || e.raw.words[2] != drawn ||
-           (e.raw.shorts[1]-flight.since as u16) as i16 < 0 { return false }
-        misses = 0
-        let c = find(flight.client)
-        if c == null { return true }
-        c.silent = false
-        if c.single >= SURE { return true }
-        if flight.begun { c.single = 0; return true }
-        flight.begun = true
-        size_sent()
-        resize_deadline = now+FOLLOWS_NS
-        return false
-    }
+    if flight.painted { return drew(e,now) }
     var notice: sync.AlarmNotice
     if !sync.alarm_notice(&sync_info,e,&notice) || notice.alarm != alarm ||
        notice.alarm_value != flight.target || notice.state == sync.DESTROYED { return false }
     bypass = notice.counter_value < flight.target
+    answered()
+    return true
+}
+fn answered() {
     misses = 0
     let c = find(flight.client)
-    if c != null { c.silent = false }
-    return true
+    if c != null { c.silent = false; c.answers = true }
+}
+// Whether the program has drawn all of the new size. Pictures that were on their way
+// come late and in the old size, so a part of the window says nothing before that.
+fn drew(e: *const Event, now: i64) -> bool {
+    let c = find(flight.client)
+    if c == null { return true }
+    let r = client_rect(*c,c.work)
+    if leaf != 0 && !e.synthetic && e.kind >= 16 && e.kind <= 22 && e.raw.words[1] == heard {
+        var w = e.raw.shorts[8] as i32; var h = e.raw.shorts[9] as i32
+        if e.kind == 22 { w = e.raw.shorts[10] as i32; h = e.raw.shorts[11] as i32 }
+        let fits = w == r.w-margin_w && h == r.h-margin_h
+        if e.kind == 16 && fits { leaf = e.raw.words[2]; flight.stage = Stage.Sized }
+        else if e.raw.words[2] != leaf { return false }
+        else if e.kind == 17 { flight.stage = Stage.Sized }
+        else if e.kind == 19 || (e.kind == 22 && fits) { flight.stage = Stage.Emptied }
+        flight.area = Rect {}
+        flight.part = false
+        return false
+    }
+    if damage_event == 0 || e.synthetic || e.kind != damage_event || e.raw.words[2] != drawn ||
+       (e.raw.shorts[1]-flight.since as u16) as i16 < 0 || flight.stage == Stage.Sized { return false }
+    let x = e.raw.shorts[8] as i16 as i32; let y = e.raw.shorts[9] as i16 as i32
+    var a = Rect { x:x,y:y,w:e.raw.shorts[10] as i32,h:e.raw.shorts[11] as i32 }
+    let b = flight.area
+    if flight.stage == Stage.Emptied {
+        if whole(a,r) { flight.stage = Stage.Drawn }
+        return false
+    }
+    if b.w != 0 {
+        let right = max_i64((a.x+a.w) as i64,(b.x+b.w) as i64) as i32
+        let bottom = max_i64((a.y+a.h) as i64,(b.y+b.h) as i64) as i32
+        a.x = min_i64(a.x as i64,b.x as i64) as i32; a.y = min_i64(a.y as i64,b.y as i64) as i32
+        a.w = right-a.x; a.h = bottom-a.y
+    }
+    flight.area = a
+    let all = whole(a,r)
+    // Chromium's first picture can still have the old layout, with a black rest. The
+    // next one follows at once. In parts those are late pictures or a blinking cursor.
+    if all && (leaf == 0 || flight.part) { answered(); return true }
+    if all { flight.area = Rect {} }
+    if (all || leaf == 0) { flight.part = true; resize_deadline = min_i64(resize_deadline,now+CALM_NS) }
+    return false
+}
+fn whole(a: Rect, r: Rect) -> bool {
+    return a.w as i64*100 >= (r.w-margin_w) as i64*98 && a.h as i64*100 >= (r.h-margin_h) as i64*98
 }

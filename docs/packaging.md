@@ -4,19 +4,28 @@ Use a disposable x86-64 Linux build environment. These development packages
 include an experimental keyring. Use test accounts and synthetic data only.
 To try the desktop without installing it, use the windowed demo instead.
 
-## Three products
+## One product per repository
 
-Lopix ships as three products. Each has its own version and its own GitHub
-release, so that one can be updated without the others.
+Every repository is a product with its own version and its own GitHub release.
+One can be updated without the others, and other projects can use a single part.
 
-| Product | Version | Released in | Packages |
-| --- | --- | --- | --- |
-| `desktop` | `VERSION` here, in the server, the compositor and the keyring | `lopix-desktop` | `lopix`, `lopix-server`, `lopix-composite`, `lopix-desktop`, `lopix-keyring*` |
-| `apps` | `VERSION` in `lopix-apps` | `lopix-apps` | `lopix-larp`, `lopix-explorer`, `lopix-lopad`, `lopix-crisp`, `lopix-helix`, `lopix-taskmanager` and `lopix-apps`, which installs all six |
-| `celest` | `VERSION` in `lopix-web` | `lopix-web` | `lopix-celest`, for Arch so far |
+| Product | Repository | Packages |
+| --- | --- | --- |
+| `server` | `lopix-server` | `lopix-server` |
+| `composite` | `lopix-composite` | `lopix-composite` |
+| `keyring` | `lopix-keyring` | `lopix-keyring`, `lopix-keyring-login` |
+| `desktop` | `lopix-desktop` | `lopix-desktop`, `lopix-keyring-desktop`, and `lopix`, which installs everything a desktop needs |
+| `apps` | `lopix-apps` | `lopix-larp`, `lopix-explorer`, `lopix-lopad`, `lopix-crisp`, `lopix-helix`, `lopix-taskmanager`, and `lopix-apps`, which installs all six |
+| `celest` | `lopix-web` | `lopix-celest`, for Arch so far |
+| `libs` | `lopix-libs` | `lopix-libs`, the library as source, for Arch so far |
 
-The apps and Celest also run on another desktop. The `lopix` package needs
-the desktop of its own version and any version of the apps.
+A package needs the exact version of another one only within its own product.
+Between products any version will do. If the desktop starts to need something
+new from the server, release the server first and give the dependency a minimum
+in the three desktop recipes, such as `lopix-server>=1.1.0`.
+
+The recipes of all products are here in `packaging/`. The programs contain the
+library revision that they pin, not the `lopix-libs` package.
 
 ## Prepare the source
 
@@ -28,7 +37,7 @@ FicshScript 26.3.4.2. The toolchain directory must include `build/ficshc`,
 
 ```sh
 export FICSH_ROOT=/path/to/FicshScript
-make -f package.mk recipes                     # desktop and apps
+make -f package.mk recipes                     # all but Celest and the library
 make -f package.mk recipes PRODUCTS=celest     # needs lopix-web next to the others
 ```
 
@@ -36,7 +45,7 @@ The [export script](../packaging/sources.sh) reads each repository’s
 checked-out commit. Uncommitted changes are excluded. Commit changes to
 the packaging files before running the export. The library checkout must
 contain every revision pinned by Apps, Desktop and Keyring. Desktop and
-Keyring must pin the same revision.
+Keyring must pin the same revision, or neither can be built.
 
 Look under `build/pkg/PRODUCT/` for the source archive and the generated
 recipes. The source archive’s `REVISIONS` file identifies each
@@ -118,26 +127,22 @@ version, commits and pushes. The new `VERSION` on `main` starts the
 3. waits until lopix.org offers the new version, which takes up to ten minutes.
    People then get it with their next update. The other products stay as they are.
 
-For the apps and Celest you can also edit `VERSION` on GitHub. The desktop
-needs the same version in the server, compositor and keyring first, which
-`release.sh` takes care of. A failed run changes nothing for users. Fix the
-cause and choose **Re-run all jobs**.
+You can also edit `VERSION` on GitHub, together with the version in
+`manifest.toml` where there is one. A failed run changes nothing for users. Fix
+the cause and choose **Re-run all jobs**.
 
 To only build the packages, start the workflow by hand under **Actions**. They
 are in the artifact of the run for two weeks.
 
-The workflow signs with a key in the `release` environment of `lopix-desktop`,
-`lopix-apps` and `lopix-web`. Run `sh packaging/setup-signing.sh` once to put it
+The workflow signs with a key in the `release` environment of each repository. Run `sh packaging/setup-signing.sh` once to put it
 there. Only workflows on `main` can use it, so whoever can push to `main` of
 these repositories can release. Keep two-factor login on for them.
 
 ## Release versions
 
-Each product has a version. The desktop, server, compositor and keyring
-ship together: set their `VERSION` files to the same value and update the
-version fields in the Desktop, Composite and Keyring manifests. The apps and
-Celest move on their own. The exporter checks the committed files before it
-creates the archives. The toolkit and Celest's engine keep their own versions.
+Each product has its version in `VERSION`, and in `manifest.toml` where there is
+one. `release.sh` changes both, and the exporter checks that they agree.
+Celest's engine keeps its own version.
 The bundle records the Celest commit in `REVISIONS` and shows the desktop's
 version at install time.
 

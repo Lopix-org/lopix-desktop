@@ -38,9 +38,10 @@ make -f package.mk package-test
 make -f package.mk stage DISTRO=arch DESTDIR="$PWD/build/stage-arch"
 ```
 
-Use `DISTRO=debian` for the Debian layout. For Fedora, set `DISTRO=fedora`
-and `FEDORA_RELEASE=44` or `45`. The release selects the target’s OpenSSL
-library. The [file list](../packaging/tree.tsv) maps each package to its
+Use `DISTRO=debian` for the Debian layout or `DISTRO=openmandriva` for
+OpenMandriva. For Fedora, set `DISTRO=fedora` and `FEDORA_RELEASE=44` or
+`45`. The release selects the target’s OpenSSL library.
+The [file list](../packaging/tree.tsv) maps each package to its
 installed paths. Staging skips automatic keyring login integration.
 
 ## Build a native package
@@ -52,11 +53,25 @@ Run the distribution’s builder inside a clean environment for that target.
 | Arch and CachyOS | `arch/` | Run `makepkg` as an unprivileged user. |
 | Debian and Ubuntu | `debian/lopix-<version>/` | Run `dpkg-buildpackage -b -us -uc`. |
 | Fedora | `fedora/` | Put both archives in the RPM sources directory and run `rpmbuild -bb lopix.spec`. |
+| OpenMandriva Rock and ROME | `openmandriva/` | Put both archives in the RPM sources directory and run `rpmbuild -bb lopix.spec` on the target. |
+
+The two RPM recipes share a [template](../packaging/rpm/lopix.spec.in).
+Use the spec generated for your distribution. OpenMandriva uses
+`lib64crypto3` on both channels. Check each channel’s package names
+against a fresh copy of its main repository index before a release.
+
+```sh
+OPENMANDRIVA=rock sh packaging/check-names.sh build/index openmandriva
+OPENMANDRIVA=rolling sh packaging/check-names.sh build/index openmandriva
+```
+
+These checks use cached indexes when available. Choose an empty directory
+to refresh them. Test login, upgrades and removal in a guest for each target.
 
 The desktop uses the current login manager. The native Arch package requires
 the keyring login component for [SDDM](../packaging/login/README.md).
 Debian 13 recommends it for [greetd](../packaging/debian/greetd.md).
-Ubuntu and Fedora support manual unlock. Existing Secret Service providers
+Ubuntu, Fedora and OpenMandriva use manual unlock. Existing Secret Service providers
 take precedence. Lopix leaves saved passwords with their original provider.
 
 ## Test bundle
@@ -92,6 +107,7 @@ an `alpha.0` suffix with the commit time and a digest of the source revisions.
 | Arch package | `1.0.0alpha.1-1` | `1.0.0-1` |
 | Debian or Ubuntu package | `1.0.0~alpha.1-1` | `1.0.0-1` |
 | Fedora 45 package | `1.0.0~alpha.1-1.fc45` | `1.0.0-1.fc45` |
+| OpenMandriva package, before the distribution tag | `1.0.0~alpha.1-1` | `1.0.0-1` |
 
 For a packaging-only fix, increment the affected recipe's `pkgrel`,
 Debian revision or RPM `Release`. Reset it to 1 for each new Lopix version.

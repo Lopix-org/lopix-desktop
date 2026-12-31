@@ -38,7 +38,7 @@ filled() { printf '%s\n' "$1" | sed "$replace"; }
 abi_for() {
     case $1 in
         arch) echo 4 ;;
-        debian) echo 3 ;;
+        debian|openmandriva) echo 3 ;;
         fedora) case ${FEDORA_RELEASE:-} in
             44) echo 3 ;;
             45) echo 4 ;;

@@ -9,15 +9,17 @@ tree=$pkg/tree.sh
 mkdir -p "$work"
 test ! -e "$src/out/3/keyring/src/login"
 test ! -e "$src/out/4/keyring/src/login"
-if FEDORA_RELEASE=44 sh "$tree" stage "$src" fedora "$work/bad" "$name" 2>/dev/null; then exit 1; fi
-if FEDORA_RELEASE=44 sh "$tree" build-login "$src" fedora 2>/dev/null; then exit 1; fi
+for distro in fedora openmandriva; do
+    if FEDORA_RELEASE=44 sh "$tree" stage "$src" "$distro" "$work/bad" "$name" 2>/dev/null; then exit 1; fi
+    if FEDORA_RELEASE=44 sh "$tree" build-login "$src" "$distro" 2>/dev/null; then exit 1; fi
+done
 
 # Default installations must not pull in or replace a competing provider.
 if grep -F gnome-keyring "$pkg"/*/depends.tsv; then exit 1; fi
 sed -n '/^package_lopix-desktop()/,/^}/p' "$pkg/arch/PKGBUILD.in" |
     grep -Fq '"lopix-keyring-login=$pkgver"'
 grep -Fq '"lopix-keyring-desktop=$pkgver"' "$pkg/arch/PKGBUILD.in"
-grep -Fq 'Recommends: lopix-keyring-desktop =' "$pkg/fedora/lopix.spec.in"
+grep -Fq 'Recommends: lopix-keyring-desktop =' "$pkg/rpm/lopix.spec.in"
 grep -Fq ' lopix-keyring-desktop (= ${binary:Version}),' "$pkg/debian/control.in"
 grep -Fq ' ${lopix:Login},' "$pkg/debian/control.in"
 

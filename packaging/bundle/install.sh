@@ -25,11 +25,12 @@ for id in ${ID:-} ${ID_LIKE:-}; do
     arch) system=arch ;;
     debian | ubuntu) system=debian ;;
     fedora) system=fedora ;;
+    openmandriva) system=openmandriva ;;
     *) continue ;;
     esac
     break
 done
-[ -n "$system" ] || stop "${PRETTY_NAME:-this system} is not based on Arch, Debian or Fedora"
+[ -n "$system" ] || stop "${PRETTY_NAME:-this system} is not based on Arch, Debian, Fedora or OpenMandriva"
 overlay=$system
 if [ "$system" = fedora ]; then
     case ${VERSION_ID:-} in
@@ -78,7 +79,7 @@ there() {
     case $system in
     arch) pacman -T "$1" >/dev/null 2>&1 ;;
     debian) dpkg-query -W -f '${Status}' "$1" 2>/dev/null | grep -q 'ok installed' ;;
-    fedora) rpm -q --whatprovides "$1" >/dev/null 2>&1 ;;
+    fedora | openmandriva) rpm -q --whatprovides "$1" >/dev/null 2>&1 ;;
     esac
 }
 offered() {
@@ -100,7 +101,7 @@ get() {
     case $system in
     arch) pacman -S --needed --noconfirm "$@" ;;
     debian) DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends --no-remove "$@" ;;
-    fedora) dnf install -y "$@" ;;
+    fedora | openmandriva) dnf install -y "$@" ;;
     esac
 }
 say "Looking for what is missing"

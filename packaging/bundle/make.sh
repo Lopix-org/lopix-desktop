@@ -12,7 +12,9 @@ rm -rf "$work"
 mkdir -p "$work/lopix/depends" "$work/lopix/source" "$work/tree"
 cp "$src.tar.gz" "$work/lopix/source/"
 cp "$src/desktop/LICENSE" "$src/desktop/NOTICE" "$src/REVISIONS" "$work/lopix/"
-for overlay in arch debian fedora44 fedora45; do
+# Compare every additional layout to Arch to collect the shared files once.
+set -- debian fedora44 fedora45 openmandriva
+for overlay in arch "$@"; do
     case $overlay in
         fedora*) system=fedora; export FEDORA_RELEASE=${overlay#fedora} ;;
         *) system=$overlay ;;
@@ -26,7 +28,7 @@ done
 # What is the same everywhere goes into one tree, the rest stays with its system.
 (cd "$work/arch" && find . \( -type f -o -type l \)) | while IFS= read -r file; do
     same=yes
-    for system in debian fedora44 fedora45; do
+    for system; do
         if [ -L "$work/arch/$file" ]; then
             [ "$(readlink "$work/arch/$file")" = "$(readlink "$work/$system/$file" || true)" ] || same=no
         else
@@ -36,9 +38,9 @@ done
     [ $same = yes ] || continue
     mkdir -p "$work/tree/$(dirname "$file")"
     mv "$work/arch/$file" "$work/tree/$file"
-    rm "$work/debian/$file" "$work/fedora44/$file" "$work/fedora45/$file"
+    for system; do rm "$work/$system/$file"; done
 done
-find "$work/arch" "$work/debian" "$work/fedora44" "$work/fedora45" -mindepth 1 -type d -empty -delete
+for overlay in arch "$@"; do find "$work/$overlay" -mindepth 1 -type d -empty -delete; done
 # The commit that Celest is on, never its working files, as sources.sh does for the others.
 # The engine is large: it stays where the checkout has it, and is checked against its pin.
 mkdir "$work/web"
@@ -71,7 +73,7 @@ else
     [ "$?" -eq 1 ] || exit 1
 fi
 install -m 755 "$here/lopix-uninstall" "$work/tree/usr/bin/lopix-uninstall"
-tar --sort=name --owner=0 --group=0 --numeric-owner -cf - -C "$work" tree arch debian fedora44 fedora45 optional | gzip -n -6 >"$work/lopix/lopix.tar.gz"
+tar --sort=name --owner=0 --group=0 --numeric-owner -cf - -C "$work" tree arch "$@" optional | gzip -n -6 >"$work/lopix/lopix.tar.gz"
 cp "$here/install.sh" "$work/lopix/"
 cp "$here/web.tsv" "$work/lopix/depends/"
 printf 'web %s\n' "$webrev" >>"$work/lopix/REVISIONS"

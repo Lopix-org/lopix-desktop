@@ -5,7 +5,7 @@
 #   OUT/lopix-VERSION/            server, composite, desktop, apps, keyring, libs/REVISION
 #   OUT/lopix-VERSION.tar.gz      the same
 #   OUT/ficshscript-VERSION.tar.gz  the compiler that builds it
-#   OUT/arch, OUT/debian, OUT/fedora   recipe and archives, ready to build
+#   OUT/arch, OUT/debian, OUT/fedora, OUT/openmandriva   native recipes
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(dirname "$here")
@@ -76,7 +76,7 @@ package_versions "$work" "$newest"
 email=${LOPIX_MAINTAINER_EMAIL:-lopix@localhost}
 case $email in *[!A-Za-z0-9.@_+-]*|*@*@*|@*|*@) fail 'invalid maintainer email' ;; *@*) ;; *) fail 'missing maintainer email' ;; esac
 name=lopix-$version
-rm -rf "${out:?}/$name" "$out/arch" "$out/debian" "$out/fedora"
+rm -rf "${out:?}/$name" "$out/arch" "$out/debian" "$out/fedora" "$out/openmandriva"
 mv "$work" "$out/$name"
 # Use the same revision for recipes, tables and the installed files.
 here=$out/$name/desktop/packaging
@@ -97,6 +97,8 @@ names() { # DISTRIBUTION PACKAGE needs|wants FORMAT; %1$s is the name, %2$s what
             # Keep bare package names in depends.tsv for the index and installer.
             if (name == "openssl") name = name ">=4"
             if (name == "openssl-libs") name = name " >= %{lopix_openssl_min}"
+            if (name == "lib64crypto3") name = name " >= 3.2"
+            if (name == "lib64systemd") name = name " >= 245"
             if (name == "libc6" && p == "lopix-keyring-login") name = name " (>= 2.39)"
             if (name == "libssl3t64") name = name " (>= 3.2)"
             if (name == "libsystemd0") name = name (p == "lopix-keyring-login" ? " (>= 254)" : " (>= 245)")
@@ -109,7 +111,7 @@ names() { # DISTRIBUTION PACKAGE needs|wants FORMAT; %1$s is the name, %2$s what
                 for (i = 1; i <= n; ++i) printf f, alternatives[i], $5
                 next
             }
-            if (distro == "fedora" && gsub(/ [|] /, " or ", name)) name = "(" name ")"
+            if ((distro == "fedora" || distro == "openmandriva") && gsub(/ [|] /, " or ", name)) name = "(" name ")"
             printf f, name, $5
         }' "$here/$1/depends.tsv"
 }
@@ -119,6 +121,7 @@ hash() { sha256sum "$out/$1" | cut -d ' ' -f 1; }
 fill() {
     sed -e "s|@VERSION@|$version|g" -e "s|@ARCH_VERSION@|$arch_version|g" -e "s|@DIST_VERSION@|$dist|g" \
         -e "s|@MAINTAINER_EMAIL@|$email|g" \
+        -e "s|@RPM_TARGET@|${rpm_target:-}|g" \
         -e "s|@COMPILER@|$compiler|g" -e "s|@EPOCH@|$newest|g" \
         -e "s|@DATE@|$(date -u -d "@$newest" "$2")|g" \
         -e "s|@SOURCE_SHA@|$(hash "$name.tar.gz")|g" -e "s|@COMPILER_SHA@|$(hash "$compiler.tar.gz")|g" "$1" |
@@ -164,12 +167,11 @@ chmod 755 "$out/debian/$name/debian/rules"
 cp "$here"/debian/lopix-desktop.p* "$here"/debian/lopix-keyring-login.p* "$out/debian/$name/debian/"
 printf '3.0 (quilt)\n' >"$out/debian/$name/debian/source/format"
 
-mkdir -p "$out/fedora"
-rpm_needs() { names fedora "$1" needs 'Requires: %s\n'; }
-rpm_wants() { names fedora "$1" wants 'Recommends: %s\n'; }
+rpm_needs() { names "$rpm_target" "$1" needs 'Requires: %s\n'; }
+rpm_wants() { names "$rpm_target" "$1" wants 'Recommends: %s\n'; }
 rpm_about() { printf 'Summary: %s\n' "$(describe "$1")"; }
 rpm_files() {
-    sh "$here/tree.sh" list fedora "$1" | awk '
+    sh "$here/tree.sh" list "$rpm_target" "$1" | awk '
         { n = split($2, p, "/"); d = ""; own = 0
           for (i = 2; i < n; i++) {
             d = d "/" p[i]
@@ -181,7 +183,10 @@ rpm_files() {
           else if ($2 ~ /\/man\//) print $2 "*"
           else print $2 }'
 }
-fill "$here/fedora/lopix.spec.in" '+%a %b %d %Y' >"$out/fedora/lopix.spec"
-cp "$out/$name.tar.gz" "$out/$compiler.tar.gz" "$out/fedora/"
+for rpm_target in fedora openmandriva; do
+    mkdir -p "$out/$rpm_target"
+    fill "$here/rpm/lopix.spec.in" '+%a %b %d %Y' >"$out/$rpm_target/lopix.spec"
+    cp "$out/$name.tar.gz" "$out/$compiler.tar.gz" "$out/$rpm_target/"
+done
 printf '%s\n' "$name" >"$out/current"
-printf 'version %s\nsource  %s\nrecipes %s/arch %s/debian %s/fedora\n' "$version" "$out/$name.tar.gz" "$out" "$out" "$out"
+printf 'version %s\nsource  %s\nrecipes %s/arch %s/debian %s/fedora %s/openmandriva\n' "$version" "$out/$name.tar.gz" "$out" "$out" "$out" "$out"

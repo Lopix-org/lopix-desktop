@@ -96,7 +96,7 @@ build|build-login)
             while read -r program kind; do # the source of one product holds only its own parts
                 if [ -d "$src/${program%%:*}/src" ]; then printf '%s %s\n' "$program" "$kind"; fi
             done |
-            xargs -P "${JOBS:-$(nproc)}" -n 2 sh "$here/tree.sh" compile "$src" "$abi"
+            xargs -r -P "${JOBS:-$(nproc)}" -n 2 sh "$here/tree.sh" compile "$src" "$abi"
         rm -rf "$out/libs"
     done ;;
 stage)

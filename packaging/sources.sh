@@ -1,12 +1,12 @@
 #!/bin/sh
 # Makes the source and the recipes of each product. A product has its own version
 # and its own release, so that one can be updated without the others.
-#   sources.sh OUT [desktop|apps|celest ...]     desktop and apps unless named
+#   sources.sh OUT [server|composite|keyring|desktop|apps|celest|libs ...]     the first five unless named
 # Uses the commits that the repositories are on, never their working files.
 #   OUT/lopix-VERSION/       all parts together, for the checks and the test bundle
 #   OUT/PRODUCT/             per product:
 #     NAME-VERSION.tar.gz, ficshscript-VERSION.tar.gz   its source and the compiler
-#     arch, debian, fedora, openmandriva                native recipes. Celest has only arch
+#     arch, debian, fedora, openmandriva                native recipes. Celest and the library have only arch
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(dirname "$here")
@@ -32,7 +32,7 @@ umask 022
 mkdir -p "$1"
 out=$(cd "$1" && pwd)
 shift
-[ $# -gt 0 ] || set -- desktop apps
+[ $# -gt 0 ] || set -- server composite keyring desktop apps
 products=$*
 work=$out/.work
 rm -rf "$work" "$out/.times"; mkdir -p "$work/libs"
@@ -63,12 +63,16 @@ case " $products " in *' celest '*)
     take web "$web" LICENSE NOTICE VERSION Makefile dependencies.lock src data engine fetch agent helper
     with_libs="$with_libs web" ;;
 esac
+# The library as its own product is what main has, not a revision that somebody pinned.
+case " $products " in *' libs '*) take toolkit "$libs" src docs examples LICENSE NOTICE VERSION manifest.toml install.mk ;; esac
 for repo in $with_libs; do
     rev=$(sed -n 's/^LOPIX_LIBS_REV[[:space:]]*:= *//p' "$work/$repo/dependencies.lock")
     [ "${#rev}" = 40 ] || fail "$repo/dependencies.lock names no revision of lopix-libs"
     case $repo in
         desktop) desktop_rev=$rev ;;
-        keyring) [ "$rev" = "$desktop_rev" ] || fail "desktop and keyring pin different transfer code" ;;
+        keyring) case " $products " in *' desktop '* | *' keyring '*)
+            [ "$rev" = "$desktop_rev" ] || fail "desktop and keyring pin different transfer code" ;;
+        esac ;;
     esac
     if [ ! -d "$work/libs/$rev" ]; then
         mkdir "$work/libs/$rev"
@@ -94,7 +98,7 @@ newest_of() {
     done
 }
 newest_of server composite desktop apps keyring
-package_versions "$work" "$newest" desktop composite keyring server
+package_versions "$work" "$newest" desktop
 whole=$out/lopix-$version
 rm -rf "$whole"
 mv "$work" "$whole"
@@ -111,7 +115,7 @@ APPS='lopix-larp lopix-explorer lopix-lopad lopix-crisp lopix-helix lopix-taskma
 
 # ---- Recipes ----------------------------------------------------------------
 names() { # DISTRIBUTION PACKAGE needs|wants FORMAT; %1$s is the name, %2$s what for
-    awk -F '\t' -v distro="$1" -v p="$2" -v k="$3" -v f="$4" -v apps=" $APPS " '
+    awk -F '\t' -v distro="$1" -v p="$2" -v k="$3" -v f="$4" -v apps=" $APPS lopix-libs " '
         # Every app needs what lopix-apps lists. That package itself only needs the apps.
         ($1 == "lopix-apps" ? index(apps, " " p " ") : $1 == p) && $2 == k {
             name = $3
@@ -147,6 +151,7 @@ fill() {
         -e "s|@RPM_TARGET@|${rpm_target:-}|g" \
         -e "s|@ENGINE_VERSION@|$(pin version)|g" -e "s|@ENGINE_ADDRESS@|$(pin address)|g" \
         -e "s|@ENGINE_SHA@|$(pin sha256)|g" -e "s|@ENGINE_PROTOCOL@|$(pin protocol)|g" \
+        -e "s|@PACKAGE@|$base|g" -e "s|@PART@|$product|g" \
         -e "s|@ABOUT@|$(describe "$base")|g" \
         -e "s|@COMPILER@|$compiler|g" -e "s|@EPOCH@|$newest|g" \
         -e "s|@DATE@|$(date -u -d "@$newest" "$2")|g" \
@@ -162,6 +167,16 @@ describe() { sed -n "s/^$1	//p" "$here/descriptions.tsv"; }
 
 # One recipe line for each app: @each:FUNCTION@ calls FUNCTION with every app.
 each() { for p in $APPS; do "$1" "$p"; done; }
+
+# A second sentence about a package.
+more() {
+    case $1 in
+        lopix-server) echo 'It draws on the graphics card or in memory and runs unchanged X11 programs. Any desktop can use it.' ;;
+        lopix-keyring) echo 'Existing Secret Service providers and login configuration stay as they are.' ;;
+        lopix-composite) echo 'It adds shadows, rounded corners and transparency to the windows of any X11 session.' ;;
+        *) echo 'It is one program that also runs outside the Lopix desktop.' ;;
+    esac
+}
 
 arch_needs() { names arch "$1" needs "    '%s'\n"; }
 arch_wants() { names arch "$1" wants "    '%s: %s'\n"; }
@@ -190,7 +205,7 @@ deb_app() {
     printf ' ${misc:Depends}\n'
     if [ -n "$(deb_wants "$1")" ]; then printf 'Recommends:\n'; deb_wants "$1" | sed '$s/,$//'; fi
     deb_about "$1"
-    printf ' It is one program that also runs outside the Lopix desktop.\n\n'
+    printf ' %s\n\n' "$(more "$1")"
 }
 # Debian copyright paragraphs use a leading space and a dot for blank lines.
 deb_text() {
@@ -208,8 +223,11 @@ debian() {
     tar -xf "$dir/$name.tar.gz" -C "$dir/debian"
     tar -xf "$out/$compiler.tar.gz" -C "$dir/debian/$name"
     mv "$dir/debian/$name/$compiler" "$dir/debian/$name/ficshscript"
-    for f in control changelog rules copyright; do
-        fill "$here/debian/$f$2.in" '+%a, %d %b %Y %H:%M:%S +0000' >"$dir/debian/$name/debian/$f"
+    for f in control rules copyright changelog; do
+        ending=$2
+        # One changelog for all, and one copyright file for every product under the MIT license.
+        case $f$ending in changelog*) ending='' ;; copyright.keyring) ending=.single ;; esac
+        fill "$here/debian/$f$ending.in" '+%a, %d %b %Y %H:%M:%S +0000' >"$dir/debian/$name/debian/$f"
     done
     chmod 755 "$dir/debian/$name/debian/rules"
     printf '3.0 (quilt)\n' >"$dir/debian/$name/debian/source/format"
@@ -221,7 +239,7 @@ rpm_about() { printf 'Summary: %s\n' "$(describe "$1")"; }
 rpm_same() { printf 'Requires: %s = %%{version}-%%{release}\n' "$1"; }
 rpm_app() {
     printf '%%package -n %s\n' "$1"; rpm_about "$1"; rpm_needs "$1"; rpm_wants "$1"
-    printf '%%description -n %s\nIt is one program that also runs outside the Lopix desktop.\n\n' "$1"
+    printf '%%description -n %s\n%s\n\n' "$1" "$(more "$1")"
 }
 rpm_app_files() { printf '%%files -n %s\n' "$1"; rpm_files "$1"; }
 rpm_files() {
@@ -240,38 +258,32 @@ rpm_files() {
 rpm() { # SPEC
     for rpm_target in fedora openmandriva; do
         mkdir "$dir/$rpm_target"
-        fill "$here/rpm/$1.spec.in" '+%a %b %d %Y' >"$dir/$rpm_target/$1.spec"
+        fill "$here/rpm/$1.spec.in" '+%a %b %d %Y' >"$dir/$rpm_target/$base.spec"
         cp "$dir/$name.tar.gz" "$out/$compiler.tar.gz" "$dir/$rpm_target/"
     done
 }
 
 # ---- Products ---------------------------------------------------------------
-# source_of PRODUCT NAME PART...   Sets dir, name, here and the versions. The recipes come with the packaging.
+# source_of PRODUCT NAME PART   Sets dir, name, here and the versions. The recipes come with the packaging.
 source_of() {
-    product=$1 base=$2
-    shift 2
+    product=$1 base=$2 main=$3
     dir=$out/$product
     rm -rf "$dir"
-    mkdir -p "$dir/.work/libs" "$dir/.work/desktop"
-    parts=$*
-    for part in desktop "$@"; do
-        if [ "$part" = desktop ] && [ "$product" != desktop ]; then
-            cp -R "$whole/desktop/packaging" "$dir/.work/desktop/"
-        else
-            cp -R "$whole/$part/." "$dir/.work/$part"
-        fi
-        grep "^$part " "$whole/REVISIONS" >>"$dir/.work/REVISIONS"
-        lock=$dir/.work/$part/dependencies.lock
-        [ -f "$lock" ] || continue
+    mkdir -p "$dir/.work/libs"
+    cp -R "$whole/$main" "$dir/.work/$main"
+    if [ "$main" != desktop ]; then
+        mkdir "$dir/.work/desktop"
+        cp -R "$whole/desktop/packaging" "$dir/.work/desktop/"
+    fi
+    grep -E "^(desktop|$main) " "$whole/REVISIONS" >"$dir/.work/REVISIONS"
+    lock=$dir/.work/$main/dependencies.lock
+    if [ -f "$lock" ]; then
         rev=$(sed -n 's/^LOPIX_LIBS_REV[[:space:]]*:= *//p' "$lock")
-        [ ! -d "$dir/.work/libs/$rev" ] || continue
         cp -R "$whole/libs/$rev" "$dir/.work/libs/"
         printf 'libs %s\n' "$rev" >>"$dir/.work/REVISIONS"
-    done
-    newest_of desktop "$@"
-    # shellcheck disable=SC2086 # words
-    if [ "$product" = desktop ]; then package_versions "$dir/.work" "$newest" desktop $parts
-    else package_versions "$dir/.work" "$newest" $parts; fi
+    fi
+    newest_of desktop "$main"
+    package_versions "$dir/.work" "$newest" "$main"
     name=$base-$version
     mv "$dir/.work" "$dir/$name"
     here=$dir/$name/desktop/packaging
@@ -279,12 +291,27 @@ source_of() {
 }
 for product in $products; do
     case $product in
+    server | composite)
+        source_of "$product" "lopix-$product" "$product"
+        arch PKGBUILD.single.in
+        debian "lopix-$product" .single
+        rpm single ;;
+    keyring)
+        source_of keyring lopix-keyring keyring
+        arch PKGBUILD.keyring.in
+        cp "$here/arch/lopix-keyring-login.install" "$dir/arch/"
+        debian lopix-keyring .keyring
+        cp "$here"/debian/lopix-keyring-login.p* "$dir/debian/$name/debian/"
+        rpm single ;;
+    libs)
+        source_of libs lopix-libs toolkit
+        arch PKGBUILD.libs.in ;;
     desktop)
-        source_of desktop lopix server composite keyring
+        source_of desktop lopix desktop
         arch PKGBUILD.in
-        cp "$here"/arch/*.install "$dir/arch/"
+        cp "$here/arch/lopix-desktop.install" "$dir/arch/"
         debian lopix ''
-        cp "$here"/debian/lopix-desktop.p* "$here"/debian/lopix-keyring-login.p* "$dir/debian/$name/debian/"
+        cp "$here"/debian/lopix-desktop.p* "$dir/debian/$name/debian/"
         rpm lopix ;;
     apps)
         source_of apps lopix-apps apps
@@ -294,7 +321,7 @@ for product in $products; do
     celest)
         source_of celest lopix-celest web
         arch PKGBUILD.celest.in ;;
-    *) fail "no product $product: desktop, apps or celest" ;;
+    *) fail "no product $product: server, composite, keyring, desktop, apps, celest or libs" ;;
     esac
     printf '%-8s %s in %s\n' "$product" "$version" "$dir"
 done

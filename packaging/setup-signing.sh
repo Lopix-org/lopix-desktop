@@ -2,7 +2,7 @@
 # Once: gives the Release workflows the key that signs the packages.
 #   setup-signing.sh
 # Asks for the passphrase of the key, tries it, and stores key and passphrase as secrets of the
-# "release" environment in the three repositories. Only a workflow on main can use them, and
+# "release" environment in every repository that releases. Only a workflow on main can use them, and
 # nobody can read them back. Needs gh, logged in as an owner.
 set -eu
 umask 077
@@ -25,7 +25,7 @@ GNUPGHOME=$work/try quiet --import "$work/key"
 echo test | GNUPGHOME=$work/try quiet --local-user "$key" --detach-sign >/dev/null || fail 'the key does not sign with this passphrase'
 echo 'The key and passphrase work.'
 
-for repo in lopix-desktop lopix-apps lopix-web; do
+for repo in lopix-server lopix-composite lopix-keyring lopix-desktop lopix-apps lopix-web lopix-libs; do
     gh api --silent --method PUT "repos/Lopix-org/$repo/environments/release" --input - <<'JSON'
 {"deployment_branch_policy": {"protected_branches": false, "custom_branch_policies": true}}
 JSON

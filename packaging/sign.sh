@@ -1,6 +1,6 @@
 #!/bin/sh
 # Signs the Arch packages of one product and makes the index that lopix.org reads.
-#   sign.sh desktop|apps|celest TAG PACKAGES OUT
+#   sign.sh PRODUCT TAG PACKAGES OUT
 # OUT gets what a GitHub release needs. The site checks the signature, the product and every
 # file before it offers anything. See deploy/LOPIX.md of the server for the format.
 # LOPIX_PASSPHRASE_FILE holds the passphrase where nobody can type it.
@@ -10,8 +10,7 @@ export LC_ALL=C
 product=$1 tag=$2 packages=$(cd "$3" && pwd)
 key=${LOPIX_KEY:-988C74078FD8E2F0F6A646C8742AF6C57775B9AE}
 case $product in
-    desktop) repo=Lopix-org/lopix-desktop ;;
-    apps) repo=Lopix-org/lopix-apps ;;
+    server | composite | keyring | desktop | apps | libs) repo=Lopix-org/lopix-$product ;;
     celest) repo=Lopix-org/lopix-web ;;
     *) echo "sign: no product $product" >&2; exit 2 ;;
 esac

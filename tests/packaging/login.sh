@@ -20,6 +20,7 @@ if grep -F gnome-keyring "$pkg"/*/depends.tsv; then exit 1; fi
 sed -n '/^package_lopix-desktop()/,/^}/p' "$pkg/arch/PKGBUILD.in" |
     grep -Fq "'lopix-keyring-login: "
 if grep -F '"lopix-keyring-login=' "$pkg/arch/PKGBUILD.in"; then exit 1; fi
+grep -Fq '"lopix-keyring=$pkgver"' "$pkg/arch/PKGBUILD.keyring.in"
 grep -Fq '"lopix-keyring-desktop=$pkgver"' "$pkg/arch/PKGBUILD.in"
 grep -Fq 'Recommends: lopix-keyring-desktop =' "$pkg/rpm/lopix.spec.in"
 grep -Fq ' lopix-keyring-desktop (= ${binary:Version}),' "$pkg/debian/control.in"

@@ -1,6 +1,6 @@
 # Packages of Lopix. See docs/packaging.md.
 # make -f package.mk recipes                 source and recipes of each product
-#   PRODUCTS='desktop apps celest'           only these; each has a release of its own
+#   PRODUCTS='server celest libs'            only these; each has a release of its own
 # make -f package.mk stage DESTDIR=/a/folder  all files where DISTRO has them
 # make -f package.mk package-test            checks that tree
 FICSH_ROOT ?= $(HOME)/Desktop/FicshScript
@@ -10,7 +10,7 @@ LOPIX_SERVER_REPO ?= $(dir $(abspath $(LOPIX_LIBS_REPO)))lopix-server
 LOPIX_APPS_REPO ?= $(dir $(abspath $(LOPIX_LIBS_REPO)))lopix-apps
 LOPIX_KEYRING_REPO ?= $(dir $(abspath $(LOPIX_LIBS_REPO)))lopix-keyring
 OUT ?= build/pkg
-PRODUCTS ?= desktop apps
+PRODUCTS ?= server composite keyring desktop apps
 DISTRO ?= arch
 # Mandatory when staging Fedora (44 or 45).
 FEDORA_RELEASE ?=

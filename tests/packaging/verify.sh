@@ -42,9 +42,12 @@ if find "$work/arch" ! -type l -perm /022 | grep .; then fail "others may write 
 pass "stage and list agree for arch, debian, fedora and openmandriva"
 
 for system in arch debian fedora44 fedora45 openmandriva; do
-    for part in server composite desktop apps keyring keyring-desktop; do
-        repo=$part
-        if [ "$part" = keyring-desktop ]; then repo=desktop; fi
+    for part in server composite desktop apps larp explorer lopad crisp helix taskmanager keyring keyring-desktop; do
+        case $part in
+            keyring-desktop) repo=desktop ;;
+            larp|explorer|lopad|crisp|helix|taskmanager) repo=apps ;;
+            *) repo=$part ;;
+        esac
         dest=$work/$system/usr/share/licenses/lopix-$part
         for file in LICENSE NOTICE; do
             cmp "$src/$repo/$file" "$dest/$file" || fail "$system: wrong $part $file"

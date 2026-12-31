@@ -20,7 +20,8 @@ for overlay in arch "$@"; do
         *) system=$overlay ;;
     esac
     sh "$here/../tree.sh" stage "$src" "$system" "$work/$overlay" \
-        lopix-server lopix-composite lopix-desktop lopix-apps
+        lopix-server lopix-composite lopix-desktop lopix-apps \
+        lopix-larp lopix-explorer lopix-lopad lopix-crisp lopix-helix lopix-taskmanager
     sh "$here/../tree.sh" stage "$src" "$system" "$work/optional/$overlay" \
         lopix-keyring lopix-keyring-desktop
     cp "$here/../$system/depends.tsv" "$work/lopix/depends/$system.tsv"

@@ -4,8 +4,8 @@
 #   tree.sh build-login SOURCES arch|debian         native login package
 #   tree.sh stage SOURCES DISTRIBUTION DESTDIR [PACKAGE...]
 #   tree.sh list DISTRIBUTION PACKAGE               one line per file: kind path
-# SOURCES holds server, composite, desktop, apps, keyring and libs/REVISION, as
-# packaging/sources.sh lays them out. build needs FICSH_ROOT, the folder with
+# SOURCES holds server, composite, desktop, apps, keyring and libs/REVISION, or the
+# parts of one product, as packaging/sources.sh lays them out. build needs FICSH_ROOT, the folder with
 # build/ficshc and std. FLAGS and JOBS are optional.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
@@ -93,6 +93,9 @@ build|build-login)
                 sed -i 's/^extern "libcrypto\.so\.3"/extern "libcrypto.so.4"/' {} +
         fi
         rows | awk -F '\t' '$2 == "program" || $2 == "root-program" || $2 == "module" { print $3, $2 }' |
+            while read -r program kind; do # the source of one product holds only its own parts
+                if [ -d "$src/${program%%:*}/src" ]; then printf '%s %s\n' "$program" "$kind"; fi
+            done |
             xargs -P "${JOBS:-$(nproc)}" -n 2 sh "$here/tree.sh" compile "$src" "$abi"
         rm -rf "$out/libs"
     done ;;
@@ -104,7 +107,7 @@ stage)
     places "$3"
     case $to in /?*) ;; *) fail "DESTDIR must be a full path below /" ;; esac
     shift 4
-    [ $# -gt 0 ] || set -- $(rows | cut -f 1 | uniq)
+    [ $# -gt 0 ] || set -- $(rows | awk '!seen[$1]++ { print $1 }')
     umask 022
     for package; do
         login=0
@@ -137,5 +140,5 @@ list)
     rows | while IFS=$tab read -r name kind _ target; do
         if [ "$name" = "$3" ]; then printf '%s %s\n' "$kind" "$(filled "$target")"; fi
     done ;;
-*) sed -n '2,9s/^# \{0,1\}//p' "$0" >&2; exit 2 ;;
+*) sed -n '2,10s/^# \{0,1\}//p' "$0" >&2; exit 2 ;;
 esac

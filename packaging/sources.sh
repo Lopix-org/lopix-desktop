@@ -1,11 +1,12 @@
 #!/bin/sh
-# Lays out one source for all packages and makes the recipes for it.
-#   sources.sh OUT
+# Makes the source and the recipes of each product. A product has its own version
+# and its own release, so that one can be updated without the others.
+#   sources.sh OUT [desktop|apps|celest ...]     desktop and apps unless named
 # Uses the commits that the repositories are on, never their working files.
-#   OUT/lopix-VERSION/            server, composite, desktop, apps, keyring, libs/REVISION
-#   OUT/lopix-VERSION.tar.gz      the same
-#   OUT/ficshscript-VERSION.tar.gz  the compiler that builds it
-#   OUT/arch, OUT/debian, OUT/fedora, OUT/openmandriva   native recipes
+#   OUT/lopix-VERSION/       all parts together, for the checks and the test bundle
+#   OUT/PRODUCT/             per product:
+#     NAME-VERSION.tar.gz, ficshscript-VERSION.tar.gz   its source and the compiler
+#     arch, debian, fedora, openmandriva                native recipes. Celest has only arch
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(dirname "$here")
@@ -27,11 +28,13 @@ umask 022
 
 mkdir -p "$1"
 out=$(cd "$1" && pwd)
+shift
+[ $# -gt 0 ] || set -- desktop apps
+products=$*
 work=$out/.work
-rm -rf "$work"; mkdir -p "$work/libs"
+rm -rf "$work" "$out/.times"; mkdir -p "$work/libs"
 
 # Archive only the inputs used by tree.sh. Never fall back to the working tree.
-newest=1
 take() {
     part=$1 repo=$2
     shift 2
@@ -42,9 +45,8 @@ take() {
     git -C "$repo" archive --format=tar --output="$out/.input.tar" "$rev" -- "$@"
     tar -xf "$out/.input.tar" -C "$work/$part"
     rm "$out/.input.tar"
-    t=$(git -C "$repo" show -s --format=%ct "$rev")
-    [ "$t" -le "$newest" ] || newest=$t
     printf '%s %s\n' "$part" "$rev" >>"$work/REVISIONS"
+    printf '%s %s\n' "$part" "$(git -C "$repo" show -s --format=%ct "$rev")" >>"$out/.times"
 }
 take server "$server" src LICENSE NOTICE docs/package.md VERSION docs/lopix-server.1 docs/lopix-display-check.1 \
     tests/display_check.fsc tests/display_hardware.fsc tests/dri3_live.fsc tests/present_live.fsc tests/vkms/timing.fsc
@@ -52,7 +54,13 @@ take composite "$composite" src LICENSE NOTICE docs/package.md VERSION manifest.
 take desktop "$desktop" src LICENSE NOTICE manifest.toml tools/emoji-names.py docs/packaging.md package.mk keyring-agent.mk VERSION docs/guide.md dependencies.lock packaging samples session themes
 take apps "$apps" src LICENSE NOTICE data dependencies.lock VERSION
 take keyring "$keyring" src/daemon.fsc src/keyring src/login dependencies.lock LICENSE NOTICE VERSION manifest.toml docs/guide.md
-for repo in desktop apps keyring; do
+with_libs='desktop apps keyring'
+case " $products " in *' celest '*)
+    web=$(cd "${LOPIX_WEB_REPO:-$near/lopix-web}" && pwd)
+    take web "$web" LICENSE NOTICE VERSION Makefile dependencies.lock src data engine fetch agent helper
+    with_libs="$with_libs web" ;;
+esac
+for repo in $with_libs; do
     rev=$(sed -n 's/^LOPIX_LIBS_REV[[:space:]]*:= *//p' "$work/$repo/dependencies.lock")
     [ "${#rev}" = 40 ] || fail "$repo/dependencies.lock names no revision of lopix-libs"
     case $repo in
@@ -71,28 +79,38 @@ for repo in desktop apps keyring; do
 done
 
 . "$work/desktop/packaging/version.sh"
-package_versions "$work" "$newest"
 # Local recipes use a non-routable address unless the packager supplies one.
 email=${LOPIX_MAINTAINER_EMAIL:-lopix@localhost}
 case $email in *[!A-Za-z0-9.@_+-]*|*@*@*|@*|*@) fail 'invalid maintainer email' ;; *@*) ;; *) fail 'missing maintainer email' ;; esac
-name=lopix-$version
-rm -rf "${out:?}/$name" "$out/arch" "$out/debian" "$out/fedora" "$out/openmandriva"
-mv "$work" "$out/$name"
-# Use the same revision for recipes, tables and the installed files.
-here=$out/$name/desktop/packaging
+# The newest commit of these parts is the time of everything made from them.
+newest_of() {
+    newest=1
+    for part; do
+        t=$(sed -n "s/^$part //p" "$out/.times")
+        [ "$t" -le "$newest" ] || newest=$t
+    done
+}
+newest_of server composite desktop apps keyring
+package_versions "$work" "$newest" desktop composite keyring server
+whole=$out/lopix-$version
+rm -rf "$whole"
+mv "$work" "$whole"
+printf '%s\n' "${whole##*/}" >"$out/current"
 pack() { # ARCHIVE TIME FOLDER NAMES...
     archive=$1 time=$2 folder=$3; shift 3
     tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$time" --mode=go=rX,u+w \
         -cf - -C "$folder" "$@" | gzip -n -9 >"$archive"
 }
-pack "$out/$name.tar.gz" "$newest" "$out" "$name"
 compiler=ficshscript-$COMPILER
 pack "$out/$compiler.tar.gz" 1 "$ficsh" --transform="s,^,$compiler/," build/ficshc std LICENSE.md
 
+APPS='lopix-larp lopix-explorer lopix-lopad lopix-crisp lopix-helix lopix-taskmanager'
+
 # ---- Recipes ----------------------------------------------------------------
 names() { # DISTRIBUTION PACKAGE needs|wants FORMAT; %1$s is the name, %2$s what for
-    awk -F '\t' -v distro="$1" -v p="$2" -v k="$3" -v f="$4" '
-        $1 == p && $2 == k {
+    awk -F '\t' -v distro="$1" -v p="$2" -v k="$3" -v f="$4" -v apps=" $APPS " '
+        # Every app needs what lopix-apps lists. That package itself only needs the apps.
+        ($1 == "lopix-apps" ? index(apps, " " p " ") : $1 == p) && $2 == k {
             name = $3
             # Keep bare package names in depends.tsv for the index and installer.
             if (name == "openssl") name = name ">=4"
@@ -115,16 +133,21 @@ names() { # DISTRIBUTION PACKAGE needs|wants FORMAT; %1$s is the name, %2$s what
             printf f, name, $5
         }' "$here/$1/depends.tsv"
 }
-hash() { sha256sum "$out/$1" | cut -d ' ' -f 1; }
+hash() { sha256sum "$1" | cut -d ' ' -f 1; }
+# What Celest says about its engine. Nothing in the other products.
+pin() { [ ! -f "$dir/$name/web/engine/pin.tsv" ] || sed -n "s/^$1	//p" "$dir/$name/web/engine/pin.tsv"; }
 # Fills the words in @ of a recipe. A line that is only @name:PACKAGE@ becomes
 # what the function name prints.
 fill() {
     sed -e "s|@VERSION@|$version|g" -e "s|@ARCH_VERSION@|$arch_version|g" -e "s|@DIST_VERSION@|$dist|g" \
         -e "s|@MAINTAINER_EMAIL@|$email|g" \
         -e "s|@RPM_TARGET@|${rpm_target:-}|g" \
+        -e "s|@ENGINE_VERSION@|$(pin version)|g" -e "s|@ENGINE_ADDRESS@|$(pin address)|g" \
+        -e "s|@ENGINE_SHA@|$(pin sha256)|g" -e "s|@ENGINE_PROTOCOL@|$(pin protocol)|g" \
+        -e "s|@ABOUT@|$(describe "$base")|g" \
         -e "s|@COMPILER@|$compiler|g" -e "s|@EPOCH@|$newest|g" \
         -e "s|@DATE@|$(date -u -d "@$newest" "$2")|g" \
-        -e "s|@SOURCE_SHA@|$(hash "$name.tar.gz")|g" -e "s|@COMPILER_SHA@|$(hash "$compiler.tar.gz")|g" "$1" |
+        -e "s|@SOURCE_SHA@|$(hash "$dir/$name.tar.gz")|g" -e "s|@COMPILER_SHA@|$(hash "$out/$compiler.tar.gz")|g" "$1" |
         while IFS= read -r line; do
             case $line in
             @*:*@) word=${line#@}; word=${word%@}; "${word%%:*}" "${word#*:}" ;;
@@ -134,42 +157,70 @@ fill() {
 }
 describe() { sed -n "s/^$1	//p" "$here/descriptions.tsv"; }
 
-mkdir -p "$out/arch"
+# One recipe line for each app: @each:FUNCTION@ calls FUNCTION with every app.
+each() { for p in $APPS; do "$1" "$p"; done; }
+
 arch_needs() { names arch "$1" needs "    '%s'\n"; }
 arch_wants() { names arch "$1" wants "    '%s: %s'\n"; }
 arch_config() { sh "$here/tree.sh" list arch "$1" | sed -n "s|^config /\(.*\)|    '\1'|p"; }
 arch_about() { printf "    pkgdesc='%s'\n" "$(describe "$1")"; }
-fill "$here/arch/PKGBUILD.in" +%F >"$out/arch/PKGBUILD"
-cp "$out/$name.tar.gz" "$out/$compiler.tar.gz" "$here"/arch/*.install "$out/arch/"
+arch_same() { printf '    "%s=$pkgver"\n' "$1"; }
+arch_app() {
+    printf "package_%s() {\n    license=('GPL-3.0-only' 'MIT' 'LicenseRef-Lopix-Branding')\n" "$1"
+    arch_about "$1"
+    printf '    depends=(\n'; arch_needs "$1"
+    printf '    )\n    optdepends=(\n'; arch_wants "$1"
+    printf '    )\n    _stage\n}\n'
+}
+arch() {
+    mkdir "$dir/arch"
+    fill "$here/arch/$1" +%F >"$dir/arch/PKGBUILD"
+    cp "$dir/$name.tar.gz" "$out/$compiler.tar.gz" "$dir/arch/"
+}
 
-# Separate upstream archives allow Debian to track its own packaging revision.
-mkdir -p "$out/debian/$name/debian/source"
-cp "$out/$name.tar.gz" "$out/debian/lopix_$dist.orig.tar.gz"
-cp "$out/$compiler.tar.gz" "$out/debian/lopix_$dist.orig-ficshscript.tar.gz"
-tar -xf "$out/$name.tar.gz" -C "$out/debian"
-tar -xf "$out/$compiler.tar.gz" -C "$out/debian/$name"
-mv "$out/debian/$name/$compiler" "$out/debian/$name/ficshscript"
 deb_needs() { names debian "$1" needs ' %s,\n'; }
 deb_wants() { names debian "$1" wants ' %s,\n'; }
 deb_about() { printf 'Description: %s\n' "$(describe "$1")"; }
+deb_same() { printf ' %s (= ${binary:Version}),\n' "$1"; }
+deb_app() {
+    printf 'Package: %s\nArchitecture: amd64\nDepends:\n' "$1"; deb_needs "$1"
+    printf ' ${misc:Depends}\n'
+    if [ -n "$(deb_wants "$1")" ]; then printf 'Recommends:\n'; deb_wants "$1" | sed '$s/,$//'; fi
+    deb_about "$1"
+    printf ' It is one program that also runs outside the Lopix desktop.\n\n'
+}
 # Debian copyright paragraphs use a leading space and a dot for blank lines.
 deb_text() {
     case $1 in
-        branding) sed -n '/^Lopix branding$/,$p' "$out/$name/apps/NOTICE" ;;
-        unicode) sed -n '/^UNICODE LICENSE V3$/,$p' "$out/$name/desktop/NOTICE" ;;
-        *) cat "$out/debian/$name/$1" ;;
+        branding) sed -n '/^Lopix branding$/,$p' "$whole/apps/NOTICE" ;;
+        unicode) sed -n '/^UNICODE LICENSE V3$/,$p' "$whole/desktop/NOTICE" ;;
+        *) cat "$dir/debian/$name/$1" ;;
     esac | sed -e 's/^/ /' -e 's/^ $/ ./'
 }
-for f in control changelog rules copyright; do
-    fill "$here/debian/$f.in" '+%a, %d %b %Y %H:%M:%S +0000' >"$out/debian/$name/debian/$f"
-done
-chmod 755 "$out/debian/$name/debian/rules"
-cp "$here"/debian/lopix-desktop.p* "$here"/debian/lopix-keyring-login.p* "$out/debian/$name/debian/"
-printf '3.0 (quilt)\n' >"$out/debian/$name/debian/source/format"
+# debian PACKAGE ENDING   Separate upstream archives allow Debian to track its own packaging revision.
+debian() {
+    mkdir -p "$dir/debian/$name/debian/source"
+    cp "$dir/$name.tar.gz" "$dir/debian/$1_$dist.orig.tar.gz"
+    cp "$out/$compiler.tar.gz" "$dir/debian/$1_$dist.orig-ficshscript.tar.gz"
+    tar -xf "$dir/$name.tar.gz" -C "$dir/debian"
+    tar -xf "$out/$compiler.tar.gz" -C "$dir/debian/$name"
+    mv "$dir/debian/$name/$compiler" "$dir/debian/$name/ficshscript"
+    for f in control changelog rules copyright; do
+        fill "$here/debian/$f$2.in" '+%a, %d %b %Y %H:%M:%S +0000' >"$dir/debian/$name/debian/$f"
+    done
+    chmod 755 "$dir/debian/$name/debian/rules"
+    printf '3.0 (quilt)\n' >"$dir/debian/$name/debian/source/format"
+}
 
 rpm_needs() { names "$rpm_target" "$1" needs 'Requires: %s\n'; }
 rpm_wants() { names "$rpm_target" "$1" wants 'Recommends: %s\n'; }
 rpm_about() { printf 'Summary: %s\n' "$(describe "$1")"; }
+rpm_same() { printf 'Requires: %s = %%{version}-%%{release}\n' "$1"; }
+rpm_app() {
+    printf '%%package -n %s\n' "$1"; rpm_about "$1"; rpm_needs "$1"; rpm_wants "$1"
+    printf '%%description -n %s\nIt is one program that also runs outside the Lopix desktop.\n\n' "$1"
+}
+rpm_app_files() { printf '%%files -n %s\n' "$1"; rpm_files "$1"; }
 rpm_files() {
     sh "$here/tree.sh" list "$rpm_target" "$1" | awk '
         { n = split($2, p, "/"); d = ""; own = 0
@@ -183,10 +234,65 @@ rpm_files() {
           else if ($2 ~ /\/man\//) print $2 "*"
           else print $2 }'
 }
-for rpm_target in fedora openmandriva; do
-    mkdir -p "$out/$rpm_target"
-    fill "$here/rpm/lopix.spec.in" '+%a %b %d %Y' >"$out/$rpm_target/lopix.spec"
-    cp "$out/$name.tar.gz" "$out/$compiler.tar.gz" "$out/$rpm_target/"
+rpm() { # SPEC
+    for rpm_target in fedora openmandriva; do
+        mkdir "$dir/$rpm_target"
+        fill "$here/rpm/$1.spec.in" '+%a %b %d %Y' >"$dir/$rpm_target/$1.spec"
+        cp "$dir/$name.tar.gz" "$out/$compiler.tar.gz" "$dir/$rpm_target/"
+    done
+}
+
+# ---- Products ---------------------------------------------------------------
+# source_of PRODUCT NAME PART...   Sets dir, name, here and the versions. The recipes come with the packaging.
+source_of() {
+    product=$1 base=$2
+    shift 2
+    dir=$out/$product
+    rm -rf "$dir"
+    mkdir -p "$dir/.work/libs" "$dir/.work/desktop"
+    parts=$*
+    for part in desktop "$@"; do
+        if [ "$part" = desktop ] && [ "$product" != desktop ]; then
+            cp -R "$whole/desktop/packaging" "$dir/.work/desktop/"
+        else
+            cp -R "$whole/$part/." "$dir/.work/$part"
+        fi
+        grep "^$part " "$whole/REVISIONS" >>"$dir/.work/REVISIONS"
+        lock=$dir/.work/$part/dependencies.lock
+        [ -f "$lock" ] || continue
+        rev=$(sed -n 's/^LOPIX_LIBS_REV[[:space:]]*:= *//p' "$lock")
+        [ ! -d "$dir/.work/libs/$rev" ] || continue
+        cp -R "$whole/libs/$rev" "$dir/.work/libs/"
+        printf 'libs %s\n' "$rev" >>"$dir/.work/REVISIONS"
+    done
+    newest_of desktop "$@"
+    # shellcheck disable=SC2086 # words
+    if [ "$product" = desktop ]; then package_versions "$dir/.work" "$newest" desktop $parts
+    else package_versions "$dir/.work" "$newest" $parts; fi
+    name=$base-$version
+    mv "$dir/.work" "$dir/$name"
+    here=$dir/$name/desktop/packaging
+    pack "$dir/$name.tar.gz" "$newest" "$dir" "$name"
+}
+for product in $products; do
+    case $product in
+    desktop)
+        source_of desktop lopix server composite keyring
+        arch PKGBUILD.in
+        cp "$here"/arch/*.install "$dir/arch/"
+        debian lopix ''
+        cp "$here"/debian/lopix-desktop.p* "$here"/debian/lopix-keyring-login.p* "$dir/debian/$name/debian/"
+        rpm lopix ;;
+    apps)
+        source_of apps lopix-apps apps
+        arch PKGBUILD.apps.in
+        debian lopix-apps .apps
+        rpm lopix-apps ;;
+    celest)
+        source_of celest lopix-celest web
+        arch PKGBUILD.celest.in ;;
+    *) fail "no product $product: desktop, apps or celest" ;;
+    esac
+    printf '%-8s %s in %s\n' "$product" "$version" "$dir"
 done
-printf '%s\n' "$name" >"$out/current"
-printf 'version %s\nsource  %s\nrecipes %s/arch %s/debian %s/fedora %s/openmandriva\n' "$version" "$out/$name.tar.gz" "$out" "$out" "$out" "$out"
+rm "$out/.times"

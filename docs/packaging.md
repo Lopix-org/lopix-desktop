@@ -4,6 +4,20 @@ Use a disposable x86-64 Linux build environment. These development packages
 include an experimental keyring. Use test accounts and synthetic data only.
 To try the desktop without installing it, use the windowed demo instead.
 
+## Three products
+
+Lopix ships as three products. Each has its own version and its own GitHub
+release, so that one can be updated without the others.
+
+| Product | Version | Released in | Packages |
+| --- | --- | --- | --- |
+| `desktop` | `VERSION` here, in the server, the compositor and the keyring | `lopix-desktop` | `lopix`, `lopix-server`, `lopix-composite`, `lopix-desktop`, `lopix-keyring*` |
+| `apps` | `VERSION` in `lopix-apps` | `lopix-apps` | `lopix-larp`, `lopix-explorer`, `lopix-lopad`, `lopix-crisp`, `lopix-helix`, `lopix-taskmanager` and `lopix-apps`, which installs all six |
+| `celest` | `VERSION` in `lopix-web` | `lopix-web` | `lopix-celest`, for Arch so far |
+
+The apps and Celest also run on another desktop. The `lopix` package needs
+the desktop of its own version and any version of the apps.
+
 ## Prepare the source
 
 Keep six Git checkouts next to each other. Run the commands below from
@@ -14,7 +28,8 @@ FicshScript 26.3.4.1. The toolchain directory must include `build/ficshc`,
 
 ```sh
 export FICSH_ROOT=/path/to/FicshScript
-make -f package.mk recipes
+make -f package.mk recipes                     # desktop and apps
+make -f package.mk recipes PRODUCTS=celest     # needs lopix-web next to the others
 ```
 
 The [export script](../packaging/sources.sh) reads each repository’s
@@ -23,8 +38,8 @@ the packaging files before running the export. The library checkout must
 contain every revision pinned by Apps, Desktop and Keyring. Desktop and
 Keyring must pin the same revision.
 
-Look under `build/pkg/` for the source and toolchain archives and the
-generated recipes. The source archive’s `REVISIONS` file identifies each
+Look under `build/pkg/PRODUCT/` for the source archive and the generated
+recipes. The source archive’s `REVISIONS` file identifies each
 input. To include a maintainer address, set `LOPIX_MAINTAINER_EMAIL` before
 generating recipes. The default is local to the build machine.
 
@@ -48,14 +63,14 @@ installed paths. Staging skips automatic keyring login integration.
 
 Run the distribution’s builder inside a clean environment for that target.
 
-| Target | Location under `build/pkg/` | Build step |
+| Target | Location under `build/pkg/PRODUCT/` | Build step |
 | --- | --- | --- |
 | Arch and CachyOS | `arch/` | Run `makepkg` as an unprivileged user. |
-| Debian and Ubuntu | `debian/lopix-<version>/` | Run `dpkg-buildpackage -b -us -uc`. |
-| Fedora | `fedora/` | Put both archives in the RPM sources directory and run `rpmbuild -bb lopix.spec`. |
-| OpenMandriva Rock and ROME | `openmandriva/` | Put both archives in the RPM sources directory and run `rpmbuild -bb lopix.spec` on the target. |
+| Debian and Ubuntu | `debian/lopix*-<version>/` | Run `dpkg-buildpackage -b -us -uc`. |
+| Fedora | `fedora/` | Put both archives in the RPM sources directory and run `rpmbuild -bb` with the spec. |
+| OpenMandriva Rock and ROME | `openmandriva/` | Put both archives in the RPM sources directory and run `rpmbuild -bb` with the spec on the target. |
 
-The two RPM recipes share a [template](../packaging/rpm/lopix.spec.in).
+The two RPM recipes of a product share a [template](../packaging/rpm).
 Use the spec generated for your distribution. OpenMandriva uses
 `lib64crypto3` on both channels. Check each channel’s package names
 against a fresh copy of its main repository index before a release.
@@ -68,8 +83,8 @@ OPENMANDRIVA=rolling sh packaging/check-names.sh build/index openmandriva
 These checks use cached indexes when available. Choose an empty directory
 to refresh them. Test login, upgrades and removal in a guest for each target.
 
-The desktop uses the current login manager. The native Arch package requires
-the keyring login component for [SDDM](../packaging/login/README.md).
+The desktop uses the current login manager. On Arch, install
+`lopix-keyring-login` to unlock the keyring with [SDDM](../packaging/login/README.md).
 Debian 13 recommends it for [greetd](../packaging/debian/greetd.md).
 Ubuntu, Fedora and OpenMandriva use manual unlock. Existing Secret Service providers
 take precedence. Lopix leaves saved passwords with their original provider.
@@ -87,12 +102,13 @@ the binaries. See [NOTICE](../NOTICE) for artwork and branding terms.
 
 ## Release versions
 
-Lopix starts at **1.0.0-alpha.1**. The desktop, server, compositor, apps
-and keyring ship together. Set their `VERSION` files to the same value and
-update the version fields in the Desktop, Composite and Keyring manifests.
-The exporter checks the committed files before it creates the archives.
-The toolkit and Celest engine keep their own versions. The bundle records
-the Celest commit in `REVISIONS` and shows the Lopix version at install time.
+Each product has a version. The desktop, server, compositor and keyring
+ship together: set their `VERSION` files to the same value and update the
+version fields in the Desktop, Composite and Keyring manifests. The apps and
+Celest move on their own. The exporter checks the committed files before it
+creates the archives. The toolkit and Celest's engine keep their own versions.
+The bundle records the Celest commit in `REVISIONS` and shows the desktop's
+version at install time.
 
 Use `MAJOR.MINOR.PATCH` with a numbered `-alpha.N`, `-beta.N` or `-rc.N`
 suffix before a stable release. Start each series at 1. For example,
@@ -110,7 +126,7 @@ an `alpha.0` suffix with the commit time and a digest of the source revisions.
 | OpenMandriva package, before the distribution tag | `1.0.0~alpha.1-1` | `1.0.0-1` |
 
 For a packaging-only fix, increment the affected recipe's `pkgrel`,
-Debian revision or RPM `Release`. Reset it to 1 for each new Lopix version.
+Debian revision or RPM `Release`. Reset it to 1 for each new version of the product.
 Keep the same upstream archives for packaging-only rebuilds.
 
 Run `sh tests/packaging/versions.sh` to check the translations and upgrade

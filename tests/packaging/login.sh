@@ -16,8 +16,10 @@ done
 
 # Default installations must not pull in or replace a competing provider.
 if grep -F gnome-keyring "$pkg"/*/depends.tsv; then exit 1; fi
+# Changing the login is a choice: Arch only names the package.
 sed -n '/^package_lopix-desktop()/,/^}/p' "$pkg/arch/PKGBUILD.in" |
-    grep -Fq '"lopix-keyring-login=$pkgver"'
+    grep -Fq "'lopix-keyring-login: "
+if grep -F '"lopix-keyring-login=' "$pkg/arch/PKGBUILD.in"; then exit 1; fi
 grep -Fq '"lopix-keyring-desktop=$pkgver"' "$pkg/arch/PKGBUILD.in"
 grep -Fq 'Recommends: lopix-keyring-desktop =' "$pkg/rpm/lopix.spec.in"
 grep -Fq ' lopix-keyring-desktop (= ${binary:Version}),' "$pkg/debian/control.in"

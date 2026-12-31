@@ -1,8 +1,8 @@
 # Lopix Keyring with SDDM
 
-The native Arch and CachyOS desktop packages include login integration for
-SDDM. This feature is experimental. Use a disposable local account and
-sample passwords only.
+On Arch and CachyOS, the `lopix-keyring-login` package adds login integration
+for SDDM. The desktop runs without it. This feature is experimental. Use a
+disposable local account and sample passwords only.
 
 ## Set up automatic unlock
 

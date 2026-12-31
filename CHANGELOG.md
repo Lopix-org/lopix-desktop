@@ -1,6 +1,6 @@
 # Lopix Desktop changes
 
-## Unreleased
+## 1.0.0-alpha.3
 
 The server, the compositor, the keyring, the apps and Celest are now released on their own. Installing `lopix` still brings everything the desktop needs.
 

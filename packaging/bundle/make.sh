@@ -39,12 +39,12 @@ done
     rm "$work/debian/$file" "$work/fedora44/$file" "$work/fedora45/$file"
 done
 find "$work/arch" "$work/debian" "$work/fedora44" "$work/fedora45" -mindepth 1 -type d -empty -delete
-# The commit that Lopix Web is on, never its working files, as sources.sh does for the others.
+# The commit that Celest is on, never its working files, as sources.sh does for the others.
 # The engine is large: it stays where the checkout has it, and is checked against its pin.
 mkdir "$work/web"
 webrev=$(git -C "$web" rev-parse --verify HEAD)
 git -C "$web" archive --format=tar --output="$work/web.tar" "$webrev" -- \
-    LICENSE NOTICE Makefile dependencies.lock src data engine fetch helper
+    LICENSE NOTICE Makefile dependencies.lock src data engine fetch agent helper
 tar -xf "$work/web.tar" -C "$work/web"
 gzip -n <"$work/web.tar" >"$work/lopix/source/lopix-web.tar.gz"
 rm "$work/web.tar"
@@ -63,8 +63,9 @@ fi
 ln -s "$src/toolchain" "$work/toolchain"
 make -C "$work/web" --no-print-directory install DESTDIR="$work/tree" PREFIX=/usr ENGINES="$engines" \
     FICSH_ROOT=../toolchain FICSHC=../toolchain/build/ficshc LOPIX_LIBS_REPO="$libs" >/dev/null
-if LC_ALL=C grep -alF -e "$HOME/" -e "$work/" -e "$(readlink -f "$src/toolchain")/std/" "$work/tree/usr/bin/lopix-web"; then
-    echo "Lopix Web contains a local build path" >&2
+if LC_ALL=C grep -alF -e "$HOME/" -e "$work/" -e "$(readlink -f "$src/toolchain")/std/" \
+    "$work/tree/usr/bin/lopix-celest" "$work/tree/usr/bin/lopix-celest-agent" "$work/tree/usr/bin/lopix-celest-fetch"; then
+    echo "Celest contains a local build path" >&2
     exit 1
 else
     [ "$?" -eq 1 ] || exit 1

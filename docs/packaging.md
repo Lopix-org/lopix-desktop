@@ -61,7 +61,7 @@ take precedence. Lopix leaves saved passwords with their original provider.
 
 ## Test bundle
 
-For a ZIP that also includes Lopix Web, prepare the pinned browser engine
+For a ZIP that also includes Celest, prepare the pinned browser engine
 in an adjacent `lopix-web` checkout, then run `make -f package.mk bundle`.
 The result is `build/pkg/bundle/lopix.zip`. Try it only in a disposable
 guest. The installer includes manual keyring support by default on fresh

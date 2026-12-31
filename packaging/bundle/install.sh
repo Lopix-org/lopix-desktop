@@ -1,5 +1,5 @@
 #!/bin/bash
-# Installs Lopix with all its apps and Lopix Web from this folder, for trying it out.
+# Installs Lopix with all its apps and Celest from this folder, for trying it out.
 #   sudo bash install.sh [--keyring|--no-keyring]
 # Your present desktop stays as it is: Lopix is one more choice at the login screen.
 # Nothing is copied before everything that it needs is there.
@@ -138,7 +138,7 @@ while IFS= read -r -d '' file; do
         bad=1
         printf '%s\n%s\n' "${file#"$tree"}" "$out"
     fi
-done < <(find "$tree/usr/bin" "$tree/usr/lib/lopix" "$tree/opt/lopix-web" -type f -perm /111 -print0 2>/dev/null)
+done < <(find "$tree/usr/bin" "$tree/usr/lib/lopix" "$tree/opt/lopix-celest" -type f -perm /111 -print0 2>/dev/null)
 [ $bad = 0 ] || stop "the libraries above are missing or too old. Lopix was not installed"
 
 # ---- Copying ---------------------------------------------------------------------

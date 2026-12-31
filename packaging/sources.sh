@@ -21,8 +21,11 @@ ficsh=$(cd "${FICSH_ROOT:?}" && pwd)
 fail() { printf 'sources: %s\n' "$1" >&2; exit 1; }
 git -C "$root" diff --quiet HEAD -- package.mk packaging/ ||
     fail "commit packaging changes before generating a package"
-COMPILER=26.3.4.1
-"$ficsh/build/ficshc" --version 2>&1 | grep -qF " $COMPILER " || fail "$ficsh is not FicshScript $COMPILER; set FICSH_ROOT"
+COMPILER=$("$ficsh/build/ficshc" --version 2>&1 | sed -n '1s/^ficshc \([0-9.]*\) .*/\1/p')
+case $COMPILER in
+    26.3.4.1 | 26.3.4.2) ;; # the releases that Lopix is known to build with
+    *) fail "$ficsh is FicshScript ${COMPILER:-of no known version}, not 26.3.4.1 or 26.3.4.2; set FICSH_ROOT" ;;
+esac
 export LC_ALL=C TZ=UTC
 umask 022
 

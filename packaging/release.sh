@@ -33,9 +33,10 @@ last=${parts##* }
 
 for part in $parts; do
     repo=$near/lopix-$part
+    old=$(cat "$repo/VERSION")
     printf '%s\n' "$2" >"$repo/VERSION"
     set -- "$1" "$2" VERSION
-    if [ -f "$repo/manifest.toml" ]; then sed -i "s/^version = \".*\"/version = \"$2\"/" "$repo/manifest.toml"; set -- "$@" manifest.toml; fi
+    if [ -f "$repo/manifest.toml" ]; then sed -i "s/^version = \"$old\"\$/version = \"$2\"/" "$repo/manifest.toml"; set -- "$@" manifest.toml; fi
     if [ -f "$repo/CHANGELOG.md" ]; then sed -i "s/^## Unreleased\$/## $2/" "$repo/CHANGELOG.md"; set -- "$@" CHANGELOG.md; fi
     product=$1 version=$2
     shift 2

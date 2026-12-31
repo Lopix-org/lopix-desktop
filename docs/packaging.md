@@ -23,7 +23,7 @@ the desktop of its own version and any version of the apps.
 Keep six Git checkouts next to each other. Run the commands below from
 `lopix-desktop`, alongside `lopix-apps`, `lopix-composite`, `lopix-keyring`,
 `lopix-libs` and `lopix-server`. Use GNU Make, Git, GNU tar, gzip and
-FicshScript 26.3.4.1. The toolchain directory must include `build/ficshc`,
+FicshScript 26.3.4.2. The toolchain directory must include `build/ficshc`,
 `std/` and `LICENSE.md`.
 
 ```sh
@@ -102,26 +102,34 @@ the binaries. See [NOTICE](../NOTICE) for artwork and branding terms.
 
 ## Release one product
 
-Set its version, name that version in its `CHANGELOG.md` and commit. Then
-build the Arch packages. This needs Bubblewrap and `pacman-contrib`.
-
 ```sh
-sh packaging/release.sh build celest
+sh packaging/release.sh celest 1.0.0-alpha.3
 ```
 
-The build runs in a sandbox under `/build`, so the packages do not name your
-folders or the other programs you have installed. Try the packages in
-`build/release/`. If they are good, make the draft.
+This writes the version, turns `## Unreleased` in the changelog into that
+version, commits and pushes. The new `VERSION` on `main` starts the
+[Release workflow](../.github/workflows/release.yml), which
 
-```sh
-sh packaging/release.sh draft celest
-```
+1. builds the Arch packages in a clean container, installs them and looks for
+   missing libraries. This job has no access to the key.
+2. signs them with [sign.sh](../packaging/sign.sh) and publishes the release.
+   Its text comes from the changelog, or else from the commits since the last
+   release.
+3. waits until lopix.org offers the new version, which takes up to ten minutes.
+   People then get it with their next update. The other products stay as they are.
 
-This signs the packages, pushes `main` of the repositories that the source
-comes from, tags the released version and uploads everything to a draft on
-GitHub. Press **Publish** there. The site offers the new version within ten
-minutes, and people get it with their next update. The other products stay as
-they are.
+For the apps and Celest you can also edit `VERSION` on GitHub. The desktop
+needs the same version in the server, compositor and keyring first, which
+`release.sh` takes care of. A failed run changes nothing for users. Fix the
+cause and choose **Re-run all jobs**.
+
+To only build the packages, start the workflow by hand under **Actions**. They
+are in the artifact of the run for two weeks.
+
+The workflow signs with a key in the `release` environment of `lopix-desktop`,
+`lopix-apps` and `lopix-web`. Run `sh packaging/setup-signing.sh` once to put it
+there. Only workflows on `main` can use it, so whoever can push to `main` of
+these repositories can release. Keep two-factor login on for them.
 
 ## Release versions
 

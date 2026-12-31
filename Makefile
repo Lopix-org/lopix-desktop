@@ -69,8 +69,9 @@ COMPOSITE ?= ../lopix-composite/build/lopix-composite
 integration: build/lopix-wm build/wm-test
 	$(PRIVATE) timeout 40 dbus-run-session -- /build/wm-test
 integration-composite: PRIVATE_EXTRA = --ro-bind "$(abspath $(COMPOSITE))" /composite
+# Longer: its windows draw nothing, and each drag waits for that once.
 integration-composite: build/lopix-wm build/wm-test
-	$(PRIVATE) timeout 40 dbus-run-session -- /build/wm-test composite
+	$(PRIVATE) timeout 60 dbus-run-session -- /build/wm-test composite
 
 ifeq ($(LOPIX_LIBS),$(PINNED_LIBS))
 LIB_INPUTS := $(PINNED_LIBS)/.ready

@@ -48,9 +48,9 @@ take() {
 }
 take server "$server" src LICENSE NOTICE docs/package.md VERSION docs/lopix-server.1 docs/lopix-display-check.1 \
     tests/display_check.fsc tests/display_hardware.fsc tests/dri3_live.fsc tests/present_live.fsc tests/vkms/timing.fsc
-take composite "$composite" src LICENSE NOTICE docs/package.md VERSION
+take composite "$composite" src LICENSE NOTICE docs/package.md VERSION manifest.toml
 take desktop "$desktop" src LICENSE NOTICE manifest.toml tools/emoji-names.py docs/packaging.md package.mk keyring-agent.mk VERSION docs/guide.md dependencies.lock packaging samples session themes
-take apps "$apps" src LICENSE NOTICE data dependencies.lock
+take apps "$apps" src LICENSE NOTICE data dependencies.lock VERSION
 take keyring "$keyring" src/daemon.fsc src/keyring src/login dependencies.lock LICENSE NOTICE VERSION manifest.toml docs/guide.md
 for repo in desktop apps keyring; do
     rev=$(sed -n 's/^LOPIX_LIBS_REV[[:space:]]*:= *//p' "$work/$repo/dependencies.lock")
@@ -70,17 +70,8 @@ for repo in desktop apps keyring; do
     cp "$work/libs/$rev/LICENSE" "$work/libs/$rev/NOTICE" "$work/$repo/lopix-libs/"
 done
 
-# A development build is ordered by commit time. The digest covers all inputs.
-value=$(cat "$work/desktop/VERSION")
-printf '%s\n' "$value" | grep -Eq '^[0-9]+[.][0-9]+[.][0-9]+(-dev)?$' || fail 'invalid desktop version'
-number=${value%-dev}
-version=$number
-dist=$number
-if [ "$number" != "$value" ]; then
-    change=r$(date -u -d "@$newest" +%Y%m%d%H%M%S).g$(sha256sum "$work/REVISIONS" | cut -c1-12)
-    version=${number}dev.$change
-    dist=$number~dev.$change
-fi
+. "$work/desktop/packaging/version.sh"
+package_versions "$work" "$newest"
 # Local recipes use a non-routable address unless the packager supplies one.
 email=${LOPIX_MAINTAINER_EMAIL:-lopix@localhost}
 case $email in *[!A-Za-z0-9.@_+-]*|*@*@*|@*|*@) fail 'invalid maintainer email' ;; *@*) ;; *) fail 'missing maintainer email' ;; esac
@@ -126,7 +117,8 @@ hash() { sha256sum "$out/$1" | cut -d ' ' -f 1; }
 # Fills the words in @ of a recipe. A line that is only @name:PACKAGE@ becomes
 # what the function name prints.
 fill() {
-    sed -e "s|@VERSION@|$version|g" -e "s|@DIST_VERSION@|$dist|g" -e "s|@MAINTAINER_EMAIL@|$email|g" \
+    sed -e "s|@VERSION@|$version|g" -e "s|@ARCH_VERSION@|$arch_version|g" -e "s|@DIST_VERSION@|$dist|g" \
+        -e "s|@MAINTAINER_EMAIL@|$email|g" \
         -e "s|@COMPILER@|$compiler|g" -e "s|@EPOCH@|$newest|g" \
         -e "s|@DATE@|$(date -u -d "@$newest" "$2")|g" \
         -e "s|@SOURCE_SHA@|$(hash "$name.tar.gz")|g" -e "s|@COMPILER_SHA@|$(hash "$compiler.tar.gz")|g" "$1" |
@@ -147,8 +139,10 @@ arch_about() { printf "    pkgdesc='%s'\n" "$(describe "$1")"; }
 fill "$here/arch/PKGBUILD.in" +%F >"$out/arch/PKGBUILD"
 cp "$out/$name.tar.gz" "$out/$compiler.tar.gz" "$here"/arch/*.install "$out/arch/"
 
-# The folder debian/ of a source tree; the compiler lies beside the sources.
+# Separate upstream archives allow Debian to track its own packaging revision.
 mkdir -p "$out/debian/$name/debian/source"
+cp "$out/$name.tar.gz" "$out/debian/lopix_$dist.orig.tar.gz"
+cp "$out/$compiler.tar.gz" "$out/debian/lopix_$dist.orig-ficshscript.tar.gz"
 tar -xf "$out/$name.tar.gz" -C "$out/debian"
 tar -xf "$out/$compiler.tar.gz" -C "$out/debian/$name"
 mv "$out/debian/$name/$compiler" "$out/debian/$name/ficshscript"
@@ -168,7 +162,7 @@ for f in control changelog rules copyright; do
 done
 chmod 755 "$out/debian/$name/debian/rules"
 cp "$here"/debian/lopix-desktop.p* "$here"/debian/lopix-keyring-login.p* "$out/debian/$name/debian/"
-printf '3.0 (native)\n' >"$out/debian/$name/debian/source/format"
+printf '3.0 (quilt)\n' >"$out/debian/$name/debian/source/format"
 
 mkdir -p "$out/fedora"
 rpm_needs() { names fedora "$1" needs 'Requires: %s\n'; }

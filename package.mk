@@ -33,6 +33,7 @@ stage: programs
 	@test -n "$(DESTDIR)" || { echo "DESTDIR is not set" >&2; exit 1; }
 	sh "$(OUT)/$$(cat "$(OUT)/current")/desktop/packaging/tree.sh" stage "$(OUT)/$$(cat "$(OUT)/current")" "$(DISTRO)" "$(abspath $(DESTDIR))" $(PACKAGES)
 package-test: programs
+	sh tests/packaging/versions.sh
 	sh tests/packaging/verify.sh "$(OUT)/$$(cat "$(OUT)/current")"
 package-clean:
 	rm -rf "$(OUT)"

@@ -69,3 +69,33 @@ installs. Use `--no-keyring` to omit it.
 
 Keep matching source archives, build scripts and third-party notices with
 the binaries. See [NOTICE](../NOTICE) for artwork and branding terms.
+
+## Release versions
+
+Lopix starts at **1.0.0-alpha.1**. The desktop, server, compositor, apps
+and keyring ship together. Set their `VERSION` files to the same value and
+update the version fields in the Desktop, Composite and Keyring manifests.
+The exporter checks the committed files before it creates the archives.
+The toolkit and Celest engine keep their own versions. The bundle records
+the Celest commit in `REVISIONS` and shows the Lopix version at install time.
+
+Use `MAJOR.MINOR.PATCH` with a numbered `-alpha.N`, `-beta.N` or `-rc.N`
+suffix before a stable release. Start each series at 1. For example,
+`1.0.0-alpha.2` precedes `1.0.0-beta.1`, then `1.0.0-rc.1`, then `1.0.0`.
+After release, use `1.0.1` for fixes, `1.1.0` for compatible features and
+`2.0.0` for breaking changes. A `-dev` build before the first alpha gets
+an `alpha.0` suffix with the commit time and a digest of the source revisions.
+
+| Where the version appears | First alpha | Stable |
+| --- | --- | --- |
+| Programs, source and ZIP installer | `1.0.0-alpha.1` | `1.0.0` |
+| Arch package | `1.0.0alpha.1-1` | `1.0.0-1` |
+| Debian or Ubuntu package | `1.0.0~alpha.1-1` | `1.0.0-1` |
+| Fedora 45 package | `1.0.0~alpha.1-1.fc45` | `1.0.0-1.fc45` |
+
+For a packaging-only fix, increment the affected recipe's `pkgrel`,
+Debian revision or RPM `Release`. Reset it to 1 for each new Lopix version.
+Keep the same upstream archives for packaging-only rebuilds.
+
+Run `sh tests/packaging/versions.sh` to check the translations and upgrade
+order. The test uses `vercmp`, `dpkg` and `rpm` when available.

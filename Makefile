@@ -98,7 +98,7 @@ SOUND_LIBRARY := $(realpath $(firstword $(wildcard /usr/lib/libpulse.so.0 /usr/l
 SHARED_INPUTS = $(wildcard src/shared/*.fsc) $(LIB_INPUTS) Makefile dependencies.lock
 check: $(LIB_INPUTS)
 build/lopix-wm build/policy: $(SHARED_INPUTS)
-build/lopix-session: src/session/main.fsc $(wildcard src/session/*.fsc) $(SHARED_INPUTS) | build
+build/lopix-session: src/session/main.fsc $(wildcard src/session/*.fsc) VERSION $(SHARED_INPUTS) | build
 	$(COMPILE) $< -o $@
 build/lopix-keyring-prompt: src/session/keyring_prompt.fsc $(wildcard src/session/*.fsc) $(SHARED_INPUTS) | build
 	$(COMPILE) $< -o $@

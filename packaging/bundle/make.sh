@@ -75,8 +75,8 @@ tar --sort=name --owner=0 --group=0 --numeric-owner -cf - -C "$work" tree arch d
 cp "$here/install.sh" "$work/lopix/"
 cp "$here/web.tsv" "$work/lopix/depends/"
 printf 'web %s\n' "$webrev" >>"$work/lopix/REVISIONS"
-printf '%s.web%s.g%.12s\n' "$(basename "$src" | sed 's/^lopix-//')" \
-    "$(git -C "$web" show -s --format=%ct "$webrev")" "$webrev" >"$work/lopix/VERSION"
+# The bundle shares the source release. REVISIONS identifies the Web build.
+basename "$src" | sed 's/^lopix-//' >"$work/lopix/VERSION"
 (cd "$work/lopix" && find . -type f ! -name SHA256SUMS | sort | xargs sha256sum >SHA256SUMS)
 rm -f "$out/lopix.zip"
 (cd "$work" && zip -q -r -0 "$out/lopix.zip" lopix)

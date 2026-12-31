@@ -70,7 +70,8 @@ SH
 
 # What the changelog says about this version, and how to install it.
 notes() {
-    awk -v head="## $version" '$0 == head { on = 1; next } /^## / { on = 0 } on' "$near/$repo/CHANGELOG.md" | sed '/./,$!d'
+    awk -v head="## $version" '$0 == head { on = 1; next } /^## / { on = 0 } on' "$near/$repo/CHANGELOG.md" |
+        sed -e '/./,$!d' -e "s,](\([^:)]*\)),](https://github.com/Lopix-org/$repo/blob/$tag/\1),g"
     name=$1
     [ "$1" = desktop ] && name='' || name=" -s -- $1"
     printf '\n## Install\n\n```sh\ncurl -fsSL https://lopix.org/install.sh | sh%s\n```\n\n' "$name"

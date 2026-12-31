@@ -100,6 +100,29 @@ installs. Use `--no-keyring` to omit it.
 Keep matching source archives, build scripts and third-party notices with
 the binaries. See [NOTICE](../NOTICE) for artwork and branding terms.
 
+## Release one product
+
+Set its version, name that version in its `CHANGELOG.md` and commit. Then
+build the Arch packages. This needs Bubblewrap and `pacman-contrib`.
+
+```sh
+sh packaging/release.sh build celest
+```
+
+The build runs in a sandbox under `/build`, so the packages do not name your
+folders or the other programs you have installed. Try the packages in
+`build/release/`. If they are good, make the draft.
+
+```sh
+sh packaging/release.sh draft celest
+```
+
+This signs the packages, pushes `main` of the repositories that the source
+comes from, tags the released version and uploads everything to a draft on
+GitHub. Press **Publish** there. The site offers the new version within ten
+minutes, and people get it with their next update. The other products stay as
+they are.
+
 ## Release versions
 
 Each product has a version. The desktop, server, compositor and keyring

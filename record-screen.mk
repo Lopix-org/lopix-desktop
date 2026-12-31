@@ -23,8 +23,8 @@ record-shapes: | build
 	@$(COMPILE) build/record_shapes.fsc -o build/record-shapes
 	@$(PRIVATE) /build/record-shapes
 
-# DANGER. A run of this on 25 December 2026 most likely hung an RX 7800 XT and took the
-# computer down. Save everything first. One step in each run, in this order:
+# DANGER. This test can hang the graphics card and freeze the entire system.
+# Save your work first. Run one step at a time in the order listed below.
 #   make -f record-screen.mk record-card RENDER_NODE=/dev/dri/renderD128 \
 #       I_ACCEPT_THE_CARD_MAY_HANG=1 STEP=query
 # build/record-card/steps.log has a line on the disk before everything that could hang.
@@ -44,7 +44,7 @@ record-card: build/lopix-recorder build/record-measure
 	echo "$$(date '+%F %T') $(STEP) ended, exit $$code" >> $(CARD_LOG); sync $(CARD_LOG); exit $$code
 else
 record-card:
-	@echo "This can hang the graphics card and take the computer down, as it most likely did on 25 December 2026."
+	@echo "This test can hang the graphics card and freeze the entire system. Save your work first."
 	@echo "It runs only with I_ACCEPT_THE_CARD_MAY_HANG=1, RENDER_NODE=/dev/dri/... and one STEP of: $(CARD_STEPS)"
 	@exit 2
 endif

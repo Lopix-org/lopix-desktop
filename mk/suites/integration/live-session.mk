@@ -1,0 +1,154 @@
+include Makefile
+
+LIVE_WIDTH ?= 1280
+LIVE_HEIGHT ?= 720
+LIVE_SCALE ?= 100
+LIVE_LIGHT ?= 0
+
+LIVE_STAGE := build/live-stage
+LIVE_CAPTURES := build/live-captures
+LIVE_STAMP := $(LIVE_STAGE)/.flags
+LIVE_PROGRAMS := $(addprefix $(LIVE_STAGE)/lopix-,wm session shell notifications powerd composite)
+
+.PHONY: live-session-check live-session-test live-session-scale-test live-session-stale-test live-idle-test live-logout-test live-show-desktop-test live-power-test live-lock-test live-effects-test
+
+# Keep the stamp steady on no-op builds. Staged copies also track the
+# compositor contents, even if the replacement has an older timestamp.
+$(LIVE_STAMP): FORCE $(BUILD_STAMP) | $(LIVE_STAGE)
+	@{ cat $(BUILD_STAMP); if test -f "$(abspath $(COMPOSITE))"; then sha256sum <"$(abspath $(COMPOSITE))"; fi; } > $@.tmp
+	@if cmp -s $@.tmp $@; then rm -f $@.tmp; else mv $@.tmp $@; fi
+
+live-session-check: $(LIB_INPUTS)
+	$(COMPILE) -I tests --check tests/live/logind.fsc
+	$(COMPILE) -I tests --check tests/live/harness.fsc
+	$(COMPILE) -I tests --check tests/live/run.fsc
+	$(COMPILE) -I tests --check tests/live/idle.fsc
+	$(COMPILE) -I tests --check tests/live/logout.fsc
+	$(COMPILE) -I tests --check tests/live/show_desktop.fsc
+	$(COMPILE) -I tests --check tests/live/power.fsc
+
+$(LIVE_STAGE) $(LIVE_CAPTURES):
+	mkdir -p $@
+
+$(LIVE_STAGE)/lopix-wm: $(WM_INPUTS) $(LIVE_STAMP) | $(LIVE_STAGE)
+	$(COMPILE) $< -o $@
+
+$(LIVE_STAGE)/lopix-session: $(SESSION_INPUTS) $(LIVE_STAMP) | $(LIVE_STAGE)
+	$(COMPILE) $< -o $@
+
+$(LIVE_STAGE)/lopix-shell: $(SHELL_INPUTS) $(LIVE_STAMP) | $(LIVE_STAGE)
+	$(SHELL_COMPILE) $< -o $@
+
+$(LIVE_STAGE)/lopix-settings: $(SETTINGS_ENTRY) $(SETTINGS_INPUTS) $(SETTINGS_STAMP) $(LIVE_STAMP) | $(LIVE_STAGE)
+	$(COMPILE) $< -o $@
+
+$(LIVE_STAGE)/lopix-notifications: $(NOTIFICATION_INPUTS) $(LIVE_STAMP) | $(LIVE_STAGE)
+	$(COMPILE) $< -o $@
+
+$(LIVE_STAGE)/lopix-powerd: $(POWER_DAEMON_INPUTS) $(LIVE_STAMP) | $(LIVE_STAGE)
+	$(COMPILE) $< -o $@
+
+$(LIVE_STAGE)/lopix-composite: $(COMPOSITE) $(LIVE_STAMP) $(LIB_INPUTS) | $(LIVE_STAGE)
+	cp "$(abspath $(COMPOSITE))" $@
+	test "$$(sha256sum "$(abspath $(COMPOSITE))" | cut -d' ' -f1)" = "$$(sha256sum $@ | cut -d' ' -f1)"
+
+LIVE_TEST_INPUTS := $(wildcard tests/live/*.fsc tests/integration/*.fsc) mk/suites/integration/live-session.mk $(LIVE_STAMP)
+$(call test-program,live-logind,live/logind,tests/backlight/login.fsc mk/suites/integration/live-session.mk $(LIVE_STAMP))
+$(call test-program,live-run,live/run,$(LIVE_TEST_INPUTS))
+$(call test-program,live-idle,live/idle,$(LIVE_TEST_INPUTS))
+$(call test-program,live-logout,live/logout,$(LIVE_TEST_INPUTS))
+$(call test-program,live-show-desktop,live/show_desktop,$(LIVE_TEST_INPUTS))
+
+live-session-scale-test: LIVE_SCALE = 200
+live-session-test live-session-scale-test: PRIVATE_EXTRA = --bind "$(CURDIR)/$(LIVE_STAGE)" /opt/lopix/bin \
+	--bind "$(CURDIR)/$(LIVE_CAPTURES)" /captures --setenv LIVE_WIDTH $(LIVE_WIDTH) --setenv LIVE_HEIGHT $(LIVE_HEIGHT) \
+	--setenv LIVE_SCALE $(LIVE_SCALE) --setenv LIVE_LIGHT $(LIVE_LIGHT)
+live-session-scale-test: PRIVATE_EXTRA += --setenv LIVE_SCALE_CHECK 1
+live-session-test live-session-scale-test: live-session-check $(LIVE_PROGRAMS) $(LIVE_STAGE)/lopix-settings build/live-logind build/live-run
+	mkdir -p $(LIVE_CAPTURES)
+	$(PRIVATE) timeout 90 dbus-run-session -- /build/live-run
+
+# Wakeups and answer times of the idle desktop.
+live-idle-test: PRIVATE_EXTRA = --bind "$(CURDIR)/$(LIVE_STAGE)" /opt/lopix/bin
+live-idle-test: live-session-check $(LIVE_PROGRAMS) build/live-logind build/live-idle
+	$(PRIVATE) timeout 90 dbus-run-session -- /build/live-idle
+
+# Logging out while Shell waits for an answer from Session.
+live-logout-test: PRIVATE_EXTRA = --bind "$(CURDIR)/$(LIVE_STAGE)" /opt/lopix/bin
+live-logout-test: live-session-check $(LIVE_PROGRAMS) build/live-logind build/live-logout
+	$(PRIVATE) timeout 90 dbus-run-session -- /build/live-logout
+
+# The lock screen while the locker, its keeper and the Shell die.
+$(LIVE_STAGE)-lock/lopix-locker: $(LOCKER_INPUTS) $(LIVE_STAMP)
+	mkdir -p $(dir $@)
+	$(COMPILE) $< -o $@
+$(call test-program,live-lock,live/lock,$(wildcard tests/live/*.fsc tests/integration/*.fsc tests/lock_screen/*.fsc) mk/suites/integration/live-session.mk $(LIVE_STAMP))
+LIVE_LOCK_PARTS = orders-a orders-b owners missing effects above above-plain
+.PHONY: $(addprefix live-lock-,$(LIVE_LOCK_PARTS))
+live-lock-test: $(addprefix live-lock-,$(LIVE_LOCK_PARTS))
+# The programs are copied, because one part takes the locker away.
+$(addprefix live-lock-,$(LIVE_LOCK_PARTS)): PRIVATE_EXTRA = --uid 1000 --gid 1000 --tmpfs /opt/lopix/bin \
+	--bind "$(CURDIR)/$(LIVE_CAPTURES)" /captures \
+	--ro-bind tests/live/lock-etc/pam.d /etc/pam.d --ro-bind tests/lock_screen/etc/passwd /etc/passwd
+$(addprefix live-lock-,$(LIVE_LOCK_PARTS)): live-lock-%: $(LIVE_PROGRAMS) $(LIVE_STAGE)-lock/lopix-locker build/lock-check build/live-logind build/live-lock
+	mkdir -p $(LIVE_CAPTURES)
+	$(PRIVATE) timeout 150 dbus-run-session -- sh -c 'cp /build/live-stage/lopix-* /build/live-stage-lock/lopix-locker /opt/lopix/bin && DBUS_SYSTEM_BUS_ADDRESS=$$DBUS_SESSION_BUS_ADDRESS exec /build/live-lock $*'
+
+# The saved effects with the real compositor. Pictures go to build/live-captures.
+$(call test-program,live-effects,live/effects,$(LIVE_TEST_INPUTS))
+live-effects-test: PRIVATE_EXTRA = --bind "$(CURDIR)/$(LIVE_STAGE)" /opt/lopix/bin --bind "$(CURDIR)/$(LIVE_CAPTURES)" /captures
+live-effects-test: live-session-check $(LIVE_PROGRAMS) build/live-effects
+	mkdir -p $(LIVE_CAPTURES)
+	$(PRIVATE) timeout 150 dbus-run-session -- /build/live-effects
+
+# A new window manager and a new session during Show desktop.
+live-show-desktop-test: PRIVATE_EXTRA = --bind "$(CURDIR)/$(LIVE_STAGE)" /opt/lopix/bin
+live-show-desktop-test: live-session-check $(LIVE_PROGRAMS) build/live-show-desktop
+	$(PRIVATE) timeout 90 dbus-run-session -- /build/live-show-desktop
+
+# Saved idle times, the lock screen and logind. The password is "right".
+$(LIVE_STAGE)/power/.ready: $(LIVE_PROGRAMS) build/live-locker
+	mkdir -p $(@D)
+	cp $(filter $(LIVE_STAGE)/%,$^) $(@D)/
+	cp build/live-locker $(@D)/lopix-locker
+	touch $@
+
+build/live-locker: $(LOCKER_INPUTS) $(LIVE_STAMP) | build
+	$(COMPILE) $< -o $@
+
+build/live-lock-check: tests/lock_screen/check.fsc $(LIVE_STAMP) $(LIB_INPUTS) | build
+	$(COMPILE) $< -o $@
+
+$(call test-program,live-power-logind,power_inhibitors/fixture,$(LIVE_STAMP))
+
+$(call test-program,live-power,live/power,$(LIVE_TEST_INPUTS))
+
+live-power-test: PRIVATE_EXTRA = --ro-bind "$(CURDIR)/$(LIVE_STAGE)/power" /opt/lopix/bin --bind "$(CURDIR)/$(LIVE_CAPTURES)" /captures \
+	--ro-bind tests/power_inhibitors/bus.conf /tmp/power-bus.conf --ro-bind build/live-lock-check /tmp/lock-check \
+	--ro-bind tests/live/etc/pam.d /etc/pam.d --ro-bind tests/lock_screen/etc/passwd /etc/passwd
+live-power-test: live-session-check $(LIVE_STAGE)/power/.ready build/live-lock-check build/live-power-logind build/live-power | $(LIVE_CAPTURES)
+	$(PRIVATE) timeout 110 dbus-run-session -- /build/live-power
+
+# Prove stale rebuilds, with a stage of its own and a stand-in for the
+# compiler that only writes down its arguments: this is about the rules, not
+# about the programs. Another FLAGS must rebuild lopix-shell, the same FLAGS
+# must rebuild nothing, and a changed imported (non-main) source or VERSION (-W) of each
+# staged program must rebuild it. Also require every *_INPUTS used here to
+# expand non-empty.
+STALE_STAGE := build/stale-stage
+STALE_PROGRAMS := $(addprefix $(STALE_STAGE)/lopix-,wm session shell settings notifications powerd composite)
+STALE_MAKE = $(MAKE) -f mk/suites/integration/live-session.mk LIVE_STAGE=$(STALE_STAGE) BUILD_STAMP=$(STALE_STAGE).compile FICSHC="bash $(CURDIR)/tests/live/fake-ficshc"
+STALE_CHANGES := wm:src/wm/policy.fsc session:src/session/service.fsc session:VERSION shell:src/shell/art.fsc \
+	settings:src/settings/host.fsc settings:VERSION notifications:src/notifications/wire.fsc powerd:src/session/power_coordinator.fsc powerd:src/session/power_hold.fsc powerd:VERSION
+live-session-stale-test: $(LIB_INPUTS)
+	@$(foreach v,WM SHARED_INPUTS SHELL_INPUTS SETTINGS_INPUTS NOTIFICATION_INPUTS POWER_DAEMON_INPUTS LIB_INPUTS,$(if $(strip $($(v))),,echo "stale-test: $(v) expands empty"; exit 1;)) :
+	@$(STALE_MAKE) $(STALE_PROGRAMS) FLAGS="-O2 --memory=fast" >$(STALE_STAGE).log
+	@cp $(STALE_STAGE)/lopix-shell $(STALE_STAGE).fast
+	@$(STALE_MAKE) $(STALE_PROGRAMS) FLAGS="-O2 --memory=strict" >$(STALE_STAGE).log
+	@! cmp -s $(STALE_STAGE).fast $(STALE_STAGE)/lopix-shell || { echo "stale-test: FLAGS switch did not rebuild lopix-shell"; exit 1; }
+	@$(STALE_MAKE) $(STALE_PROGRAMS) FLAGS="-O2 --memory=strict" >$(STALE_STAGE).log
+	@! grep -E "ficshc|cp .*lopix-composite" $(STALE_STAGE).log || { echo "stale-test: same FLAGS recompiled"; exit 1; }
+	@for spec in $(STALE_CHANGES); do t=$(STALE_STAGE)/lopix-$${spec%%:*}; f=$${spec#*:}; \
+		$(STALE_MAKE) -W $$f $$t FLAGS="-O2 --memory=strict" >$(STALE_STAGE).log || exit 1; \
+		grep -q ficshc $(STALE_STAGE).log || { echo "stale-test: $$t not rebuilt after $$f change"; exit 1; }; done
+	@echo "live-session-stale-test passed"

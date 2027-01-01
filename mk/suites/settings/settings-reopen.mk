@@ -1,0 +1,35 @@
+include mk/suites/settings/settings-candidate.mk
+
+FLOW_INPUTS = $(wildcard tests/settings_flows/*.fsc tests/settings_frame_access/reader.fsc tests/arch_routes/* \
+ tests/integration/*.fsc tests/response/*.fsc tests/workflows/driver.fsc \
+ tests/shortcuts/product.fsc src/settings/*.fsc src/session/*.fsc) $(SHELL_INPUTS)
+
+build/control: tests/settings_reopen/start_row.fsc
+build/button build/control build/publisher build/boundary: build/%: tests/settings_reopen/%.fsc tests/settings_reopen/tree.fsc tests/settings_collection_parity/ui.fsc tests/settings_route_access/trace.fsc $(FLOW_INPUTS) mk/suites/settings/settings-reopen.mk | build
+	$(CHECKED_SHORTCUT_TEST)
+
+REOPEN_CONTROLS := reopen-gtk reopen-shift reopen-stress reopen-index reopen-pair reopen-early
+.PHONY: $(REOPEN_CONTROLS)
+reopen-stress reopen-index: $(NATIVE_SETTINGS)
+$(REOPEN_CONTROLS): PRIVATE_EXTRA = --bind "$(CURDIR)/build/$@" /gallery --ro-bind "$(ORCA_ROOT)" /reader \
+	--setenv PATH /reader/usr/bin:/usr/bin --setenv LD_LIBRARY_PATH /reader/usr/lib \
+	--setenv PYTHONPATH /reader/usr/lib/python3.14/site-packages --setenv GI_TYPELIB_PATH /reader/usr/lib/girepository-1.0 \
+	--setenv XDG_DATA_DIRS /reader/usr/share:/usr/share --setenv GSETTINGS_BACKEND memory \
+	--perms 0700 --dir /tmp/runtime --setenv XDG_RUNTIME_DIR /tmp/runtime
+reopen-stress: PRIVATE_EXTRA += --setenv REOPEN_STRESS 1 $(NATIVE_BIND)
+reopen-index: PRIVATE_EXTRA += --setenv REOPEN_INDEX 1 $(NATIVE_BIND)
+reopen-pair reopen-early: build/publisher
+reopen-pair reopen-early: PRIVATE_EXTRA += --setenv REOPEN_PAIR 1
+reopen-early: PRIVATE_EXTRA += --setenv REOPEN_EARLY 1
+reopen-shift: PRIVATE_EXTRA += --setenv REOPEN_SHIFT 1
+reopen-gtk reopen-shift: build/button
+$(REOPEN_CONTROLS): all build/control
+	mkdir -p build/$@
+	rm -f build/$@/orca.log build/$@/bus.log
+	$(PRIVATE) timeout 90 dbus-run-session -- /build/control
+
+.PHONY: reopen-boundary
+reopen-boundary: PRIVATE_EXTRA = --bind "$(CURDIR)/build/$@" /gallery $(NATIVE_BIND)
+reopen-boundary: all build/boundary $(NATIVE_SETTINGS)
+	mkdir -p build/$@
+	$(PRIVATE) timeout 30 dbus-run-session -- /build/boundary

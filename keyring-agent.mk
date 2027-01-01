@@ -1,3 +1,5 @@
+ifndef KEYRING_AGENT_MK_INCLUDED
+KEYRING_AGENT_MK_INCLUDED := 1
 # Included by the desktop Makefile. The registration test needs the private
 # in-memory test fixture from the pinned keyring checkout.
 KEYRING_FIXTURE ?= ../lopix-keyring/build/crypto4-fast/provider
@@ -19,3 +21,4 @@ keyring-agent-test: build/lopix-secret-agent build/network-agent-test
 		--ro-bind "$(abspath build/lopix-secret-agent)" /suite/agent \
 		--ro-bind "$(abspath build/network-agent-test)" /suite/test \
 		--chdir /tmp -- dbus-run-session -- /suite/test
+endif

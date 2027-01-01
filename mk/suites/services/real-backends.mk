@@ -1,0 +1,22 @@
+include Makefile
+
+RB_INPUTS = src/shared/real_backends.fsc src/session/idle_sleep.fsc src/session/sleep_hold.fsc src/session/idle_settings.fsc src/session/notice.fsc src/shared/input_preferences.fsc src/settings/input_controller.fsc src/session/power_daemon.fsc tests/real_backends/run.fsc mk/suites/services/real-backends.mk $(SHARED_INPUTS)
+
+.PHONY: real-backends-check real-backends-test
+real-backends-check: $(LIB_INPUTS)
+	$(COMPILE) --check src/shared/real_backends.fsc
+	$(COMPILE) --check src/settings/input_controller.fsc
+	$(COMPILE) --check src/session/power_daemon.fsc
+	$(COMPILE) -I tests --check tests/real_backends/run.fsc
+	$(COMPILE) -I tests --check tests/real_backends/dpms.fsc
+
+$(call test-program,real-backends-test,real_backends/run,$(RB_INPUTS))
+
+$(call test-program,real-backends-dpms,real_backends/dpms,$(wildcard tests/integration/*.fsc) $(RB_INPUTS))
+
+build/dpms-stand-in.so: tests/real_backends/dpms_stand_in.fsc mk/suites/services/real-backends.mk $(LIB_INPUTS) | build
+	$(COMPILE) --shared $< -o $@
+
+real-backends-test: real-backends-check build/real-backends-test build/real-backends-dpms build/dpms-stand-in.so build/lopix-powerd
+	$(PRIVATE) timeout 45 /build/real-backends-test
+	$(PRIVATE) env LD_PRELOAD=/build/dpms-stand-in.so timeout 20 /build/real-backends-dpms

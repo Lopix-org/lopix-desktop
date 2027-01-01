@@ -6,14 +6,19 @@ QUICK_ROWS := $(shell sed '/^[^a-z]/d' tests/quick.tsv | tr -s ' \t' ';')
 QUICK_TESTS := $(foreach row,$(QUICK_ROWS),$(firstword $(subst ;, ,$(row))))
 # ONLY=start_recent/run runs that one.
 ONLY ?= $(QUICK_TESTS)
+QUICK_UNKNOWN := $(strip $(foreach name,$(ONLY),$(if $(filter $(name),$(QUICK_TESTS)),,$(name))))
+ifneq ($(QUICK_UNKNOWN),)
+$(error Unknown quick test in ONLY: $(QUICK_UNKNOWN))
+endif
 QUICK_CHOSEN := $(filter $(ONLY),$(QUICK_TESTS))
 ifeq ($(QUICK_CHOSEN),)
 $(error ONLY=$(ONLY) names no line of tests/quick.tsv)
 endif
 # A helper is NAME=TEST: tests/TEST.fsc is built as build/NAME.
-QUICK_HELPERS := $(sort $(filter %,$(foreach row,$(QUICK_ROWS),$(wordlist 2,9,$(subst ;, ,$(row))))))
+QUICK_SELECTED_ROWS := $(filter $(addsuffix ;%,$(QUICK_CHOSEN)),$(QUICK_ROWS))
+QUICK_HELPERS := $(sort $(foreach row,$(QUICK_SELECTED_ROWS),$(wordlist 2,9,$(subst ;, ,$(row)))))
 QUICK_HELPER_NAMES := $(foreach h,$(QUICK_HELPERS),$(firstword $(subst =, ,$(h))))
-QUICK_SOURCES := $(wildcard src/*.fsc src/*/*.fsc src/*/*/*.fsc) $(SHARED_INPUTS) quick.mk
+QUICK_SOURCES := $(wildcard src/*.fsc src/*/*.fsc src/*/*/*.fsc) $(SHARED_INPUTS) VERSION tests/quick.tsv quick.mk
 QUICK_PROGRAMS := $(QUICK_CHOSEN:%=build/quick/%) $(QUICK_HELPER_NAMES:%=build/%)
 
 .PHONY: quick quick-programs quick-run
@@ -40,8 +45,8 @@ define QUICK_HELPER
 build/$(1): tests/$(2).fsc $(QUICK_SOURCES) | build
 	@$$(COMPILE) -I tests $$< -o $$@
 endef
-# A program of the desktop (lopix-…) has its rule in Makefile.
-$(foreach h,$(filter-out lopix-%,$(QUICK_HELPERS)),$(eval $(call QUICK_HELPER,$(firstword $(subst =, ,$(h))),$(lastword $(subst =, ,$(h))))))
+# Desktop programs and shared fixtures already have a rule.
+$(foreach h,$(filter-out lopix-% $(addsuffix =%,$(SHARED_HELPERS)),$(QUICK_HELPERS)),$(eval $(call QUICK_HELPER,$(firstword $(subst =, ,$(h))),$(lastword $(subst =, ,$(h))))))
 
 # One private sandbox for each test. Only a failure prints what the test said.
 .PHONY: $(QUICK_TESTS:%=quick-run/%)

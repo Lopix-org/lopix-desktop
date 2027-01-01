@@ -1,0 +1,14 @@
+include Makefile
+# The rules alone are in quick: tests/task_filter/pure.fsc.
+
+.PHONY: task-filter-test task-filter-live
+task-filter-test: task-filter-live
+
+task-filter-live: build/task-filter-live build/lopix-wm
+	$(PRIVATE) timeout 35 dbus-run-session -- /build/task-filter-live
+
+build/task-filter-live: tests/task_filter/live.fsc src/shell/task_filter.fsc \
+                        src/shared/task_groups.fsc src/shared/workareas.fsc \
+                        src/shared/workspaces.fsc $(wildcard tests/integration/*.fsc) \
+                        $(LIB_INPUTS) mk/suites/task/task-filter.mk | build
+	$(CHECKED_TEST)

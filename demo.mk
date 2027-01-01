@@ -1,4 +1,4 @@
-include notifications.mk
+include mk/suites/notifications/notifications.mk
 
 COMPOSITE ?= ../lopix-composite/build/lopix-composite
 DEMO_PROGRAMS = build/lopix-notifications build/lopix-demo build/lopix-session build/lopix-wm build/lopix-shell build/lopix-settings
@@ -8,13 +8,6 @@ DEMO_MORE = build/lopix-finder build/lopix-keys build/lopix-recorder build/lopix
 
 .PHONY: demo-build demo demo-check demo-test
 demo-build: $(DEMO_PROGRAMS) $(DEMO_MORE)
-
-build/lopix-keys: $(wildcard src/keys/*.fsc) $(SHARED_INPUTS) | build
-	$(COMPILE) src/keys/main.fsc -o $@
-build/lopix-screenshot: src/shell/screenshot_tool.fsc $(wildcard src/shell/capture/*.fsc) $(SHARED_INPUTS) | build
-	$(COMPILE) $< -o $@
-build/lopix-screenshot-overlay: src/shell/screenshot_overlay.fsc $(wildcard src/shell/capture/*.fsc) src/settings/placement.fsc $(SHARED_INPUTS) | build
-	$(COMPILE) $< -o $@
 
 demo: demo-build
 	build/lopix-demo

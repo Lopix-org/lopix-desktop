@@ -154,8 +154,8 @@ You can also edit `VERSION` on GitHub, together with the version in
 the cause and choose **Re-run all jobs**.
 
 Don't push changes to `.github/workflows/` while a release is running. GitHub then
-refuses to create its tag. If that happens, push the tag yourself and choose
-**Re-run failed jobs**.
+refuses to publish it with an HTTP 403. If that happens, push the workflows of the
+release to `main` again, choose **Re-run failed jobs** and then repeat the change.
 
 To only build the packages, start the workflow by hand under **Actions**. They
 are in the artifacts of the run for two weeks. In `lopix-desktop` you can choose

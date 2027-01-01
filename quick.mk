@@ -6,6 +6,10 @@ QUICK_ROWS := $(shell sed '/^[^a-z]/d' tests/quick.tsv | tr -s ' \t' ';')
 QUICK_TESTS := $(foreach row,$(QUICK_ROWS),$(firstword $(subst ;, ,$(row))))
 # ONLY=start_recent/run runs that one.
 ONLY ?= $(QUICK_TESTS)
+QUICK_UNKNOWN := $(strip $(foreach name,$(ONLY),$(if $(filter $(name),$(QUICK_TESTS)),,$(name))))
+ifneq ($(QUICK_UNKNOWN),)
+$(error Unknown quick test in ONLY: $(QUICK_UNKNOWN))
+endif
 QUICK_CHOSEN := $(filter $(ONLY),$(QUICK_TESTS))
 ifeq ($(QUICK_CHOSEN),)
 $(error ONLY=$(ONLY) names no line of tests/quick.tsv)

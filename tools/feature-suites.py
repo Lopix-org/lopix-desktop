@@ -1,11 +1,5 @@
 #!/usr/bin/env python3
-"""Run every feature suite and say by name what was left out and why.
-
-A suite is one makefile. Its public *-test targets run without being listed.
-feature-suites.tsv lists all others: more targets to run, known failures with
-their cause, and targets that are left out with a reason. A makefile
-that is neither found nor listed stops the run.
-"""
+"""Run the suites registered in feature-suites.tsv and explain what was left out."""
 import argparse
 import os
 import re
@@ -18,9 +12,6 @@ import threading
 from collections import namedtuple
 from pathlib import Path
 
-RULE_RE = re.compile(r'^([a-z0-9][a-z0-9 -]*):(?![=:])', re.M)
-INCLUDE_RE = re.compile(r'^include\s', re.M)
-NESTED_RE = re.compile(r'\$\(MAKE\)')
 TABLE = 'feature-suites.tsv'
 # Programs a suite takes from the caller. The value is the default, if any.
 TOOLS = {
@@ -31,9 +22,10 @@ TOOLS = {
 }
 # Other folders the makefiles find beside this one.
 BESIDE = {'LOPIX_LIBS_REPO': '../lopix-libs', 'COMPOSITE_REPO': '../lopix-composite',
-          'LOPIX_CONCEPT': None}
+          'LOPIX_CONCEPT': None, 'LOPIX_LIBS': None, 'LOPIX_SERVER_REPO': None,
+          'KEYRING_FIXTURE': '../lopix-keyring/build/crypto4-fast/provider'}
 COMMON = ['all', 'build/lopix-shell']
-Suite = namedtuple('Suite', 'mk targets known files nested')
+Suite = namedtuple('Suite', 'mk targets known files nested checkout')
 Result = namedtuple('Result', 'suite rc seconds log again')
 
 
@@ -42,49 +34,70 @@ def name_of(suite):
 
 
 def load(root):
-    """Return (suites, left out, errors)."""
-    rows = {}
-    left, errors = [], []
-    path = root / TABLE
-    for number, line in enumerate(path.read_text().splitlines(), 1):
+    """Resolve the explicit schedule, including files that only have exclusions."""
+    suites, left, errors = [], [], []
+    paths = {}
+    current = None
+    for number, line in enumerate((root / TABLE).read_text().splitlines(), 1):
         if not line or line.startswith('#'):
             continue
+        where = f'{TABLE}:{number}'
         parts = line.split('\t')
-        if len(parts) == 3:
-            parts.append('')
-        if len(parts) != 4 or parts[1] not in ('run', 'known', 'skip'):
-            errors.append(f'{TABLE}:{number}: expected file, run|known|skip, targets, note')
+        if len(parts) not in (6, 7):
+            errors.append(f'{where}: expected six fields and an optional reason')
             continue
-        mk, action, targets, note = parts
-        if not (root / mk).is_file():
-            errors.append(f'{TABLE}:{number}: {mk} does not exist')
-        elif action == 'known' and len(note.strip()) < 10:
-            errors.append(f'{TABLE}:{number}: describe the expected failure')
-        elif action == 'skip' and len(note) < 10:
-            errors.append(f'{TABLE}:{number}: a suite is left out without a reason')
+        mk, path, load_mode, schedule, action, goals = parts[:6]
+        reason = parts[6].strip() if len(parts) == 7 else ''
+        if any(parts[:4]):
+            current = None
+            if not re.fullmatch(r'[a-z0-9-]+\.mk', mk) or mk in paths:
+                errors.append(f'{where}: invalid or duplicate suite ID {mk}')
+                continue
+            if not re.fullmatch(r'(mk/suites/([a-z0-9-]+/)*)?[a-z0-9-]+\.mk', path):
+                errors.append(f'{where}: invalid suite path {path}')
+                continue
+            if path in paths.values() or not (root / path).is_file():
+                errors.append(f'{where}: duplicate or missing file {path}')
+                continue
+            if load_mode not in ('alone', 'paired') or schedule not in ('batch', 'serial', 'checkout'):
+                errors.append(f'{where}: invalid loading or scheduling mode')
+                continue
+            paths[mk] = path
+            files = (['-f', 'Makefile'] if load_mode == 'paired' else []) + ['-f', path]
+            current = Suite(mk, [], None, files, schedule == 'serial', schedule == 'checkout')
+            assigned, policies = set(), set()
+        if current is None:
+            errors.append(f'{where}: expected a suite before a continuation')
+            continue
+        targets = goals.split()
+        if action not in ('run', 'known', 'skip') or action in policies:
+            errors.append(f'{where}: invalid or duplicate policy {action}')
+        elif action != 'run' and len(reason) < 10:
+            errors.append(f'{where}: describe the exclusion or expected failure')
+        elif not targets or (not (action == 'skip' and targets == ['(none)']) and
+                not all(re.fullmatch('[a-z0-9][a-z0-9-]*', t) for t in targets)):
+            errors.append(f'{where}: invalid or missing target')
+        elif assigned.intersection(targets) or len(set(targets)) != len(targets):
+            errors.append(f'{where}: duplicate target in {current.mk}')
+        elif action == 'skip':
+            left.append((current.mk, targets, reason))
         else:
-            rows.setdefault(mk, []).append((action, targets.split(), note))
-    suites = []
-    for file in sorted(root.glob('*.mk')):
-        text = file.read_text()
-        nested = bool(NESTED_RE.search(text))
-        files = ['-f', file.name]
-        if not INCLUDE_RE.search(text):
-            files = ['-f', 'Makefile', *files]
-        run = sorted({t for rule in RULE_RE.findall(text) for t in rule.split() if t.endswith('-test')})
-        listed = rows.get(file.name, [])
-        if not run and not listed:
-            errors.append(f'{file.name}: no *-test target and not in {TABLE}')
-        for action, targets, note in listed:
-            run = [t for t in run if t not in targets]
-            if action == 'skip':
-                left.append((file.name, targets, note))
-            elif action == 'known':
-                suites.append(Suite(file.name, targets, note, files, nested))
-            else:
-                run += targets
-        if run:
-            suites.append(Suite(file.name, run, None, files, nested))
+            suites.append(current._replace(targets=targets, known=reason if action == 'known' else None))
+        assigned.update(targets)
+        policies.add(action)
+
+    # A compatibility entry point is exactly one include of its registered file.
+    # Never infer targets, modes or ordering from the contents of a makefile.
+    discovered = [*root.glob('*.mk'), *(root / 'mk/suites').rglob('*.mk')]
+    for file in sorted(discovered):
+        path = str(file.relative_to(root))
+        if path in paths.values():
+            continue
+        if path in paths and file.read_text().strip() == f'include {paths[path]}':
+            continue
+        errors.append(f'{path}: unregistered suite, add it to {TABLE}')
+    if not suites:
+        errors.append(f'{TABLE}: no runnable suites')
     return suites, left, errors
 
 
@@ -206,23 +219,36 @@ def main():
     ap.add_argument('--root', required=True)
     ap.add_argument('--log-dir', default='build/feature-suites')
     ap.add_argument('--flags', default='-O2 --memory=fast')
-    ap.add_argument('--jobs', default='16')
+    ap.add_argument('--jobs', type=int, default=16)
     ap.add_argument('--lanes', type=int, default=6, help='suites that run at the same time')
     ap.add_argument('--list', action='store_true')
     ap.add_argument('--table', action='store_true', help='print the suite list as Markdown')
-    ap.add_argument('--only', nargs='*', help='run only these makefiles')
+    ap.add_argument('--only', nargs='+', help='run only these suite IDs')
+    ap.add_argument('--stress', nargs=2, metavar=('SUITE', 'TARGET'), help=argparse.SUPPRESS)
     args = ap.parse_args()
     root = Path(args.root).resolve()
     suites, left, errors = load(root)
     if errors:
         for line in errors:
             print(f'feature-suites: {line}', file=sys.stderr)
-        print(f'Add a *-test target or a line in {TABLE}.', file=sys.stderr)
         return 2
+    if args.jobs < 1 or args.lanes < 1:
+        ap.error('jobs and lanes must be positive')
+    if args.stress:
+        name, goal = args.stress
+        suite = next((s for s in suites if name_of(s) == name and goal in s.targets), None)
+        if not suite or suite.checkout:
+            ap.error(f'{name} {goal} is not scheduled for isolated runs')
+        os.chdir(root)
+        os.execvp('make', ['make', f'-j{args.jobs}', *suite.files, goal, f'FLAGS={args.flags}'])
+    if args.only:
+        unknown = set(args.only) - {s.mk for s in suites}
+        if unknown:
+            ap.error('unknown or excluded suite: ' + ', '.join(sorted(unknown)))
+        suites = [s for s in suites if s.mk in args.only]
+        left = [row for row in left if row[0] in args.only]
     if args.table:
         return write_table(root, suites, left)
-    if args.only:
-        suites = [s for s in suites if s.mk in args.only]
     if args.list:
         for s in suites:
             print(f'{s.mk}: {" ".join(s.targets)}' + (f'  [known failure: {s.known}]' if s.known else ''))
@@ -239,13 +265,15 @@ def main():
     sweep = Sweep(args, env)
     start = os.times().elapsed
 
-    ready, absent = [], []
+    ready, checkout, absent = [], [], []
     missing = missing_tools(root, env)
     for suite in suites:
         reason = unavailable(root, suite, env, missing)
         if reason:
             absent.append((suite, reason))
             print(f'NOT RUN {name_of(suite)}: {reason}', flush=True)
+        elif suite.checkout:
+            checkout.append(suite)
         else:
             ready.append(suite)
 
@@ -268,6 +296,12 @@ def main():
             lane.start()
         for lane in lanes:
             lane.join()
+        # Export reads committed sources. Copies deliberately lack Git metadata.
+        for suite in checkout:
+            sweep.results.append(sweep.run(root, suite))
+        if len(sweep.results) + len(absent) != len(suites):
+            print('feature-suites: a lane stopped before completing its schedule', file=sys.stderr)
+            return 1
         failed = [r for r in sweep.results if r.rc and not r.suite.known]
         unsteady = []
         for first in list(failed):

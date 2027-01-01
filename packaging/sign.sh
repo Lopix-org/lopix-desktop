@@ -4,7 +4,7 @@
 # PACKAGES has a folder for each distribution, named like the targets of packaging/build.sh. OUT gets
 # what a GitHub release needs. The site checks the signature, the product and every file before it
 # offers anything. See deploy/LOPIX.md of the server for the format.
-# Runs on Debian 13 with apt-utils, createrepo-c, gpg, jq, makepkg, pacman-package-manager and rpm.
+# Runs on Debian 13 with apt-utils, createrepo-c, gpg, jq, libarchive-tools, makepkg, pacman-package-manager and rpm.
 # LOPIX_PASSPHRASE_FILE holds the passphrase where nobody can type it.
 set -eu
 umask 022

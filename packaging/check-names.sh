@@ -25,7 +25,7 @@ index() {
     arch) for r in core extra; do
             get "https://geo.mirror.pkgbuild.com/$r/os/x86_64/$r.files.tar.gz" "arch-$r.tar.gz"
             bsdtar -xOf "arch-$r.tar.gz" '*/desc' '*/files'
-        done | awk '/^%/ { part = $0; next } part == "%NAME%" && NF { name = $1 } part == "%FILES%" && NF { print $1, name }' | wanted ;;
+        done | awk '/^%/ { part = $0; next } part == "%NAME%" && NF { name = $1; print "-", name } part == "%FILES%" && NF { print $1, name }' | wanted ;;
     debian) for a in amd64 all; do
             deb "https://deb.debian.org/debian/dists/$DEBIAN/main" "Contents-$a.gz" "debian-$DEBIAN-$a"
         done ;;
@@ -50,6 +50,7 @@ file_for() {
     case $1 in
         fedora) echo "fedora-$FEDORA.index" ;;
         openmandriva) echo "openmandriva-$OPENMANDRIVA.index" ;;
+        ubuntu) echo "ubuntu-$UBUNTU.index" ;;
         *) echo "$1.index" ;;
     esac
 }
@@ -64,10 +65,12 @@ for d; do
     [ "$d" != ubuntu ] || table=$here/debian/depends.tsv
     [ -f "$table" ] || continue
     [ -s "$(file_for "$d")" ] || { echo "Missing package index for $d" >&2; exit 1; }
-    awk -F '\t' -v d="$d" -v fedora="$FEDORA" -v om="$OPENMANDRIVA" '
+    awk -F '\t' -v d="$d" -v fedora="$FEDORA" -v om="$OPENMANDRIVA" -v ubuntu="$([ "$d" != ubuntu ] || echo "$UBUNTU")" '
         NR == FNR { split($0, a, " "); has[a[1], a[2]] = 1; next }
         /^#/ || !NF { next }
         d == "ubuntu" && $1 == "lopix-keyring-login" { next }
+        # Older than what these can use. The packages there do without.
+        ubuntu == "noble" && ($1 ~ /^lopix-keyring/ || $5 ~ /videos in Crisp$/) { next }
         { n = split($3, name, / *\| */); m = split($4, item, " ")
           for (i = 1; i <= m; i++) { if (item[i] == "-") item[i] = "="
             if (d == "fedora" && fedora == 45 && item[i] == "libcrypto.so.3") item[i] = "libcrypto.so.4"

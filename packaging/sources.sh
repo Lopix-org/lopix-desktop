@@ -6,7 +6,7 @@
 #   OUT/lopix-VERSION/       all parts together, for the checks and the test bundle
 #   OUT/PRODUCT/             per product:
 #     NAME-VERSION.tar.gz, ficshscript-VERSION.tar.gz   its source and the compiler
-#     arch, debian, fedora, openmandriva                native recipes. Celest and the library have only arch
+#     arch, debian, fedora, openmandriva                native recipes
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(dirname "$here")
@@ -125,7 +125,8 @@ names() { # DISTRIBUTION PACKAGE needs|wants FORMAT; %1$s is the name, %2$s what
             if (name == "lib64crypto3") name = name " >= 3.2"
             if (name == "lib64systemd") name = name " >= 245"
             if (name == "libc6" && p == "lopix-keyring-login") name = name " (>= 2.39)"
-            if (name == "libssl3t64") name = name " (>= 3.2)"
+            # Only the keyring needs more. The desktop also runs with 3.0 of Ubuntu 24.04.
+            if (name == "libssl3t64" && p ~ /^lopix-keyring/) name = name " (>= 3.2)"
             if (name == "libsystemd0") name = name (p == "lopix-keyring-login" ? " (>= 254)" : " (>= 245)")
             if (name == "glibc" && p == "lopix-keyring-login") name = name ">=2.39"
             if (name == "systemd-libs") name = name (p == "lopix-keyring-login" ? ">=254" : distro == "arch" ? ">=245" : " >= 245")
@@ -150,8 +151,8 @@ fill() {
         -e "s|@MAINTAINER_EMAIL@|$email|g" \
         -e "s|@RPM_TARGET@|${rpm_target:-}|g" \
         -e "s|@ENGINE_VERSION@|$(pin version)|g" -e "s|@ENGINE_ADDRESS@|$(pin address)|g" \
-        -e "s|@ENGINE_SHA@|$(pin sha256)|g" -e "s|@ENGINE_PROTOCOL@|$(pin protocol)|g" \
-        -e "s|@PACKAGE@|$base|g" -e "s|@PART@|$product|g" \
+        -e "s|@ENGINE_FILE@|$(basename "$(pin address)")|g" -e "s|@ENGINE_SHA@|$(pin sha256)|g" -e "s|@ENGINE_PROTOCOL@|$(pin protocol)|g" \
+        -e "s|@PACKAGE@|$base|g" -e "s|@PART@|$main|g" \
         -e "s|@ABOUT@|$(describe "$base")|g" \
         -e "s|@COMPILER@|$compiler|g" -e "s|@EPOCH@|$newest|g" \
         -e "s|@DATE@|$(date -u -d "@$newest" "$2")|g" \
@@ -226,7 +227,7 @@ debian() {
     for f in control rules copyright changelog; do
         ending=$2
         # One changelog for all, and one copyright file for every product under the MIT license.
-        case $f$ending in changelog*) ending='' ;; copyright.keyring) ending=.single ;; esac
+        case $f$ending in changelog*) ending='' ;; copyright.keyring | copyright.libs) ending=.single ;; esac
         fill "$here/debian/$f$ending.in" '+%a, %d %b %Y %H:%M:%S +0000' >"$dir/debian/$name/debian/$f"
     done
     chmod 755 "$dir/debian/$name/debian/rules"
@@ -305,7 +306,9 @@ for product in $products; do
         rpm single ;;
     libs)
         source_of libs lopix-libs toolkit
-        arch PKGBUILD.libs.in ;;
+        arch PKGBUILD.libs.in
+        debian lopix-libs .libs
+        rpm libs ;;
     desktop)
         source_of desktop lopix desktop
         arch PKGBUILD.in
@@ -320,7 +323,9 @@ for product in $products; do
         rpm lopix-apps ;;
     celest)
         source_of celest lopix-celest web
-        arch PKGBUILD.celest.in ;;
+        arch PKGBUILD.celest.in
+        debian lopix-celest .celest
+        rpm celest ;;
     *) fail "no product $product: server, composite, keyring, desktop, apps, celest or libs" ;;
     esac
     printf '%-8s %s in %s\n' "$product" "$version" "$dir"

@@ -14,5 +14,4 @@ reader: build/reader-run build/lopix-shell build/lopix-wm build/lopix-session bu
 	$(PRIVATE) timeout 45 dbus-run-session -- /build/reader-run
 
 build/reader-run: tests/reader/run.fsc mk/suites/accessibility/reader.mk $(wildcard tests/integration/*.fsc) tests/response/close.fsc tests/workflows/driver.fsc $(SHARED_INPUTS) $(LIB_INPUTS) | build
-	$(COMPILE) -I tests --check $<
-	$(BUILD_TEST)
+	$(CHECKED_TEST)

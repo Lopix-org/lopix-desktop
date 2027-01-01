@@ -20,5 +20,4 @@ settings-output-references settings-output-references-check: build/settings-outp
 	$(PRIVATE) env -C /outputs/approved sha256sum --strict --check /outputs/approved.sha256
 
 build/settings-output-check: $(OUTPUT_REFS)/check.fsc $(OUTPUT_REFS)/rgb.fsc $(SHARED_INPUTS) mk/suites/settings/settings-output-references.mk | build
-	$(COMPILE) -I tests --check $<
-	$(BUILD_TEST)
+	$(CHECKED_TEST)

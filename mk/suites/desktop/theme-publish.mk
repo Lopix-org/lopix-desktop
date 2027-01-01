@@ -14,5 +14,4 @@ theme-publish-test: theme-publish-check build/lopix-session build/theme-publish-
 	$(PRIVATE) timeout 40 dbus-run-session -- /build/theme-publish-test
 
 build/theme-publish-test: tests/theme_publish/run.fsc tests/integration/xlib.fsc src/session/app_appearance.fsc $(wildcard src/session/*.fsc) $(SHARED_INPUTS) mk/suites/desktop/theme-publish.mk | build
-	$(COMPILE) -I tests --check $<
-	$(BUILD_TEST)
+	$(CHECKED_TEST)

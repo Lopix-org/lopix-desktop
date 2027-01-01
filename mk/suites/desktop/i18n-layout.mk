@@ -5,8 +5,7 @@ build/i18n-session: tests/i18n_layout/session.fsc $(wildcard src/session/*.fsc) 
 	$(COMPILE) $< -o $@
 
 build/i18n-layout: tests/i18n_layout/run.fsc $(wildcard src/settings/*.fsc src/settings/modules/*.fsc src/session/*.fsc) $(SHARED_INPUTS) mk/suites/desktop/i18n-layout.mk | build
-	$(COMPILE) -I tests --check $<
-	$(BUILD_TEST)
+	$(CHECKED_TEST)
 
 i18n-layout-check: build/i18n-layout
 

@@ -5,5 +5,4 @@ workspace-session: build/workspace-session-test build/lopix-session build/lopix-
 	$(PRIVATE) timeout 40 dbus-run-session -- /build/workspace-session-test
 
 build/workspace-session-test: tests/workspace_session/run.fsc tests/integration/xlib.fsc $(SHARED_INPUTS) mk/suites/wm/workspace-session.mk | build
-	$(COMPILE) -I tests --check $<
-	$(BUILD_TEST)
+	$(CHECKED_TEST)

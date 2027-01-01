@@ -7,5 +7,4 @@ settings-window: build/window-client build/window-observer build/lopix-session b
 	@$(foreach mode,opaque composite,$(foreach scene,graphite silver 800 1024 1366 1920,$(PRIVATE) timeout 60 dbus-run-session -- /build/window-observer $(mode) $(scene) && )) true
 
 build/window-%: tests/settings_window/%.fsc $(wildcard tests/settings_window/*.fsc tests/response/*.fsc tests/workflows/*.fsc tests/integration/*.fsc src/settings/*.fsc src/session/*.fsc) $(SHARED_INPUTS) mk/suites/settings/settings-window.mk | build
-	$(COMPILE) -I tests --check $<
-	$(BUILD_TEST)
+	$(CHECKED_TEST)

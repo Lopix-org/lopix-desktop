@@ -5,8 +5,7 @@ INPUT := $(addprefix input-text-,graphite silver graphite-cm silver-cm)
 settings-input: $(INPUT)
 
 build/input-observer: tests/settings_input/observer.fsc $(wildcard tests/settings_input/*.fsc tests/settings_flows/native.fsc tests/settings_frame_access/reader.fsc tests/integration/*.fsc tests/response/*.fsc src/session/*.fsc) mk/suites/settings/settings-input.mk $(SHARED_INPUTS) | build
-	$(COMPILE) -I tests --check $<
-	$(BUILD_TEST)
+	$(CHECKED_TEST)
 
 $(INPUT): PRIVATE_EXTRA = --bind "$(CURDIR)/build/$@" /gallery --setenv $(word 2,$(subst -, ,$@)) 1
 $(filter %-cm,$(INPUT)): PRIVATE_EXTRA += --ro-bind "$(abspath $(COMPOSITE))" /composite

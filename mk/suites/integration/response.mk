@@ -17,5 +17,4 @@ $(RESPONSE_CASES): build/response-test build/lopix-wm build/lopix-session build/
 	$(PRIVATE) timeout 40 dbus-run-session -- /build/response-test $(word 2,$(subst -, ,$@))
 
 build/response-test: tests/response/run.fsc $(wildcard tests/response/*.fsc) tests/workflows/driver.fsc $(wildcard tests/integration/*.fsc) mk/suites/integration/response.mk $(SHARED_INPUTS) | build
-	$(COMPILE) -I tests --check $<
-	$(BUILD_TEST)
+	$(CHECKED_TEST)

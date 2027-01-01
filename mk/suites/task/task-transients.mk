@@ -10,5 +10,4 @@ $(TRANSIENT_CASES): task-transients-%: all build/task-transients-test
 	$(PRIVATE) timeout 60 dbus-run-session -- /build/task-transients-test $(subst -, ,$*)
 
 build/task-transients-test: tests/task_transients/run.fsc $(wildcard tests/integration/*.fsc) mk/suites/task/task-transients.mk $(SHARED_INPUTS) | build
-	$(COMPILE) -I tests --check $<
-	$(BUILD_TEST)
+	$(CHECKED_TEST)

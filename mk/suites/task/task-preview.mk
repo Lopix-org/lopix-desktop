@@ -20,5 +20,4 @@ task-preview-composite: build/task-preview-live | build
 	$(PRIVATE) timeout 60 dbus-run-session -- /build/task-preview-live composite
 
 build/task-preview-live: tests/task_preview/live.fsc $(wildcard tests/integration/*.fsc) $(PREVIEW_INPUTS) $(FILTER_INPUTS) $(LIB_INPUTS) mk/suites/task/task-preview.mk | build
-	$(COMPILE) -I tests --check $<
-	$(BUILD_TEST)
+	$(CHECKED_TEST)

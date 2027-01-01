@@ -8,5 +8,4 @@ xsettings-test: build/xsettings-test
 	$(PRIVATE) timeout 25 dbus-run-session -- /build/xsettings-test
 
 build/xsettings-test: tests/xsettings/run.fsc $(wildcard tests/xsettings/*.fsc) tests/integration/xlib.fsc mk/suites/services/xsettings.mk $(SHARED_INPUTS) | build
-	$(COMPILE) -I tests --check $<
-	$(BUILD_TEST)
+	$(CHECKED_TEST)

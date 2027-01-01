@@ -29,3 +29,8 @@ build/touch-server: tests/touch_input/server.fsc $(LOPIX_SERVER_REPO)/tests/scri
 COMPOSITE ?= ../lopix-composite/build/lopix-composite
 # The library that sound is asked through. Tests mount a stand-in over it.
 SOUND_LIBRARY := $(realpath $(firstword $(wildcard /usr/lib/libpulse.so.0 /usr/lib64/libpulse.so.0 /usr/lib/x86_64-linux-gnu/libpulse.so.0)))
+
+# Orca and its matching Python and GObject libraries in the private root.
+READER_ENV = --ro-bind "$(ORCA_ROOT)" /reader --setenv PATH /reader/usr/bin:/usr/bin --setenv LD_LIBRARY_PATH /reader/usr/lib \
+	--setenv PYTHONPATH /reader/usr/lib/python3.14/site-packages --setenv GI_TYPELIB_PATH /reader/usr/lib/girepository-1.0 \
+	--setenv XDG_DATA_DIRS /reader/usr/share:/usr/share --setenv GSETTINGS_BACKEND memory

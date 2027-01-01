@@ -6,8 +6,7 @@ workspaces-plain: build/workspaces build/lopix-session build/lopix-wm build/lopi
 	$(PRIVATE) timeout 40 dbus-run-session -- /build/workspaces $@
 
 build/workspaces: tests/workspaces/run.fsc tests/integration/xlib.fsc tests/workflows/driver.fsc $(SHARED_INPUTS) mk/suites/wm/workspaces.mk | build
-	$(COMPILE) -I tests --check $<
-	$(BUILD_TEST)
+	$(CHECKED_TEST)
 
 # Swipes and the display of a touchscreen.
 workspaces-touch: build/touch-live build/touch-server build/lopix-session build/lopix-wm build/lopix-shell

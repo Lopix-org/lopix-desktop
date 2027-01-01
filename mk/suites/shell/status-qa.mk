@@ -12,8 +12,7 @@ build/status-qa-menu-app: tests/status_qa/menu_app.fsc tests/status_qa/x11.fsc \
 
 build/status-qa-test: tests/status_qa/run.fsc tests/status_qa/x11.fsc \
 	$(SHARED_INPUTS) $(NOTIFICATION_INPUTS) | build
-	$(COMPILE) -I tests --check $<
-	$(BUILD_TEST)
+	$(CHECKED_TEST)
 
 .PHONY: status-qa status-qa-check
 

@@ -5,8 +5,7 @@ SHORTCUT_SCENES := shortcuts-graphite shortcuts-silver-200
 settings-shortcuts: $(SHORTCUT_SCENES)
 
 build/settings-shortcuts-run: tests/settings_shortcuts/run.fsc tests/displays/page.fsc $(wildcard tests/integration/*.fsc tests/response/*.fsc tests/settings_flows/native.fsc tests/settings_frame_access/reader.fsc tests/settings_collection_parity/ui.fsc tests/shortcuts/product.fsc) $(SHARED_INPUTS) mk/suites/settings/settings-shortcuts.mk | build
-	$(COMPILE) -I tests -I tests/shortcuts --check $<
-	$(COMPILE) -I tests -I tests/shortcuts $< -o $@
+	$(CHECKED_SHORTCUT_TEST)
 
 $(SHORTCUT_SCENES): PRIVATE_EXTRA = --bind "$(CURDIR)/build/$@" /gallery --setenv GSETTINGS_BACKEND memory \
 	--perms 0700 --dir /tmp/runtime --setenv XDG_RUNTIME_DIR /tmp/runtime \

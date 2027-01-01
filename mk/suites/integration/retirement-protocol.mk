@@ -5,8 +5,7 @@ include mk/suites/integration/retirement-trace.mk
 retirement-protocol: protocol-lopix protocol-xvfb
 
 build/retirement-protocol: tests/gallery_retirement/protocol.fsc tests/integration/xlib.fsc tests/integration/process.fsc mk/suites/integration/retirement-protocol.mk | build
-	$(COMPILE) -I tests --check $<
-	$(BUILD_TEST)
+	$(CHECKED_TEST)
 
 protocol-lopix protocol-xvfb: PRIVATE_EXTRA = --bind "$$out" /capture --setenv LOPIX_ISOLATED 1
 protocol-lopix protocol-xvfb: build/retirement-protocol

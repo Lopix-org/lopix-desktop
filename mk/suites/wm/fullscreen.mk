@@ -7,5 +7,4 @@ fullscreen-plain fullscreen-composite: build/fullscreen-test build/lopix-wm
 	$(PRIVATE) timeout 40 dbus-run-session -- /build/fullscreen-test $@
 
 build/fullscreen-test: tests/fullscreen/run.fsc $(wildcard tests/integration/*.fsc) mk/suites/wm/fullscreen.mk $(SHARED_INPUTS) | build
-	$(COMPILE) -I tests --check $<
-	$(BUILD_TEST)
+	$(CHECKED_TEST)

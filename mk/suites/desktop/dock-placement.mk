@@ -7,5 +7,4 @@ dock-placement: build/dock-placement-test build/lopix-shell build/lopix-wm
 	$(PRIVATE) timeout 40 dbus-run-session -- /build/dock-placement-test plain handoff
 
 build/dock-placement-test: tests/dock_placement/run.fsc tests/task_menu/xmenu.fsc tests/live/harness.fsc $(wildcard tests/integration/*.fsc) mk/suites/desktop/dock-placement.mk $(SHARED_INPUTS) | build
-	$(COMPILE) -I tests --check $<
-	$(BUILD_TEST)
+	$(CHECKED_TEST)

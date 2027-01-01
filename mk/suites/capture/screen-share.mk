@@ -5,8 +5,7 @@ SIGN_TESTS := $(addprefix screen-share-sign-,$(SIGN_RUNS))
 .PHONY: screen-share-check screen-share-capture-test screen-share-question-test screen-share-window-test screen-share-test $(SIGN_TESTS) $(WINDOW_TESTS) $(ASK_TESTS)
 
 build/screen-share-test: tests/screen_share/run.fsc src/session/screen_share.fsc $(wildcard tests/integration/*.fsc) mk/suites/capture/screen-share.mk $(SHARED_INPUTS) | build
-	$(COMPILE) -I tests --check $<
-	$(BUILD_TEST)
+	$(CHECKED_TEST)
 
 build/screen-share-question-test: tests/screen_share/question.fsc tests/reader/reader.fsc $(wildcard tests/integration/*.fsc) mk/suites/capture/screen-share.mk $(SHARED_INPUTS) | build
 	$(COMPILE) -I tests -I tests/reader $< -o $@

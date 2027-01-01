@@ -25,5 +25,4 @@ task-picker-view-composite: build/task-picker-view-live | build
 build/task-picker-view-live: tests/task_picker_view/live.fsc \
                              $(wildcard tests/integration/*.fsc) $(PICKER_VIEW_INPUTS) \
                              $(LIB_INPUTS) mk/suites/task/task-picker-view.mk | build
-	$(COMPILE) -I tests --check $<
-	$(BUILD_TEST)
+	$(CHECKED_TEST)

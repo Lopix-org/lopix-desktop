@@ -2,8 +2,7 @@ include mk/suites/settings/settings-outputs-host.mk
 .PHONY: settings-draft
 
 build/settings-draft-test: tests/settings_draft/run.fsc $(wildcard tests/displays/*.fsc tests/integration/*.fsc tests/response/*.fsc tests/settings_flows/native.fsc tests/settings_frame_access/reader.fsc tests/settings_collection_parity/ui.fsc tests/shortcuts/product.fsc) $(SHARED_INPUTS) mk/suites/settings/settings-draft.mk | build
-	$(COMPILE) -I tests -I tests/shortcuts --check $<
-	$(COMPILE) -I tests -I tests/shortcuts $< -o $@
+	$(CHECKED_SHORTCUT_TEST)
 
 settings-draft: PRIVATE_EXTRA = --bind "$(CURDIR)/build/$@" /gallery \
 	--perms 0700 --dir /tmp/runtime --setenv XDG_RUNTIME_DIR /tmp/runtime --setenv GSETTINGS_BACKEND memory

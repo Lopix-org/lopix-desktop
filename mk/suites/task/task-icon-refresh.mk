@@ -7,8 +7,7 @@ TASK_ICON_REFRESH_INPUTS = tests/task_icon_refresh/run.fsc \
 	$(wildcard src/shell/*.fsc) mk/suites/task/task-icon-refresh.mk
 
 build/task-icon-refresh-test: $(TASK_ICON_REFRESH_INPUTS) | build
-	$(COMPILE) -I tests --check $<
-	$(BUILD_TEST)
+	$(CHECKED_TEST)
 
 .PHONY: task-icon-refresh-check task-icon-refresh task-icon-refresh-legacy task-icon-refresh-v5
 task-icon-refresh-check: $(LIB_INPUTS)

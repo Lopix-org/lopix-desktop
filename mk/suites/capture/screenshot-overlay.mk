@@ -4,8 +4,7 @@ SHOT_RUNS := $(addprefix screenshot-choices-,screens hands video large reader)
 .PHONY: screenshot-overlay-check screenshot-overlay-drag screenshot-choices-test screenshot-overlay-test $(SHOT_RUNS)
 
 build/screenshot-overlay-test: tests/screenshot_overlay/run.fsc src/shell/screenshot_overlay.fsc $(wildcard tests/integration/*.fsc) mk/suites/capture/screenshot-overlay.mk $(SHARED_INPUTS) | build
-	$(COMPILE) -I tests --check $<
-	$(BUILD_TEST)
+	$(CHECKED_TEST)
 
 build/screenshot-choices-test: tests/screenshot_overlay/choices.fsc tests/reader/reader.fsc $(wildcard tests/integration/*.fsc) mk/suites/capture/screenshot-overlay.mk $(SHARED_INPUTS) | build
 	$(COMPILE) -I tests -I tests/reader $< -o $@

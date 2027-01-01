@@ -1,8 +1,7 @@
 include Makefile
 
 build/actions-test: tests/task_actions/run.fsc tests/task_actions/terminal.fsc tests/response/close.fsc tests/workflows/driver.fsc tests/task_menu/xmenu.fsc tests/live/harness.fsc $(wildcard tests/integration/*.fsc) mk/suites/task/task-actions.mk $(SHARED_INPUTS) | build
-	$(COMPILE) -I tests --check $<
-	$(BUILD_TEST)
+	$(CHECKED_TEST)
 
 CLOSE_TESTS = task-close task-sonic task-catalog
 .PHONY: $(CLOSE_TESTS)

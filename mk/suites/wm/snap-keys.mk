@@ -6,8 +6,7 @@ snap-keys-plain calendar-plain: build/snap-keys-test build/lopix-wm build/lopix-
 	$(PRIVATE) timeout 40 dbus-run-session -- /build/snap-keys-test $@
 
 build/snap-keys-test: tests/snap_keys/run.fsc $(wildcard tests/integration/*.fsc) mk/suites/wm/snap-keys.mk $(SHARED_INPUTS) | build
-	$(COMPILE) -I tests --check $<
-	$(BUILD_TEST)
+	$(CHECKED_TEST)
 
 .PHONY: snap-calendar calendar-plain
 snap-calendar: calendar-plain

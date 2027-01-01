@@ -4,8 +4,7 @@ LIVE_PAGES := sound power network bluetooth effects date-region about access key
 .PHONY: settings-live $(LIVE_PAGES:%=settings-live-%)
 settings-live: $(LIVE_PAGES:%=settings-live-%)
 build/settings-live-%: tests/settings_live/%.fsc tests/settings_live/stage.fsc $(wildcard tests/displays/page.fsc tests/integration/*.fsc tests/response/*.fsc tests/settings_flows/native.fsc tests/settings_frame_access/reader.fsc tests/settings_collection_parity/ui.fsc tests/shortcuts/product.fsc) $(SHARED_INPUTS) mk/suites/settings/settings-live.mk | build
-	$(COMPILE) -I tests -I tests/shortcuts --check $<
-	$(COMPILE) -I tests -I tests/shortcuts $< -o $@
+	$(CHECKED_SHORTCUT_TEST)
 build/live-audio: tests/audio/stand_in.fsc mk/suites/settings/settings-live.mk $(LIB_INPUTS) | build
 	$(COMPILE) --shared $< -o $@
 build/live-player: tests/audio/player.fsc mk/suites/settings/settings-live.mk $(LIB_INPUTS) | build

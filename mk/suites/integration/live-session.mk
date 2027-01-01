@@ -8,6 +8,7 @@ LIVE_LIGHT ?= 0
 LIVE_STAGE := build/live-stage
 LIVE_CAPTURES := build/live-captures
 LIVE_STAMP := $(LIVE_STAGE)/.flags
+LIVE_PROGRAMS := $(addprefix $(LIVE_STAGE)/lopix-,wm session shell notifications powerd composite)
 
 .PHONY: live-session-check live-session-test live-session-scale-test live-session-stale-test live-idle-test live-logout-test live-show-desktop-test live-power-test live-lock-test live-effects-test
 
@@ -51,35 +52,30 @@ $(LIVE_STAGE)/lopix-composite: $(COMPOSITE) $(LIVE_STAMP) $(LIB_INPUTS) | $(LIVE
 	cp "$(abspath $(COMPOSITE))" $@
 	test "$$(sha256sum "$(abspath $(COMPOSITE))" | cut -d' ' -f1)" = "$$(sha256sum $@ | cut -d' ' -f1)"
 
+LIVE_TEST_INPUTS := $(wildcard tests/live/*.fsc tests/integration/*.fsc) mk/suites/integration/live-session.mk $(LIVE_STAMP)
 $(call test-program,live-logind,live/logind,tests/backlight/login.fsc mk/suites/integration/live-session.mk $(LIVE_STAMP))
-
-$(call test-program,live-run,live/run,$(wildcard tests/live/*.fsc tests/integration/*.fsc) mk/suites/integration/live-session.mk $(LIVE_STAMP))
-
-$(call test-program,live-idle,live/idle,$(wildcard tests/live/*.fsc tests/integration/*.fsc) mk/suites/integration/live-session.mk $(LIVE_STAMP))
-
-$(call test-program,live-logout,live/logout,$(wildcard tests/live/*.fsc tests/integration/*.fsc) mk/suites/integration/live-session.mk $(LIVE_STAMP))
-
-$(call test-program,live-show-desktop,live/show_desktop,$(wildcard tests/live/*.fsc tests/integration/*.fsc) mk/suites/integration/live-session.mk $(LIVE_STAMP))
-
-live-session-test: PRIVATE_EXTRA = --bind "$(CURDIR)/build/live-stage" /opt/lopix/bin --bind "$(CURDIR)/build/live-captures" /captures --setenv LIVE_WIDTH $(LIVE_WIDTH) --setenv LIVE_HEIGHT $(LIVE_HEIGHT) --setenv LIVE_SCALE $(LIVE_SCALE) --setenv LIVE_LIGHT $(LIVE_LIGHT)
-live-session-test: live-session-check $(LIVE_STAGE)/lopix-wm $(LIVE_STAGE)/lopix-session $(LIVE_STAGE)/lopix-shell $(LIVE_STAGE)/lopix-settings $(LIVE_STAGE)/lopix-notifications $(LIVE_STAGE)/lopix-powerd $(LIVE_STAGE)/lopix-composite build/live-logind build/live-run
-	mkdir -p $(LIVE_CAPTURES)
-	$(PRIVATE) timeout 90 dbus-run-session -- /build/live-run
+$(call test-program,live-run,live/run,$(LIVE_TEST_INPUTS))
+$(call test-program,live-idle,live/idle,$(LIVE_TEST_INPUTS))
+$(call test-program,live-logout,live/logout,$(LIVE_TEST_INPUTS))
+$(call test-program,live-show-desktop,live/show_desktop,$(LIVE_TEST_INPUTS))
 
 live-session-scale-test: LIVE_SCALE = 200
-live-session-scale-test: PRIVATE_EXTRA = --bind "$(CURDIR)/build/live-stage" /opt/lopix/bin --bind "$(CURDIR)/build/live-captures" /captures --setenv LIVE_WIDTH $(LIVE_WIDTH) --setenv LIVE_HEIGHT $(LIVE_HEIGHT) --setenv LIVE_SCALE $(LIVE_SCALE) --setenv LIVE_LIGHT $(LIVE_LIGHT) --setenv LIVE_SCALE_CHECK 1
-live-session-scale-test: live-session-check $(LIVE_STAGE)/lopix-wm $(LIVE_STAGE)/lopix-session $(LIVE_STAGE)/lopix-shell $(LIVE_STAGE)/lopix-settings $(LIVE_STAGE)/lopix-notifications $(LIVE_STAGE)/lopix-powerd $(LIVE_STAGE)/lopix-composite build/live-logind build/live-run
+live-session-test live-session-scale-test: PRIVATE_EXTRA = --bind "$(CURDIR)/$(LIVE_STAGE)" /opt/lopix/bin \
+	--bind "$(CURDIR)/$(LIVE_CAPTURES)" /captures --setenv LIVE_WIDTH $(LIVE_WIDTH) --setenv LIVE_HEIGHT $(LIVE_HEIGHT) \
+	--setenv LIVE_SCALE $(LIVE_SCALE) --setenv LIVE_LIGHT $(LIVE_LIGHT)
+live-session-scale-test: PRIVATE_EXTRA += --setenv LIVE_SCALE_CHECK 1
+live-session-test live-session-scale-test: live-session-check $(LIVE_PROGRAMS) $(LIVE_STAGE)/lopix-settings build/live-logind build/live-run
 	mkdir -p $(LIVE_CAPTURES)
 	$(PRIVATE) timeout 90 dbus-run-session -- /build/live-run
 
 # Wakeups and answer times of the idle desktop.
-live-idle-test: PRIVATE_EXTRA = --bind "$(CURDIR)/build/live-stage" /opt/lopix/bin
-live-idle-test: live-session-check $(LIVE_STAGE)/lopix-wm $(LIVE_STAGE)/lopix-session $(LIVE_STAGE)/lopix-shell $(LIVE_STAGE)/lopix-notifications $(LIVE_STAGE)/lopix-powerd $(LIVE_STAGE)/lopix-composite build/live-logind build/live-idle
+live-idle-test: PRIVATE_EXTRA = --bind "$(CURDIR)/$(LIVE_STAGE)" /opt/lopix/bin
+live-idle-test: live-session-check $(LIVE_PROGRAMS) build/live-logind build/live-idle
 	$(PRIVATE) timeout 90 dbus-run-session -- /build/live-idle
 
 # Logging out while Shell waits for an answer from Session.
-live-logout-test: PRIVATE_EXTRA = --bind "$(CURDIR)/build/live-stage" /opt/lopix/bin
-live-logout-test: live-session-check $(LIVE_STAGE)/lopix-wm $(LIVE_STAGE)/lopix-session $(LIVE_STAGE)/lopix-shell $(LIVE_STAGE)/lopix-notifications $(LIVE_STAGE)/lopix-powerd $(LIVE_STAGE)/lopix-composite build/live-logind build/live-logout
+live-logout-test: PRIVATE_EXTRA = --bind "$(CURDIR)/$(LIVE_STAGE)" /opt/lopix/bin
+live-logout-test: live-session-check $(LIVE_PROGRAMS) build/live-logind build/live-logout
 	$(PRIVATE) timeout 90 dbus-run-session -- /build/live-logout
 
 # The lock screen while the locker, its keeper and the Shell die.
@@ -92,26 +88,26 @@ LIVE_LOCK_PARTS = orders-a orders-b owners missing effects above above-plain
 live-lock-test: $(addprefix live-lock-,$(LIVE_LOCK_PARTS))
 # The programs are copied, because one part takes the locker away.
 $(addprefix live-lock-,$(LIVE_LOCK_PARTS)): PRIVATE_EXTRA = --uid 1000 --gid 1000 --tmpfs /opt/lopix/bin \
-	--bind "$(CURDIR)/build/live-captures" /captures \
+	--bind "$(CURDIR)/$(LIVE_CAPTURES)" /captures \
 	--ro-bind tests/live/lock-etc/pam.d /etc/pam.d --ro-bind tests/lock_screen/etc/passwd /etc/passwd
-$(addprefix live-lock-,$(LIVE_LOCK_PARTS)): live-lock-%: $(LIVE_STAGE)/lopix-wm $(LIVE_STAGE)/lopix-session $(LIVE_STAGE)/lopix-shell $(LIVE_STAGE)/lopix-notifications $(LIVE_STAGE)/lopix-powerd $(LIVE_STAGE)/lopix-composite $(LIVE_STAGE)-lock/lopix-locker build/lock-check build/live-logind build/live-lock
+$(addprefix live-lock-,$(LIVE_LOCK_PARTS)): live-lock-%: $(LIVE_PROGRAMS) $(LIVE_STAGE)-lock/lopix-locker build/lock-check build/live-logind build/live-lock
 	mkdir -p $(LIVE_CAPTURES)
 	$(PRIVATE) timeout 150 dbus-run-session -- sh -c 'cp /build/live-stage/lopix-* /build/live-stage-lock/lopix-locker /opt/lopix/bin && DBUS_SYSTEM_BUS_ADDRESS=$$DBUS_SESSION_BUS_ADDRESS exec /build/live-lock $*'
 
 # The saved effects with the real compositor. Pictures go to build/live-captures.
-$(call test-program,live-effects,live/effects,$(wildcard tests/live/*.fsc tests/integration/*.fsc) mk/suites/integration/live-session.mk $(LIVE_STAMP))
-live-effects-test: PRIVATE_EXTRA = --bind "$(CURDIR)/build/live-stage" /opt/lopix/bin --bind "$(CURDIR)/build/live-captures" /captures
-live-effects-test: live-session-check $(LIVE_STAGE)/lopix-wm $(LIVE_STAGE)/lopix-session $(LIVE_STAGE)/lopix-shell $(LIVE_STAGE)/lopix-notifications $(LIVE_STAGE)/lopix-powerd $(LIVE_STAGE)/lopix-composite build/live-effects
+$(call test-program,live-effects,live/effects,$(LIVE_TEST_INPUTS))
+live-effects-test: PRIVATE_EXTRA = --bind "$(CURDIR)/$(LIVE_STAGE)" /opt/lopix/bin --bind "$(CURDIR)/$(LIVE_CAPTURES)" /captures
+live-effects-test: live-session-check $(LIVE_PROGRAMS) build/live-effects
 	mkdir -p $(LIVE_CAPTURES)
 	$(PRIVATE) timeout 150 dbus-run-session -- /build/live-effects
 
 # A new window manager and a new session during Show desktop.
-live-show-desktop-test: PRIVATE_EXTRA = --bind "$(CURDIR)/build/live-stage" /opt/lopix/bin
-live-show-desktop-test: live-session-check $(LIVE_STAGE)/lopix-wm $(LIVE_STAGE)/lopix-session $(LIVE_STAGE)/lopix-shell $(LIVE_STAGE)/lopix-notifications $(LIVE_STAGE)/lopix-powerd $(LIVE_STAGE)/lopix-composite build/live-show-desktop
+live-show-desktop-test: PRIVATE_EXTRA = --bind "$(CURDIR)/$(LIVE_STAGE)" /opt/lopix/bin
+live-show-desktop-test: live-session-check $(LIVE_PROGRAMS) build/live-show-desktop
 	$(PRIVATE) timeout 90 dbus-run-session -- /build/live-show-desktop
 
 # Saved idle times, the lock screen and logind. The password is "right".
-$(LIVE_STAGE)/power/.ready: $(LIVE_STAGE)/lopix-wm $(LIVE_STAGE)/lopix-session $(LIVE_STAGE)/lopix-shell $(LIVE_STAGE)/lopix-notifications $(LIVE_STAGE)/lopix-powerd $(LIVE_STAGE)/lopix-composite build/live-locker
+$(LIVE_STAGE)/power/.ready: $(LIVE_PROGRAMS) build/live-locker
 	mkdir -p $(@D)
 	cp $(filter $(LIVE_STAGE)/%,$^) $(@D)/
 	cp build/live-locker $(@D)/lopix-locker
@@ -125,7 +121,7 @@ build/live-lock-check: tests/lock_screen/check.fsc $(LIVE_STAMP) $(LIB_INPUTS) |
 
 $(call test-program,live-power-logind,power_inhibitors/fixture,$(LIVE_STAMP))
 
-$(call test-program,live-power,live/power,$(wildcard tests/live/*.fsc tests/integration/*.fsc) mk/suites/integration/live-session.mk $(LIVE_STAMP))
+$(call test-program,live-power,live/power,$(LIVE_TEST_INPUTS))
 
 live-power-test: PRIVATE_EXTRA = --ro-bind "$(CURDIR)/$(LIVE_STAGE)/power" /opt/lopix/bin --bind "$(CURDIR)/$(LIVE_CAPTURES)" /captures \
 	--ro-bind tests/power_inhibitors/bus.conf /tmp/power-bus.conf --ro-bind build/live-lock-check /tmp/lock-check \

@@ -11,5 +11,4 @@ settings-members-plain settings-members-composite: build/settings-members-live b
 	$(PRIVATE) timeout 40 dbus-run-session -- /build/settings-members-live $@
 
 build/settings-members-%: tests/settings_members/%.fsc src/settings/workspace_members.fsc mk/suites/settings/settings-members.mk $(wildcard tests/integration/*.fsc) tests/workflows/driver.fsc tests/settings_members/observer.fsc $(SHARED_INPUTS) | build
-	$(COMPILE) -I tests --check $<
-	$(BUILD_TEST)
+	$(CHECKED_TEST)

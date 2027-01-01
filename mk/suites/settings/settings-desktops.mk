@@ -5,8 +5,7 @@ DESKTOP_SCENES := desktops-graphite desktops-silver-200
 settings-desktops: $(DESKTOP_SCENES)
 
 build/settings-desktops-run: tests/settings_desktops/run.fsc tests/displays/page.fsc $(wildcard tests/integration/*.fsc tests/response/*.fsc tests/settings_flows/native.fsc tests/settings_frame_access/reader.fsc tests/settings_collection_parity/ui.fsc tests/shortcuts/product.fsc) $(SHARED_INPUTS) mk/suites/settings/settings-desktops.mk | build
-	$(COMPILE) -I tests -I tests/shortcuts --check $<
-	$(COMPILE) -I tests -I tests/shortcuts $< -o $@
+	$(CHECKED_SHORTCUT_TEST)
 
 $(DESKTOP_SCENES): PRIVATE_EXTRA = --bind "$(CURDIR)/build/$@" /gallery --setenv GSETTINGS_BACKEND memory \
 	--perms 0700 --dir /tmp/runtime --setenv XDG_RUNTIME_DIR /tmp/runtime \

@@ -18,5 +18,4 @@ build/task-source-live: tests/task_source/live.fsc src/shell/task_source.fsc \
                         src/shell/docks.fsc src/shell/catalog.fsc src/shell/platform.fsc \
                         $(wildcard tests/integration/*.fsc) $(SHARED_INPUTS) \
                         mk/suites/task/task-source.mk | build
-	$(COMPILE) -I tests --check $<
-	$(BUILD_TEST)
+	$(CHECKED_TEST)

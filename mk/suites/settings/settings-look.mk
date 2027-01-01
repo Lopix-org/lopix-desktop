@@ -2,8 +2,7 @@ include mk/suites/settings/settings-outputs-host.mk
 .PHONY: settings-look
 
 build/settings-look-test: tests/settings_look/run.fsc $(wildcard tests/settings_look/*.fsc tests/displays/*.fsc tests/integration/*.fsc tests/response/*.fsc tests/settings_flows/native.fsc tests/settings_frame_access/reader.fsc tests/settings_collection_parity/ui.fsc tests/shortcuts/product.fsc) $(SHARED_INPUTS) mk/suites/settings/settings-look.mk | build
-	$(COMPILE) -I tests -I tests/shortcuts --check $<
-	$(COMPILE) -I tests -I tests/shortcuts $< -o $@
+	$(CHECKED_SHORTCUT_TEST)
 
 build/settings-look-chooser: mk/suites/settings/settings-look.mk $(LIB_INPUTS) | build
 	$(COMPILE) $(PORTAL_FIXTURE) -o $@

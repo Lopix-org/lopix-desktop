@@ -19,5 +19,4 @@ $(PICKER_TESTS): build/task-picker-live build/lopix-shell build/lopix-wm build/l
 	$(PRIVATE) timeout 90 dbus-run-session -- /build/task-picker-live $(if $(filter task-picker-controls-%,$@),controls,preview) $(if $(filter %-composite,$@),composite,plain)
 
 build/task-picker-live: tests/task_picker/cards.fsc $(wildcard tests/integration/*.fsc) $(SHARED_INPUTS) mk/suites/task/task-picker.mk | build
-	$(COMPILE) -I tests --check $<
-	$(BUILD_TEST)
+	$(CHECKED_TEST)

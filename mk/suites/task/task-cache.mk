@@ -6,12 +6,10 @@ TASK_CACHE_INPUTS = tests/task_cache/cold.fsc tests/task_cache/mapped.fsc \
 	$(wildcard src/shell/*.fsc) mk/suites/task/task-cache.mk
 
 build/task-cache-cold: tests/task_cache/cold.fsc $(TASK_CACHE_INPUTS) | build
-	$(COMPILE) -I tests --check $<
-	$(BUILD_TEST)
+	$(CHECKED_TEST)
 
 build/task-cache-mapped: tests/task_cache/mapped.fsc $(TASK_CACHE_INPUTS) | build
-	$(COMPILE) -I tests --check $<
-	$(BUILD_TEST)
+	$(CHECKED_TEST)
 
 .PHONY: task-cache-check task-cache-cold \
 	task-cache-mapped task-cache

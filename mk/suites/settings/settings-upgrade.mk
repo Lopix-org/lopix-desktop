@@ -14,5 +14,4 @@ $(UPGRADE_CASES): build/upgrade-test build/lopix-wm build/lopix-shell build/lopi
 	$(PRIVATE) timeout 120 dbus-run-session -- /build/upgrade-test
 
 build/upgrade-test: tests/settings_upgrade/run.fsc $(wildcard tests/integration/*.fsc tests/response/*.fsc tests/workflows/*.fsc tests/arch_routes/*.fsc tests/settings_flows/*.fsc src/session/*.fsc) $(SHARED_INPUTS) mk/suites/settings/settings-upgrade.mk | build
-	$(COMPILE) -I tests --check $<
-	$(BUILD_TEST)
+	$(CHECKED_TEST)

@@ -1,8 +1,7 @@
 include mk/suites/settings/settings-candidate.mk
 
 build/route-access: tests/settings_route_access/run.fsc $(wildcard tests/settings_route_access/*.fsc tests/settings_flows/*.fsc tests/arch_routes/* tests/settings_frame_access/reader.fsc tests/integration/*.fsc tests/response/*.fsc tests/shortcuts/product.fsc tests/workflows/driver.fsc) $(SHARED_INPUTS) mk/suites/settings/settings-route-access.mk | build
-	$(COMPILE) -I tests -I tests/shortcuts --check $<
-	$(COMPILE) -I tests -I tests/shortcuts $< -o $@
+	$(CHECKED_SHORTCUT_TEST)
 
 ACCESS_SCENES := $(foreach scheme,graphite silver,$(foreach scale,100 125,$(addprefix access-$(scheme)-$(scale)-,plain cm)))
 ACCESS_PATHS := access-direct access-filter access-start
@@ -17,9 +16,7 @@ access-dual: PRIVATE_EXTRA += --dir /var/lib/xkb --tmpfs /etc/X11 --tmpfs /usr/s
 	--tmpfs /usr/lib/xorg/modules/xlibre-25/drivers \
 	--ro-bind "$(DUMMY_DRIVERS)/dummy_drv.so" /usr/lib/xorg/modules/xlibre-25/drivers/dummy_drv.so
 access-speech access-search access-cli: PRIVATE_EXTRA += \
-	--ro-bind "$(ORCA_ROOT)" /reader --setenv PATH /reader/usr/bin:/usr/bin --setenv LD_LIBRARY_PATH /reader/usr/lib \
-	--setenv PYTHONPATH /reader/usr/lib/python3.14/site-packages --setenv GI_TYPELIB_PATH /reader/usr/lib/girepository-1.0 \
-	--setenv XDG_DATA_DIRS /reader/usr/share:/usr/share --setenv GSETTINGS_BACKEND memory \
+	$(READER_ENV) \
 	--perms 0700 --dir /tmp/runtime --setenv XDG_RUNTIME_DIR /tmp/runtime
 $(ACCESS_RUNS): all $(NATIVE_SETTINGS) build/route-access
 	mkdir -p build/$@

@@ -13,5 +13,4 @@ $(PANE_TARGETS): build/pane-client build/pane-observer build/lopix-session build
 	$(PRIVATE) timeout 75 dbus-run-session -- /build/pane-observer $(subst -, ,$(patsubst pane-%,%,$@))
 
 build/pane-%: tests/settings_pane/%.fsc $(wildcard tests/settings_pane/*.fsc tests/integration/*.fsc tests/response/*.fsc src/settings/*.fsc src/session/*.fsc) $(SHARED_INPUTS) mk/suites/settings/settings-pane.mk | build
-	$(COMPILE) -I tests --check $<
-	$(BUILD_TEST)
+	$(CHECKED_TEST)

@@ -26,10 +26,9 @@ build/tray-shell-test: tests/tray_shell/run.fsc $(TRAY_SHELL_SOURCES) \
 	$(wildcard src/shell/*.fsc) $(SHARED_INPUTS) | build
 	$(BUILD_TEST)
 
-.PHONY: tray-shell tray-shell-check tray-shell-controls \
-	tray-shell-sni-plain tray-shell-sni-composite \
-	tray-shell-xembed-plain tray-shell-xembed-composite \
-	tray-shell-crowd-plain tray-shell-crowd-composite
+TRAY_SHELL_CASES := tray-shell-sni-plain tray-shell-sni-composite \
+	tray-shell-xembed-plain tray-shell-xembed-composite tray-shell-crowd-plain tray-shell-crowd-composite
+.PHONY: tray-shell tray-shell-check tray-shell-controls $(TRAY_SHELL_CASES)
 
 tray-shell-check: $(LIB_INPUTS)
 	$(COMPILE) -I tests --check tests/tray_shell/x11.fsc
@@ -45,41 +44,11 @@ tray-shell-controls: tray-shell-check build/tray-shell-controls \
 	$(PRIVATE) timeout 45 dbus-run-session -- /build/tray-shell-controls sni
 	$(PRIVATE) timeout 45 dbus-run-session -- /build/tray-shell-controls xembed
 
-tray-shell-sni-plain: PRIVATE_EXTRA = --bind "$(CURDIR)/build/tray-shell" /gallery
-tray-shell-sni-plain: tray-shell-check $(TRAY_SHELL_DEPS)
+$(TRAY_SHELL_CASES): PRIVATE_EXTRA = --bind "$(CURDIR)/$(TRAY_SHELL_GALLERY)" /gallery
+$(filter %-composite,$(TRAY_SHELL_CASES)): PRIVATE_EXTRA += --ro-bind "$(abspath $(COMPOSITE))" /composite
+$(TRAY_SHELL_CASES): tray-shell-%: tray-shell-check $(TRAY_SHELL_DEPS)
 	mkdir -p $(TRAY_SHELL_GALLERY)
-	$(PRIVATE) timeout 120 dbus-run-session -- /build/tray-shell-test plain sni
-
-tray-shell-sni-composite: PRIVATE_EXTRA = --bind "$(CURDIR)/build/tray-shell" /gallery \
-	--ro-bind "$(abspath $(COMPOSITE))" /composite
-tray-shell-sni-composite: tray-shell-check $(TRAY_SHELL_DEPS)
-	mkdir -p $(TRAY_SHELL_GALLERY)
-	$(PRIVATE) timeout 120 dbus-run-session -- /build/tray-shell-test composite sni
-
-tray-shell-xembed-plain: PRIVATE_EXTRA = --bind "$(CURDIR)/build/tray-shell" /gallery
-tray-shell-xembed-plain: tray-shell-check $(TRAY_SHELL_DEPS)
-	mkdir -p $(TRAY_SHELL_GALLERY)
-	$(PRIVATE) timeout 120 dbus-run-session -- /build/tray-shell-test plain xembed
-
-tray-shell-xembed-composite: PRIVATE_EXTRA = --bind "$(CURDIR)/build/tray-shell" /gallery \
-	--ro-bind "$(abspath $(COMPOSITE))" /composite
-tray-shell-xembed-composite: tray-shell-check $(TRAY_SHELL_DEPS)
-	mkdir -p $(TRAY_SHELL_GALLERY)
-	$(PRIVATE) timeout 120 dbus-run-session -- /build/tray-shell-test composite xembed
-
-tray-shell-crowd-plain: PRIVATE_EXTRA = --bind "$(CURDIR)/build/tray-shell" /gallery
-tray-shell-crowd-plain: tray-shell-check $(TRAY_SHELL_DEPS)
-	mkdir -p $(TRAY_SHELL_GALLERY)
-	$(PRIVATE) timeout 120 dbus-run-session -- /build/tray-shell-test plain crowd
-
-tray-shell-crowd-composite: PRIVATE_EXTRA = --bind "$(CURDIR)/build/tray-shell" /gallery \
-	--ro-bind "$(abspath $(COMPOSITE))" /composite
-tray-shell-crowd-composite: tray-shell-check $(TRAY_SHELL_DEPS)
-	mkdir -p $(TRAY_SHELL_GALLERY)
-	$(PRIVATE) timeout 120 dbus-run-session -- /build/tray-shell-test composite crowd
+	$(PRIVATE) timeout 120 dbus-run-session -- /build/tray-shell-test $(lastword $(subst -, ,$*)) $(firstword $(subst -, ,$*))
 
 tray-shell:
-	@$(MAKE) LOPIX_SERIAL=1 -k -f mk/suites/tray/tray-shell.mk \
-		tray-shell-controls tray-shell-sni-plain tray-shell-sni-composite \
-		tray-shell-xembed-plain tray-shell-xembed-composite \
-		tray-shell-crowd-plain tray-shell-crowd-composite
+	@$(MAKE) LOPIX_SERIAL=1 -k -f mk/suites/tray/tray-shell.mk tray-shell-controls $(TRAY_SHELL_CASES)

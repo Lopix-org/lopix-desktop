@@ -7,5 +7,4 @@ window-capture-plain window-capture-composite: build/window-capture-test build/l
 	$(PRIVATE) timeout 60 dbus-run-session -- /build/window-capture-test $@
 
 build/window-capture-test: tests/window_capture/run.fsc $(wildcard tests/integration/*.fsc) mk/suites/capture/window-capture.mk $(SHARED_INPUTS) | build
-	$(COMPILE) -I tests --check $<
-	$(BUILD_TEST)
+	$(CHECKED_TEST)

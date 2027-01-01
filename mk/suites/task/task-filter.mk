@@ -11,5 +11,4 @@ build/task-filter-live: tests/task_filter/live.fsc src/shell/task_filter.fsc \
                         src/shared/task_groups.fsc src/shared/workareas.fsc \
                         src/shared/workspaces.fsc $(wildcard tests/integration/*.fsc) \
                         $(LIB_INPUTS) mk/suites/task/task-filter.mk | build
-	$(COMPILE) -I tests --check $<
-	$(BUILD_TEST)
+	$(CHECKED_TEST)

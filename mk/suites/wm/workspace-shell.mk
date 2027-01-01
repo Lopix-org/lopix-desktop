@@ -8,8 +8,7 @@ workspace-shell: all build/lopix-shell build/workspace-shell-test
 	$(PRIVATE) timeout 50 dbus-run-session -- /build/workspace-shell-test composite
 
 build/workspace-shell-test: tests/workspace_shell/run.fsc tests/task_menu/xmenu.fsc tests/live/harness.fsc $(wildcard tests/integration/*.fsc) mk/suites/wm/workspace-shell.mk $(SHARED_INPUTS) | build
-	$(COMPILE) -I tests --check $<
-	$(BUILD_TEST)
+	$(CHECKED_TEST)
 
 .PHONY: workspace-shell-diag workspace-shell-diag-composite workspace-shell-diag-transient workspace-shell-diag-transient-composite workspace-shell-diag-persistent workspace-shell-diag-persistent-composite
 workspace-shell-diag: DIAG_MODE := delayed
@@ -25,5 +24,4 @@ workspace-shell-diag workspace-shell-diag-composite workspace-shell-diag-transie
 	$(PRIVATE) timeout 50 dbus-run-session -- /build/workspace-shell-diag $(DIAG_MODE)
 
 build/workspace-shell-diag: tests/workspace_shell/diagnostic.fsc $(wildcard tests/integration/*.fsc) mk/suites/wm/workspace-shell.mk $(SHARED_INPUTS) | build
-	$(COMPILE) -I tests --check $<
-	$(BUILD_TEST)
+	$(CHECKED_TEST)

@@ -146,6 +146,9 @@ If one distribution doesn’t build, the others are released without it. It keep
 its last version, and lopix.org shows it as outdated. Choose **Re-run failed
 jobs** once the cause is gone, and its packages join the same release.
 
+To check the result, start **Try the installer** under **Actions** of `lopix-desktop`.
+It runs the public command in a container of every distribution.
+
 You can also edit `VERSION` on GitHub, together with the version in
 `manifest.toml` where there is one. A failed run changes nothing for users. Fix
 the cause and choose **Re-run all jobs**.

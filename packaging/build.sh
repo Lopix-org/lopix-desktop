@@ -57,18 +57,19 @@ debian* | ubuntu*)
         sed 's/^ *//; s/ .*//' | others >/tmp/needs
     xargs apt-get install -qy --no-install-recommends </tmp/needs
     dpkg --force-depends -i "$out"/*.deb
-    dpkg-query -W -f '${Package}\n' 'lopix*' | xargs dpkg -L >/tmp/files ;;
+    for file in "$out"/*.deb; do dpkg-deb -f "$file" Package; done | xargs dpkg -L >/tmp/files ;;
 fedora* | openmandriva*)
     family=${target%%[0-9-]*}
     dnf install -y rpm-build make findutils tar gzip ${engine:+brotli zstd}
     mkdir -p /build/SOURCES
     cp "$recipes/$family"/* /build/SOURCES/
     [ -z "$engine" ] || cp "$engine" /build/SOURCES/
-    rpmbuild --define '_topdir /build' -bb /build/SOURCES/*.spec
+    # OpenMandriva would otherwise build for the processor of this computer.
+    rpmbuild --target x86_64 --define '_topdir /build' -bb /build/SOURCES/*.spec
     cp /build/RPMS/x86_64/lopix*.rpm "$out/"
     rpm -qp --requires "$out"/*.rpm | others >/tmp/needs
     xargs -d '\n' dnf install -y --setopt=install_weak_deps=False </tmp/needs
-    rpm -i --nodeps "$out"/*.rpm
+    rpm -i --nodeps --nosignature "$out"/*.rpm
     rpm -qa 'lopix*' | xargs rpm -ql >/tmp/files ;;
 *) echo "build: no target $target" >&2; exit 2 ;;
 esac

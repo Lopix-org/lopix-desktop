@@ -4,36 +4,52 @@
 #   sources.sh OUT [server|composite|keyring|desktop|apps|celest|libs ...]     the first five unless named
 # Uses the commits that the repositories are on, never their working files.
 #   OUT/lopix-VERSION/       all parts together, for the checks and the test bundle
+# With LOPIX_SELECTIVE=1, omit this combined tree and require only the checkouts
+# listed by inputs.sh for the requested products.
 #   OUT/PRODUCT/             per product:
 #     NAME-VERSION.tar.gz, ficshscript-VERSION.tar.gz   its source and the compiler
 #     arch, debian, fedora, openmandriva                native recipes
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(dirname "$here")
-libs=$(cd "${LOPIX_LIBS_REPO:-$root/../lopix-libs}" && pwd)
+# A Server or Composite export can use the usual sibling paths without a
+# library checkout. Only take() and the library pins need to open a repository.
+libs=${LOPIX_LIBS_REPO:-$root/../lopix-libs}
 near=$(dirname "$libs")
-desktop=$(cd "${DESKTOP_REPO:-$root}" && pwd)
-server=$(cd "${LOPIX_SERVER_REPO:-$near/lopix-server}" && pwd)
-composite=$(cd "${COMPOSITE_REPO:-$near/lopix-composite}" && pwd)
-apps=$(cd "${LOPIX_APPS_REPO:-$near/lopix-apps}" && pwd)
-keyring=$(cd "${LOPIX_KEYRING_REPO:-$near/lopix-keyring}" && pwd)
+desktop=${DESKTOP_REPO:-$root}
+keyring=${LOPIX_KEYRING_REPO:-$near/lopix-keyring}
 ficsh=$(cd "${FICSH_ROOT:?}" && pwd)
 fail() { printf 'sources: %s\n' "$1" >&2; exit 1; }
 git -C "$root" diff --quiet HEAD -- package.mk packaging/ ||
     fail "commit packaging changes before generating a package"
+export LC_ALL=C TZ=UTC
 COMPILER=$("$ficsh/build/ficshc" --version 2>&1 | sed -n '1s/^ficshc \([0-9.]*\) .*/\1/p')
+# A source checkout can have an older executable in build/. Check the standard
+# library against the matching FicshScript tag (LC_ALL=C, from the kit root).
 case $COMPILER in
-    26.3.4.1 | 26.3.4.2) ;; # the releases that Lopix is known to build with
+    26.3.4.1) std_sha=7e9573ca26a04440255cd98ade63da695f6078b196106eef6d77bf79f34c33f8 ;;
+    26.3.4.2) std_sha=55a1607041faf4551dd317eacceff16719756067dacb5ccd1b6186d20326add1 ;;
     *) fail "$ficsh is FicshScript ${COMPILER:-of no known version}, not 26.3.4.1 or 26.3.4.2; set FICSH_ROOT" ;;
 esac
-export LC_ALL=C TZ=UTC
+stdlib=$(cd "$ficsh" && sha256sum std/*.fsc | sha256sum)
+[ "${stdlib%% *}" = "$std_sha" ] || fail "$ficsh/std does not match ficshc $COMPILER; set FICSH_ROOT to a matching kit"
+[ -f "$ficsh/LICENSE.md" ] || fail "$ficsh lacks LICENSE.md"
 umask 022
 
 mkdir -p "$1"
 out=$(cd "$1" && pwd)
 shift
-[ $# -gt 0 ] || set -- server composite keyring desktop apps
+default='server composite keyring desktop apps'
+[ $# -gt 0 ] || set -- $default
 products=$*
+selective=${LOPIX_SELECTIVE:-0}
+[ "$selective" = 1 ] || set -- "$@" $default
+parts=$*
+inputs=$(sh "$here/inputs.sh" "$@")
+needs() { case " $inputs " in *" lopix-$1 "*) return 0 ;; *) return 1 ;; esac; }
+if needs server && [ "$COMPILER" = 26.3.4.1 ]; then
+    fail "Server needs GfxReadback; set FICSH_ROOT to FicshScript 26.3.4.2"
+fi
 work=$out/.work
 rm -rf "$work" "$out/.times"; mkdir -p "$work/libs"
 
@@ -51,23 +67,37 @@ take() {
     printf '%s %s\n' "$part" "$rev" >>"$work/REVISIONS"
     printf '%s %s\n' "$part" "$(git -C "$repo" show -s --format=%ct "$rev")" >>"$out/.times"
 }
-take server "$server" src LICENSE NOTICE docs/package.md VERSION docs/lopix-server.1 docs/lopix-display-check.1 \
-    tests/display_check.fsc tests/display_hardware.fsc tests/dri3_live.fsc tests/present_live.fsc tests/vkms/timing.fsc
-take composite "$composite" src LICENSE NOTICE docs/package.md VERSION manifest.toml
-take desktop "$desktop" src LICENSE NOTICE manifest.toml tools/emoji-names.py docs/packaging.md package.mk keyring-agent.mk VERSION docs/guide.md dependencies.lock packaging samples session themes
-take apps "$apps" src LICENSE NOTICE data dependencies.lock VERSION
-take keyring "$keyring" src/daemon.fsc src/keyring src/login dependencies.lock LICENSE NOTICE VERSION manifest.toml docs/guide.md
-with_libs='desktop apps keyring'
-case " $products " in *' celest '*)
-    web=$(cd "${LOPIX_WEB_REPO:-$near/lopix-web}" && pwd)
-    take web "$web" LICENSE NOTICE VERSION Makefile dependencies.lock src data engine fetch agent helper
-    with_libs="$with_libs web" ;;
+# Keep the original order in REVISIONS, including for snapshot versions.
+if needs server; then
+    take server "${LOPIX_SERVER_REPO:-$near/lopix-server}" src LICENSE NOTICE docs/package.md VERSION docs/lopix-server.1 docs/lopix-display-check.1 \
+        tests/display_check.fsc tests/display_hardware.fsc tests/dri3_live.fsc tests/present_live.fsc tests/vkms/timing.fsc
+fi
+if needs composite; then
+    take composite "${COMPOSITE_REPO:-$near/lopix-composite}" src LICENSE NOTICE docs/package.md VERSION manifest.toml
+fi
+case " $parts " in
+    *' desktop '*) take desktop "$desktop" src LICENSE NOTICE manifest.toml tools/emoji-names.py docs/packaging.md package.mk keyring-agent.mk VERSION docs/guide.md dependencies.lock packaging samples session themes ;;
+    *' keyring '*) take desktop "$desktop" packaging dependencies.lock ;;
+    *) take desktop "$desktop" packaging ;;
 esac
+if needs apps; then
+    take apps "${LOPIX_APPS_REPO:-$near/lopix-apps}" src LICENSE NOTICE data dependencies.lock VERSION
+fi
+case " $parts " in
+    *' keyring '*) take keyring "$keyring" src/daemon.fsc src/keyring src/login dependencies.lock LICENSE NOTICE VERSION manifest.toml docs/guide.md ;;
+    *' desktop '*) take keyring "$keyring" dependencies.lock ;;
+esac
+if needs web; then
+    take web "${LOPIX_WEB_REPO:-$near/lopix-web}" LICENSE NOTICE VERSION Makefile dependencies.lock src data engine fetch agent helper
+fi
 # The library as its own product is what main has, not a revision that somebody pinned.
 case " $products " in *' libs '*) take toolkit "$libs" src docs examples LICENSE NOTICE VERSION manifest.toml install.mk ;; esac
-for repo in $with_libs; do
+for repo in desktop apps keyring web; do
+    [ -d "$work/$repo" ] || continue
+    if [ "$repo" = desktop ] && ! needs keyring; then continue; fi
     rev=$(sed -n 's/^LOPIX_LIBS_REV[[:space:]]*:= *//p' "$work/$repo/dependencies.lock")
     [ "${#rev}" = 40 ] || fail "$repo/dependencies.lock names no revision of lopix-libs"
+    case $rev in *[!0-9a-f]*) fail "$repo/dependencies.lock names an invalid revision of lopix-libs" ;; esac
     case $repo in
         desktop) desktop_rev=$rev ;;
         keyring) case " $products " in *' desktop '* | *' keyring '*)
@@ -97,12 +127,16 @@ newest_of() {
         [ "$t" -le "$newest" ] || newest=$t
     done
 }
-newest_of server composite desktop apps keyring
-package_versions "$work" "$newest" desktop
-whole=$out/lopix-$version
-rm -rf "$whole"
-mv "$work" "$whole"
-printf '%s\n' "${whole##*/}" >"$out/current"
+if [ "$selective" = 1 ]; then
+    whole=$work
+else
+    newest_of $default
+    package_versions "$work" "$newest" desktop
+    whole=$out/lopix-$version
+    rm -rf "$whole"
+    mv "$work" "$whole"
+    printf '%s\n' "${whole##*/}" >"$out/current"
+fi
 pack() { # ARCHIVE TIME FOLDER NAMES...
     archive=$1 time=$2 folder=$3; shift 3
     tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$time" --mode=go=rX,u+w \
@@ -331,3 +365,4 @@ for product in $products; do
     printf '%-8s %s in %s\n' "$product" "$version" "$dir"
 done
 rm "$out/.times"
+if [ "$selective" = 1 ]; then rm -rf "$work"; fi

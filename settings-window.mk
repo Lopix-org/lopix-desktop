@@ -1,8 +1,12 @@
 include Makefile
 
-.PHONY: settings-window
-settings-window: PRIVATE_EXTRA = --ro-bind "$(abspath $(COMPOSITE))" /composite --bind "$(CURDIR)/build/settings-window" /gallery
-settings-window: build/window-client build/window-observer build/lopix-session build/lopix-wm build/lopix-shell
+.PHONY: settings-window settings-repairs
+build/window-repairs: $(SETTINGS_INPUTS)
+settings-repairs: build/window-repairs
+	$(PRIVATE) timeout 30 dbus-run-session -- /build/window-repairs
+
+settings-window: private PRIVATE_EXTRA = --ro-bind "$(abspath $(COMPOSITE))" /composite --bind "$(CURDIR)/build/settings-window" /gallery
+settings-window: settings-repairs build/window-client build/window-observer build/lopix-session build/lopix-wm build/lopix-shell
 	mkdir -p build/settings-window
 	@$(foreach mode,opaque composite,$(foreach scene,graphite silver 800 1024 1366 1920,$(PRIVATE) timeout 60 dbus-run-session -- /build/window-observer $(mode) $(scene) && )) true
 

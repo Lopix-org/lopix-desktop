@@ -26,11 +26,9 @@ export LC_ALL=C TZ=UTC
 COMPILER=$("$ficsh/build/ficshc" --version 2>&1 | sed -n '1s/^ficshc \([0-9.]*\) .*/\1/p')
 # A source checkout can have an older executable in build/. Check the standard
 # library against the matching FicshScript tag (LC_ALL=C, from the kit root).
-case $COMPILER in
-    26.3.4.1) std_sha=7e9573ca26a04440255cd98ade63da695f6078b196106eef6d77bf79f34c33f8 ;;
-    26.3.4.2) std_sha=55a1607041faf4551dd317eacceff16719756067dacb5ccd1b6186d20326add1 ;;
-    *) fail "$ficsh is FicshScript ${COMPILER:-of no known version}, not 26.3.4.1 or 26.3.4.2; set FICSH_ROOT" ;;
-esac
+[ "$COMPILER" = 26.3.4.2 ] ||
+    fail "$ficsh is FicshScript ${COMPILER:-of no known version}, expected 26.3.4.2; set FICSH_ROOT"
+std_sha=55a1607041faf4551dd317eacceff16719756067dacb5ccd1b6186d20326add1
 stdlib=$(cd "$ficsh" && sha256sum std/*.fsc | sha256sum)
 [ "${stdlib%% *}" = "$std_sha" ] || fail "$ficsh/std does not match ficshc $COMPILER; set FICSH_ROOT to a matching kit"
 [ -f "$ficsh/LICENSE.md" ] || fail "$ficsh lacks LICENSE.md"
@@ -47,9 +45,6 @@ selective=${LOPIX_SELECTIVE:-0}
 parts=$*
 inputs=$(sh "$here/inputs.sh" "$@")
 needs() { case " $inputs " in *" lopix-$1 "*) return 0 ;; *) return 1 ;; esac; }
-if needs server && [ "$COMPILER" = 26.3.4.1 ]; then
-    fail "Server needs GfxReadback; set FICSH_ROOT to FicshScript 26.3.4.2"
-fi
 work=$out/.work
 rm -rf "$work" "$out/.times"; mkdir -p "$work/libs"
 

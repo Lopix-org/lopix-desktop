@@ -12,7 +12,7 @@ start with the [desktop guide](docs/guide.md).
 Use adjacent Git checkouts of `lopix-desktop`, `lopix-libs` and
 `lopix-server`. The library checkout must contain the revision in
 [dependencies.lock](dependencies.lock). You’ll need Git, tar, GNU Make and
-FicshScript 26.3.4.1 with its matching standard library. Check
+FicshScript 26.3.4.2 with its matching standard library. Check
 [manifest.toml](manifest.toml) for the X11, graphics and system libraries.
 
 Run these commands in `lopix-desktop` from a local X11 session. Set

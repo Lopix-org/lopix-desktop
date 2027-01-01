@@ -153,6 +153,10 @@ You can also edit `VERSION` on GitHub, together with the version in
 `manifest.toml` where there is one. A failed run changes nothing for users. Fix
 the cause and choose **Re-run all jobs**.
 
+Don't push changes to `.github/workflows/` while a release is running. GitHub then
+refuses to create its tag. If that happens, push the tag yourself and choose
+**Re-run failed jobs**.
+
 To only build the packages, start the workflow by hand under **Actions**. They
 are in the artifacts of the run for two weeks. In `lopix-desktop` you can choose
 any product there, to try a change of the recipes on a branch. The run also signs

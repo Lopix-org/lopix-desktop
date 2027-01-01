@@ -1,4 +1,4 @@
-include ux-review.mk
+include mk/suites/integration/ux-review.mk
 
 # The footer of Start in the real desktop, with stand-ins for the login service
 # and the lock screen. SCALE=200 and THEME=silver work too.

@@ -1,4 +1,4 @@
-include live-session.mk
+include mk/suites/integration/live-session.mk
 
 CUSTOM_INPUTS = tests/customization/run.fsc tests/customization/zones.fsc tests/customization/rule_probe.fsc tests/customization/cups_fixture.fsc mk/suites/settings/customization-pages.mk $(SHARED_INPUTS)
 CUSTOM_CAPTURES ?= build/custom-captures

@@ -1,4 +1,4 @@
-include ux-review.mk
+include mk/suites/integration/ux-review.mk
 
 # The rare cases of Start in the real desktop.
 START_ODD_CASES := start-odd-move start-odd-out start-odd-pins start-odd-first start-odd-edges start-odd-options

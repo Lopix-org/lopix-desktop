@@ -66,7 +66,7 @@ session-integration session-recovery: build/lopix-session build/lopix-settings b
 	mkdir -p build/$@
 	$(PRIVATE) timeout $(SESSION_TIMEOUT) dbus-run-session -- /$(SESSION_DRIVER) $(if $(filter session-recovery,$@),recovery)
 
-include shell.mk
+include mk/suites/shell/shell.mk
 include feature-suites.mk
 include keyring-agent.mk
 

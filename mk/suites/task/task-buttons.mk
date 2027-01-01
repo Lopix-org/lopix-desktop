@@ -1,4 +1,4 @@
-include ux-review.mk
+include mk/suites/integration/ux-review.mk
 
 .PHONY: task-buttons-check task-buttons-test
 $(call test-program,task-buttons-test,task_buttons/run,tests/ux/stage.fsc tests/ux/hardware.fsc tests/live/harness.fsc $(wildcard tests/integration/*.fsc) mk/suites/task/task-buttons.mk)

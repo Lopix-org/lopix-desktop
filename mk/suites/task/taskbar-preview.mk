@@ -1,4 +1,4 @@
-include ux-review.mk
+include mk/suites/integration/ux-review.mk
 
 # The previews of the apps on the taskbar in the real desktop.
 TASKBAR_PREVIEW_CASES := taskbar-preview-app taskbar-preview-edges taskbar-preview-full taskbar-preview-handoff

@@ -1,4 +1,4 @@
-include ux-review.mk
+include mk/suites/integration/ux-review.mk
 
 # The icons of apps in the real desktop, with stand-in apps that have an icon.
 # SCALE=200 and THEME=silver work too.

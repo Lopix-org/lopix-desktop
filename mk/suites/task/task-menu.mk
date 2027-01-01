@@ -1,4 +1,4 @@
-include ux-review.mk
+include mk/suites/integration/ux-review.mk
 
 # The menu of an app on the taskbar in the real desktop.
 TASK_MENU_CASES := task-menu-app task-menu-windows task-menu-edges task-menu-large

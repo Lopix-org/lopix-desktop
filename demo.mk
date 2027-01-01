@@ -1,4 +1,4 @@
-include notifications.mk
+include mk/suites/notifications/notifications.mk
 
 COMPOSITE ?= ../lopix-composite/build/lopix-composite
 DEMO_PROGRAMS = build/lopix-notifications build/lopix-demo build/lopix-session build/lopix-wm build/lopix-shell build/lopix-settings

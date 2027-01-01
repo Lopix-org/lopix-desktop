@@ -1,4 +1,4 @@
-include ux-review.mk
+include mk/suites/integration/ux-review.mk
 
 # The Taskbar page of Settings beside the taskbar it changes, in the real desktop.
 .PHONY: settings-taskbar

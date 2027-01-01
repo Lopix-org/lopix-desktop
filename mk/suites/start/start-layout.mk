@@ -1,4 +1,4 @@
-include ux-review.mk
+include mk/suites/integration/ux-review.mk
 
 # Start in the real desktop: what a user does in it, 200 apps, a long list, every edge
 # of the screen and a small screen. SCALE=200 and THEME=silver work too. The

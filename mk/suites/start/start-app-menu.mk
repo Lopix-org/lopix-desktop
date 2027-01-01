@@ -1,4 +1,4 @@
-include ux-review.mk
+include mk/suites/integration/ux-review.mk
 
 # The menus in Start in the real desktop. SCALE=200 and THEME=silver work too.
 START_APP_MENU_CASES := start-app-menu-pins start-app-menu-kinds start-app-menu-keys start-app-menu-places start-app-menu-drives

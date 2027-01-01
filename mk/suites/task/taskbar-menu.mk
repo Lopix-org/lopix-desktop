@@ -1,4 +1,4 @@
-include ux-review.mk
+include mk/suites/integration/ux-review.mk
 
 # The menu of the taskbar in the real desktop.
 TASKBAR_MENU_CASES := taskbar-menu-mouse taskbar-menu-widgets taskbar-menu-place taskbar-menu-hide taskbar-menu-start taskbar-menu-keys taskbar-menu-reader

@@ -23,6 +23,7 @@ TOOLS = {
 # Other folders the makefiles find beside this one.
 BESIDE = {'LOPIX_LIBS_REPO': '../lopix-libs', 'COMPOSITE_REPO': '../lopix-composite',
           'LOPIX_CONCEPT': None, 'LOPIX_LIBS': None, 'LOPIX_SERVER_REPO': None,
+          'FICSH_ROOT': None, 'FICSHC': None,
           'KEYRING_FIXTURE': '../lopix-keyring/build/crypto4-fast/provider'}
 COMMON = ['all', 'build/lopix-shell']
 Suite = namedtuple('Suite', 'mk targets known files nested checkout')
@@ -106,7 +107,10 @@ def write_table(root, suites, left):
     def names(items):
         return textwrap.fill(', '.join(items), 78, break_long_words=False, break_on_hyphens=False) + '\n'
     quick = [line.split()[0] for line in (root / 'tests/quick.tsv').read_text().splitlines() if re.match('[a-z]', line)]
-    deep = sorted({name_of(s) for s in suites} - {'quick'})
+    names_run = {name_of(s) for s in suites}
+    if 'quick' not in names_run:
+        quick = []
+    deep = sorted(names_run - {'quick'})
     parts = [f'### Quick: {len(quick)} tests\n', names(quick), f'### Deep: {len(deep)} suites\n',
              names(deep), '### Left out\n', '| Suite | Targets | Why |\n| --- | --- | --- |']
     parts += [f'| {mk.removesuffix(".mk")} | {" ".join(t).replace("(none)", "")} | {note} |' for mk, t, note in left]
@@ -211,6 +215,8 @@ def copy_tree(root, lane):
     parts = [p for p in root.iterdir() if p.name not in ('build', '.git')]
     kept = [p for p in build.iterdir() if p.name.startswith(('lopix-', '.keyring-crypto')) or p.name == '.compile']
     for items, to in ((parts, lane), (kept, lane / 'build')):
+        if not items:
+            continue
         subprocess.check_call(['cp', '-a', '--reflink=auto', '-t', str(to), *map(str, items)])
 
 
@@ -235,6 +241,8 @@ def main():
     if args.jobs < 1 or args.lanes < 1:
         ap.error('jobs and lanes must be positive')
     if args.stress:
+        if args.list or args.table or args.only:
+            ap.error('--stress cannot be combined with inventory or sweep selections')
         name, goal = args.stress
         suite = next((s for s in suites if name_of(s) == name and goal in s.targets), None)
         if not suite or suite.checkout:

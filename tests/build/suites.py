@@ -2,6 +2,7 @@
 import hashlib
 import os
 from pathlib import Path
+import re
 import runpy
 import subprocess
 import sys
@@ -14,7 +15,7 @@ load = runpy.run_path(str(RUNNER))['load']
 
 
 def command(*args, root=ROOT, **kwargs):
-    env = dict(os.environ, FICSHC='/no/compiler/needed')
+    env = dict(os.environ, FICSHC='/no/compiler/needed', LC_ALL='C')
     for name in ('MAKEFLAGS', 'MFLAGS', 'MAKELEVEL', 'ONLY'):
         env.pop(name, None)
     return subprocess.run(args, cwd=root, env=env, capture_output=True, **kwargs)
@@ -40,6 +41,25 @@ class Schedule(unittest.TestCase):
             output = command(sys.executable, RUNNER, '--root', '.', option, check=True).stdout
             self.assertEqual(hashlib.sha256(output).hexdigest(), expected, option)
 
+    def test_recipe_owners(self):
+        # Ask GNU Make for expanded rules without running any recipe. An
+        # override in one process warns. Different owners across suites do not.
+        suites, _, errors = load(ROOT)
+        self.assertFalse(errors)
+        owners = {}
+        for suite in suites:
+            plan = command('make', '-pnrR', '--eval=.PHONY: inventory', *suite.files, 'inventory')
+            self.assertEqual(plan.returncode, 0, (suite.mk, plan.stderr))
+            self.assertNotIn(b'warning:', plan.stderr, suite.mk)
+            for rule in plan.stdout.split(b'\n\n'):
+                target = re.search(rb'^(build/[^:\s%]+):', rule, re.M)
+                recipe = re.search(rb"^#  recipe to execute \(from '([^']+)', line (\d+)", rule, re.M)
+                if target and recipe:
+                    owner = owners.setdefault(target[1], recipe.groups())
+                    self.assertEqual(owner, recipe.groups(), (suite.mk, target[1]))
+        self.assertIn(b'build/lopix-powerd', owners)
+        self.assertIn(b'build/power-bus.conf', owners)
+
     def test_selection(self):
         runner = (sys.executable, RUNNER, '--root', '.')
         for selection in [[], ['missing.mk'], ['battery.mk', 'missing.mk'], ['guest-walk.mk']]:
@@ -48,6 +68,10 @@ class Schedule(unittest.TestCase):
         self.assertEqual(command(*runner, '--list', '--only', 'battery.mk', check=True).stdout,
                          b'battery.mk: battery-test\n')
         self.assertEqual(command(*runner, '--stress', 'record-screen', 'record-card').returncode, 2)
+        plan = command('make', '-n', '-f', 'quick.mk', 'quick-programs', 'ONLY=ddc/run', check=True)
+        self.assertIn(b'-o build/quick/ddc/run', plan.stdout)
+        self.assertIn(b'-o build/backlight-mock', plan.stdout)
+        self.assertNotIn(b'-o build/dns-server', plan.stdout)
         for only in ['', 'bogus/run', 'doc_commands/run bogus/run']:
             result = command('make', '-n', '-f', 'quick.mk', 'quick', 'ONLY=' + only)
             self.assertNotEqual(result.returncode, 0, only)

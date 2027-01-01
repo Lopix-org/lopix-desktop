@@ -16,13 +16,18 @@ One can be updated without the others, and other projects can use a single part.
 | `keyring` | `lopix-keyring` | `lopix-keyring`, `lopix-keyring-login` |
 | `desktop` | `lopix-desktop` | `lopix-desktop`, `lopix-keyring-desktop`, and `lopix`, which installs everything a desktop needs |
 | `apps` | `lopix-apps` | `lopix-larp`, `lopix-explorer`, `lopix-lopad`, `lopix-crisp`, `lopix-helix`, `lopix-taskmanager`, and `lopix-apps`, which installs all six |
-| `celest` | `lopix-web` | `lopix-celest`, for Arch so far |
-| `libs` | `lopix-libs` | `lopix-libs`, the library as source, for Arch so far |
+| `celest` | `lopix-web` | `lopix-celest` |
+| `libs` | `lopix-libs` | `lopix-libs`, the library as source |
 
 A package needs the exact version of another one only within its own product.
 Between products any version will do. If the desktop starts to need something
 new from the server, release the server first and give the dependency a minimum
 in the three desktop recipes, such as `lopix-server>=1.1.0`.
+
+Every product is released for Arch Linux (also used by CachyOS), Debian 13,
+Ubuntu 24.04 and 26.04, Fedora 44 and 45, and OpenMandriva Rock and ROME. The
+list is in [build.sh](../packaging/build.sh). Ubuntu 24.04 has OpenSSL 3.0, so there
+is no keyring for it, and Crisp plays no videos there because it needs FFmpeg 7.
 
 The recipes of all products are here in `packaging/`. The programs contain the
 library revision that they pin, not the `lopix-libs` package.
@@ -72,6 +77,16 @@ installed paths. Staging skips automatic keyring login integration.
 
 Run the distribution’s builder inside a clean environment for that target.
 
+`build.sh` does all of this in a clean container, as root. It also installs the
+packages and looks for missing libraries. For Celest, put the engine that
+`engine/pin.tsv` names into the folder with the recipes first.
+
+```sh
+sh packaging/build.sh debian13 build/pkg/server /tmp/packages
+```
+
+Or use the distribution’s own tools.
+
 | Target | Location under `build/pkg/PRODUCT/` | Build step |
 | --- | --- | --- |
 | Arch and CachyOS | `arch/` | Run `makepkg` as an unprivileged user. |
@@ -119,20 +134,26 @@ This writes the version, turns `## Unreleased` in the changelog into that
 version, commits and pushes. The new `VERSION` on `main` starts the
 [Release workflow](../.github/workflows/release.yml), which
 
-1. builds the Arch packages in a clean container, installs them and looks for
-   missing libraries. This job has no access to the key.
+1. builds the packages of each distribution in a clean container of it, installs
+   them and looks for missing libraries. These jobs have no access to the key.
 2. signs them with [sign.sh](../packaging/sign.sh) and publishes the release.
    Its text comes from the changelog, or else from the commits since the last
    release.
 3. waits until lopix.org offers the new version, which takes up to ten minutes.
    People then get it with their next update. The other products stay as they are.
 
+If one distribution doesn’t build, the others are released without it. It keeps
+its last version, and lopix.org shows it as outdated. Choose **Re-run failed
+jobs** once the cause is gone, and its packages join the same release.
+
 You can also edit `VERSION` on GitHub, together with the version in
 `manifest.toml` where there is one. A failed run changes nothing for users. Fix
 the cause and choose **Re-run all jobs**.
 
 To only build the packages, start the workflow by hand under **Actions**. They
-are in the artifact of the run for two weeks.
+are in the artifacts of the run for two weeks. In `lopix-desktop` you can choose
+any product there, to try a change of the recipes on a branch. The run also signs
+them with a key of its own, to show that a release would work.
 
 The workflow signs with a key in the `release` environment of each repository. Run `sh packaging/setup-signing.sh` once to put it
 there. Only workflows on `main` can use it, so whoever can push to `main` of

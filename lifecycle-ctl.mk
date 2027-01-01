@@ -10,9 +10,6 @@ lifecycle-ctl-check: $(LIB_INPUTS)
 	$(COMPILE) -I tests --check tests/power_inhibitors/fixture.fsc
 	$(COMPILE) -I tests --check tests/lock_ctl/mock_locker.fsc
 
-build/power-bus.conf: tests/power_inhibitors/bus.conf | build
-	cp $< $@
-
 build/lifecycle-inhibitors-fixture: tests/power_inhibitors/fixture.fsc $(LFC_INPUTS) | build
 	$(COMPILE) -I tests $< -o $@
 

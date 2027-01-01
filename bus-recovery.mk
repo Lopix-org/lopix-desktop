@@ -3,14 +3,6 @@ include Makefile
 BUS_RECOVERY_INPUTS = $(wildcard tests/bus_recovery/*.fsc tests/bus_hold/*.fsc src/shell/*.fsc) $(SHARED_INPUTS) bus-recovery.mk
 BUS_RECOVERY_BINS = build/qn-fixture build/battery-mock build/power-profiles-fixture build/bluetooth-fixture build/bus-recovery-test
 
-build/qn-fixture: tests/network/fixture.fsc $(BUS_RECOVERY_INPUTS) | build
-	$(COMPILE) -I tests $< -o $@
-build/battery-mock: tests/battery/mock.fsc $(BUS_RECOVERY_INPUTS) | build
-	$(COMPILE) -I tests $< -o $@
-build/power-profiles-fixture: tests/power_profiles/fixture.fsc $(BUS_RECOVERY_INPUTS) | build
-	$(COMPILE) -I tests $< -o $@
-build/bluetooth-fixture: tests/bluetooth/fixture.fsc $(BUS_RECOVERY_INPUTS) | build
-	$(COMPILE) -I tests $< -o $@
 build/bus-recovery-test: tests/bus_recovery/run.fsc $(BUS_RECOVERY_INPUTS) | build
 	$(COMPILE) -I tests $< -o $@
 build/history-panel: tests/bus_recovery/panel.fsc $(BUS_RECOVERY_INPUTS) | build

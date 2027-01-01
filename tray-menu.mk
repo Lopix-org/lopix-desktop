@@ -1,8 +1,6 @@
 include Makefile
 
 TRAY_MENU_INPUTS = $(wildcard src/shell/tray_menu*.fsc) $(wildcard src/shell/tray_item*.fsc) $(wildcard src/notifications/*.fsc) $(SHARED_INPUTS) tray-menu.mk
-build/tray-menu-fixture: tests/tray_menu/fixture.fsc $(TRAY_MENU_INPUTS) | build
-	$(COMPILE) -I tests $< -o $@
 build/tray-menu-test: tests/tray_menu/run.fsc $(wildcard tests/tray_menu/*.fsc tests/bus_hold/*.fsc) $(TRAY_MENU_INPUTS) | build
 	$(COMPILE) -I tests $< -o $@
 

@@ -11,8 +11,6 @@ $(UX_BIN)/start-layout-run: tests/start_layout/run.fsc tests/start_layout/files.
 	$(COMPILE) -I tests $< -o $@
 
 $(START_LAYOUT_CASES) start-layout-time: private PRIVATE_EXTRA = --bind "$(CURDIR)/$(LIVE_STAGE)" /opt/lopix/bin --ro-bind "$(CURDIR)/$(UX_BIN)" /opt/ux --bind "$(CURDIR)/build/$@" /out --setenv UX_THEME $(THEME) --setenv UX_SCALE $(SCALE) $(if $(SHELL_BINARY),--ro-bind "$(SHELL_BINARY)" /opt/lopix/bin/lopix-shell)
-$(UX_BIN)/desktop-icon-clip: tests/desktop_icon_menus/clip.fsc $(LIVE_STAMP) | $(UX_BIN)
-	$(COMPILE) $< -o $@
 $(START_LAYOUT_CASES) start-layout-time: $(UX_DESKTOP) $(UX_BIN)/start-layout-run $(UX_BIN)/desktop-icon-clip
 	mkdir -p build/$@
 	rm -f build/$@/failed.png

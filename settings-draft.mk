@@ -5,10 +5,6 @@ build/settings-draft-test: tests/settings_draft/run.fsc $(wildcard tests/display
 	$(COMPILE) -I tests -I tests/shortcuts --check $<
 	$(COMPILE) -I tests -I tests/shortcuts $< -o $@
 
-# Session starts it, and the test ends it.
-build/lopix-powerd: src/session/power_daemon.fsc $(wildcard src/session/*.fsc) $(SHARED_INPUTS) | build
-	$(COMPILE) $< -o $@
-
 settings-draft: PRIVATE_EXTRA = --bind "$(CURDIR)/build/$@" /gallery \
 	--perms 0700 --dir /tmp/runtime --setenv XDG_RUNTIME_DIR /tmp/runtime --setenv GSETTINGS_BACKEND memory
 settings-draft: build/settings-draft-test build/lopix-settings build/lopix-session build/lopix-wm build/lopix-shell build/lopix-powerd

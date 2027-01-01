@@ -17,32 +17,35 @@ UX_DESKTOP = $(addprefix $(LIVE_STAGE)/,lopix-wm lopix-session lopix-shell lopix
 UX_RUN = bash -c 'DBUS_SYSTEM_BUS_ADDRESS="$$DBUS_SESSION_BUS_ADDRESS" exec /opt/ux/$(1)'
 
 # Programs that the live session tests do not need.
-$(LIVE_STAGE)/lopix-weather: src/weather/main.fsc $(wildcard src/weather/*.fsc) VERSION $(SHARED_INPUTS) $(LIVE_STAMP) $(LIB_INPUTS) | $(LIVE_STAGE)
+$(LIVE_STAGE)/lopix-weather: $(WEATHER_INPUTS) $(LIVE_STAMP) | $(LIVE_STAGE)
 	$(COMPILE) $< -o $@
 # There is no network in a sandbox, so this answers in its place.
 UX_WEATHER = --ro-bind "$(CURDIR)/$(UX_BIN)/fake-weather" /opt/lopix/bin/lopix-weather
 
-$(LIVE_STAGE)/lopix-finder: src/finder/main.fsc $(wildcard src/finder/*.fsc) $(SHARED_INPUTS) $(LIVE_STAMP) $(LIB_INPUTS) | $(LIVE_STAGE)
+$(LIVE_STAGE)/lopix-finder: $(FINDER_INPUTS) $(LIVE_STAMP) | $(LIVE_STAGE)
 	$(COMPILE) $< -o $@
 
-$(LIVE_STAGE)/lopix-open-with: src/shell/open_with/main.fsc $(wildcard src/shell/open_with/*.fsc) src/settings/apps.fsc src/settings/placement.fsc $(SHARED_INPUTS) $(LIVE_STAMP) $(LIB_INPUTS) | $(LIVE_STAGE)
+$(LIVE_STAGE)/lopix-open-with: $(OPEN_WITH_INPUTS) $(LIVE_STAMP) | $(LIVE_STAGE)
 	$(COMPILE) $< -o $@
 
-$(LIVE_STAGE)/lopix-screen-share: src/session/screen_share_cli.fsc $(wildcard src/session/screen_share*.fsc src/record/*.fsc) src/settings/placement.fsc $(SHARED_INPUTS) $(LIVE_STAMP) $(LIB_INPUTS) | $(LIVE_STAGE)
+$(LIVE_STAGE)/lopix-screen-share: $(SCREEN_SHARE_INPUTS) $(LIVE_STAMP) | $(LIVE_STAGE)
 	$(COMPILE) $< -o $@
 
-$(LIVE_STAGE)/lopix-recorder: src/record/main.fsc $(wildcard src/record/*.fsc src/shell/capture/*.fsc) $(SHARED_INPUTS) $(LIVE_STAMP) $(LIB_INPUTS) | $(LIVE_STAGE)
+$(LIVE_STAGE)/lopix-recorder: $(RECORDER_INPUTS) $(LIVE_STAMP) | $(LIVE_STAGE)
 	$(COMPILE) $< -o $@
 
-$(LIVE_STAGE)/lopix-safe: src/session/safe_question.fsc src/session/desktop_look.fsc $(SHARED_INPUTS) $(LIVE_STAMP) $(LIB_INPUTS) | $(LIVE_STAGE)
+$(LIVE_STAGE)/lopix-safe: $(SAFE_INPUTS) $(LIVE_STAMP) | $(LIVE_STAGE)
 	$(COMPILE) $< -o $@
 $(UX_BIN)/safe-question: | $(LIVE_STAGE)/lopix-safe
 $(UX_BIN)/settings-safe-mode: src/session/good_settings.fsc src/session/setup_files.fsc
 
-$(LIVE_STAGE)/lopix-screenshot: src/shell/screenshot_tool.fsc
-$(LIVE_STAGE)/lopix-screenshot-overlay: src/shell/screenshot_overlay.fsc
-$(LIVE_STAGE)/lopix-screenshot $(LIVE_STAGE)/lopix-screenshot-overlay: $(wildcard src/shell/capture/*.fsc) src/settings/placement.fsc $(SHARED_INPUTS) $(LIVE_STAMP) $(LIB_INPUTS) | $(LIVE_STAGE)
-	$(COMPILE) $(filter src/shell/screenshot_%.fsc,$^) -o $@
+$(LIVE_STAGE)/lopix-screenshot: $(SCREENSHOT_INPUTS) $(LIVE_STAMP) | $(LIVE_STAGE)
+	$(COMPILE) $< -o $@
+$(LIVE_STAGE)/lopix-screenshot-overlay: $(OVERLAY_INPUTS) $(LIVE_STAMP) | $(LIVE_STAGE)
+	$(COMPILE) $< -o $@
+
+$(UX_BIN)/desktop-icon-clip: tests/desktop_icon_menus/clip.fsc ux-review.mk $(LIVE_STAMP) | $(UX_BIN)
+	$(COMPILE) $< -o $@
 
 $(UX_BIN)/fake-network: tests/network/fixture.fsc
 $(UX_BIN)/full-network: tests/network_edit/scene.fsc tests/network_edit/fixture.fsc tests/network_ops/fixture.fsc

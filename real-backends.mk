@@ -19,9 +19,6 @@ build/real-backends-dpms: tests/real_backends/dpms.fsc $(wildcard tests/integrat
 build/dpms-stand-in.so: tests/real_backends/dpms_stand_in.fsc real-backends.mk $(LIB_INPUTS) | build
 	$(COMPILE) --shared $< -o $@
 
-build/lopix-powerd: src/session/power_daemon.fsc $(RB_INPUTS) | build
-	$(COMPILE) $< -o $@
-
 real-backends-test: real-backends-check build/real-backends-test build/real-backends-dpms build/dpms-stand-in.so build/lopix-powerd
 	$(PRIVATE) timeout 45 /build/real-backends-test
 	$(PRIVATE) env LD_PRELOAD=/build/dpms-stand-in.so timeout 20 /build/real-backends-dpms

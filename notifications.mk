@@ -1,8 +1,5 @@
 include Makefile
 
-NOTIFICATION_INPUTS = $(wildcard src/notifications/*.fsc) $(SHARED_INPUTS) notifications.mk
-build/lopix-notifications: src/notifications/main.fsc $(NOTIFICATION_INPUTS) | build
-	$(COMPILE) $< -o $@
 build/notifications-test: tests/notifications/run.fsc $(wildcard tests/notifications/*.fsc) $(NOTIFICATION_INPUTS) | build
 	$(COMPILE) -I tests $< -o $@
 

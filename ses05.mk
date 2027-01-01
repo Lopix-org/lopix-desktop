@@ -9,12 +9,6 @@ ses05-check: $(LIB_INPUTS)
 	$(COMPILE) --check src/session/lock_ctl.fsc
 	$(COMPILE) -I tests --check tests/ses05/run.fsc
 
-build/lopix-locker: src/session/locker.fsc $(SES05_INPUTS) | build
-	$(COMPILE) $< -o $@
-
-build/lopix-polkit-agent: src/session/polkit_agent.fsc $(SES05_INPUTS) | build
-	$(COMPILE) $< -o $@
-
 build/ses05-test: tests/ses05/run.fsc $(SES05_INPUTS) | build
 	$(COMPILE) -I tests $< -o $@
 

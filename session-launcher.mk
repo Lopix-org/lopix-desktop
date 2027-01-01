@@ -11,15 +11,6 @@ session-launcher-check: $(LIB_INPUTS)
 	$(COMPILE) -I tests --check tests/session_launcher/crash.fsc
 	$(COMPILE) -I tests --check tests/session_launcher/units.fsc
 
-build/lopix-session-launcher: $(wildcard src/session/*.fsc) $(SHARED_INPUTS) | build
-	$(COMPILE) src/session/launcher.fsc -o $@
-
-build/lopix-safe: src/session/safe_question.fsc $(wildcard src/session/*.fsc) $(SHARED_INPUTS) | build
-	$(COMPILE) $< -o $@
-
-build/sl-fake-session: tests/session_launcher/fake_session.fsc src/shared/bus.fsc $(SHARED_INPUTS) | build
-	$(COMPILE) -I tests $< -o $@
-
 build/sl-auto-helper: tests/session_launcher/auto_helper.fsc | build
 	$(COMPILE) $< -o $@
 

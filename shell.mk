@@ -1,19 +1,8 @@
 ifeq ($(SHELL_MK_INCLUDED),)
 SHELL_MK_INCLUDED := 1
-ifeq ($(COMPILE),)
 include Makefile
-endif
-LOPIX_LIBS ?= ../lopix-libs
-SHELL_COMPILE = $(COMPILE) $(if $(findstring $(LOPIX_LIBS)/src,$(COMPILE)),,-I $(LOPIX_LIBS)/src)
-SHELL_INPUTS = $(SHARED_INPUTS) $(wildcard src/shell/*.fsc themes/index/*.webp) src/settings/popup_surface.fsc shell.mk \
-	$(addprefix src/session/,bus_output.fsc lifecycle_ctl.fsc lifecycle_check.fsc lock_ctl.fsc lock_coordinator.fsc session_lifecycle.fsc)
 .PHONY: shell-check shell-test
 check: shell-check
-all: build/lopix-shell build/lopix-open-with
-build/lopix-open-with: src/shell/open_with/main.fsc $(wildcard src/shell/open_with/*.fsc) src/settings/apps.fsc src/settings/placement.fsc $(SHARED_INPUTS) shell.mk | build
-	$(COMPILE) $< -o $@
-build/lopix-shell: src/shell/main.fsc $(SHELL_INPUTS) | build
-	$(SHELL_COMPILE) $< -o $@
 build/shell-test: tests/shell/run.fsc tests/task_menu/xmenu.fsc tests/live/harness.fsc tests/shell/keyboard_test.fsc $(wildcard tests/integration/*.fsc) $(wildcard src/settings/*.fsc) $(SHELL_INPUTS) | build
 	$(SHELL_COMPILE) -I tests $< -o $@
 shell-check: $(LIB_INPUTS)

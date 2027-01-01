@@ -26,4 +26,4 @@ tray-dock-private: tray-dock-check $(TRAY_DOCK_DEPS)
 	$(PRIVATE) timeout 120 dbus-run-session -- /build/tray-dock-test
 
 tray-dock:
-	@$(MAKE) -j1 -k -f tray-dock.mk tray-dock-check tray-dock-private
+	@$(MAKE) LOPIX_SERIAL=1 -k -f tray-dock.mk tray-dock-check tray-dock-private

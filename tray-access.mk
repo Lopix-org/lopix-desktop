@@ -59,7 +59,7 @@ tray-access-public-composite: tray-access-public-check $(TRAY_ACCESS_PUBLIC_DEPS
 	$(PRIVATE) timeout 120 dbus-run-session -- /build/tray-access-public composite
 
 tray-access-public:
-	@$(MAKE) -j1 -k -f tray-access.mk tray-access-public-plain tray-access-public-composite
+	@$(MAKE) LOPIX_SERIAL=1 -k -f tray-access.mk tray-access-public-plain tray-access-public-composite
 
 tray-access-plain: PRIVATE_EXTRA = --bind "$(CURDIR)/build/tray-access" /gallery
 tray-access-plain: $(TRAY_ACCESS_BINS)

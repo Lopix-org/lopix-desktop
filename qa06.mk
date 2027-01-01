@@ -8,8 +8,6 @@ qa06-check: $(LIB_INPUTS)
 
 build/qa06-cm: tests/app_clipboard_dnd/manager.fsc src/session/clipboard.fsc $(SHARED_INPUTS) | build
 	$(COMPILE) $< -o $@
-build/lopix-screenshot: src/shell/screenshot_tool.fsc src/shared/screenshot.fsc $(SHARED_INPUTS) | build
-	$(COMPILE) $< -o $@
 build/qa06-run: tests/qa06/run.fsc $(SHARED_INPUTS) | build
 	$(COMPILE) $< -o $@
 

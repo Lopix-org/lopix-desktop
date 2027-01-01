@@ -17,9 +17,6 @@ build/tray-plug-app: tests/tray_shell/plug_app.fsc tests/tray_shell/x11.fsc \
 	$(TRAY_SHELL_SOURCES) $(SHARED_INPUTS) | build
 	$(COMPILE) -I tests $< -o $@
 
-build/tray-clock.so: tests/ux/clock.fsc tray-shell.mk | build
-	$(COMPILE) --shared $< -o $@
-
 build/tray-shell-controls: tests/tray_shell/controls.fsc $(TRAY_SHELL_SOURCES) \
 	$(wildcard src/shell/tray_*.fsc) $(wildcard src/notifications/*.fsc) \
 	$(SHARED_INPUTS) | build
@@ -82,7 +79,7 @@ tray-shell-crowd-composite: tray-shell-check $(TRAY_SHELL_DEPS)
 	$(PRIVATE) timeout 120 dbus-run-session -- /build/tray-shell-test composite crowd
 
 tray-shell:
-	@$(MAKE) -j1 -k -f tray-shell.mk \
+	@$(MAKE) LOPIX_SERIAL=1 -k -f tray-shell.mk \
 		tray-shell-controls tray-shell-sni-plain tray-shell-sni-composite \
 		tray-shell-xembed-plain tray-shell-xembed-composite \
 		tray-shell-crowd-plain tray-shell-crowd-composite

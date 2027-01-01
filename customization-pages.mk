@@ -12,9 +12,6 @@ customization-pages-check: $(LIB_INPUTS)
 build/customization-rule-probe: tests/customization/rule_probe.fsc customization-pages.mk $(SHARED_INPUTS) | build
 	$(COMPILE) $< -o $@
 
-build/customization-cups-fixture: tests/customization/cups_fixture.fsc customization-pages.mk $(SHARED_INPUTS) | build
-	$(COMPILE) $< -o $@
-
 build/customization-run: tests/customization/run.fsc $(CUSTOM_INPUTS) | build
 	$(COMPILE) -I tests $< -o $@
 

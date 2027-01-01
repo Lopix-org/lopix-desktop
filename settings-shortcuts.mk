@@ -8,9 +8,6 @@ build/settings-shortcuts-run: tests/settings_shortcuts/run.fsc tests/displays/pa
 	$(COMPILE) -I tests -I tests/shortcuts --check $<
 	$(COMPILE) -I tests -I tests/shortcuts $< -o $@
 
-build/lopix-keys: $(wildcard src/keys/*.fsc) $(SHARED_INPUTS) settings-shortcuts.mk | build
-	$(COMPILE) src/keys/main.fsc -o $@
-
 $(SHORTCUT_SCENES): PRIVATE_EXTRA = --bind "$(CURDIR)/build/$@" /gallery --setenv GSETTINGS_BACKEND memory \
 	--perms 0700 --dir /tmp/runtime --setenv XDG_RUNTIME_DIR /tmp/runtime \
 	--setenv XDG_CONFIG_HOME /tmp/config --setenv XDG_CONFIG_DIRS /tmp/etc \

@@ -7,8 +7,6 @@ desktop-icon-menus-test: $(DESKTOP_ICON_MENUS_CASES)
 
 $(UX_BIN)/desktop-icon-menus-test: tests/desktop_icon_menus/run.fsc tests/desktop_icons/home.fsc tests/settings_frame_access/reader.fsc tests/ux/stage.fsc tests/ux/named.fsc tests/ux/hardware.fsc tests/live/harness.fsc $(wildcard tests/integration/*.fsc) $(SHARED_INPUTS) desktop-icon-menus.mk $(LIVE_STAMP) | $(UX_BIN)
 	$(COMPILE) -I tests $< -o $@
-$(UX_BIN)/desktop-icon-clip: tests/desktop_icon_menus/clip.fsc desktop-icon-menus.mk $(LIVE_STAMP) | $(UX_BIN)
-	$(COMPILE) $< -o $@
 
 $(DESKTOP_ICON_MENUS_CASES): private PRIVATE_EXTRA = --bind "$(CURDIR)/$(LIVE_STAGE)" /opt/lopix/bin --ro-bind "$(CURDIR)/$(UX_BIN)" /opt/ux --bind "$(CURDIR)/build/$@" /out
 # A small drive of its own for the Desktop folder.

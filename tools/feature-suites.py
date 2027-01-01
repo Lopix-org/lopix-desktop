@@ -209,7 +209,7 @@ def copy_tree(root, lane):
     (lane / 'build').mkdir()
     build = root / 'build'
     parts = [p for p in root.iterdir() if p.name not in ('build', '.git')]
-    kept = [p for p in build.iterdir() if p.name.startswith('lopix-')]
+    kept = [p for p in build.iterdir() if p.name.startswith(('lopix-', '.keyring-crypto')) or p.name == '.compile']
     for items, to in ((parts, lane), (kept, lane / 'build')):
         subprocess.check_call(['cp', '-a', '--reflink=auto', '-t', str(to), *map(str, items)])
 

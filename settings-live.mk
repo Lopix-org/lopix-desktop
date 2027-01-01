@@ -19,7 +19,7 @@ settings-live-sound: build/live-audio build/live-player
 settings-live-sound: private PRIVATE_EXTRA += --ro-bind "$(CURDIR)/build/live-audio" $(SOUND_LIBRARY) --ro-bind "$(CURDIR)/build/live-player" $(realpath /usr/bin/pw-play)
 # powerd itself, with a stand-in for the lock screen beside it.
 LIVE_POWER := $(addprefix build/live-page-power/,lopix-powerd lopix-locker logind upower modes)
-build/live-page-power/lopix-powerd: src/session/power_daemon.fsc $(wildcard src/session/*.fsc)
+build/live-page-power/lopix-powerd: $(POWER_DAEMON_INPUTS)
 build/live-page-power/lopix-locker: tests/power_daemon/locker.fsc
 build/live-page-power/logind: tests/power_inhibitors/fixture.fsc
 build/live-page-power/upower: tests/battery/mock.fsc

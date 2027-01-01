@@ -7,9 +7,6 @@ build/tray-interact-menu-app: tests/tray_interact/menu_app.fsc $(TRAY_INTERACT_S
 	$(wildcard src/notifications/*.fsc) $(SHARED_INPUTS) | build
 	$(COMPILE) -I tests $< -o $@
 
-build/tray-clock.so: tests/ux/clock.fsc tray-interact.mk | build
-	$(COMPILE) --shared $< -o $@
-
 build/tray-interact-controls: tests/tray_interact/controls.fsc $(TRAY_INTERACT_SOURCES) \
 	$(wildcard src/shell/tray_*.fsc) $(wildcard src/notifications/*.fsc) $(SHARED_INPUTS) | build
 	$(COMPILE) -I tests $< -o $@
@@ -56,5 +53,5 @@ tray-interact-composite: tray-interact-check $(TRAY_INTERACT_DEPS)
 	$(PRIVATE) timeout 180 dbus-run-session -- /build/tray-interact-test composite
 
 tray-interact:
-	@$(MAKE) -j1 -k -f tray-interact.mk \
+	@$(MAKE) LOPIX_SERIAL=1 -k -f tray-interact.mk \
 		tray-interact-controls tray-interact-plain tray-interact-composite

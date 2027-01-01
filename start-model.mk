@@ -15,9 +15,9 @@ start-model: build/start-model-test
 	$(PRIVATE) timeout 180 dbus-run-session -- /build/start-model-test
 
 start-model-matrix:
-	$(MAKE) -j1 -f start-model.mk -B start-model
-	$(MAKE) -j1 -f start-model.mk -B FLAGS='-O2 --memory=strict' start-model
-	$(MAKE) -j1 -f start-model.mk -B FLAGS='-O2 --memory=full --no-proof-elision -g1' start-model
+	$(MAKE) LOPIX_SERIAL=1 -f start-model.mk -B start-model
+	$(MAKE) LOPIX_SERIAL=1 -f start-model.mk -B FLAGS='-O2 --memory=strict' start-model
+	$(MAKE) LOPIX_SERIAL=1 -f start-model.mk -B FLAGS='-O2 --memory=full --no-proof-elision -g1' start-model
 
 # Disposable negative control; must exit nonzero on the failed assertion.
 start-model-control: build/start-model-test

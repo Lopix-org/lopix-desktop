@@ -45,7 +45,7 @@ build/$(1): tests/$(2).fsc $(QUICK_SOURCES) | build
 	@$$(COMPILE) -I tests $$< -o $$@
 endef
 # A program of the desktop (lopix-…) has its rule in Makefile.
-$(foreach h,$(filter-out lopix-%,$(QUICK_HELPERS)),$(eval $(call QUICK_HELPER,$(firstword $(subst =, ,$(h))),$(lastword $(subst =, ,$(h))))))
+$(foreach h,$(filter-out lopix-% $(addsuffix =%,$(SHARED_HELPERS)),$(QUICK_HELPERS)),$(eval $(call QUICK_HELPER,$(firstword $(subst =, ,$(h))),$(lastword $(subst =, ,$(h))))))
 
 # One private sandbox for each test. Only a failure prints what the test said.
 .PHONY: $(QUICK_TESTS:%=quick-run/%)

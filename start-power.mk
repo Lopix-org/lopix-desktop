@@ -13,9 +13,6 @@ start-power-check: $(LIB_INPUTS)
 	$(SHELL_COMPILE) src/shell/main.fsc -o build/lopix-shell-check
 	! strings build/lopix-shell-check | grep -q mock-bin
 
-build/power-bus.conf: tests/power_inhibitors/bus.conf | build
-	cp $< $@
-
 build/sp-inhibitors-fixture: tests/power_inhibitors/fixture.fsc $(SP_INPUTS) | build
 	$(COMPILE) -I tests $< -o $@
 

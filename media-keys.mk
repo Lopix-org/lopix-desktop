@@ -4,25 +4,21 @@ include desktop-keys.mk
 # the real desktop, with stand-in services, without them, and locked.
 MEDIA_STAGE := build/media-keys-stage
 MEDIA_CASES := $(addprefix media-keys-,services missing locked print commands settings monitors)
-KEYS_PROGRAM := $(wildcard src/keys/*.fsc) src/settings/placement.fsc src/shared/lock_mark.fsc
 .PHONY: media-keys-check media-keys-test $(MEDIA_CASES)
 media-keys-test: media-keys-check $(MEDIA_CASES)
 media-keys-check: $(LIB_INPUTS)
 	$(COMPILE) -I tests --check tests/media_keys/run.fsc
 
-build/lopix-keys: $(KEYS_PROGRAM) media-keys.mk $(SHARED_INPUTS) | build
-	$(COMPILE) src/keys/main.fsc -o $@
-
-$(MEDIA_STAGE)/lopix-keys: $(KEYS_PROGRAM) $(SHARED_INPUTS) $(LIVE_STAMP)
+$(MEDIA_STAGE)/lopix-keys: $(KEYS_PROGRAM) $(LIVE_STAMP)
 	mkdir -p $(MEDIA_STAGE)
 	$(COMPILE) src/keys/main.fsc -o $@
-$(MEDIA_STAGE)/lopix-screenshot: src/shell/screenshot_tool.fsc $(SHARED_INPUTS) $(LIVE_STAMP)
+$(MEDIA_STAGE)/lopix-screenshot: $(SCREENSHOT_INPUTS) $(LIVE_STAMP)
 	mkdir -p $(MEDIA_STAGE)
 	$(COMPILE) $< -o $@
-$(MEDIA_STAGE)/lopix-screenshot-overlay: src/shell/screenshot_overlay.fsc $(SHARED_INPUTS) $(LIVE_STAMP)
+$(MEDIA_STAGE)/lopix-screenshot-overlay: $(OVERLAY_INPUTS) $(LIVE_STAMP)
 	mkdir -p $(MEDIA_STAGE)
 	$(COMPILE) $< -o $@
-$(MEDIA_STAGE)/lopix-recorder: src/record/main.fsc $(wildcard src/record/*.fsc) $(SHARED_INPUTS) $(LIVE_STAMP)
+$(MEDIA_STAGE)/lopix-recorder: $(RECORDER_INPUTS) $(LIVE_STAMP)
 	mkdir -p $(MEDIA_STAGE)
 	$(COMPILE) $< -o $@
 $(MEDIA_STAGE)/.ready: $(KEYS_STAGE)/.ready $(addprefix $(MEDIA_STAGE)/,lopix-keys lopix-recorder lopix-screenshot lopix-screenshot-overlay)

@@ -7,23 +7,15 @@ LIVE_LIGHT ?= 0
 
 LIVE_STAGE := build/live-stage
 LIVE_CAPTURES := build/live-captures
-LIVE_STAMP := build/live-stage/.flags
+LIVE_STAMP := $(LIVE_STAGE)/.flags
 
-.PHONY: live-session-check live-session-test live-session-scale-test live-session-stale-test live-idle-test live-logout-test live-show-desktop-test live-power-test live-lock-test live-effects-test FORCE
+.PHONY: live-session-check live-session-test live-session-scale-test live-session-stale-test live-idle-test live-logout-test live-show-desktop-test live-power-test live-lock-test live-effects-test
 
-# Mirror notifications.mk and power-daemon.mk (not included here, to
-# avoid duplicate Makefile includes). Keep $(LIB_INPUTS) explicit on
-# every staged target below.
-NOTIFICATION_INPUTS = $(wildcard src/notifications/*.fsc) $(SHARED_INPUTS) notifications.mk
-POWER_DAEMON_INPUTS = src/session/power_daemon.fsc src/session/power_coordinator.fsc src/session/idle_source.fsc src/session/power_idle.fsc src/session/idle_settings.fsc src/session/idle_sleep.fsc src/session/sleep_hold.fsc src/session/idle_preferences.fsc src/session/notice.fsc src/session/lock_ctl.fsc src/session/lock_coordinator.fsc src/shared/idle_preferences.fsc src/shared/power_inhibitors.fsc src/shared/brightness.fsc src/shared/backlight.fsc src/session/autostart.fsc src/session/children.fsc power-daemon.mk $(SHARED_INPUTS)
-
-# Rebuild staged binaries when FLAGS, the compiler, or the composite
-# changes. FORCE makes the recipe run every time; cmp keeps the
-# timestamp when nothing changed, so dependents rebuild exactly when
-# the build inputs change.
-$(LIVE_STAMP): FORCE | $(LIVE_STAGE)
-	@printf '%s\n%s\n%s\n' "$(FLAGS)" "$(FICSHC)" "$$(sha256sum "$(abspath $(COMPOSITE))" | cut -d' ' -f1)" > $@.tmp
-	@if [ -f $@ ] && cmp -s $@.tmp $@; then rm -f $@.tmp; else mv $@.tmp $@; fi
+# Keep the stamp steady on no-op builds. Staged copies also track the
+# compositor contents, even if the replacement has an older timestamp.
+$(LIVE_STAMP): FORCE $(BUILD_STAMP) | $(LIVE_STAGE)
+	@{ cat $(BUILD_STAMP); if test -f "$(abspath $(COMPOSITE))"; then sha256sum <"$(abspath $(COMPOSITE))"; fi; } > $@.tmp
+	@if cmp -s $@.tmp $@; then rm -f $@.tmp; else mv $@.tmp $@; fi
 
 live-session-check: $(LIB_INPUTS)
 	$(COMPILE) -I tests --check tests/live/logind.fsc
@@ -37,22 +29,22 @@ live-session-check: $(LIB_INPUTS)
 $(LIVE_STAGE) $(LIVE_CAPTURES):
 	mkdir -p $@
 
-$(LIVE_STAGE)/lopix-wm: src/main.fsc $(WM) $(SHARED_INPUTS) $(LIVE_STAMP) $(LIB_INPUTS) | $(LIVE_STAGE)
+$(LIVE_STAGE)/lopix-wm: $(WM_INPUTS) $(LIVE_STAMP) | $(LIVE_STAGE)
 	$(COMPILE) $< -o $@
 
-$(LIVE_STAGE)/lopix-session: src/session/main.fsc $(wildcard src/session/*.fsc) $(SHARED_INPUTS) $(LIVE_STAMP) $(LIB_INPUTS) | $(LIVE_STAGE)
+$(LIVE_STAGE)/lopix-session: $(SESSION_INPUTS) $(LIVE_STAMP) | $(LIVE_STAGE)
 	$(COMPILE) $< -o $@
 
-$(LIVE_STAGE)/lopix-shell: src/shell/main.fsc $(SHELL_INPUTS) $(LIVE_STAMP) $(LIB_INPUTS) | $(LIVE_STAGE)
+$(LIVE_STAGE)/lopix-shell: $(SHELL_INPUTS) $(LIVE_STAMP) | $(LIVE_STAGE)
 	$(SHELL_COMPILE) $< -o $@
 
-$(LIVE_STAGE)/lopix-settings: $(SETTINGS_ENTRY) $(SETTINGS_INPUTS) $(SETTINGS_STAMP) $(LIVE_STAMP) $(LIB_INPUTS) | $(LIVE_STAGE)
+$(LIVE_STAGE)/lopix-settings: $(SETTINGS_ENTRY) $(SETTINGS_INPUTS) $(SETTINGS_STAMP) $(LIVE_STAMP) | $(LIVE_STAGE)
 	$(COMPILE) $< -o $@
 
-$(LIVE_STAGE)/lopix-notifications: src/notifications/main.fsc $(NOTIFICATION_INPUTS) $(LIVE_STAMP) $(LIB_INPUTS) | $(LIVE_STAGE)
+$(LIVE_STAGE)/lopix-notifications: $(NOTIFICATION_INPUTS) $(LIVE_STAMP) | $(LIVE_STAGE)
 	$(COMPILE) $< -o $@
 
-$(LIVE_STAGE)/lopix-powerd: src/session/power_daemon.fsc $(POWER_DAEMON_INPUTS) $(LIVE_STAMP) $(LIB_INPUTS) | $(LIVE_STAGE)
+$(LIVE_STAGE)/lopix-powerd: $(POWER_DAEMON_INPUTS) $(LIVE_STAMP) | $(LIVE_STAGE)
 	$(COMPILE) $< -o $@
 
 $(LIVE_STAGE)/lopix-composite: $(COMPOSITE) $(LIVE_STAMP) $(LIB_INPUTS) | $(LIVE_STAGE)
@@ -96,10 +88,8 @@ live-logout-test: live-session-check $(LIVE_STAGE)/lopix-wm $(LIVE_STAGE)/lopix-
 	$(PRIVATE) timeout 90 dbus-run-session -- /build/live-logout
 
 # The lock screen while the locker, its keeper and the Shell die.
-$(LIVE_STAGE)-lock/lopix-locker: src/session/locker.fsc $(wildcard src/session/*.fsc) $(SHARED_INPUTS) $(LIVE_STAMP) $(LIB_INPUTS)
+$(LIVE_STAGE)-lock/lopix-locker: $(LOCKER_INPUTS) $(LIVE_STAMP)
 	mkdir -p $(dir $@)
-	$(COMPILE) $< -o $@
-build/lock-check: tests/lock_screen/check.fsc $(LIVE_STAMP) | build
 	$(COMPILE) $< -o $@
 build/live-lock: tests/live/lock.fsc $(wildcard tests/live/*.fsc tests/integration/*.fsc tests/lock_screen/*.fsc) live-session.mk $(SHARED_INPUTS) $(LIVE_STAMP) $(LIB_INPUTS) | build
 	$(COMPILE) -I tests $< -o $@
@@ -134,7 +124,7 @@ $(LIVE_STAGE)/power/.ready: $(LIVE_STAGE)/lopix-wm $(LIVE_STAGE)/lopix-session $
 	cp build/live-locker $(@D)/lopix-locker
 	touch $@
 
-build/live-locker: src/session/locker.fsc $(wildcard src/session/*.fsc) $(SHARED_INPUTS) $(LIVE_STAMP) $(LIB_INPUTS) | build
+build/live-locker: $(LOCKER_INPUTS) $(LIVE_STAMP) | build
 	$(COMPILE) $< -o $@
 
 build/live-lock-check: tests/lock_screen/check.fsc $(LIVE_STAMP) $(LIB_INPUTS) | build
@@ -160,9 +150,9 @@ live-power-test: live-session-check $(LIVE_STAGE)/power/.ready build/live-lock-c
 # expand non-empty.
 STALE_STAGE := build/stale-stage
 STALE_PROGRAMS := $(addprefix $(STALE_STAGE)/lopix-,wm session shell settings notifications powerd composite)
-STALE_MAKE = $(MAKE) -f live-session.mk LIVE_STAGE=$(STALE_STAGE) LIVE_STAMP=$(STALE_STAGE)/.flags FICSHC="bash $(CURDIR)/tests/live/fake-ficshc"
-STALE_CHANGES := wm:src/wm/policy.fsc session:src/session/service.fsc shell:src/shell/art.fsc \
-	settings:src/settings/host.fsc settings:VERSION notifications:src/notifications/wire.fsc powerd:src/session/power_coordinator.fsc
+STALE_MAKE = $(MAKE) -f live-session.mk LIVE_STAGE=$(STALE_STAGE) BUILD_STAMP=$(STALE_STAGE).compile FICSHC="bash $(CURDIR)/tests/live/fake-ficshc"
+STALE_CHANGES := wm:src/wm/policy.fsc session:src/session/service.fsc session:VERSION shell:src/shell/art.fsc \
+	settings:src/settings/host.fsc settings:VERSION notifications:src/notifications/wire.fsc powerd:src/session/power_coordinator.fsc powerd:src/session/power_hold.fsc powerd:VERSION
 live-session-stale-test: $(LIB_INPUTS)
 	@$(foreach v,WM SHARED_INPUTS SHELL_INPUTS SETTINGS_INPUTS NOTIFICATION_INPUTS POWER_DAEMON_INPUTS LIB_INPUTS,$(if $(strip $($(v))),,echo "stale-test: $(v) expands empty"; exit 1;)) :
 	@$(STALE_MAKE) $(STALE_PROGRAMS) FLAGS="-O2 --memory=fast" >$(STALE_STAGE).log

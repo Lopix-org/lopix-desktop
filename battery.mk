@@ -2,8 +2,6 @@ include Makefile
 
 BATTERY_INPUTS = src/shared/battery.fsc tests/battery/mock.fsc tests/battery/client.fsc tests/battery/run.fsc battery.mk $(SHARED_INPUTS)
 
-build/battery-mock: tests/battery/mock.fsc $(BATTERY_INPUTS) | build
-	$(COMPILE) -I tests $< -o $@
 build/battery-client: tests/battery/client.fsc $(BATTERY_INPUTS) | build
 	$(COMPILE) -I tests $< -o $@
 build/battery-run: tests/battery/run.fsc $(BATTERY_INPUTS) | build

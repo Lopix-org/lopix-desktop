@@ -2,8 +2,6 @@ include Makefile
 
 BLUETOOTH_INPUTS = src/shared/bluetooth.fsc tests/bluetooth/fixture.fsc tests/bluetooth/run.fsc bluetooth.mk $(SHARED_INPUTS)
 
-build/bluetooth-fixture: tests/bluetooth/fixture.fsc $(BLUETOOTH_INPUTS) | build
-	$(COMPILE) -I tests $< -o $@
 build/bluetooth-run: tests/bluetooth/run.fsc $(BLUETOOTH_INPUTS) | build
 	$(COMPILE) -I tests $< -o $@
 

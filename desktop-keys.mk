@@ -9,7 +9,7 @@ desktop-keys-test: desktop-keys-check $(KEYS_CASES)
 desktop-keys-check: $(LIB_INPUTS)
 	$(COMPILE) -I tests --check tests/desktop_keys/run.fsc
 
-$(KEYS_STAGE)/lopix-locker: src/session/locker.fsc $(wildcard src/session/*.fsc) $(SHARED_INPUTS) $(LIVE_STAMP)
+$(KEYS_STAGE)/lopix-locker: $(LOCKER_INPUTS) $(LIVE_STAMP)
 	mkdir -p $(KEYS_STAGE)
 	$(COMPILE) $< -o $@
 

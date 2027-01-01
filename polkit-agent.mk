@@ -2,8 +2,6 @@ include Makefile
 
 POLKIT_DIR = tests/polkit_agent
 POLKIT_INPUTS = $(wildcard $(POLKIT_DIR)/*.fsc) $(SHARED_INPUTS)
-POLKIT_AGENT_INPUTS = $(wildcard src/session/*.fsc src/shell/*.fsc) $(POLKIT_INPUTS) polkit-agent.mk
-LOCKER_INPUTS = src/session/locker.fsc src/session/*.fsc $(SHARED_INPUTS) ses05.mk
 
 # Each part has its own server, bus and services, so they run side by side.
 POLKIT_PARTS := polkit-agent-dialog polkit-agent-held polkit-agent-desktop polkit-agent-session polkit-agent-slots
@@ -14,15 +12,6 @@ polkit-agent-check: $(LIB_INPUTS)
 	$(COMPILE) --check $(POLKIT_DIR)/fake_helper.fsc
 	$(COMPILE) --check $(POLKIT_DIR)/fake_logind.fsc
 	$(COMPILE) --check $(POLKIT_DIR)/fake_polkitd.fsc
-
-build/lopix-polkit-agent: src/session/polkit_agent.fsc $(POLKIT_AGENT_INPUTS) | build
-	$(COMPILE) $< -o $@
-
-build/lopix-locker: src/session/locker.fsc $(LOCKER_INPUTS) | build
-	$(COMPILE) $< -o $@
-
-build/lopix-screenshot: src/shell/screenshot_tool.fsc src/shared/screenshot.fsc $(SHARED_INPUTS) polkit-agent.mk | build
-	$(COMPILE) src/shell/screenshot_tool.fsc -o $@
 
 build/fake_helper: $(POLKIT_DIR)/fake_helper.fsc $(SHARED_INPUTS) polkit-agent.mk | build
 	$(COMPILE) $< -o $@

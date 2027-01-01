@@ -5,9 +5,6 @@ QUICK_BT_INPUTS = $(wildcard $(QUICK_BT_DIR)/*.fsc) tests/bluetooth/fixture.fsc 
 	tests/ux/hardware.fsc quick-bluetooth.mk $(SHARED_INPUTS) $(wildcard tests/integration/*.fsc) \
 	$(SHELL_INPUTS)
 
-build/bluetooth-fixture: tests/bluetooth/fixture.fsc $(SHARED_INPUTS) quick-bluetooth.mk | build
-	$(COMPILE) -I tests $< -o $@
-
 build/quick-bluetooth-test: $(QUICK_BT_DIR)/run.fsc $(QUICK_BT_INPUTS) | build
 	$(COMPILE) -I tests $< -o $@
 

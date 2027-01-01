@@ -18,5 +18,3 @@ build/monitor-test: tests/monitors/run.fsc $(wildcard tests/integration/*.fsc) m
 	$(COMPILE) -I tests $< -o $@
 build/monitor-walls: tests/monitors/walls.fsc $(wildcard tests/integration/*.fsc) monitors.mk $(SHARED_INPUTS) | build
 	$(COMPILE) -I tests $< -o $@
-build/lopix-screenshot: src/shell/screenshot_tool.fsc src/shared/screenshot.fsc $(SHARED_INPUTS) | build
-	$(COMPILE) $< -o $@

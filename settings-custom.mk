@@ -19,8 +19,6 @@ $(CUSTOM_SCENES): PRIVATE_EXTRA = --bind "$(CURDIR)/build/$@.out" /gallery --set
 # Never a real printer. Both commands are the fixture.
 custom-printers-graphite custom-printers-silver-200: PRIVATE_EXTRA += --overlay-src /usr/bin --tmp-overlay /usr/bin --ro-bind "$(CURDIR)/build/customization-cups-fixture" /usr/bin/lpstat --ro-bind "$(CURDIR)/build/customization-cups-fixture" /usr/bin/cancel
 custom-printers-graphite custom-printers-silver-200: build/customization-cups-fixture
-build/customization-cups-fixture: tests/customization/cups_fixture.fsc settings-custom.mk $(SHARED_INPUTS) | build
-	$(COMPILE) $< -o $@
 $(CUSTOM_PAGES:%=custom-%-silver-200): PRIVATE_EXTRA += --setenv SILVER 1
 $(CUSTOM_PAGES:%=custom-%-graphite): custom-%-graphite: build/custom-% build/lopix-settings build/lopix-session build/lopix-wm build/lopix-shell
 	mkdir -p build/$@.out

@@ -2,13 +2,7 @@ include Makefile
 
 PROMPT_INPUTS = $(wildcard tests/password_prompt/*.fsc tests/lock_screen/*.fsc tests/session_launcher/wakeups.fsc src/session/*.fsc src/shell/*.fsc) $(SHARED_INPUTS) password-prompt.mk
 
-build/lopix-polkit-agent: src/session/polkit_agent.fsc $(PROMPT_INPUTS) | build
-	$(COMPILE) $< -o $@
-build/lopix-locker: src/session/locker.fsc $(PROMPT_INPUTS) | build
-	$(COMPILE) $< -o $@
 build/prompt-helper: tests/polkit_agent/fake_helper.fsc $(SHARED_INPUTS) password-prompt.mk | build
-	$(COMPILE) $< -o $@
-build/lock-check: tests/lock_screen/check.fsc password-prompt.mk | build
 	$(COMPILE) $< -o $@
 build/prompt-waits: tests/password_prompt/waits.fsc password-prompt.mk | build
 	$(COMPILE) $< -o $@

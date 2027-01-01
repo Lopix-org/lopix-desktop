@@ -2,12 +2,8 @@ include Makefile
 
 LOCK_SCREEN_INPUTS = $(wildcard tests/lock_screen/*.fsc) src/session/*.fsc $(SHARED_INPUTS) lock-screen.mk
 
-build/lopix-locker: src/session/locker.fsc $(LOCK_SCREEN_INPUTS) | build
-	$(COMPILE) $< -o $@
 build/lock-screen-test: tests/lock_screen/run.fsc $(LOCK_SCREEN_INPUTS) | build
 	$(COMPILE) -I tests $< -o $@
-build/lock-check: tests/lock_screen/check.fsc lock-screen.mk | build
-	$(COMPILE) $< -o $@
 build/lock-logind: tests/lock_screen/logind.fsc $(SHARED_INPUTS) lock-screen.mk | build
 	$(COMPILE) $< -o $@
 

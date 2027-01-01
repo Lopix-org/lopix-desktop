@@ -1,7 +1,7 @@
 include notifications.mk
 include power-daemon.mk
 
-build/lopix-session-short: src/session/main.fsc tests/session_restart/restart_short.fsc $(wildcard src/session/*.fsc) $(SHARED_INPUTS) restart-policy.mk | build
+build/lopix-session-short: $(SESSION_INPUTS) tests/session_restart/restart_short.fsc restart-policy.mk | build
 	$(COMPILE) --overlay src/session/restart.fsc tests/session_restart/restart_short.fsc $< -o $@
 
 build/session-restart-real-test: tests/session_restart/real.fsc $(wildcard src/session/*.fsc) $(SHARED_INPUTS) restart-policy.mk | build

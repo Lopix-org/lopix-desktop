@@ -8,9 +8,6 @@ lock-ctl-check: $(LIB_INPUTS)
 	$(COMPILE) --check tests/lock_ctl/mock_locker.fsc
 	$(COMPILE) --check tests/lock_ctl/run.fsc
 
-build/mock-locker: tests/lock_ctl/mock_locker.fsc $(LC_INPUTS) | build
-	$(COMPILE) $< -o $@
-
 build/lock-ctl-test: tests/lock_ctl/run.fsc $(LC_INPUTS) | build
 	$(COMPILE) $< -o $@
 

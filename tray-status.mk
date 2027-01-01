@@ -71,5 +71,5 @@ tray-status-safety: tray-status-check $(TRAY_STATUS_DEPS)
 
 tray-status: tray-status-check $(TRAY_STATUS_DEPS)
 	mkdir -p $(TRAY_STATUS_GALLERY)
-	$(MAKE) -j1 -f tray-status.mk tray-status-plain tray-status-composite \
+	$(MAKE) LOPIX_SERIAL=1 -f tray-status.mk tray-status-plain tray-status-composite \
 		tray-status-realize tray-status-safety

@@ -94,6 +94,21 @@ for product in desktop keyring; do
     grep -q 'desktop and keyring pin different' "$work/error"
 done
 
+# A stale executable beside the current library must fail even for products
+# that happen to compile with an older language version.
+mkdir -p "$work/previous/build"
+ln -s "$ficsh/std" "$work/previous/"
+cp "$ficsh/LICENSE.md" "$work/previous/"
+cat >"$work/previous/build/ficshc" <<'OLD'
+#!/bin/sh
+echo 'ficshc 26.3.4.1 (test)'
+OLD
+chmod +x "$work/previous/build/ficshc"
+if FICSH_ROOT="$work/previous" LOPIX_SELECTIVE=1 sh packaging/sources.sh "$work/bad" apps 2>"$work/error"; then
+    fail 'accepted a stale compiler'
+fi
+grep -q 'expected 26.3.4.2' "$work/error"
+
 mkdir "$work/kit"
 ln -s "$ficsh/build" "$work/kit/"
 cp -R "$ficsh/std" "$ficsh/LICENSE.md" "$work/kit/"

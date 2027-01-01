@@ -22,6 +22,8 @@ if [ "$1" = targets ]; then
         printf "%s{\"target\":\"%s\",\"image\":\"%s\"}", n++ ? "," : "[", $1, $2 } END { print "]" }'
     exit
 fi
+here=$(cd "$(dirname "$0")" && pwd)
+start=$(date +%s)
 target=$1 recipes=$(cd "$2" && pwd)
 mkdir -p "$3"
 out=$(cd "$3" && pwd)
@@ -31,6 +33,8 @@ others() { grep -v '^lopix\|^rpmlib(\|^config(\|^$' | sort -u; }
 
 case $target in
 arch)
+    pacman-key --init
+    pacman-key --populate
     pacman -Syu --noconfirm --needed
     id builder >/dev/null 2>&1 || useradd --create-home builder
     cp -r "$recipes/arch" /build
@@ -41,9 +45,7 @@ arch)
     sed -n 's/^\t\(make\)\{0,1\}depends = \([^<>=]*\).*/\2/p' /tmp/srcinfo | others >/tmp/needs
     xargs pacman -S --noconfirm --needed --asdeps </tmp/needs
     runuser -u builder -- env PACKAGER='Lopix <packages@lopix.org>' JOBS="$(nproc)" makepkg
-    cp lopix*.pkg.tar.zst "$out/"
-    pacman -Udd --noconfirm "$out"/*.zst
-    pacman -Qq | grep '^lopix' | xargs pacman -Qlq >/tmp/files ;;
+    cp lopix*.pkg.tar.zst "$out/" ;;
 debian* | ubuntu*)
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -q
@@ -52,12 +54,7 @@ debian* | ubuntu*)
     cd /build/lopix*/
     if [ -n "$engine" ]; then mkdir engines; cp "$engine" engines/; fi
     dpkg-buildpackage -b -us -uc
-    cp ../lopix*.deb "$out/"
-    for file in "$out"/*.deb; do dpkg-deb -f "$file" Depends; done | tr ',' '\n' |
-        sed 's/^ *//; s/ .*//' | others >/tmp/needs
-    xargs apt-get install -qy --no-install-recommends </tmp/needs
-    dpkg --force-depends -i "$out"/*.deb
-    for file in "$out"/*.deb; do dpkg-deb -f "$file" Package; done | xargs dpkg -L >/tmp/files ;;
+    cp ../lopix*.deb "$out/" ;;
 fedora* | openmandriva*)
     family=${target%%[0-9-]*}
     dnf install -y rpm-build make findutils tar gzip ${engine:+brotli zstd}
@@ -66,15 +63,16 @@ fedora* | openmandriva*)
     [ -z "$engine" ] || cp "$engine" /build/SOURCES/
     # OpenMandriva would otherwise build for the processor of this computer.
     rpmbuild --target x86_64 --define '_topdir /build' -bb /build/SOURCES/*.spec
-    cp /build/RPMS/x86_64/lopix*.rpm "$out/"
-    rpm -qp --requires "$out"/*.rpm | others >/tmp/needs
-    xargs -d '\n' dnf install -y --setopt=install_weak_deps=False </tmp/needs
-    rpm -i --nodeps --nosignature "$out"/*.rpm
-    rpm -qa 'lopix*' | xargs rpm -ql >/tmp/files ;;
+    cp /build/RPMS/x86_64/lopix*.rpm "$out/" ;;
 *) echo "build: no target $target" >&2; exit 2 ;;
 esac
 
 ls -l "$out"
+built=$(date +%s)
+sh "$here/native.sh" "$target" "$out" "${PRODUCT:-${recipes##*/}}"
+if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+    echo "$target native build $((built-start)) s. Installation, upgrade check and removal $(($(date +%s)-built)) s." >>"$GITHUB_STEP_SUMMARY"
+fi
 while read -r file; do
     [ -f "$file" ] && [ ! -L "$file" ] || continue
     LD_LIBRARY_PATH=/opt/lopix-celest/engine/lib ldd -r "$file" 2>/dev/null |

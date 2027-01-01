@@ -29,12 +29,22 @@ Ubuntu 24.04 and 26.04, Fedora 44 and 45, and OpenMandriva Rock and ROME. The
 list is in [build.sh](../packaging/build.sh). Ubuntu 24.04 has OpenSSL 3.0, so there
 is no keyring for it, and Crisp plays no videos there because it needs FFmpeg 7.
 
-The recipes of all products are here in `packaging/`. The programs contain the
-library revision that they pin, not the `lopix-libs` package.
+The recipes of all products are here in `packaging/`. Each program builds
+against the library revision in its own `dependencies.lock` file.
 
 ## Prepare the source
 
-Keep six Git checkouts next to each other. Run the commands below from
+For a single product, [inputs.sh](../packaging/inputs.sh) lists the checkouts
+to place side by side. For example, Server needs just Server and Desktop.
+From `lopix-desktop` with `FICSH_ROOT` set, run
+
+```sh
+sh packaging/inputs.sh server
+LOPIX_SELECTIVE=1 sh packaging/sources.sh build/pkg server
+```
+
+The aggregate export also prepares the combined source tree used by the
+layout and bundle tests. Keep six Git checkouts next to each other and run it from
 `lopix-desktop`, alongside `lopix-apps`, `lopix-composite`, `lopix-keyring`,
 `lopix-libs` and `lopix-server`. Use GNU Make, Git, GNU tar, gzip and
 FicshScript 26.3.4.2. The toolchain directory must include `build/ficshc`,
@@ -85,6 +95,19 @@ packages and looks for missing libraries. For Celest, put the engine that
 sh packaging/build.sh debian13 build/pkg/server /tmp/packages
 ```
 
+[native.sh](../packaging/native.sh) makes a temporary candidate repository
+in the container. Pacman, APT or DNF resolves dependencies, installs the
+candidate, removes it and installs it again. The test compares package names
+and installed versions with the built files. Only the local candidate repository
+accepts unsigned packages. Other Lopix products come from the public repository
+after checking its key fingerprint. A missing required product fails this target.
+Ubuntu 24.04 omits the Keyring dependency and the desktop keyring package.
+
+The release jobs set `LOPIX_UPGRADE=1` and `LOPIX_VERSION` to the proposed
+version. If lopix.org offers a different version, the test installs that first
+and upgrades it from the candidate repository. These checks change package
+sources and install and remove software. Discard the container afterward.
+
 Or use the distribution’s own tools.
 
 | Target | Location under `build/pkg/PRODUCT/` | Build step |
@@ -130,41 +153,85 @@ the binaries. See [NOTICE](../NOTICE) for artwork and branding terms.
 sh packaging/release.sh celest 1.0.0-alpha.3
 ```
 
-This writes the version, turns `## Unreleased` in the changelog into that
-version, commits and pushes. The new `VERSION` on `main` starts the
-[Release workflow](../.github/workflows/release.yml), which
+This updates the version and changelog, commits and pushes. A change to
+`VERSION` on `main` starts the [Release workflow](../.github/workflows/release.yml).
+To rehearse, run it manually with **Publish** off. Desktop can rehearse any
+product on a branch. A rehearsal uses a temporary signing key and keeps the
+signed example for three days.
 
-1. builds the packages of each distribution in a clean container of it, installs
-   them and looks for missing libraries. These jobs have no access to the key.
-2. signs them with [sign.sh](../packaging/sign.sh) and publishes the release.
-   Its text comes from the changelog, or else from the commits since the last
-   release.
-3. waits until lopix.org offers the new version, which takes up to ten minutes.
-   People then get it with their next update. The other products stay as they are.
+### Inputs and publication
 
-If one distribution doesn’t build, the others are released without it. It keeps
-its last version, and lopix.org shows it as outdated. Choose **Re-run failed
-jobs** once the cause is gone, and its packages join the same release.
+Sibling workflows set both the ref in `uses` and the `packaging_sha` input to
+the same full, reviewed Desktop commit. Update these together after that commit
+is available on GitHub. Give the caller `contents: write` and `actions: read`.
+Desktop itself uses the triggering commit. Only the product’s own repository
+can publish it.
 
-To check the result, start **Try the installer** under **Actions** of `lopix-desktop`.
-It runs the public command in a container of every distribution.
+1. Source preparation saves the chosen commits, library pins, compiler and
+   optional engine checksums and target image digests in the `frozen` artifact.
+   It checks cached downloads and exports just the selected repositories.
+   [recipes.sh](../packaging/recipes.sh) packs one source archive, one compiler
+   and any engine alongside the native recipes. The `release-manifest.json`
+   file records the frozen inputs, source and recipe hashes, and signing script
+   and workflow revisions. Every target checks the archive and unpacker before
+   running them.
+2. Each distribution builds and checks its own packages. The resulting
+   artifact includes their checksums and the manifest digest. A distribution
+   that fails keeps the version already offered there. Successful distributions
+   can ship immediately.
+3. One writer per product and version checks the manifest, its independent
+   checkout of Desktop and any existing release assets. Only this job uses
+   the protected `release` environment. Its signing step runs only for new
+   targets. [sign.sh](../packaging/sign.sh) signs the packages and indexes.
+   The workflow saves those exact bytes in an Actions artifact before upload.
+4. Publication starts with a draft. The manifest and each `SHA256-TARGET.json`
+   record bind the native and signed digests to the selected inputs. Package
+   files go up before the indexes that lopix.org watches. The draft becomes
+   public after the last index. The release notes use the changelog or recent
+   commit subjects.
+5. A separate read-only job checks all published targets, including any
+   completed in previous attempts. The summary shows build, signing,
+   publication and the actual version offered on each target. The site sync
+   runs independently. The verifier checks up to 45 times, 20 seconds apart.
 
-You can also edit `VERSION` on GitHub, together with the version in
-`manifest.toml` where there is one. A failed run changes nothing for users. Fix
-the cause and choose **Re-run all jobs**.
+The job summaries also record preparation, build and installation timings,
+cache hits, skipped builds, signing, publication and discovery. The runner
+report shows queue time when available, elapsed runner minutes through the
+report step and compressed artifact sizes. Publication counts API response
+and upload bytes. These figures exclude network overhead and billing rounding.
 
-Don't push changes to `.github/workflows/` while a release is running. GitHub then
-refuses to publish it with an HTTP 403. If that happens, push the workflows of the
-release to `main` again, choose **Re-run failed jobs** and then repeat the change.
+### Recover an interrupted release
 
-To only build the packages, start the workflow by hand under **Actions**. They
-are in the artifacts of the run for two weeks. In `lopix-desktop` you can choose
-any product there, to try a change of the recipes on a branch. The run also signs
-them with a key of its own, to show that a release would work.
+| What happened | What to do |
+| --- | --- |
+| A distribution failed | Fix the external cause and choose **Re-run failed jobs**. The new packages join the existing release. |
+| An upload stopped or the release is still a draft | Retry the failed job. It checks the saved digests, restores missing files from the signed artifact and finishes the draft. Matching targets succeed without another upload or signature. |
+| Publication succeeded but the site timed out | Re-run only **verify**, or run [Verify a release on lopix.org](../.github/workflows/verify-release.yml) in Desktop with the product and version without `v`. Check the server’s `lopix-sync` log if the expected version stays missing. |
+| A lookup failed | Check the reported HTTP status, repository permissions or connection. Retry after correcting the cause. Only a successful listing can establish that a release is absent. |
+| A digest, commit or manifest conflicts | Stop and inspect the original run. The workflow refuses to overwrite assets or adopt an older release without a manifest. A source or packaging change needs a new version. |
 
-The workflow signs with a key in the `release` environment of each repository. Run `sh packaging/setup-signing.sh` once to put it
-there. Only workflows on `main` can use it, so whoever can push to `main` of
-these repositories can release. Keep two-factor login on for them.
+**Re-run all jobs** reuses frozen inputs and completed artifacts from the
+same run. The workflow requests 30 days of retention. If an incomplete
+target’s signed artifact expires, recovery requires the original signed
+bytes. Do not replace them with new signatures under the same version.
+
+Keep workflow changes out of an active release. If GitHub refuses publication
+with HTTP 403 after a workflow change, check permissions and the workflow
+revision before retrying. To check the public command after publication,
+start **Try the installer** in Desktop.
+
+Set up the signing key once with `sh packaging/setup-signing.sh`. Only
+`main` can use each repository’s `release` environment. Protect that branch
+and require two-factor authentication for maintainers.
+
+For offline failure and retry checks, run these from Desktop with Python
+3.11 or newer and jq. The fixtures use a disposable store, simulated
+signatures and fake package managers.
+
+```sh
+python3 tests/packaging/release.py
+sh tests/packaging/native.sh
+```
 
 ## Release versions
 
@@ -189,9 +256,9 @@ an `alpha.0` suffix with the commit time and a digest of the source revisions.
 | Fedora 45 package | `1.0.0~alpha.1-1.fc45` | `1.0.0-1.fc45` |
 | OpenMandriva package, before the distribution tag | `1.0.0~alpha.1-1` | `1.0.0-1` |
 
-For a packaging-only fix, increment the affected recipe's `pkgrel`,
-Debian revision or RPM `Release`. Reset it to 1 for each new version of the product.
-Keep the same upstream archives for packaging-only rebuilds.
+The release workflow currently publishes revision 1. Once indexed, that
+version is immutable. A packaging-only revision needs a distinct release
+identity and consistent ordering in Arch, Debian and RPM before it can ship.
 
 Run `sh tests/packaging/versions.sh` to check the translations and upgrade
 order. The test uses `vercmp`, `dpkg` and `rpm` when available.

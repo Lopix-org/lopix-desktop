@@ -25,7 +25,7 @@ tray-embed-composite: build/tray-embed-test
 tray-embed: tray-embed-check tray-embed-plain tray-embed-composite
 
 # tray-host
-TRAY_HOST_INPUTS = $(wildcard src/shell/tray_host*.fsc) \
+TRAY_HOST_INPUTS = $(wildcard src/shell/tray_host*.fsc) src/shell/tray_connections.fsc \
 	$(wildcard src/shell/tray_watch*.fsc) $(wildcard src/shell/tray_item*.fsc) \
 	$(wildcard src/notifications/*.fsc) $(SHARED_INPUTS) mk/suites/tray/checks.mk
 $(call test-program,tray-host-test,tray_host/run,$(wildcard tests/tray_host/*.fsc) $(TRAY_HOST_INPUTS))
@@ -57,13 +57,13 @@ tray-item: tray-item-check build/tray-item-fixture build/tray-item-test
 	$(PRIVATE) timeout 45 dbus-run-session -- /build/tray-item-test
 
 # tray-live
-TRAY_LIVE_INPUTS = $(wildcard src/shell/tray_live*.fsc) $(wildcard src/shell/tray_host*.fsc) \
+TRAY_LIVE_INPUTS = $(wildcard src/shell/tray_live*.fsc) $(wildcard src/shell/tray_host*.fsc) src/shell/tray_connections.fsc \
 	$(wildcard src/shell/tray_watch*.fsc) $(wildcard src/shell/tray_item*.fsc) \
 	$(wildcard src/shell/tray_menu*.fsc) $(wildcard src/shell/tray_view*.fsc) \
 	$(wildcard src/notifications/*.fsc) $(SHARED_INPUTS) mk/suites/tray/checks.mk
 
 build/tray-live-host-fixture: tests/tray_host/fixture.fsc \
-	$(wildcard src/shell/tray_host*.fsc) $(wildcard src/shell/tray_watch*.fsc) \
+	$(wildcard src/shell/tray_host*.fsc) src/shell/tray_connections.fsc $(wildcard src/shell/tray_watch*.fsc) \
 	$(wildcard src/shell/tray_item*.fsc) $(SHARED_INPUTS) mk/suites/tray/checks.mk | build
 	$(BUILD_TEST)
 

@@ -38,6 +38,7 @@ def load(root):
     """Resolve the explicit schedule, including files that only have exclusions."""
     suites, left, errors = [], [], []
     paths = {}
+    file_targets = {}
     current = None
     for number, line in enumerate((root / TABLE).read_text().splitlines(), 1):
         if not line or line.startswith('#'):
@@ -57,8 +58,8 @@ def load(root):
             if not re.fullmatch(r'(mk/suites/([a-z0-9-]+/)*)?[a-z0-9-]+\.mk', path):
                 errors.append(f'{where}: invalid suite path {path}')
                 continue
-            if path in paths.values() or not (root / path).is_file():
-                errors.append(f'{where}: duplicate or missing file {path}')
+            if not (root / path).is_file():
+                errors.append(f'{where}: missing file {path}')
                 continue
             if load_mode not in ('alone', 'paired') or schedule not in ('batch', 'serial', 'checkout'):
                 errors.append(f'{where}: invalid loading or scheduling mode')
@@ -66,7 +67,10 @@ def load(root):
             paths[mk] = path
             files = (['-f', 'Makefile'] if load_mode == 'paired' else []) + ['-f', path]
             current = Suite(mk, [], None, files, schedule == 'serial', schedule == 'checkout')
-            assigned, policies = set(), set()
+            # Related suites can use one fragment. Keep each invocation
+            # separate and reject goals registered twice in that file.
+            assigned = file_targets.setdefault(path, set())
+            policies = set()
         if current is None:
             errors.append(f'{where}: expected a suite before a continuation')
             continue

@@ -41,8 +41,12 @@ They export committed sources and need the adjacent product repositories.
   [mk/programs](mk/programs) and use them in both normal and staged builds.
   Shared test services live in [mk/fixtures](mk/fixtures). The compiler,
   sandbox and test helpers are in [mk/common](mk/common).
-* Add a suite under [mk/suites](mk/suites) and register it in
-  [feature-suites.tsv](feature-suites.tsv). Keep its ID when moving it.
+* Put ordinary tests in a shared fragment under [mk/suites](mk/suites)
+  with the same subsystem and include requirements. For example, the
+  [WM checks](mk/suites/wm/checks.mk) use the main Makefile. Scope options
+  to their targets. Give suites with special setup their own file.
+* Register the suite in [feature-suites.tsv](feature-suites.tsv). Keep its
+  ID when moving it. Register each goal once per file.
   The runner loads each suite in its own Make process. Use `alone` for
   `-f FILE` or `paired` for `-f Makefile -f FILE`. Use `serial` for suites
   that need a separate invocation per goal. Add a reason for each

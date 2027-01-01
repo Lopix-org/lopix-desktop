@@ -45,8 +45,9 @@ endif
 BUILD_STAMP ?= build/.compile
 .PHONY: FORCE
 $(BUILD_STAMP): FORCE | build
-	@printf '%s\n' "$(COMPILE)" "LOPIX_FICSHC=$(LOPIX_FICSHC)" "CRYPTO_ABI=$(CRYPTO_ABI)" > $@.tmp
-	@if cmp -s $@.tmp $@; then rm -f $@.tmp; else mv $@.tmp $@; fi
+	@set -e; tmp=$@.$$$$; trap 'rm -f "$$tmp"' EXIT; \
+	printf '%s\n' "$(COMPILE)" "LOPIX_FICSHC=$(LOPIX_FICSHC)" "CRYPTO_ABI=$(CRYPTO_ABI)" >"$$tmp"; \
+	cmp -s "$$tmp" $@ || mv -f "$$tmp" $@
 
 LIB_INPUTS += $(BUILD_STAMP) $(wildcard $(FICSHC) $(LOPIX_FICSHC))
 SHARED_INPUTS := $(wildcard src/shared/*.fsc) $(LIB_INPUTS) Makefile dependencies.lock mk/common/compiler.mk

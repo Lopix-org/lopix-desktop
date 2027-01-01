@@ -36,7 +36,7 @@ class Schedule(unittest.TestCase):
         # On intentional coverage changes, review the output before updating these.
         for option, expected in [
             ('--list', 'ac693d4d012787edb1b0bf23af19e86064389eb7d0f33f3fbb73e44878a08175'),
-            ('--table', 'd09d1f82fb8f748c667a8ae276979afcd9ed2e1c9ac0da31d148741bc8b16903'),
+            ('--table', '506cbfc7c0ad34563f82a029d9f09c51d666bc4f99f3b50c7df946253b6ca432'),
         ]:
             output = command(sys.executable, RUNNER, '--root', '.', option, check=True).stdout
             self.assertEqual(hashlib.sha256(output).hexdigest(), expected, option)
@@ -89,6 +89,10 @@ class Schedule(unittest.TestCase):
                         '\t\t\t\tskip\tfirst-test\tduplicate goal\n', '\t\t\t\tknown\tother\n']:
                 table.write_text(registered + bad)
                 self.assertTrue(load(root)[2], bad)
+            table.write_text(registered + registered.replace('first', 'second'))
+            combined, _, errors = load(root)
+            self.assertFalse(errors)
+            self.assertEqual([s.targets for s in combined], [['first-test'], ['second-test']])
             table.write_text(registered + '\t\t\t\tknown\tother\tdepends on a timing fix\n')
             suites, _, errors = load(root)
             self.assertEqual(errors, [])

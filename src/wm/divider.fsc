@@ -6,13 +6,16 @@
 // A screen reader sees it as a split with a value meanwhile.
 import wm.activation as activation
 import wm.beside as be
+import wm.dress as dress
 import wm.frame
 import wm.keyboard as keyboard
 import wm.placing as placing
 import wm.policy
 import wm.preview as outline
 import wm.prompt as prompt
+import wm.protocol as protocol
 import wm.registry
+import wm.resize as resize
 import wm.returning as returning
 import wm.switcher as sw
 import wm.teams as teams
@@ -36,29 +39,68 @@ const LINES = 32
 // Logical pixels on each side of the line, as wide as the edge of a frame.
 const BAND = 4.0
 const HOVER_MS = 150
-const STEP_MS = 16
 const HALF = 6.0
 const KEY_STEP = 10.0
 const READER_LAST_MS = 300
 const NAME = "Divider between windows"
 
 // The windows of one team that are seen, and their places.
-struct Row { ids: [be.MOST]u32, parts: [be.MOST]be.Part, least: [be.MOST]i64, count: i64, gap: i64, work: Rect }
+struct Row {
+    ids: [be.MOST]u32, slots: [be.MOST]i64, parts: [be.MOST]be.Part, least: [be.MOST]i64,
+    count: i64, gap: i64, work: Rect, team: u32,
+}
 struct Line { window: u32, first: u32, seam: be.Seam, box: Rect, above: u32 }
 var lines: [LINES]Line
 var count: i64
 var stale: bool
 var restack: bool
+var floating_motion: bool
+var deferred: bool
 
-fn look_again() { stale = true }
+fn look_again() {
+    if floating_motion { deferred = true } else { stale = true }
+}
 fn order_changed() { stale = true; restack = true }
 
+// Index the visible members in registry order once per refresh. A bucket
+// can hold several team numbers, so together still checks the number.
+struct Members { heads: [LIMIT]i64, next: [LIMIT]i64 }
+// For tests: registry entries visited while collecting teams.
+var member_visits: i64
+fn bucket(team: u32) -> i64 { return team as i64%LIMIT }
+fn index_members(m: *Members) {
+    member_visits += clients.len
+    for i in 0..clients.len rev {
+        let c = &clients.data[i]
+        if c.team == 0 || !be.seen(c) || !be.seated(c) { continue }
+        let k = bucket(c.team)
+        m.next[i] = m.heads[k]
+        m.heads[k] = i+1
+    }
+}
+// Slots speed up the common case. A removal can compact the registry while
+// a line is held, so the XID remains authoritative.
+fn member(r: *const Row,i: i64) -> *Client {
+    let j = r.slots[i]
+    if j < clients.len && clients.data[j].id == r.ids[i] { return &clients.data[j] }
+    return find(r.ids[i])
+}
 fn gather(c: *const Client, out: *Row) {
-    *out = Row { work:c.work }
-    for &d in clients.data[..clients.len] {
+    gather_from(c,out,null)
+}
+fn gather_from(c: *const Client,out: *Row,m: *const Members) {
+    *out = Row { work:c.work,team:c.team }
+    var next = 1
+    if m != null { next = m.heads[bucket(c.team)] }
+    while next > 0 && next <= clients.len {
+        member_visits += 1
+        let i = next-1
+        let d = &clients.data[i]
+        if m != null { next = m.next[i] } else { next += 1 }
         if out.count == be.MOST { return }
         if (d.id != c.id && !be.together(c,d)) || !be.seen(d) || !be.seated(d) { continue }
         out.ids[out.count] = d.id
+        out.slots[out.count] = i
         out.parts[out.count] = be.part_of(d)
         if zoned(d) && d.spot.room as i64 > out.gap { out.gap = d.spot.room as i64 }
         out.count += 1
@@ -89,10 +131,11 @@ fn exposed(r: *const Row, s: *const be.Seam, box: Rect, above: *u32) -> bool {
     var high = -1
     for i in 0..r.count {
         if ((s.low|s.high) & be.bit(i)) == 0 { continue }
-        let c = find(r.ids[i])
+        let c = member(r,i)
         if c.rank < low { low = c.rank }
         if c.rank > high { high = c.rank; *above = outer(c) }
     }
+    if high <= low+1 { return true }
     for &d in clients.data[..clients.len] {
         if be.seen(d) && d.rank > low && d.rank < high && meets(box,framed(d)) {
             var mine = false
@@ -120,21 +163,23 @@ fn same_box(a: Rect, b: Rect) -> bool { return a.x == b.x && a.y == b.y && a.w =
 
 fn refresh() {
     stale = false
+    deferred = false
     let again = restack
     restack = false
     var n: i64
     if teams.on() {
+        var members: Members
+        index_members(&members)
         var done: [LINES]u32
         var several: i64
         for &c in clients.data[..clients.len] {
             if c.team == 0 || !be.seen(c) || !be.seated(c) || n == LINES || several == LINES { continue }
-            // A team has one row for each of its places that belong together.
-            var r: Row
-            gather(c,&r)
-            if r.count < 2 || r.ids[0] != c.id { continue }
             var known = false
-            for t in done[..several] { if t == c.team { known = true } }
+            for t in done[..several] { if t == c.team { known = true; break } }
             if known { continue }
+            var r: Row
+            gather_from(c,&r,&members)
+            if r.count < 2 || r.ids[0] != c.id { continue }
             done[several] = c.team
             several += 1
             var found: [LINES]be.Seam
@@ -188,11 +233,73 @@ fn show_mark(r: *const Row, s: *const be.Seam, above: u32) {
     marked_box = box
 }
 
+// ---- one resize handshake for each window ------------------------------------
+
+// wm.resize normally serves one floating drag. Run the same handshake for
+// each member on this single event thread, restoring the floating drag before
+// returning to dispatch. The request serial, rate and extension data belong to
+// the connection and stay shared. Never keep a pointer into the registry.
+struct Handshake {
+    flight: resize.Flight, deadline: i64, alarm: u32, bypass: bool, misses: i64, next_frame: i64,
+    drawn: u32, drawn_on: u32, leaf: u32, nest: u32, heard: u32, margin_w: i32, margin_h: i32,
+    told: u32, told_place: Rect,
+}
+var replies: [be.MOST]Handshake
+var participants: i64
+
+fn exchange(p: *Handshake) {
+    let save = Handshake { flight:resize.flight,deadline:resize_deadline,alarm:resize.alarm,
+        bypass:resize.bypass,misses:resize.misses,next_frame:resize.next_frame,
+        drawn:resize.drawn,drawn_on:resize.drawn_on,leaf:resize.leaf,nest:resize.nest,
+        heard:resize.heard,margin_w:resize.margin_w,margin_h:resize.margin_h,
+        told:resize.told,told_place:resize.told_place }
+    resize.flight = p.flight; resize_deadline = p.deadline; resize.alarm = p.alarm
+    resize.bypass = p.bypass; resize.misses = p.misses; resize.next_frame = p.next_frame
+    resize.drawn = p.drawn; resize.drawn_on = p.drawn_on; resize.leaf = p.leaf; resize.nest = p.nest
+    resize.heard = p.heard; resize.margin_w = p.margin_w; resize.margin_h = p.margin_h
+    resize.told = p.told; resize.told_place = p.told_place
+    *p = save
+}
+fn retire_replies() {
+    for &p in replies[..participants] {
+        exchange(p)
+        resize.retire()
+        exchange(p)
+        *p = Handshake {}
+    }
+    participants = 0
+}
+fn observe(e: *const Event) {
+    if participants == 0 { return }
+    // A new drag must not inherit subscriptions or previews from a release.
+    if !held_line.on && (dragging != 0 || e.kind == 4) { retire_replies(); return }
+    let now = os.os_clock_ns()
+    for &p in replies[..participants] {
+        if !p.flight.on { continue }
+        if now < p.deadline && e.kind != protocol.sync_info.alarm_event && e.kind != resize.damage_event &&
+           !(p.leaf != 0 && e.kind >= 16 && e.kind <= 22) { continue }
+        exchange(p)
+        if resize.complete_at(e,now) { resize.done() }
+        exchange(p)
+    }
+}
+// A delayed answer holds the shared boundary. Each member owns its alarm,
+// damage history and timeout, even when another member has already answered.
+fn next_reply() -> i64 {
+    var deadline: i64
+    for &p in replies[..participants] {
+        if p.flight.on && (deadline == 0 || p.deadline < deadline) { deadline = p.deadline }
+    }
+    return deadline
+}
+
 // ---- moving ------------------------------------------------------------------
 
-struct Before { tile: Handle, spot: Spot }
+struct Before { tile: Handle, spot: Spot, hints: Hints, top: i32, border: i32, caption: i32, counter: u32 }
 struct HeldLine {
     on: bool, keys: bool, asker: u32, anchor: u32, row: Row, seam: be.Seam, before: [be.MOST]Before,
+    // The visible divider may lead the last group of ConfigureWindow requests.
+    sent: [be.MOST]be.Part, pending: bool,
     // asker is the program's window that asked for it, else 0.
     // Where the line is asked to be, in pixels, and the way from there to the hand.
     want: i32, asked: bool, slip: i32, moved: bool, next: i64, line: i64, above: u32,
@@ -203,10 +310,14 @@ var ask: u32 // The menu wants the keys for this window.
 fn busy() -> bool { return held_line.on || ask != 0 }
 
 fn hold(id: u32, s: *const be.Seam, r: *const Row) {
+    retire_replies()
+    participants = r.count
     held_line = HeldLine { on:true,anchor:id,row:*r,seam:*s,line:-1 }
     for i in 0..r.count {
-        let c = find(r.ids[i])
-        held_line.before[i] = Before { tile:c.tile,spot:c.spot }
+        let c = member(r,i)
+        if resize.flight.client == c.id { resize.retire() }
+        held_line.sent[i] = r.parts[i]
+        held_line.before[i] = Before { tile:c.tile,spot:c.spot,hints:c.hints,top:c.top,border:c.border,caption:c.caption_floor,counter:c.counter }
         held_line.row.least[i] = be.least_part(c,s.upright)
     }
     held_line.want = along(r.work,s.upright,s.at)
@@ -231,12 +342,14 @@ fn begin(i: i64, e: *const Event) {
 // True when the divider takes that.
 fn edge_asked(c: *const Client, hit: Handle, x: i32, y: i32, pressed: u32) -> bool {
     if held_line.on || c.team == 0 || !teams.on() || !be.seated(c) || (hit.x != 0) == (hit.y != 0) { return false }
-    if stale { refresh() }
+    if stale || deferred { refresh() }
     for i in 0..count {
         let s = &lines[i].seam
         if s.upright != (hit.x != 0) { continue }
         var r: Row
-        gather(find(lines[i].first),&r)
+        let first = find(lines[i].first)
+        if first == null || first.team != c.team { continue }
+        gather(first,&r)
         for k in 0..r.count {
             if r.ids[k] != c.id { continue }
             var side = s.low
@@ -271,7 +384,11 @@ fn turn_to(upright: bool) -> bool {
         let k = be.seam_beside(found[..n],i,upright)
         if k < 0 { return false }
         held_line.seam = found[k]
-        for j in 0..r.count { r.least[j] = be.least_part(find(r.ids[j]),upright) }
+        for j in 0..r.count {
+            var c = *member(r,j)
+            seat(&c,r.parts[j],&held_line.before[j])
+            r.least[j] = be.least_part(&c,upright)
+        }
         held_line.want = along(r.work,upright,held_line.seam.at)
         return true
     }
@@ -295,6 +412,53 @@ fn seat(c: *Client, p: be.Part, before: *const Before) {
     c.spot = Spot {}
     if whole { c.tile = be.tile_of(p) } else { c.spot = be.spot_at(p,before.spot.gap,before.spot.room) }
 }
+// While a program draws, the compositor can follow the pointer with the old
+// pictures. Use the same cells on both sides, without touching live geometry.
+fn preview_sizes() {
+    if !dress.able { return }
+    let g = &held_line
+    for i in 0..g.row.count {
+        let p = &replies[i]
+        if p.told == 0 && be.same_part(g.sent[i],g.row.parts[i]) { continue }
+        var c = *member(&g.row,i)
+        seat(&c,g.row.parts[i],&g.before[i])
+        let wanted = client_rect(c,c.work)
+        exchange(p)
+        if resize.told == 0 { resize.tell(outer(&c),resize.place_of(&c,wanted),1) }
+        else { resize.follow(&c,wanted) }
+        exchange(p)
+    }
+}
+// Apply a whole row together, giving up space before the other side grows.
+// Increments may change the cell without changing the client size.
+fn send_sizes() {
+    let g = &held_line
+    for shrinking in [true,false] {
+        for i in 0..g.row.count {
+            let part = g.row.parts[i]
+            let old = g.sent[i]
+            if be.same_part(old,part) || (be.area_of(part) < be.area_of(old)) != shrinking { continue }
+            let c = member(&g.row,i)
+            if c == null { continue }
+            let prior = client_rect(*c,c.work)
+            returning.stay(c)
+            seat(c,part,&g.before[i])
+            g.sent[i] = part
+            let after = client_rect(*c,c.work)
+            let size = prior.w != after.w || prior.h != after.h
+            let p = &replies[i]
+            exchange(p)
+            if size { resize.begin(c,after,server_time) } else { resize.follow(c,after) }
+            if !same_box(prior,after) { placing.apply(c) }
+            if size { resize.size_sent() }
+            exchange(p)
+        }
+    }
+    g.pending = false
+    // An acknowledgement can arrive long after the last pointer frame.
+    // Measure the next interval from this batch of actual size requests.
+    g.next = os.os_clock_ns()+resize.period
+}
 fn move_line() {
     held_line.asked = false
     let g = &held_line
@@ -308,14 +472,10 @@ fn move_line() {
     if g.keys { g.want = along(g.row.work,g.seam.upright,to) }
     if to == g.seam.at { return }
     g.moved = true
+    g.pending = true
     for i in 0..g.row.count {
         if ((g.seam.low|g.seam.high) & be.bit(i)) == 0 { continue }
         g.row.parts[i] = be.moved_part(g.row.parts[i],i,&g.seam,to)
-        let c = find(g.row.ids[i])
-        if c == null { continue }
-        returning.stay(c)
-        seat(c,g.row.parts[i],&g.before[i])
-        placing.apply(c)
     }
     g.seam.at = to
     show_mark(&g.row,&g.seam,g.above)
@@ -329,7 +489,12 @@ fn move_line() {
 fn finish(keep: bool) {
     if !held_line.on { return }
     // A window of the row may just have closed, or left it.
-    if keep && held_line.asked && valid() { move_line() }
+    let commit = keep && valid()
+    if commit && held_line.asked { move_line() }
+    // Like a floating drag, release supplies the final coordinates even
+    // between frames. A late reply cannot complete a newer request.
+    if commit && held_line.pending { send_sizes() }
+    if !commit { retire_replies() }
     let g = held_line
     held_line = HeldLine {}
     release_escape()
@@ -337,7 +502,7 @@ fn finish(keep: bool) {
     if g.asker != 0 { ungrab_drag_pointer(0) }
     if g.moved {
         for i in 0..g.row.count {
-            let c = find(g.row.ids[i])
+            let c = member(&g.row,i)
             if c == null || !be.seated(c) { continue }
             if !keep { c.tile = g.before[i].tile; c.spot = g.before[i].spot; placing.apply(c) }
             placing.publish(c)
@@ -347,12 +512,15 @@ fn finish(keep: bool) {
     order_changed()
 }
 fn valid() -> bool {
-    let first = find(held_line.anchor)
-    if first == null || prompt.popup != 0 || dragging != 0 { return false }
+    if !teams.on() || prompt.popup != 0 || dragging != 0 { return false }
     let w = held_line.row.work
     for i in 0..held_line.row.count {
-        let c = find(held_line.row.ids[i])
-        if c == null || !be.seen(c) || !be.seated(c) || !same_box(c.work,w) || !be.same_part(be.part_of(c),held_line.row.parts[i]) { return false }
+        let c = member(&held_line.row,i)
+        let before = &held_line.before[i]
+        if c == null || c.team != held_line.row.team || !be.seen(c) || !be.seated(c) ||
+           c.top != before.top || c.border != before.border || c.caption_floor != before.caption ||
+           c.counter != before.counter || !same_hints(c.hints,before.hints) ||
+           !same_box(c.work,w) || !be.same_part(be.part_of(c),held_line.sent[i]) { return false }
     }
     return !held_line.keys || focused == held_line.anchor
 }
@@ -366,6 +534,10 @@ fn line_at(id: u32) -> i64 {
 // True when the event is used up.
 fn take(e: *const Event) -> bool {
     if e.synthetic { return false }
+    observe(e)
+    // The first move may remove a snapped member. Only subsequent positions
+    // can wait until release. Other events can still change the row at once.
+    floating_motion = e.kind == 6 && dragging != 0 && moving && !resizing(direction)
     if held_line.on {
         if !valid() { finish(true); return false }
         if e.time != 0 && e.kind >= 2 && e.kind <= 6 { server_time = e.time }
@@ -417,6 +589,7 @@ fn key(sym: u32) {
 }
 // After every event and every stroke, after the switcher.
 fn turn() {
+    floating_motion = false
     let now = os.os_clock_ns()
     if ask != 0 && !pm.popup_menu_live(&menu.list) {
         let c = find(ask)
@@ -427,11 +600,16 @@ fn turn() {
         if !valid() { finish(true) }
         else if held_line.asked && now >= held_line.next {
             move_line()
-            held_line.next = os.os_clock_ns()+STEP_MS*1000000
+            held_line.next = now+resize.period
+            if held_line.pending && next_reply() != 0 { preview_sizes() }
         }
+        if held_line.pending && !held_line.asked && next_reply() == 0 { send_sizes() }
         if held_line.asked { sw.wake_at(held_line.next) }
     }
-    if !held_line.on && stale { refresh() }
+    let reply = next_reply()
+    if reply != 0 { sw.wake_at(reply) }
+    else if participants > 0 && !held_line.on { retire_replies() }
+    if !held_line.on && (stale || (deferred && dragging == 0)) { refresh() }
     if !held_line.on && hover_at != 0 && accent == 0 {
         if now < hover_at { sw.wake_at(hover_at) } else {
             hover_at = 0
@@ -454,6 +632,7 @@ fn new_pointers() {
 }
 fn finish_all() {
     finish(true)
+    retire_replies()
     new_pointers()
     if reading { at.close(&bridge); reading = false }
 }

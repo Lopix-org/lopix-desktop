@@ -162,8 +162,9 @@ candidate() {
         apt)
             apt-get install -qy --no-install-recommends $packages ;;
         rpm)
+            # With the version: told only the name, dnf leaves an older package as it is.
             dnf --repofrompath="candidate,file://$work" --setopt=candidate.gpgcheck=0 \
-                --setopt=candidate.priority=1 --setopt=install_weak_deps=False install -y $packages ;;
+                --setopt=candidate.priority=1 --setopt=install_weak_deps=False install -y $(sed 's/ /-/' built) ;;
     esac
     versions installed >installed
     sort -o installed installed

@@ -163,7 +163,9 @@ signed example for three days.
 
 Sibling workflows set both the ref in `uses` and the `packaging_sha` input to
 the same full, reviewed Desktop commit. Update these together after that commit
-is available on GitHub. Give the caller `contents: write` and `actions: read`.
+is available on GitHub. Give the caller `contents: write`, `actions: read` and
+`secrets: inherit`. Without the last one the signing step gets no key, although
+the key belongs to the `release` environment.
 Desktop itself uses the triggering commit. Only the product’s own repository
 can publish it.
 

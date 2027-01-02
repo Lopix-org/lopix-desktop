@@ -8,7 +8,7 @@ trap 'rm -rf "$temp"' EXIT
 cd "$temp"
 mkdir bin packages etc etc/apt etc/apt/sources.list.d etc/yum.repos.d
 sed -e "s|/etc/|$temp/etc/|g" -e "s|/tmp/files|$temp/files|g" "$root/packaging/native.sh" >native.sh
-for tool in awk cat chmod cp cut jq mktemp sort; do ln -s "$(command -v "$tool")" "bin/$tool"; done
+for tool in awk cat chmod cp cut jq mktemp sed sort; do ln -s "$(command -v "$tool")" "bin/$tool"; done
 cat >bin/fake <<'FAKE'
 #!/bin/sh
 set -eu
@@ -68,6 +68,7 @@ for target in arch ubuntu2404 debian13 fedora44 openmandriva-rome; do
     grep -q 'Testing upgrade from v1.1.0' log
     grep -q "^$repo " commands
     grep -q "^$remove " commands
+    if [ "$extension" = rpm ]; then [ "$(grep -c '^dnf .* install -y lopix-1.2.0-1 ' commands)" = 2 ]; fi
     grep -q /usr/bin/fixture files
     sed -i 's/1.2.0/1.1.0/g' installed
     reject "$target" 'installed versions differ'

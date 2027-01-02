@@ -57,6 +57,8 @@ debian* | ubuntu*)
     cp ../lopix*.deb "$out/" ;;
 fedora* | openmandriva*)
     family=${target%%[0-9-]*}
+    # Its image is older than its packages, and new ones want the new libraries.
+    [ "$target" != openmandriva-rome ] || dnf upgrade -y --refresh
     dnf install -y rpm-build make findutils tar gzip ${engine:+brotli zstd}
     mkdir -p /build/SOURCES
     cp "$recipes/$family"/* /build/SOURCES/

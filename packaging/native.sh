@@ -110,7 +110,8 @@ fi
 pacman_conf=/etc/pacman.conf
 if [ -n "$previous$required" ]; then
     fingerprint=988C74078FD8E2F0F6A646C8742AF6C57775B9AE
-    if [ "$family" = rpm ]; then fetch gpg.key key; else fetch lopix.gpg key; fi
+    # Without a line break at its end, as the website has it, rpm 6.1 does not read a key. The installer writes one, too.
+    if [ "$family" = rpm ]; then fetch gpg.key key; echo >>key; else fetch lopix.gpg key; fi
     gpg --batch --with-colons --show-keys key >keys
     [ "$(awk -F: '/^pub:/ {primary=1} /^fpr:/ && primary {print $10; primary=0}' keys)" = "$fingerprint" ] ||
         fail "wrong public repository signing key"
